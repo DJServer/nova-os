@@ -1,6 +1,6 @@
 # NovaOS
 
-NovaOS is an independent x86_64 operating system written in Rust. It boots through UEFI, validates the loader's memory map, and switches to kernel-owned page tables and a kernel stack. The kernel can temporarily map an owned physical frame and run two built-in user tasks in separate address spaces. It reports boot state and fatal CPU exceptions over COM1.
+NovaOS is an independent x86_64 operating system written in Rust. It boots through UEFI, validates the loader's memory map, and switches to kernel-owned page tables and a kernel stack. Two built-in user tasks run in separate address spaces and exchange one message through a capability-checked mailbox. The kernel reports boot state and fatal CPU exceptions over COM1.
 
 ## Build and run
 

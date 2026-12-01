@@ -17,7 +17,8 @@ const GDT_ENTRIES: usize = 7;
 const USER_DATA: u16 = 0x2b;
 const USER_CODE: u16 = 0x33;
 pub const USER_EXIT_VECTOR: u64 = 0x80;
-const IDT_ENTRIES: usize = USER_EXIT_VECTOR as usize + 1;
+pub const USER_IPC_VECTOR: u64 = 0x81;
+const IDT_ENTRIES: usize = USER_IPC_VECTOR as usize + 1;
 const DOUBLE_FAULT_IST: u8 = 1;
 pub const DOUBLE_FAULT_VECTOR: u64 = 8;
 pub const TSS_SELECTOR: u16 = 0x18;
@@ -123,6 +124,7 @@ unsafe extern "C" {
     fn nova_probe_instruction_fetch(address: u64);
     fn nova_probe_double_fault(unmapped_stack_top: u64) -> !;
     fn nova_user_exit_stub();
+    fn nova_user_ipc_stub();
     fn nova_enter_user(root: u64, entry: u64, stack_top: u64, task_id: u64) -> !;
 }
 
@@ -165,13 +167,18 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack
                 .write(Gate::for_handler(*stub as usize as u64, ist, 0))
         };
     }
-    // SAFETY: The BSP owns the unused IDT slot reserved for the user test gate.
+    // SAFETY: The BSP owns both unused IDT slots reserved for user calls.
     unsafe {
         idt.add(USER_EXIT_VECTOR as usize).write(Gate::for_handler(
             nova_user_exit_stub as *const () as u64,
             0,
             3,
-        ))
+        ));
+        idt.add(USER_IPC_VECTOR as usize).write(Gate::for_handler(
+            nova_user_ipc_stub as *const () as u64,
+            0,
+            3,
+        ));
     };
     let gdtr = TableRegister {
         limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,

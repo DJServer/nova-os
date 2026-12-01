@@ -67,6 +67,33 @@ nova_user_exit_stub:
     push {user_exit}
     jmp .Lexception_common
 
+.global nova_user_ipc_stub
+nova_user_ipc_stub:
+    // The five CPU slots leave RSP at 8 modulo 16. Seven pushes align the call.
+    // The C reply occupies RAX and RDX. Preserve every other caller-saved register.
+    push rcx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    lea r8, [rsp + 56]
+    mov rcx, [r8 + 8]
+    mov rdx, rsi
+    mov rsi, rdi
+    mov rdi, rax
+    cld
+    call nova_ipc_handler
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rcx
+    iretq
+
 .macro EXCEPTION vector, error=0
 .Lexception_\vector:
     .if \error == 0

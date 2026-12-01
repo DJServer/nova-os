@@ -297,6 +297,7 @@ fn verify_user(log: &str, kernel_root: u64, blocked_read: bool) -> Result<()> {
             || hex(address)? != 0xffff_ffff_8000_0000
             || !(0x40_0000..0x40_0000 + FRAME_SIZE).contains(&hex(rip)?)
             || log.lines().any(|line| line.starts_with("Task 2:"))
+            || log.lines().any(|line| line.starts_with("IPC: "))
         {
             return Err("user read did not fault on the supervisor page".into());
         }
@@ -313,6 +314,32 @@ fn verify_user(log: &str, kernel_root: u64, blocked_read: bool) -> Result<()> {
         {
             return Err("userspace did not confirm isolated stacks at the same address".into());
         }
+        verify_ipc(
+            first,
+            &[
+                "task=1 op=1 status=1 value=0x0",
+                "task=1 op=1 status=0 value=0x0",
+                "task=1 op=2 status=1 value=0x0",
+                "task=1 op=1 status=2 value=0x0",
+            ],
+        )?;
+        verify_ipc(
+            second,
+            &[
+                "task=2 op=2 status=1 value=0x0",
+                "task=2 op=1 status=1 value=0x0",
+                "task=2 op=2 status=0 value=0x4e4f564149504331",
+                "task=2 op=2 status=4 value=0x0",
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_ipc(log: &str, expected: &[&str]) -> Result<()> {
+    let actual = log.lines().filter_map(|line| line.strip_prefix("IPC: "));
+    if !actual.eq(expected.iter().copied()) {
+        return Err("unexpected IPC authorization or mailbox transcript".into());
     }
     Ok(())
 }

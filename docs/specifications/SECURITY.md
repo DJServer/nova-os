@@ -6,4 +6,4 @@ The boot adapter bounds descriptor traversal and checks range arithmetic. Mapped
 
 The temporary frame API takes an exclusive owned frame and zeros it before exposing contents. The window permits bounded reads and writes in supervisor mode and enforces NX. Its mapper is local to the bootstrap CPU and relies on the current root and masked interrupts for its lifetime.
 
-Capability enforcement becomes meaningful when distinct protection domains exist. Before exposing privileged operations, define object ownership, authority transfer, revocation and failure handling in an ADR. Current software has no userspace, privilege separation, exception recovery or demonstrated resistance to malicious firmware.
+The two built-in tasks have separate writable mappings. The mailbox gate derives caller identity from the active CR3 and checks the caller's fixed capability and direction before accessing a pending word. Task exit closes its side. Authority transfer and general revocation remain separate design work. See [ADR 0010](../adr/0010-capability-mailbox.md).

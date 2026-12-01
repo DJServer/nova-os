@@ -9,6 +9,7 @@
 | 005 Emergency exception stack | Install a kernel TSS and a guarded double-fault stack. Verify that a hardware double fault reaches COM1 when the ordinary stack is unavailable. |
 | 006 User-mode bootstrap | Run one built-in payload at CPL 3, enter the kernel on the TSS stack, and verify that a user read of a supervisor page faults. |
 | 007 Task address spaces | Boot two CPL-3 tasks with distinct roots and private stacks at the same virtual address. Verify separation and switch to the second task when the first exits. |
-| Following milestones | Define the first capability-checked IPC interaction and test allowed and denied access. Place the first service behind that boundary before generalizing the interface. |
+| 008 Capability-checked IPC | Send and receive one word through a bounded mailbox. Verify allowed calls, denied handles and rights, backpressure, and draining after sender exit. |
+| Following milestones | Place the first service behind that boundary and define task lifecycle behavior around it before generalizing the interface. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Scheduler policy, message formats and capability representation remain open until there are concrete clients and workloads.

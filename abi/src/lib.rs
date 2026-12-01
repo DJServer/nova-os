@@ -2,6 +2,8 @@
 
 use core::{ops::Range, slice};
 
+pub mod ipc;
+
 pub const FRAME_SIZE: u64 = 4096;
 pub const USABLE: u64 = 0;
 pub const BOOTLOADER_RECLAIMABLE: u64 = 5;

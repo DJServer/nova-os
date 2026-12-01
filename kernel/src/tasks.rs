@@ -2,7 +2,7 @@ use core::fmt::Write;
 use nova_hal::{Serial, x86};
 
 use crate::{
-    STACK_SIZE, kernel_stack_bottom,
+    STACK_SIZE, ipc, kernel_stack_bottom,
     paging::{TASK_COUNT, TaskAddressSpace, USER_ENTRY, USER_STACK_TOP},
 };
 
@@ -52,15 +52,9 @@ pub fn terminal_trap(
     marker: u64,
     address: Option<u64>,
 ) -> ! {
-    let bottom = kernel_stack_bottom() as u64;
-    assert!((bottom..bottom + STACK_SIZE as u64).contains(&frame_rsp));
-    // SAFETY: The ring-zero trap handler runs with PCID disabled.
-    let root = unsafe { x86::active_root() };
-    let index = tasks()
-        .iter()
-        .position(|task| task.root() == root)
-        .expect("unexpected task CR3");
+    let (index, root) = current_task(frame_rsp);
     let id = index + 1;
+    ipc::close(index);
     if vector == x86::USER_EXIT_VECTOR && marker == EXIT_MARKERS[index] {
         writeln!(
             serial,
@@ -91,4 +85,16 @@ pub fn terminal_trap(
         }
     }
     nova_hal::halt()
+}
+
+pub fn current_task(frame_rsp: u64) -> (usize, u64) {
+    let bottom = kernel_stack_bottom() as u64;
+    assert!((bottom..bottom + STACK_SIZE as u64).contains(&frame_rsp));
+    // SAFETY: The ring-zero trap handler runs with PCID disabled.
+    let root = unsafe { x86::active_root() };
+    let index = tasks()
+        .iter()
+        .position(|task| task.root() == root)
+        .expect("unexpected task CR3");
+    (index, root)
 }

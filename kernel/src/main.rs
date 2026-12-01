@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+mod ipc;
 mod paging;
 mod tasks;
 
@@ -16,6 +17,16 @@ use paging::{
 core::arch::global_asm!(
     include_str!("user.S"),
     kernel_read = const cfg!(feature = "user-kernel-read-probe") as u8,
+    user_ipc = const x86::USER_IPC_VECTOR,
+    send = const nova_abi::ipc::SEND,
+    receive = const nova_abi::ipc::RECEIVE,
+    ok = const nova_abi::ipc::OK,
+    denied = const nova_abi::ipc::DENIED,
+    full = const nova_abi::ipc::FULL,
+    closed = const nova_abi::ipc::CLOSED,
+    send_handle = const ipc::SEND_HANDLE,
+    receive_handle = const ipc::RECEIVE_HANDLE,
+    message = const ipc::MESSAGE,
 );
 
 const STACK_SIZE: usize = 64 * 1024;
