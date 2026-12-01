@@ -15,7 +15,14 @@ unsafe extern "C" {
     static __nova_text_start: u8;
     static __nova_rodata_start: u8;
     static __nova_data_start: u8;
+    static __nova_double_fault_stack_bottom: u8;
     static __nova_kernel_end: u8;
+}
+
+pub fn double_fault_stack() -> Range<u64> {
+    let bottom = (&raw const __nova_double_fault_stack_bottom).addr() as u64;
+    let top = (&raw const __nova_kernel_end).addr() as u64;
+    bottom..top
 }
 
 pub struct KernelPageTables {
@@ -37,7 +44,12 @@ impl KernelPageTables {
         let text = (&raw const __nova_text_start).addr() as u64;
         let rodata = (&raw const __nova_rodata_start).addr() as u64;
         let data = (&raw const __nova_data_start).addr() as u64;
-        let end = (&raw const __nova_kernel_end).addr() as u64;
+        let emergency = double_fault_stack();
+        let end = emergency.end;
+        let guard = emergency
+            .start
+            .checked_sub(FRAME_SIZE)
+            .ok_or("invalid double-fault guard address")?;
         let length = end
             .checked_sub(start)
             .ok_or("invalid linked kernel range")?;
@@ -59,7 +71,8 @@ impl KernelPageTables {
             (start, text, NO_EXECUTE),
             (text, rodata, 0),
             (rodata, data, NO_EXECUTE),
-            (data, end, WRITE | NO_EXECUTE),
+            (data, guard, WRITE | NO_EXECUTE),
+            (emergency.start, emergency.end, WRITE | NO_EXECUTE),
         ] {
             if first >= end || !(first | end).is_multiple_of(FRAME_SIZE) {
                 return Err("unusable linked section bounds");

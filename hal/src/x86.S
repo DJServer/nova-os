@@ -11,6 +11,8 @@ nova_load_descriptor_tables:
     mov ds, ax
     mov es, ax
     mov ss, ax
+    mov ax, {tss_selector}
+    ltr ax
     lidt [rsi]
     ret
 
@@ -26,6 +28,13 @@ nova_switch_address_space:
 .global nova_probe_instruction_fetch
 nova_probe_instruction_fetch:
     jmp rdi
+
+.global nova_probe_double_fault
+nova_probe_double_fault:
+    mov rsp, rdi
+    // Page fault on the guard. Delivering #PF needs that same absent stack.
+    mov al, byte ptr [rsp - 8]
+    ud2
 
 .macro EXCEPTION vector, error=0
 .Lexception_\vector:
@@ -47,6 +56,7 @@ nova_probe_instruction_fetch:
     mov rdi, [rsp]
     mov rsi, [rsp + 8]
     mov rdx, [rsp + 16]
+    mov rcx, rsp
     and rsp, -16
     cld
     call nova_exception_handler

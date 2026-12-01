@@ -6,6 +6,7 @@
 | 002 Physical memory ownership | Validate a kernel-owned copy of the Limine map and issue 4 KiB frames from usable ranges. Exercise malformed maps and fragmentation on the host and exhaust the allocator at two QEMU RAM sizes. Record allocation cost and space overhead on a stated configuration. |
 | 003 Kernel paging and exception reporting | Switch to kernel-owned four-level paging and stack, verify write and execute protection, and diagnose fatal exceptions over COM1. |
 | 004 Physical frame mapping | Keep the allocator live across CR3, map one owned physical frame through a temporary kernel window, and verify remapping, TLB invalidation and execute protection. |
-| Following milestones | Provide an emergency exception stack, establish isolated execution contexts, and test capability checks and IPC. Place the first service behind that boundary before generalizing the interface. |
+| 005 Emergency exception stack | Install a kernel TSS and a guarded double-fault stack. Verify that a hardware double fault reaches COM1 when the ordinary stack is unavailable. |
+| Following milestones | Establish isolated execution contexts and test capability checks and IPC. Place the first service behind that boundary before generalizing the interface. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Scheduler policy, message formats and capability representation remain open until there are concrete clients and workloads.

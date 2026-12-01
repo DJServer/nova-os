@@ -2,6 +2,7 @@ use std::{
     env,
     error::Error,
     fs,
+    ops::Range,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -168,6 +169,7 @@ enum Probe {
     ExecuteProtection,
     RetiredWindow,
     WindowExecuteProtection,
+    DoubleFault,
 }
 
 fn serial_value<'a>(log: &'a str, prefix: &str) -> Result<&'a str> {
@@ -225,6 +227,38 @@ fn verify_frame_window(log: &str) -> Result<u64> {
     Ok(address)
 }
 
+fn verify_emergency_stack(log: &str) -> Result<Range<u64>> {
+    let line = serial_value(log, "Exceptions: TR=")?;
+    let (selector, stack) = line.split_once(", IST1=").ok_or("missing IST1 bounds")?;
+    let (bottom, top) = stack.split_once("..").ok_or("invalid IST1 bounds")?;
+    let (bottom, top) = (hex(bottom)?, hex(top)?);
+    if hex(selector)? != 0x18
+        || bottom >> 47 != 0x1ffff
+        || !bottom.is_multiple_of(FRAME_SIZE)
+        || top.checked_sub(bottom) != Some(16 * 1024)
+    {
+        return Err("invalid task register or emergency stack".into());
+    }
+    Ok(bottom..top)
+}
+
+fn verify_double_fault(log: &str, stack: Range<u64>) -> Result<()> {
+    let probe_rsp = hex(serial_value(log, "Double fault probe: rsp=")?)?;
+    let fault = serial_value(log, "FAULT: vector=8 error=")?;
+    let (error, frame_rsp) = fault
+        .split_once(" frame_rsp=")
+        .ok_or("missing double-fault stack pointer")?;
+    let frame_rsp = hex(frame_rsp)?;
+    if probe_rsp != stack.start
+        || hex(error)? != 0
+        || !frame_rsp.is_multiple_of(8)
+        || !stack.contains(&frame_rsp)
+    {
+        return Err("double fault did not use the emergency stack".into());
+    }
+    Ok(())
+}
+
 fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     let log = img.with_extension(format!("{ram}.serial"));
     fs::File::create(&log)?;
@@ -255,6 +289,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     let expected_exit = match mode {
         Probe::Frames => 33,
         Probe::Panic => 35,
+        Probe::DoubleFault => 39,
         _ => 37,
     };
     if status.code() != Some(expected_exit) {
@@ -304,9 +339,10 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     {
         return Err("invalid private address-space transition".into());
     }
+    let emergency = verify_emergency_stack(after_switch)?;
     let window = verify_frame_window(after_switch)?;
     if kernel_log.contains("PANIC:") != (mode == Probe::Panic)
-        || kernel_log.contains("FAULT:") != (expected_exit == 37)
+        || kernel_log.contains("FAULT:") != matches!(expected_exit, 37 | 39)
     {
         return Err("unexpected terminal diagnostic".into());
     }
@@ -349,6 +385,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
                 return Err("instruction-fetch probe missed the scratch window".into());
             }
         }
+        Probe::DoubleFault => verify_double_fault(after_switch, emergency)?,
     }
     Ok(usable)
 }
@@ -382,6 +419,7 @@ fn main() -> Result<()> {
                     Some("fault-execute-probe"),
                     Some("fault-window-unmapped-probe"),
                     Some("fault-window-execute-probe"),
+                    Some("fault-double-probe"),
                 ] {
                     kernel("clippy", feature)?;
                 }
@@ -404,6 +442,7 @@ fn main() -> Result<()> {
                     ("fault-execute-probe", Probe::ExecuteProtection),
                     ("fault-window-unmapped-probe", Probe::RetiredWindow),
                     ("fault-window-execute-probe", Probe::WindowExecuteProtection),
+                    ("fault-double-probe", Probe::DoubleFault),
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }

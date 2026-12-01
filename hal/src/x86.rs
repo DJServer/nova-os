@@ -1,12 +1,61 @@
-use core::{arch::asm, mem::size_of};
+use core::{
+    arch::asm,
+    mem::{offset_of, size_of},
+};
 
-core::arch::global_asm!(include_str!("x86.S"));
+core::arch::global_asm!(include_str!("x86.S"), tss_selector = const TSS_SELECTOR);
 
 const KERNEL_CODE: u16 = 0x08;
 const EXCEPTION_COUNT: usize = 32;
+const GDT_ENTRIES: usize = 5;
+const DOUBLE_FAULT_IST: u8 = 1;
+pub const DOUBLE_FAULT_VECTOR: u64 = 8;
+pub const TSS_SELECTOR: u16 = 0x18;
 
-// Preset the accessed bits so the CPU can use the GDT on a read-only page.
-static GDT: [u64; 3] = [0, 0x00af9b00_0000ffff, 0x00cf9300_0000ffff];
+// The BSP initializes the GDT once. LTR sets the TSS descriptor's busy bit.
+static mut GDT: [u64; GDT_ENTRIES] = [0; GDT_ENTRIES];
+
+#[repr(C, packed)]
+struct TaskStateSegment {
+    reserved0: u32,
+    rsp: [u64; 3],
+    reserved1: u64,
+    ist: [u64; 7],
+    reserved2: u64,
+    reserved3: u16,
+    io_map_base: u16,
+}
+
+impl TaskStateSegment {
+    const fn new(double_fault_stack_top: u64) -> Self {
+        Self {
+            reserved0: 0,
+            rsp: [0; 3],
+            reserved1: 0,
+            ist: [double_fault_stack_top, 0, 0, 0, 0, 0, 0],
+            reserved2: 0,
+            reserved3: 0,
+            io_map_base: size_of::<Self>() as u16,
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<TaskStateSegment>() == 104);
+    assert!(offset_of!(TaskStateSegment, ist) == 36);
+    assert!(offset_of!(TaskStateSegment, io_map_base) == 102);
+};
+
+#[repr(C, align(16))]
+struct AlignedTss(TaskStateSegment);
+
+static mut TSS: AlignedTss = AlignedTss(TaskStateSegment::new(0));
+
+fn tss_descriptor(base: u64) -> [u64; 2] {
+    let limit = size_of::<TaskStateSegment>() as u64 - 1;
+    let low = limit | ((base & 0x00ff_ffff) << 16) | (0x89 << 40) | ((base & 0xff00_0000) << 32);
+    [low, base >> 32]
+}
 
 #[repr(C, packed)]
 struct TableRegister {
@@ -37,11 +86,11 @@ impl Gate {
         reserved: 0,
     };
 
-    fn for_handler(address: u64) -> Self {
+    fn for_handler(address: u64, ist: u8) -> Self {
         Self {
             offset_low: address as u16,
             selector: KERNEL_CODE,
-            ist: 0,
+            ist,
             attributes: 0x8e, // Present, ring zero interrupt gate.
             offset_middle: (address >> 16) as u16,
             offset_high: (address >> 32) as u32,
@@ -62,31 +111,62 @@ unsafe extern "C" {
         argument: *mut (),
     ) -> !;
     fn nova_probe_instruction_fetch(address: u64);
+    fn nova_probe_double_fault(unmapped_stack_top: u64) -> !;
 }
 
 /// # Safety
 /// Invoke once on the bootstrap CPU at ring zero with interrupts masked.
-/// Keep the GDT, IDT and exception entry code mapped after switching tables.
-pub unsafe fn install_exception_tables() {
+/// Supply the 16-byte-aligned top of a writable, dedicated emergency stack.
+/// Keep that stack, GDT, IDT, TSS and exception code mapped across CR3.
+pub unsafe fn install_exception_tables(double_fault_stack_top: u64) {
+    let tss = &raw mut TSS;
+    let gdt = &raw mut GDT;
+    let [tss_low, tss_high] = tss_descriptor(tss.addr() as u64);
+    // SAFETY: The BSP owns both objects before their first load. The GDT remains
+    // writable so the processor can mark the TSS descriptor busy.
+    unsafe {
+        tss.write(AlignedTss(TaskStateSegment::new(double_fault_stack_top)));
+        gdt.write([
+            0,
+            0x00af9b00_0000ffff,
+            0x00cf9300_0000ffff,
+            tss_low,
+            tss_high,
+        ]);
+    }
     let idt = (&raw mut IDT).cast::<Gate>();
     // SAFETY: The assembly table contains one valid code address for every exception vector.
     for (vector, stub) in unsafe { &nova_exception_stubs }.iter().enumerate() {
+        let ist = if vector as u64 == DOUBLE_FAULT_VECTOR {
+            DOUBLE_FAULT_IST
+        } else {
+            0
+        };
         // SAFETY: Only the bootstrap CPU can initialize the IDT, and it has not been loaded yet.
         unsafe {
             idt.add(vector)
-                .write(Gate::for_handler(*stub as usize as u64))
+                .write(Gate::for_handler(*stub as usize as u64, ist))
         };
     }
     let gdtr = TableRegister {
-        limit: (size_of::<[u64; 3]>() - 1) as u16,
-        base: (&raw const GDT).addr() as u64,
+        limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,
+        base: gdt.addr() as u64,
     };
     let idtr = TableRegister {
         limit: (size_of::<[Gate; EXCEPTION_COUNT]>() - 1) as u16,
         base: idt.addr() as u64,
     };
-    // SAFETY: Both descriptor tables reside in the mapped kernel image; the CPU copies the registers.
+    // SAFETY: The mapped descriptor tables and TSS are valid and will outlive the loaded registers.
     unsafe { nova_load_descriptor_tables(&raw const gdtr, &raw const idtr) };
+}
+
+/// # Safety
+/// Read the task register at ring zero after installing the descriptor tables.
+pub unsafe fn task_register() -> u16 {
+    let selector: u16;
+    // SAFETY: The caller is at ring zero and the task register is initialized.
+    unsafe { asm!("str {:x}", out(reg) selector, options(nomem, nostack, preserves_flags)) };
+    selector
 }
 
 /// # Safety
@@ -193,4 +273,12 @@ pub unsafe fn probe_read(address: u64) {
 pub unsafe fn probe_instruction_fetch(address: u64) {
     // SAFETY: The caller supplies the terminal test's return instruction.
     unsafe { nova_probe_instruction_fetch(address) };
+}
+
+/// # Safety
+/// Use only in a terminal test with the double-fault IST installed. The page
+/// immediately below the aligned stack top must be absent from the active root.
+pub unsafe fn probe_double_fault(unmapped_stack_top: u64) -> ! {
+    // SAFETY: The caller supplies the guard boundary of the test address space.
+    unsafe { nova_probe_double_fault(unmapped_stack_top) }
 }

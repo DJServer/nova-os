@@ -7,7 +7,10 @@ use core::{fmt::Write, mem::MaybeUninit, panic::PanicInfo};
 use nova_abi::{FRAME_SIZE, FrameAllocator, Region};
 use nova_boot::MAX_MEMORY_ENTRIES;
 use nova_hal::{Serial, x86};
-use paging::{FRAME_WINDOW_ADDRESS, FRAME_WORDS, FrameWindow, KernelPageTables, WindowFrame};
+use paging::{
+    FRAME_WINDOW_ADDRESS, FRAME_WORDS, FrameWindow, KernelPageTables, WindowFrame,
+    double_fault_stack,
+};
 
 const STACK_SIZE: usize = 64 * 1024;
 const FRAME_PROBE: bool = cfg!(all(
@@ -18,7 +21,8 @@ const FRAME_PROBE: bool = cfg!(all(
         feature = "fault-unmapped-probe",
         feature = "fault-execute-probe",
         feature = "fault-window-unmapped-probe",
-        feature = "fault-window-execute-probe"
+        feature = "fault-window-execute-probe",
+        feature = "fault-double-probe"
     ))
 ));
 
@@ -56,8 +60,9 @@ pub unsafe extern "C" fn _start() -> ! {
     // SAFETY: Limine starts the BSP with interrupts masked. No other CPU uses COM1.
     let mut serial = unsafe { Serial::init() };
     writeln!(serial, "NovaOS {} x86_64", env!("CARGO_PKG_VERSION")).unwrap();
-    // SAFETY: Only this CPU is active at ring zero, with interrupts masked.
-    unsafe { x86::install_exception_tables() };
+    // SAFETY: The linker reserves an aligned emergency stack in the mapped image.
+    // Only this CPU is active at ring zero, with interrupts masked.
+    unsafe { x86::install_exception_tables(double_fault_stack().end) };
     // SAFETY: Limine entered in long mode at ring zero.
     unsafe { x86::check_paging_mode() }.expect("unsupported paging state");
     let storage = &raw mut BOOT_REGIONS;
@@ -112,6 +117,16 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     // SAFETY: The BSP still owns the UART, and the writer on the old stack will never resume.
     let mut serial = unsafe { Serial::init() };
     writeln!(serial, "Paging: private CR3 0x{root:x} active").unwrap();
+    // SAFETY: Only this ring-zero CPU calls the private entry after loading the TSS.
+    let tr = unsafe { x86::task_register() };
+    assert_eq!(tr, x86::TSS_SELECTOR);
+    let emergency = double_fault_stack();
+    writeln!(
+        serial,
+        "Exceptions: TR=0x{tr:x}, IST1=0x{:x}..0x{:x}",
+        emergency.start, emergency.end
+    )
+    .unwrap();
 
     // SAFETY: _start moved this initialized kernel-owned state into the mapped slot for this entry.
     let PrivateState {
@@ -138,6 +153,13 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         let frames = allocator.summary().usable_bytes / FRAME_SIZE;
         probe_frames(allocator, regions, frames, table_frames, window_frames);
         writeln!(serial, "Frame probe: {frames} frames, exhausted").unwrap();
+    }
+    if cfg!(feature = "fault-double-probe") {
+        let stack_top = emergency.start;
+        writeln!(serial, "Double fault probe: rsp=0x{stack_top:x}").unwrap();
+        // SAFETY: This terminal probe sets RSP above the unmapped guard. Vector
+        // 8 uses the dedicated IST after the CPU fails to deliver #PF there.
+        unsafe { x86::probe_double_fault(stack_top) };
     }
     if cfg!(feature = "fault-window-unmapped-probe") {
         writeln!(serial, "Fault probe: read 0x{FRAME_WINDOW_ADDRESS:x}").unwrap();
@@ -247,7 +269,7 @@ fn probe_frames(
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn nova_exception_handler(vector: u64, error: u64, rip: u64) -> ! {
+extern "C" fn nova_exception_handler(vector: u64, error: u64, rip: u64, frame_rsp: u64) -> ! {
     let address = if vector == 14 {
         // SAFETY: The ring-zero assembly handler just delivered #PF. Read CR2 before emitting output.
         Some(unsafe { x86::fault_address() })
@@ -256,7 +278,12 @@ extern "C" fn nova_exception_handler(vector: u64, error: u64, rip: u64) -> ! {
     };
     // SAFETY: The exception terminates the only CPU's current execution.
     let mut serial = unsafe { Serial::init() };
-    if let Some(address) = address {
+    if vector == x86::DOUBLE_FAULT_VECTOR {
+        let _ = writeln!(
+            serial,
+            "FAULT: vector={vector} error=0x{error:x} frame_rsp=0x{frame_rsp:x}"
+        );
+    } else if let Some(address) = address {
         let _ = writeln!(
             serial,
             "FAULT: vector={vector} error=0x{error:x} rip=0x{rip:x} cr2=0x{address:x}"
@@ -268,7 +295,12 @@ extern "C" fn nova_exception_handler(vector: u64, error: u64, rip: u64) -> ! {
         );
     }
     if cfg!(feature = "smoke") {
-        nova_hal::test_exit(0x12);
+        let status = if vector == x86::DOUBLE_FAULT_VECTOR {
+            0x13
+        } else {
+            0x12
+        };
+        nova_hal::test_exit(status);
     }
     nova_hal::halt()
 }

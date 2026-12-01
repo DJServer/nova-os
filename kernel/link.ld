@@ -23,6 +23,13 @@ SECTIONS {
   __nova_data_start = .;
   .data : { *(.data .data.*) *(.got .got.*) } :data
   .bss : { *(.bss .bss.*) *(COMMON) } :data
-  __nova_kernel_end = ALIGN(4096);
+  . = ALIGN(4096);
+  .double_fault_stack (NOLOAD) : {
+    __nova_double_fault_guard = .;
+    . += 4096;
+    __nova_double_fault_stack_bottom = .;
+    . += 16 * 1024;
+    __nova_kernel_end = .;
+  } :data
   /DISCARD/ : { *(.eh_frame*) *(.note*) }
 }
