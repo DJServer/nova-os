@@ -123,7 +123,7 @@ unsafe extern "C" {
     fn nova_probe_instruction_fetch(address: u64);
     fn nova_probe_double_fault(unmapped_stack_top: u64) -> !;
     fn nova_user_exit_stub();
-    fn nova_enter_user(entry: u64, stack_top: u64) -> !;
+    fn nova_enter_user(root: u64, entry: u64, stack_top: u64, task_id: u64) -> !;
 }
 
 /// # Safety
@@ -187,10 +187,11 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack
 
 /// # Safety
 /// Enter only from ring zero with the user segments and RSP0 installed.
-/// The entry and stack must be mapped at ring three. This abandons the caller.
-pub unsafe fn enter_user(entry: u64, stack_top: u64) -> ! {
-    // SAFETY: The caller supplies the mapped user entry, stack and return gate.
-    unsafe { nova_enter_user(entry, stack_top) }
+/// The root must preserve the active kernel code, stack and descriptor mappings.
+/// Its entry and user stack must be mapped at ring three. This abandons the caller.
+pub unsafe fn enter_user(root: u64, entry: u64, stack_top: u64, task_id: u64) -> ! {
+    // SAFETY: The caller supplies a complete root with the kernel and user mappings.
+    unsafe { nova_enter_user(root, entry, stack_top, task_id) }
 }
 
 /// # Safety

@@ -261,12 +261,30 @@ fn verify_double_fault(log: &str, stack: Range<u64>) -> Result<()> {
     Ok(())
 }
 
-fn verify_user(log: &str, blocked_read: bool) -> Result<()> {
-    let setup = serial_value(log, "User: entry=")?;
-    let (entry, stack) = setup.split_once(" stack=").ok_or("missing user stack")?;
+fn verify_task_launch(log: &str, id: u8) -> Result<(u64, u64)> {
+    let setup = serial_value(log, &format!("Task {id}: CR3="))?;
+    let (root, rest) = setup
+        .split_once(" frame=")
+        .ok_or("missing physical stack frame")?;
+    let (frame, rest) = rest.split_once(" entry=").ok_or("missing user entry")?;
+    let (entry, stack) = rest.split_once(" stack=").ok_or("missing user stack")?;
+    let (root, frame) = (hex(root)?, hex(frame)?);
     let (entry, stack) = (hex(entry)?, hex(stack)?);
-    if entry != 0x40_0000 || stack != entry + 3 * FRAME_SIZE {
+    if entry != 0x40_0000
+        || stack != entry + 3 * FRAME_SIZE
+        || root == frame
+        || !root.is_multiple_of(FRAME_SIZE)
+        || !frame.is_multiple_of(FRAME_SIZE)
+    {
         return Err("unexpected user mappings".into());
+    }
+    Ok((root, frame))
+}
+
+fn verify_user(log: &str, kernel_root: u64, blocked_read: bool) -> Result<()> {
+    let (first_root, first_stack) = verify_task_launch(log, 1)?;
+    if first_root == kernel_root {
+        return Err("first task reused the kernel root".into());
     }
     if blocked_read {
         let fault = serial_value(log, "User FAULT: CPL=3 vector=14 error=")?;
@@ -277,12 +295,24 @@ fn verify_user(log: &str, blocked_read: bool) -> Result<()> {
             .ok_or("unverified ring-zero stack")?;
         if hex(error)? != 0x5
             || hex(address)? != 0xffff_ffff_8000_0000
-            || !(entry..entry + FRAME_SIZE).contains(&hex(rip)?)
+            || !(0x40_0000..0x40_0000 + FRAME_SIZE).contains(&hex(rip)?)
+            || log.lines().any(|line| line.starts_with("Task 2:"))
         {
             return Err("user read did not fault on the supervisor page".into());
         }
-    } else if serial_value(log, "User exit: ")? != "CPL=3 marker=0x4e4f5641 rsp0=verified" {
-        return Err("user payload did not report success from ring three".into());
+    } else {
+        let (second_root, second_stack) = verify_task_launch(log, 2)?;
+        if second_root == kernel_root || second_root == first_root || second_stack == first_stack {
+            return Err("tasks did not have distinct roots and stacks".into());
+        }
+        let (first, second) = log.split_once("\nTask 2: ").ok_or("missing task switch")?;
+        let first_exit = format!("CPL=3 CR3=0x{first_root:x} marker=0x4e4f5641 rsp0=verified");
+        let second_exit = format!("CPL=3 CR3=0x{second_root:x} marker=0x4e4f5642 rsp0=verified");
+        if serial_value(first, "Task 1 exit: ")? != first_exit
+            || serial_value(second, "Task 2 exit: ")? != second_exit
+        {
+            return Err("userspace did not confirm isolated stacks at the same address".into());
+        }
     }
     Ok(())
 }
@@ -365,7 +395,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     if loader_root == private_root
         || !loader_root.is_multiple_of(FRAME_SIZE)
         || !private_root.is_multiple_of(FRAME_SIZE)
-        || !(10..=frames.saturating_sub(2)).contains(&table_frames)
+        || !(15..=frames.saturating_sub(4)).contains(&table_frames)
     {
         return Err("invalid private address-space transition".into());
     }
@@ -416,8 +446,8 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
             }
         }
         Probe::DoubleFault => verify_double_fault(after_switch, emergency)?,
-        Probe::UserExit => verify_user(after_switch, false)?,
-        Probe::UserKernelRead => verify_user(after_switch, true)?,
+        Probe::UserExit => verify_user(after_switch, private_root, false)?,
+        Probe::UserKernelRead => verify_user(after_switch, private_root, true)?,
     }
     Ok(usable)
 }

@@ -5,7 +5,6 @@ PHDRS {
   rodata PT_LOAD FLAGS(4);
   data PT_LOAD FLAGS(6);
   user_text PT_LOAD FLAGS(5);
-  user_stack PT_LOAD FLAGS(6);
 }
 SECTIONS {
   . = 0xffffffff80000000;
@@ -36,11 +35,8 @@ SECTIONS {
     __nova_user_image = .;
     KEEP(*(.user.text))
     . = ALIGN(4096);
-  } :user_text
-  .user_stack (NOLOAD) : {
-    . += 4096;
     __nova_kernel_end = .;
-  } :user_stack
+  } :user_text
   ASSERT(SIZEOF(.user_text) == 4096, "user image must fit one code page")
   /DISCARD/ : { *(.eh_frame*) *(.note*) }
 }

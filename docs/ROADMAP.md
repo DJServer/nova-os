@@ -8,6 +8,7 @@
 | 004 Physical frame mapping | Keep the allocator live across CR3, map one owned physical frame through a temporary kernel window, and verify remapping, TLB invalidation and execute protection. |
 | 005 Emergency exception stack | Install a kernel TSS and a guarded double-fault stack. Verify that a hardware double fault reaches COM1 when the ordinary stack is unavailable. |
 | 006 User-mode bootstrap | Run one built-in payload at CPL 3, enter the kernel on the TSS stack, and verify that a user read of a supervisor page faults. |
-| Following milestones | Establish separate task address spaces and test capability checks and IPC. Place the first service behind that boundary before generalizing the interface. |
+| 007 Task address spaces | Boot two CPL-3 tasks with distinct roots and private stacks at the same virtual address. Verify separation and switch to the second task when the first exits. |
+| Following milestones | Define the first capability-checked IPC interaction and test allowed and denied access. Place the first service behind that boundary before generalizing the interface. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Scheduler policy, message formats and capability representation remain open until there are concrete clients and workloads.

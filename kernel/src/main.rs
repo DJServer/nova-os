@@ -2,14 +2,15 @@
 #![no_main]
 
 mod paging;
+mod tasks;
 
 use core::{fmt::Write, mem::MaybeUninit, panic::PanicInfo};
 use nova_abi::{FRAME_SIZE, FrameAllocator, Region};
 use nova_boot::MAX_MEMORY_ENTRIES;
 use nova_hal::{Serial, x86};
 use paging::{
-    FRAME_WINDOW_ADDRESS, FRAME_WORDS, FrameWindow, KernelPageTables, USER_ENTRY, USER_STACK_TOP,
-    WindowFrame, double_fault_stack,
+    FRAME_WINDOW_ADDRESS, FRAME_WORDS, FrameWindow, KernelPageTables, TASK_COUNT, WindowFrame,
+    double_fault_stack,
 };
 
 core::arch::global_asm!(
@@ -153,7 +154,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     let loader_alias = tables.loader_alias;
     let table_frames = tables.used_frames;
     // SAFETY: This CPU stays on the verified root with interrupts masked through this entry.
-    let mut window = unsafe { tables.into_window() }.expect("cannot activate scratch page");
+    let (mut window, task_spaces) = unsafe { tables.activate() }.expect("cannot activate paging");
     let mut first = WindowFrame::new(allocator.allocate().expect("first scratch frame"));
     let mut second = WindowFrame::new(allocator.allocate().expect("second scratch frame"));
     verify_frame_window(&mut window, &mut first, &mut second);
@@ -167,7 +168,13 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
 
     if FRAME_PROBE {
         let frames = allocator.summary().usable_bytes / FRAME_SIZE;
-        probe_frames(allocator, regions, frames, table_frames, window_frames);
+        probe_frames(
+            allocator,
+            regions,
+            frames,
+            table_frames + TASK_COUNT as u64,
+            window_frames,
+        );
         writeln!(serial, "Frame probe: {frames} frames, exhausted").unwrap();
     }
     if cfg!(feature = "fault-double-probe") {
@@ -225,14 +232,9 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         feature = "user-probe",
         feature = "user-kernel-read-probe"
     )) {
-        writeln!(
-            serial,
-            "User: entry=0x{USER_ENTRY:x} stack=0x{USER_STACK_TOP:x}"
-        )
-        .unwrap();
-        // SAFETY: The private root maps the user code and stack. The TSS supplies
-        // the kernel stack top on a privilege change. This boot path never returns.
-        unsafe { x86::enter_user(USER_ENTRY, USER_STACK_TOP) };
+        // SAFETY: This is the sole BSP launch. The TSS is installed, the scratch
+        // window is empty, and both task roots preserve the kernel mappings.
+        unsafe { tasks::start(&mut serial, task_spaces) };
     }
     if cfg!(feature = "smoke") {
         nova_hal::test_exit(0x10);
@@ -275,15 +277,15 @@ fn probe_frames(
     mut allocator: FrameAllocator<'_>,
     regions: &[Region],
     frames: u64,
-    table_frames: u64,
+    bootstrap_frames: u64,
     window_frames: [u64; 2],
 ) {
     let mut remaining = regions
         .iter()
         .filter(|region| region.kind == nova_abi::USABLE)
         .flat_map(|region| (region.base..region.base + region.length).step_by(FRAME_SIZE as usize))
-        .skip(table_frames as usize);
-    let mut issued = table_frames;
+        .skip(bootstrap_frames as usize);
+    let mut issued = bootstrap_frames;
     for physical in window_frames {
         assert_eq!(remaining.next(), Some(physical));
         issued += 1;
@@ -316,28 +318,7 @@ extern "C" fn nova_exception_handler(
     // SAFETY: The exception terminates the only CPU's current execution.
     let mut serial = unsafe { Serial::init() };
     if cs & 3 == 3 {
-        let bottom = kernel_stack_bottom() as u64;
-        let entry_stack = (bottom..bottom + STACK_SIZE as u64).contains(&frame_rsp);
-        match (vector, address) {
-            (x86::USER_EXIT_VECTOR, _) if rax == 0x4e4f5641 && entry_stack => {
-                let _ = writeln!(serial, "User exit: CPL=3 marker=0x{rax:x} rsp0=verified");
-                if cfg!(feature = "smoke") {
-                    nova_hal::test_exit(0x14);
-                }
-                nova_hal::halt();
-            }
-            (14, Some(address)) if entry_stack => {
-                let _ = writeln!(
-                    serial,
-                    "User FAULT: CPL=3 vector=14 error=0x{error:x} rip=0x{rip:x} cr2=0x{address:x} rsp0=verified"
-                );
-                if cfg!(feature = "smoke") {
-                    nova_hal::test_exit(0x15);
-                }
-                nova_hal::halt();
-            }
-            _ => {}
-        }
+        tasks::terminal_trap(&mut serial, vector, error, rip, frame_rsp, rax, address);
     }
     if vector == x86::DOUBLE_FAULT_VECTOR {
         let _ = writeln!(

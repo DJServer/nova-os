@@ -13,7 +13,7 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Unmapped scratch, 128 MiB | Read the mapped page, remove it and verify error `0x0` with CR2 equal to the scratch address on a subsequent read | 37 |
 | Scratch execution, 128 MiB | Instruction fetch from a live writable scratch mapping faults with error `0x11`, with saved RIP and CR2 equal to the scratch address | 37 |
 | Double fault, 128 MiB | An unmapped stack guard prevents page-fault delivery. The CPU reports vector 8, error `0x0` and an exception frame inside the emergency stack. | 39 |
-| User exit, 128 MiB | Payload writes and reads its stack at CPL 3 and reports its marker through the DPL-3 gate. The frame is on the RSP0 stack. | 41 |
+| Task isolation, 128 MiB | Both tasks use distinct CR3 roots and physical stack frames at the same virtual address. The first leaves a marker in its stack, the second finds its own stack clear and both report through RSP0. | 41 |
 | User reads kernel, 128 MiB | A read of the kernel page faults at CPL 3 with error `0x5` and a frame on the RSP0 stack. | 43 |
 
 The test guest writes the values `0x10` through `0x15` to the isa-debug-exit device. QEMU reports twice the value plus one. Each run has a 60-second deadline. The supervisor kills and reaps overdue guests and rejects unexpected exits or serial results. Inspect `target/genesis/*.serial` after failures. For the ordinary image, the QEMU monitor's `info registers` reports the private CR3, task register, kernel stack address, CPL 0, HLT and cleared IF.

@@ -13,6 +13,7 @@ pub const FRAME_WORDS: usize = FRAME_SIZE as usize / size_of::<u64>();
 pub const USER_ENTRY: u64 = 0x40_0000;
 const USER_STACK: u64 = USER_ENTRY + 2 * FRAME_SIZE;
 pub const USER_STACK_TOP: u64 = USER_STACK + FRAME_SIZE;
+pub const TASK_COUNT: usize = 2;
 
 unsafe extern "C" {
     static __nova_kernel_start: u8;
@@ -32,8 +33,24 @@ pub fn double_fault_stack() -> Range<u64> {
 
 pub struct KernelPageTables {
     root: u64,
+    tasks: [TaskAddressSpace; TASK_COUNT],
     pub loader_alias: u64,
     pub used_frames: u64,
+}
+
+pub struct TaskAddressSpace {
+    root: u64,
+    stack: PhysicalFrame,
+}
+
+impl TaskAddressSpace {
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+
+    pub fn stack_frame(&self) -> u64 {
+        self.stack.start()
+    }
 }
 
 impl KernelPageTables {
@@ -59,7 +76,7 @@ impl KernelPageTables {
             .checked_sub(start)
             .ok_or("invalid linked kernel range")?;
         if start >> 47 != 0x1ffff
-            || end.checked_sub(emergency.end) != Some(2 * FRAME_SIZE)
+            || end.checked_sub(emergency.end) != Some(FRAME_SIZE)
             || kernel.end.checked_sub(kernel.start) != Some(length)
             || !direct_map.is_multiple_of(FRAME_SIZE)
             || direct_map >> 47 != 0x1ffff
@@ -87,14 +104,6 @@ impl KernelPageTables {
                 builder.map(root, address, kernel.start + (address - start), flags)?;
             }
         }
-        let user_image = kernel.start + (emergency.end - start);
-        builder.map(root, USER_ENTRY, user_image, USER)?;
-        builder.map(
-            root,
-            USER_STACK,
-            user_image + FRAME_SIZE,
-            USER | WRITE | NO_EXECUTE,
-        )?;
         let window_table = builder.leaf_table(root, WINDOW_TABLE_ADDRESS, 0)?;
         builder.map(
             root,
@@ -102,8 +111,14 @@ impl KernelPageTables {
             window_table.physical,
             WRITE | NO_EXECUTE,
         )?;
+        let user_image = kernel.start + (emergency.end - start);
+        let tasks = [
+            builder.task_address_space(root, user_image)?,
+            builder.task_address_space(root, user_image)?,
+        ];
         Ok(Self {
             root: root.physical,
+            tasks,
             loader_alias: root.entries.addr() as u64,
             used_frames: builder.used_frames,
         })
@@ -114,16 +129,21 @@ impl KernelPageTables {
     }
 
     /// # Safety
-    /// Call on the BSP after switching to this root. While the window is
-    /// live, keep this address space active and interrupts masked.
-    pub unsafe fn into_window(self) -> Result<FrameWindow, &'static str> {
+    /// Call on the BSP after switching to this root. Keep the root active
+    /// and interrupts masked through the last use of the frame window.
+    pub unsafe fn activate(
+        self,
+    ) -> Result<(FrameWindow, [TaskAddressSpace; TASK_COUNT]), &'static str> {
         // SAFETY: The BSP is at ring zero with PCID disabled.
         if unsafe { x86::active_root() } != self.root {
             return Err("frame window belongs to a different address space");
         }
-        Ok(FrameWindow {
-            _local: PhantomData,
-        })
+        Ok((
+            FrameWindow {
+                _local: PhantomData,
+            },
+            self.tasks,
+        ))
     }
 }
 
@@ -259,16 +279,41 @@ impl Builder<'_, '_> {
         })
     }
 
-    fn new_table(&mut self) -> Result<Table, &'static str> {
+    fn new_zeroed_frame(&mut self) -> Result<PhysicalFrame, &'static str> {
         let frame = self
             .allocator
             .allocate()
-            .ok_or("out of page-table frames")?;
-        let table = self.table(frame.start())?;
+            .ok_or("out of address-space frames")?;
+        let backing = self.table(frame.start())?;
         // SAFETY: The allocator just assigned this entire mapped frame to the builder.
-        unsafe { table.entries.write_bytes(0, 512) };
+        unsafe { backing.entries.write_bytes(0, 512) };
+        Ok(frame)
+    }
+
+    fn new_table(&mut self) -> Result<Table, &'static str> {
+        let frame = self.new_zeroed_frame()?;
         self.used_frames += 1;
-        Ok(table)
+        self.table(frame.start())
+    }
+
+    fn task_address_space(
+        &mut self,
+        kernel_root: Table,
+        user_code: u64,
+    ) -> Result<TaskAddressSpace, &'static str> {
+        let root = self.new_table()?;
+        // SAFETY: The roots are distinct initialized frames with 512 entries.
+        // The upper half holds only the shared supervisor mappings.
+        unsafe {
+            ptr::copy_nonoverlapping(kernel_root.entries.add(256), root.entries.add(256), 256);
+        }
+        let stack = self.new_zeroed_frame()?;
+        self.map(root, USER_ENTRY, user_code, USER)?;
+        self.map(root, USER_STACK, stack.start(), USER | WRITE | NO_EXECUTE)?;
+        Ok(TaskAddressSpace {
+            root: root.physical,
+            stack,
+        })
     }
 
     fn map(

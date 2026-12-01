@@ -38,17 +38,18 @@ nova_probe_double_fault:
 
 .global nova_enter_user
 nova_enter_user:
+    mov cr3, rdi
     push {user_data}
-    push rsi
+    push rdx
     push 2
     push {user_code}
-    push rdi
+    push rsi
+    mov rdi, rcx
     xor eax, eax
     xor ebx, ebx
     xor ecx, ecx
     xor edx, edx
     xor esi, esi
-    xor edi, edi
     xor ebp, ebp
     xor r8d, r8d
     xor r9d, r9d
