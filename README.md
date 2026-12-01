@@ -1,6 +1,6 @@
 # NovaOS
 
-NovaOS is an independent x86_64 operating system written in Rust. Genesis boots a freestanding kernel through UEFI, validates the loader's physical memory map, reports immediately usable memory over COM1, and halts the bootstrap CPU.
+NovaOS is an independent x86_64 operating system written in Rust. It boots a freestanding kernel through UEFI, validates the loader's physical memory map, initializes a physical frame allocator, reports its capacity over COM1, and halts the bootstrap CPU.
 
 ## Build and run
 

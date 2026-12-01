@@ -1,5 +1,11 @@
 #![no_std]
 
+use core::{ops::Range, slice};
+
+pub const FRAME_SIZE: u64 = 4096;
+pub const USABLE: u64 = 0;
+pub const BOOTLOADER_RECLAIMABLE: u64 = 5;
+
 /// A Limine physical memory descriptor. Only type zero is immediately usable.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -22,7 +28,9 @@ pub fn summarize(
         entries: 0,
         usable_bytes: 0,
     };
-    let mut usable_end = 0;
+    let mut previous_base = 0;
+    let mut covered_end = 0;
+    let mut exclusive_end = 0;
     for region in regions {
         let r = region?;
         let end = r
@@ -32,19 +40,85 @@ pub fn summarize(
         if r.length == 0 {
             return Err("empty descriptor");
         }
-        if r.kind == 0 {
-            if r.base < usable_end || !(r.base | r.length).is_multiple_of(4096) {
-                return Err("unordered, overlapping or unaligned usable memory");
-            }
-            summary.usable_bytes += r.length; // Disjoint ranges fit below the checked final end.
-            usable_end = end;
+        if r.base < previous_base {
+            return Err("unordered memory map");
         }
+        if matches!(r.kind, USABLE | BOOTLOADER_RECLAIMABLE) {
+            if !(r.base | r.length).is_multiple_of(FRAME_SIZE) {
+                return Err("unaligned usable or bootloader-reclaimable memory");
+            }
+            if r.base < covered_end {
+                return Err("overlapping usable or bootloader-reclaimable memory");
+            }
+            exclusive_end = end;
+        } else if r.base < exclusive_end {
+            return Err("overlapping usable or bootloader-reclaimable memory");
+        }
+        if r.kind == USABLE {
+            summary.usable_bytes += r.length; // Disjoint ranges fit below the checked final end.
+        }
+        previous_base = r.base;
+        covered_end = covered_end.max(end);
         summary.entries += 1;
     }
     if summary.usable_bytes == 0 {
         return Err("no usable memory");
     }
     Ok(summary)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PhysicalFrame(u64);
+
+impl PhysicalFrame {
+    pub fn start(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Hands out each usable frame once in ascending physical-address order.
+/// The kernel must create a single allocator for its boot memory map.
+pub struct FrameAllocator<'a> {
+    remaining: slice::Iter<'a, Region>,
+    next: u64,
+    end: u64,
+    summary: Summary,
+}
+
+impl<'a> FrameAllocator<'a> {
+    pub fn new(regions: &'a [Region], kernel: Range<u64>) -> Result<Self, &'static str> {
+        if kernel.start >= kernel.end || !(kernel.start | kernel.end).is_multiple_of(FRAME_SIZE) {
+            return Err("invalid physical kernel range");
+        }
+        let summary = summarize(regions.iter().copied().map(Ok))?;
+        if regions
+            .iter()
+            .any(|r| r.kind == USABLE && r.base < kernel.end && kernel.start < r.base + r.length)
+        {
+            return Err("usable memory intersects the physical kernel image");
+        }
+        Ok(Self {
+            remaining: regions.iter(),
+            next: 0,
+            end: 0,
+            summary,
+        })
+    }
+
+    pub fn summary(&self) -> &Summary {
+        &self.summary
+    }
+
+    pub fn allocate(&mut self) -> Option<PhysicalFrame> {
+        if self.next == self.end {
+            let region = self.remaining.find(|r| r.kind == USABLE)?;
+            self.next = region.base;
+            self.end = region.base + region.length;
+        }
+        let frame = PhysicalFrame(self.next);
+        self.next += FRAME_SIZE;
+        Some(frame)
+    }
 }
 
 #[cfg(test)]

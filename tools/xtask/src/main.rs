@@ -12,6 +12,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TARGET: &str = "x86_64-unknown-none";
 const OUTPUT: &str = "target/genesis";
 const EFI: &str = "boot/vendor/limine/BOOTX64.EFI";
+const MIB: u64 = 1024 * 1024;
+const FRAME_SIZE: u64 = 4096;
 
 fn checked(command: &mut Command) -> Result<()> {
     let status = command.status()?;
@@ -200,8 +202,21 @@ fn probe(img: &Path, ram: u32, panic: bool) -> Result<u64> {
         .strip_suffix(" usable bytes")
         .ok_or("missing memory units")?
         .parse()?;
-    if entries.parse::<usize>()? == 0 || usable == 0 || usable > u64::from(ram) * 1024 * 1024 {
+    if entries.parse::<usize>()? == 0
+        || usable == 0
+        || usable > u64::from(ram) * MIB
+        || !usable.is_multiple_of(FRAME_SIZE)
+    {
         return Err("implausible physical memory map".into());
+    }
+    let frames = usable / FRAME_SIZE;
+    let allocator_report = format!("Frame allocator: {frames} frames available");
+    if !kernel_log.lines().any(|line| line == allocator_report) {
+        return Err("missing or inconsistent frame allocator report".into());
+    }
+    let probe_report = format!("Frame probe: {frames} frames, exhausted");
+    if !panic && !kernel_log.lines().any(|line| line == probe_report) {
+        return Err("missing or inconsistent frame probe report".into());
     }
     if kernel_log.contains("PANIC:") != panic
         || (panic && !kernel_log.contains("Genesis panic probe"))
@@ -241,8 +256,10 @@ fn main() -> Result<()> {
                 let smoke = image(Some("smoke"))?;
                 let small = probe(&smoke, 128, false)?;
                 let large = probe(&smoke, 256, false)?;
-                if large <= small {
-                    return Err("usable memory did not grow with guest RAM".into());
+                if large.abs_diff(small + 128 * MIB) > MIB {
+                    return Err(
+                        "usable memory growth differs from 128 MiB by more than 1 MiB".into(),
+                    );
                 }
                 probe(&image(Some("panic-probe"))?, 128, true)?;
                 Ok(())

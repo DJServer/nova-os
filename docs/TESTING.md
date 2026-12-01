@@ -1,13 +1,15 @@
-# Testing Genesis
+# Testing NovaOS
 
-Run cargo xtask check to enforce rustfmt and Clippy with warnings denied on host targets and all three freestanding configurations. Run cargo xtask test to exercise memory accounting on the host, then boot three times with fresh firmware variables. Host tests exercise overflow, alignment, overlapping usable ranges, reserved/unknown classifications and propagation of errors from descriptor traversal.
+Run cargo xtask check to enforce rustfmt and Clippy with warnings denied on host targets and all three freestanding configurations. Run cargo xtask test to exercise map validation and allocation on the host, then boot three times with fresh firmware variables. Host tests cover overflow, alignment, overlapping ranges, explicit kernel bounds, fragmented maps, exhaustion and propagation of descriptor traversal errors.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
-| Smoke, 128 MiB | Matching version/architecture, positive descriptor count, usable bytes within installed RAM | 33 |
-| Same smoke image, 256 MiB | Same checks and more usable memory than the smaller guest | 33 |
-| Panic probe, 128 MiB | Valid report followed by a panic diagnostic with the probe's specific reason | 35 |
+| Smoke, 128 MiB | Matching banner and map, exact frame sequence across usable ranges and exhaustion after the reported count | 33 |
+| Same smoke image, 256 MiB | Same checks, with usable memory growing by 128 MiB within a 1 MiB allowance for firmware overhead | 33 |
+| Panic probe, 128 MiB | Valid map and allocator capacity followed by a panic diagnostic with the probe's specific reason | 35 |
 
 The guest writes 0x10 or 0x11 to the isa-debug-exit device; QEMU reports twice the value plus one. Each run has a 60-second deadline. The supervisor kills and reaps overdue guests and rejects unexpected exits or serial results. Inspect target/genesis/*.serial after failures. Test images and build directories are separate from the ordinary image. The ordinary kernel uses CLI/HLT after reporting and has no debug-exit device.
 
 GitHub Actions runs the same commands on an Ubuntu 24.04 x86_64 runner. For a local reproduction comparison, build cargo xtask image in two fresh checkouts with the same tool versions and compare SHA-256 of both the ELF and raw image. The memory numbers can vary with firmware and kernel size, so tests check relationships and bounds.
+
+For Milestone 002, an optimized native Rust 1.100.1 build on an Apple M3 Pro (macOS 27.2.1, arm64) timed allocation across 16 usable extents of 4096 frames each, separated by equally sized bootloader-reclaimable extents. The median of 31 complete passes was 2.69 ns per issued frame (range 2.68–3.55 ns). Timing excludes map construction and validation. The result includes the loop and optimizer barriers and measures native host code. In that build the allocator state was 48 bytes. The x86_64 kernel ELF contains 96 KiB of BSS for its copy of the descriptor array.
