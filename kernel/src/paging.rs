@@ -4,11 +4,15 @@ use nova_hal::x86;
 
 const PRESENT: u64 = 1;
 const WRITE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const WINDOW_TABLE_ADDRESS: u64 = 0xffff_ff00_0000_0000;
 pub const FRAME_WINDOW_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + FRAME_SIZE;
 pub const FRAME_WORDS: usize = FRAME_SIZE as usize / size_of::<u64>();
+pub const USER_ENTRY: u64 = 0x40_0000;
+const USER_STACK: u64 = USER_ENTRY + 2 * FRAME_SIZE;
+pub const USER_STACK_TOP: u64 = USER_STACK + FRAME_SIZE;
 
 unsafe extern "C" {
     static __nova_kernel_start: u8;
@@ -16,12 +20,13 @@ unsafe extern "C" {
     static __nova_rodata_start: u8;
     static __nova_data_start: u8;
     static __nova_double_fault_stack_bottom: u8;
+    static __nova_user_image: u8;
     static __nova_kernel_end: u8;
 }
 
 pub fn double_fault_stack() -> Range<u64> {
     let bottom = (&raw const __nova_double_fault_stack_bottom).addr() as u64;
-    let top = (&raw const __nova_kernel_end).addr() as u64;
+    let top = (&raw const __nova_user_image).addr() as u64;
     bottom..top
 }
 
@@ -45,7 +50,7 @@ impl KernelPageTables {
         let rodata = (&raw const __nova_rodata_start).addr() as u64;
         let data = (&raw const __nova_data_start).addr() as u64;
         let emergency = double_fault_stack();
-        let end = emergency.end;
+        let end = (&raw const __nova_kernel_end).addr() as u64;
         let guard = emergency
             .start
             .checked_sub(FRAME_SIZE)
@@ -54,6 +59,7 @@ impl KernelPageTables {
             .checked_sub(start)
             .ok_or("invalid linked kernel range")?;
         if start >> 47 != 0x1ffff
+            || end.checked_sub(emergency.end) != Some(2 * FRAME_SIZE)
             || kernel.end.checked_sub(kernel.start) != Some(length)
             || !direct_map.is_multiple_of(FRAME_SIZE)
             || direct_map >> 47 != 0x1ffff
@@ -81,7 +87,15 @@ impl KernelPageTables {
                 builder.map(root, address, kernel.start + (address - start), flags)?;
             }
         }
-        let window_table = builder.leaf_table(root, WINDOW_TABLE_ADDRESS)?;
+        let user_image = kernel.start + (emergency.end - start);
+        builder.map(root, USER_ENTRY, user_image, USER)?;
+        builder.map(
+            root,
+            USER_STACK,
+            user_image + FRAME_SIZE,
+            USER | WRITE | NO_EXECUTE,
+        )?;
+        let window_table = builder.leaf_table(root, WINDOW_TABLE_ADDRESS, 0)?;
         builder.map(
             root,
             WINDOW_TABLE_ADDRESS,
@@ -267,7 +281,9 @@ impl Builder<'_, '_> {
         if physical & !ADDRESS_MASK != 0 {
             return Err("unsupported kernel page physical address");
         }
-        let leaf = self.leaf_table(root, address)?.slot(address, 12);
+        let leaf = self
+            .leaf_table(root, address, flags & USER)?
+            .slot(address, 12);
         // SAFETY: The initialized leaf slot belongs to the builder and is in bounds.
         unsafe {
             if leaf.read() & PRESENT != 0 {
@@ -278,7 +294,12 @@ impl Builder<'_, '_> {
         Ok(())
     }
 
-    fn leaf_table(&mut self, mut table: Table, address: u64) -> Result<Table, &'static str> {
+    fn leaf_table(
+        &mut self,
+        mut table: Table,
+        address: u64,
+        user: u64,
+    ) -> Result<Table, &'static str> {
         for shift in [39, 30, 21] {
             let slot = table.slot(address, shift);
             // SAFETY: The table is initialized and slot() masks the index to 512 entries.
@@ -286,9 +307,12 @@ impl Builder<'_, '_> {
             table = if entry & PRESENT == 0 {
                 let child = self.new_table()?;
                 // SAFETY: This initialized parent slot is exclusively owned by the builder.
-                unsafe { slot.write(child.physical | PRESENT | WRITE) };
+                unsafe { slot.write(child.physical | PRESENT | WRITE | user) };
                 child
             } else {
+                if entry & USER != user {
+                    return Err("user and supervisor mapping branches overlap");
+                }
                 // The builder only installs pointers to its own child tables at these levels.
                 self.table(entry & ADDRESS_MASK)?
             };

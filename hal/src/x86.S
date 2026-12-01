@@ -36,6 +36,36 @@ nova_probe_double_fault:
     mov al, byte ptr [rsp - 8]
     ud2
 
+.global nova_enter_user
+nova_enter_user:
+    push {user_data}
+    push rsi
+    push 2
+    push {user_code}
+    push rdi
+    xor eax, eax
+    xor ebx, ebx
+    xor ecx, ecx
+    xor edx, edx
+    xor esi, esi
+    xor edi, edi
+    xor ebp, ebp
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+    xor r11d, r11d
+    xor r12d, r12d
+    xor r13d, r13d
+    xor r14d, r14d
+    xor r15d, r15d
+    iretq
+
+.global nova_user_exit_stub
+nova_user_exit_stub:
+    push 0
+    push {user_exit}
+    jmp .Lexception_common
+
 .macro EXCEPTION vector, error=0
 .Lexception_\vector:
     .if \error == 0
@@ -57,6 +87,8 @@ nova_probe_double_fault:
     mov rsi, [rsp + 8]
     mov rdx, [rsp + 16]
     mov rcx, rsp
+    mov r8, [rsp + 24]
+    mov r9, rax
     and rsp, -16
     cld
     call nova_exception_handler

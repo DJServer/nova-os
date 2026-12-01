@@ -8,9 +8,14 @@ use nova_abi::{FRAME_SIZE, FrameAllocator, Region};
 use nova_boot::MAX_MEMORY_ENTRIES;
 use nova_hal::{Serial, x86};
 use paging::{
-    FRAME_WINDOW_ADDRESS, FRAME_WORDS, FrameWindow, KernelPageTables, WindowFrame,
-    double_fault_stack,
+    FRAME_WINDOW_ADDRESS, FRAME_WORDS, FrameWindow, KernelPageTables, USER_ENTRY, USER_STACK_TOP,
+    WindowFrame, double_fault_stack,
 };
+
+core::arch::global_asm!(
+    include_str!("user.S"),
+    kernel_read = const cfg!(feature = "user-kernel-read-probe") as u8,
+);
 
 const STACK_SIZE: usize = 64 * 1024;
 const FRAME_PROBE: bool = cfg!(all(
@@ -22,7 +27,9 @@ const FRAME_PROBE: bool = cfg!(all(
         feature = "fault-execute-probe",
         feature = "fault-window-unmapped-probe",
         feature = "fault-window-execute-probe",
-        feature = "fault-double-probe"
+        feature = "fault-double-probe",
+        feature = "user-probe",
+        feature = "user-kernel-read-probe"
     ))
 ));
 
@@ -34,6 +41,10 @@ struct KernelStack {
 static mut KERNEL_STACK: KernelStack = KernelStack {
     _bytes: [0; STACK_SIZE],
 };
+
+fn kernel_stack_bottom() -> usize {
+    (&raw mut KERNEL_STACK).addr()
+}
 
 #[unsafe(link_section = ".data.nova_nx_probe")]
 static NX_PROBE: u8 = 0xc3; // RET, used only if the instruction fetch unexpectedly succeeds.
@@ -62,7 +73,12 @@ pub unsafe extern "C" fn _start() -> ! {
     writeln!(serial, "NovaOS {} x86_64", env!("CARGO_PKG_VERSION")).unwrap();
     // SAFETY: The linker reserves an aligned emergency stack in the mapped image.
     // Only this CPU is active at ring zero, with interrupts masked.
-    unsafe { x86::install_exception_tables(double_fault_stack().end) };
+    unsafe {
+        x86::install_exception_tables(
+            double_fault_stack().end,
+            (kernel_stack_bottom() + STACK_SIZE) as u64,
+        )
+    };
     // SAFETY: Limine entered in long mode at ring zero.
     unsafe { x86::check_paging_mode() }.expect("unsupported paging state");
     let storage = &raw mut BOOT_REGIONS;
@@ -104,7 +120,7 @@ pub unsafe extern "C" fn _start() -> ! {
             tables,
         })
     };
-    let stack_top = (&raw mut KERNEL_STACK).addr() + STACK_SIZE;
+    let stack_top = kernel_stack_bottom() + STACK_SIZE;
     // SAFETY: The bootstrap CPU owns this aligned stack. Both address spaces map the
     // kernel image, including the stack, state, entry code, GDT and IDT. This never returns.
     unsafe { x86::enter_address_space(root, stack_top, private_entry, state.cast()) }
@@ -204,6 +220,20 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     if cfg!(feature = "panic-probe") {
         panic!("Genesis panic probe");
     }
+    if cfg!(any(
+        not(feature = "smoke"),
+        feature = "user-probe",
+        feature = "user-kernel-read-probe"
+    )) {
+        writeln!(
+            serial,
+            "User: entry=0x{USER_ENTRY:x} stack=0x{USER_STACK_TOP:x}"
+        )
+        .unwrap();
+        // SAFETY: The private root maps the user code and stack. The TSS supplies
+        // the kernel stack top on a privilege change. This boot path never returns.
+        unsafe { x86::enter_user(USER_ENTRY, USER_STACK_TOP) };
+    }
     if cfg!(feature = "smoke") {
         nova_hal::test_exit(0x10);
     }
@@ -269,7 +299,14 @@ fn probe_frames(
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn nova_exception_handler(vector: u64, error: u64, rip: u64, frame_rsp: u64) -> ! {
+extern "C" fn nova_exception_handler(
+    vector: u64,
+    error: u64,
+    rip: u64,
+    frame_rsp: u64,
+    cs: u64,
+    rax: u64,
+) -> ! {
     let address = if vector == 14 {
         // SAFETY: The ring-zero assembly handler just delivered #PF. Read CR2 before emitting output.
         Some(unsafe { x86::fault_address() })
@@ -278,6 +315,30 @@ extern "C" fn nova_exception_handler(vector: u64, error: u64, rip: u64, frame_rs
     };
     // SAFETY: The exception terminates the only CPU's current execution.
     let mut serial = unsafe { Serial::init() };
+    if cs & 3 == 3 {
+        let bottom = kernel_stack_bottom() as u64;
+        let entry_stack = (bottom..bottom + STACK_SIZE as u64).contains(&frame_rsp);
+        match (vector, address) {
+            (x86::USER_EXIT_VECTOR, _) if rax == 0x4e4f5641 && entry_stack => {
+                let _ = writeln!(serial, "User exit: CPL=3 marker=0x{rax:x} rsp0=verified");
+                if cfg!(feature = "smoke") {
+                    nova_hal::test_exit(0x14);
+                }
+                nova_hal::halt();
+            }
+            (14, Some(address)) if entry_stack => {
+                let _ = writeln!(
+                    serial,
+                    "User FAULT: CPL=3 vector=14 error=0x{error:x} rip=0x{rip:x} cr2=0x{address:x} rsp0=verified"
+                );
+                if cfg!(feature = "smoke") {
+                    nova_hal::test_exit(0x15);
+                }
+                nova_hal::halt();
+            }
+            _ => {}
+        }
+    }
     if vector == x86::DOUBLE_FAULT_VECTOR {
         let _ = writeln!(
             serial,

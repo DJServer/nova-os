@@ -170,6 +170,8 @@ enum Probe {
     RetiredWindow,
     WindowExecuteProtection,
     DoubleFault,
+    UserExit,
+    UserKernelRead,
 }
 
 fn serial_value<'a>(log: &'a str, prefix: &str) -> Result<&'a str> {
@@ -259,6 +261,32 @@ fn verify_double_fault(log: &str, stack: Range<u64>) -> Result<()> {
     Ok(())
 }
 
+fn verify_user(log: &str, blocked_read: bool) -> Result<()> {
+    let setup = serial_value(log, "User: entry=")?;
+    let (entry, stack) = setup.split_once(" stack=").ok_or("missing user stack")?;
+    let (entry, stack) = (hex(entry)?, hex(stack)?);
+    if entry != 0x40_0000 || stack != entry + 3 * FRAME_SIZE {
+        return Err("unexpected user mappings".into());
+    }
+    if blocked_read {
+        let fault = serial_value(log, "User FAULT: CPL=3 vector=14 error=")?;
+        let (error, location) = fault.split_once(" rip=").ok_or("missing user RIP")?;
+        let (rip, address) = location.split_once(" cr2=").ok_or("missing user CR2")?;
+        let address = address
+            .strip_suffix(" rsp0=verified")
+            .ok_or("unverified ring-zero stack")?;
+        if hex(error)? != 0x5
+            || hex(address)? != 0xffff_ffff_8000_0000
+            || !(entry..entry + FRAME_SIZE).contains(&hex(rip)?)
+        {
+            return Err("user read did not fault on the supervisor page".into());
+        }
+    } else if serial_value(log, "User exit: ")? != "CPL=3 marker=0x4e4f5641 rsp0=verified" {
+        return Err("user payload did not report success from ring three".into());
+    }
+    Ok(())
+}
+
 fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     let log = img.with_extension(format!("{ram}.serial"));
     fs::File::create(&log)?;
@@ -290,6 +318,8 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
         Probe::Frames => 33,
         Probe::Panic => 35,
         Probe::DoubleFault => 39,
+        Probe::UserExit => 41,
+        Probe::UserKernelRead => 43,
         _ => 37,
     };
     if status.code() != Some(expected_exit) {
@@ -335,14 +365,14 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     if loader_root == private_root
         || !loader_root.is_multiple_of(FRAME_SIZE)
         || !private_root.is_multiple_of(FRAME_SIZE)
-        || !(7..=frames.saturating_sub(2)).contains(&table_frames)
+        || !(10..=frames.saturating_sub(2)).contains(&table_frames)
     {
         return Err("invalid private address-space transition".into());
     }
     let emergency = verify_emergency_stack(after_switch)?;
     let window = verify_frame_window(after_switch)?;
     if kernel_log.contains("PANIC:") != (mode == Probe::Panic)
-        || kernel_log.contains("FAULT:") != matches!(expected_exit, 37 | 39)
+        || kernel_log.contains("FAULT:") != matches!(expected_exit, 37 | 39 | 43)
     {
         return Err("unexpected terminal diagnostic".into());
     }
@@ -386,6 +416,8 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
             }
         }
         Probe::DoubleFault => verify_double_fault(after_switch, emergency)?,
+        Probe::UserExit => verify_user(after_switch, false)?,
+        Probe::UserKernelRead => verify_user(after_switch, true)?,
     }
     Ok(usable)
 }
@@ -420,6 +452,8 @@ fn main() -> Result<()> {
                     Some("fault-window-unmapped-probe"),
                     Some("fault-window-execute-probe"),
                     Some("fault-double-probe"),
+                    Some("user-probe"),
+                    Some("user-kernel-read-probe"),
                 ] {
                     kernel("clippy", feature)?;
                 }
@@ -443,6 +477,8 @@ fn main() -> Result<()> {
                     ("fault-window-unmapped-probe", Probe::RetiredWindow),
                     ("fault-window-execute-probe", Probe::WindowExecuteProtection),
                     ("fault-double-probe", Probe::DoubleFault),
+                    ("user-probe", Probe::UserExit),
+                    ("user-kernel-read-probe", Probe::UserKernelRead),
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }

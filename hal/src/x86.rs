@@ -3,11 +3,21 @@ use core::{
     mem::{offset_of, size_of},
 };
 
-core::arch::global_asm!(include_str!("x86.S"), tss_selector = const TSS_SELECTOR);
+core::arch::global_asm!(
+    include_str!("x86.S"),
+    tss_selector = const TSS_SELECTOR,
+    user_code = const USER_CODE,
+    user_data = const USER_DATA,
+    user_exit = const USER_EXIT_VECTOR,
+);
 
 const KERNEL_CODE: u16 = 0x08;
 const EXCEPTION_COUNT: usize = 32;
-const GDT_ENTRIES: usize = 5;
+const GDT_ENTRIES: usize = 7;
+const USER_DATA: u16 = 0x2b;
+const USER_CODE: u16 = 0x33;
+pub const USER_EXIT_VECTOR: u64 = 0x80;
+const IDT_ENTRIES: usize = USER_EXIT_VECTOR as usize + 1;
 const DOUBLE_FAULT_IST: u8 = 1;
 pub const DOUBLE_FAULT_VECTOR: u64 = 8;
 pub const TSS_SELECTOR: u16 = 0x18;
@@ -27,10 +37,10 @@ struct TaskStateSegment {
 }
 
 impl TaskStateSegment {
-    const fn new(double_fault_stack_top: u64) -> Self {
+    const fn new(double_fault_stack_top: u64, kernel_stack_top: u64) -> Self {
         Self {
             reserved0: 0,
-            rsp: [0; 3],
+            rsp: [kernel_stack_top, 0, 0],
             reserved1: 0,
             ist: [double_fault_stack_top, 0, 0, 0, 0, 0, 0],
             reserved2: 0,
@@ -49,7 +59,7 @@ const _: () = {
 #[repr(C, align(16))]
 struct AlignedTss(TaskStateSegment);
 
-static mut TSS: AlignedTss = AlignedTss(TaskStateSegment::new(0));
+static mut TSS: AlignedTss = AlignedTss(TaskStateSegment::new(0, 0));
 
 fn tss_descriptor(base: u64) -> [u64; 2] {
     let limit = size_of::<TaskStateSegment>() as u64 - 1;
@@ -86,12 +96,12 @@ impl Gate {
         reserved: 0,
     };
 
-    fn for_handler(address: u64, ist: u8) -> Self {
+    fn for_handler(address: u64, ist: u8, privilege: u8) -> Self {
         Self {
             offset_low: address as u16,
             selector: KERNEL_CODE,
             ist,
-            attributes: 0x8e, // Present, ring zero interrupt gate.
+            attributes: 0x8e | (privilege << 5),
             offset_middle: (address >> 16) as u16,
             offset_high: (address >> 32) as u32,
             reserved: 0,
@@ -99,7 +109,7 @@ impl Gate {
     }
 }
 
-static mut IDT: [Gate; EXCEPTION_COUNT] = [Gate::EMPTY; EXCEPTION_COUNT];
+static mut IDT: [Gate; IDT_ENTRIES] = [Gate::EMPTY; IDT_ENTRIES];
 
 unsafe extern "C" {
     static nova_exception_stubs: [unsafe extern "C" fn(); EXCEPTION_COUNT];
@@ -112,26 +122,33 @@ unsafe extern "C" {
     ) -> !;
     fn nova_probe_instruction_fetch(address: u64);
     fn nova_probe_double_fault(unmapped_stack_top: u64) -> !;
+    fn nova_user_exit_stub();
+    fn nova_enter_user(entry: u64, stack_top: u64) -> !;
 }
 
 /// # Safety
 /// Invoke once on the bootstrap CPU at ring zero with interrupts masked.
-/// Supply the 16-byte-aligned top of a writable, dedicated emergency stack.
-/// Keep that stack, GDT, IDT, TSS and exception code mapped across CR3.
-pub unsafe fn install_exception_tables(double_fault_stack_top: u64) {
+/// Supply the aligned tops of the writable emergency and ring-zero entry stacks.
+/// Keep these stacks, GDT, IDT, TSS and exception code mapped across CR3.
+pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack_top: u64) {
     let tss = &raw mut TSS;
     let gdt = &raw mut GDT;
     let [tss_low, tss_high] = tss_descriptor(tss.addr() as u64);
     // SAFETY: The BSP owns both objects before their first load. The GDT remains
     // writable so the processor can mark the TSS descriptor busy.
     unsafe {
-        tss.write(AlignedTss(TaskStateSegment::new(double_fault_stack_top)));
+        tss.write(AlignedTss(TaskStateSegment::new(
+            double_fault_stack_top,
+            kernel_stack_top,
+        )));
         gdt.write([
             0,
             0x00af9b00_0000ffff,
             0x00cf9300_0000ffff,
             tss_low,
             tss_high,
+            0x00cff300_0000ffff, // Ring 3 data.
+            0x00affb00_0000ffff, // Ring 3 64-bit code.
         ]);
     }
     let idt = (&raw mut IDT).cast::<Gate>();
@@ -145,19 +162,35 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64) {
         // SAFETY: Only the bootstrap CPU can initialize the IDT, and it has not been loaded yet.
         unsafe {
             idt.add(vector)
-                .write(Gate::for_handler(*stub as usize as u64, ist))
+                .write(Gate::for_handler(*stub as usize as u64, ist, 0))
         };
     }
+    // SAFETY: The BSP owns the unused IDT slot reserved for the user test gate.
+    unsafe {
+        idt.add(USER_EXIT_VECTOR as usize).write(Gate::for_handler(
+            nova_user_exit_stub as *const () as u64,
+            0,
+            3,
+        ))
+    };
     let gdtr = TableRegister {
         limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,
         base: gdt.addr() as u64,
     };
     let idtr = TableRegister {
-        limit: (size_of::<[Gate; EXCEPTION_COUNT]>() - 1) as u16,
+        limit: (size_of::<[Gate; IDT_ENTRIES]>() - 1) as u16,
         base: idt.addr() as u64,
     };
     // SAFETY: The mapped descriptor tables and TSS are valid and will outlive the loaded registers.
     unsafe { nova_load_descriptor_tables(&raw const gdtr, &raw const idtr) };
+}
+
+/// # Safety
+/// Enter only from ring zero with the user segments and RSP0 installed.
+/// The entry and stack must be mapped at ring three. This abandons the caller.
+pub unsafe fn enter_user(entry: u64, stack_top: u64) -> ! {
+    // SAFETY: The caller supplies the mapped user entry, stack and return gate.
+    unsafe { nova_enter_user(entry, stack_top) }
 }
 
 /// # Safety
