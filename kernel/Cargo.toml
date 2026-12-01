@@ -1,0 +1,22 @@
+[package]
+name = "nova-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "nova-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+nova-boot = { path = "../boot" }
+nova-hal = { path = "../hal" }
+
+[features]
+smoke = []
+panic-probe = ["smoke"]

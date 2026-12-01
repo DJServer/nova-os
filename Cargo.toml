@@ -1,0 +1,16 @@
+[workspace]
+members = ["abi", "boot", "hal", "kernel", "tools/xtask", "tests"]
+default-members = ["abi", "tools/xtask", "tests"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1

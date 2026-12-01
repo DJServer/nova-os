@@ -1,0 +1,15 @@
+.section .requests.start,"aw"
+.balign 8
+.quad 0xf6b8f4b39de7d1ae, 0xfab91a6940fcb9cf, 0x785c6ed015d3e316, 0x181e920a7852b9d9
+.section .requests.body,"aw"
+.balign 8
+.quad 0xf9562b2d5c95a6c8, 0x6a7b384944536bdc
+.global nova_base_revision
+nova_base_revision: .quad 3
+.quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b, 0x67cf3d9d378a806f, 0xe304acdfc50c3c62
+.quad 0
+.global nova_memory_response
+nova_memory_response: .quad 0
+.section .requests.end,"aw"
+.balign 8
+.quad 0xadc0e0531bb10d03, 0x9572709f31764c62

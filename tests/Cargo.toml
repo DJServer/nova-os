@@ -1,0 +1,11 @@
+[package]
+name = "nova-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nova-abi = { path = "../abi" }

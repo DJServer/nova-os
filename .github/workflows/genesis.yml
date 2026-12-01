@@ -1,0 +1,22 @@
+name: Genesis
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  genesis:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install QEMU, UEFI firmware and FAT image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-x86 ovmf mtools
+      - name: Verify loader and select repository toolchain
+        run: |
+          sha256sum -c boot/vendor/limine/SHA256SUMS
+          rustc -Vv
+      - run: cargo xtask check
+      - run: cargo xtask build
+      - run: cargo xtask image
+      - run: cargo xtask test
