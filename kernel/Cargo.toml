@@ -21,3 +21,6 @@ nova-hal = { path = "../hal" }
 [features]
 smoke = []
 panic-probe = ["smoke"]
+fault-write-probe = ["smoke"]
+fault-unmapped-probe = ["smoke"]
+fault-execute-probe = ["smoke"]

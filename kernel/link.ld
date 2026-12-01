@@ -14,10 +14,13 @@ SECTIONS {
     KEEP(*(.requests.end))
   } :requests
   . = ALIGN(4096);
+  __nova_text_start = .;
   .text : { *(.text .text.*) } :text
   . = ALIGN(4096);
+  __nova_rodata_start = .;
   .rodata : { *(.rodata .rodata.*) } :rodata
   . = ALIGN(4096);
+  __nova_data_start = .;
   .data : { *(.data .data.*) *(.got .got.*) } :data
   .bss : { *(.bss .bss.*) *(COMMON) } :data
   __nova_kernel_end = ALIGN(4096);

@@ -1,0 +1,64 @@
+.section .text.nova_x86,"ax"
+.global nova_load_descriptor_tables
+nova_load_descriptor_tables:
+    lgdt [rdi]
+    push 0x08
+    lea rax, [rip + .Lreload_cs]
+    push rax
+    retfq
+.Lreload_cs:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    lidt [rsi]
+    ret
+
+.global nova_switch_address_space
+nova_switch_address_space:
+    mov rsp, rsi
+    mov cr3, rdi
+    xor ebp, ebp
+    mov rsi, rcx
+    call rdx
+    ud2
+
+.global nova_probe_instruction_fetch
+nova_probe_instruction_fetch:
+    jmp rdi
+
+.macro EXCEPTION vector, error=0
+.Lexception_\vector:
+    .if \error == 0
+        push 0
+    .endif
+    push \vector
+    jmp .Lexception_common
+.endm
+
+.irp vector,0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31
+    EXCEPTION \vector
+.endr
+.irp vector,8,10,11,12,13,14,17,21,29,30
+    EXCEPTION \vector, 1
+.endr
+
+.Lexception_common:
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    mov rdx, [rsp + 16]
+    and rsp, -16
+    cld
+    call nova_exception_handler
+    ud2
+
+.section .rodata.nova_exception_stubs,"a"
+.balign 8
+.global nova_exception_stubs
+nova_exception_stubs:
+.macro STUB_ADDRESS vector
+    .quad .Lexception_\vector
+.endm
+.irp vector,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    STUB_ADDRESS \vector
+.endr

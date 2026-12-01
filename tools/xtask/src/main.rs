@@ -159,7 +159,48 @@ fn qemu(img: &Path, ram: u32) -> Result<Command> {
     Ok(cmd)
 }
 
-fn probe(img: &Path, ram: u32, panic: bool) -> Result<u64> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Frames,
+    Panic,
+    WriteProtection,
+    RemovedLoaderAlias,
+    ExecuteProtection,
+}
+
+fn serial_value<'a>(log: &'a str, prefix: &str) -> Result<&'a str> {
+    log.lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .ok_or_else(|| format!("missing serial line beginning with {prefix:?}").into())
+}
+
+fn hex(value: &str) -> Result<u64> {
+    Ok(u64::from_str_radix(
+        value
+            .strip_prefix("0x")
+            .ok_or("missing hexadecimal prefix")?,
+        16,
+    )?)
+}
+
+fn verify_fault(log: &str, operation: &str, expected_error: u64) -> Result<()> {
+    let probe = format!("Fault probe: {operation} ");
+    let target = hex(serial_value(log, &probe)?)?;
+    let fault = serial_value(log, "FAULT: vector=14 error=")?;
+    let (error, location) = fault.split_once(" rip=").ok_or("missing fault RIP")?;
+    let (rip, cr2) = location.split_once(" cr2=").ok_or("missing fault CR2")?;
+    let rip = hex(rip)?;
+    if hex(error)? != expected_error
+        || hex(cr2)? != target
+        || rip >> 47 != 0x1ffff
+        || (operation == "execute" && rip != target)
+    {
+        return Err("page fault does not match the probe".into());
+    }
+    Ok(())
+}
+
+fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     let log = img.with_extension(format!("{ram}.serial"));
     fs::File::create(&log)?;
     let mut vm = qemu(img, ram)?
@@ -186,15 +227,17 @@ fn probe(img: &Path, ram: u32, panic: bool) -> Result<u64> {
     let bytes = fs::read(&log)?;
     let serial = String::from_utf8_lossy(&bytes);
     println!("{serial}\nQEMU {status}");
-    if status.code() != Some(if panic { 35 } else { 33 }) {
+    let expected_exit = match mode {
+        Probe::Frames => 33,
+        Probe::Panic => 35,
+        Probe::WriteProtection | Probe::RemovedLoaderAlias | Probe::ExecuteProtection => 37,
+    };
+    if status.code() != Some(expected_exit) {
         return Err("unexpected QEMU exit".into());
     }
     let banner = format!("NovaOS {} x86_64", env!("CARGO_PKG_VERSION"));
     let (_, kernel_log) = serial.split_once(&banner).ok_or("missing kernel banner")?;
-    let line = kernel_log
-        .lines()
-        .find_map(|line| line.strip_prefix("Memory map: "))
-        .ok_or("missing memory report")?;
+    let line = serial_value(kernel_log, "Memory map: ")?;
     let (entries, bytes) = line
         .split_once(" entries, ")
         .ok_or("invalid memory report")?;
@@ -214,14 +257,56 @@ fn probe(img: &Path, ram: u32, panic: bool) -> Result<u64> {
     if !kernel_log.lines().any(|line| line == allocator_report) {
         return Err("missing or inconsistent frame allocator report".into());
     }
-    let probe_report = format!("Frame probe: {frames} frames, exhausted");
-    if !panic && !kernel_log.lines().any(|line| line == probe_report) {
-        return Err("missing or inconsistent frame probe report".into());
-    }
-    if kernel_log.contains("PANIC:") != panic
-        || (panic && !kernel_log.contains("Genesis panic probe"))
+    let (before_switch, active) = kernel_log
+        .split_once("Paging: private CR3 ")
+        .ok_or("missing address-space switch report")?;
+    let (private_line, after_switch) = active.split_once('\n').ok_or("incomplete CR3 report")?;
+    let private_root = hex(private_line
+        .trim_end()
+        .strip_suffix(" active")
+        .ok_or("inactive CR3")?)?;
+    let loader = serial_value(before_switch, "Paging: loader CR3 ")?;
+    let (loader_root, count) = loader.split_once(", ").ok_or("invalid loader CR3 report")?;
+    let loader_root = hex(loader_root)?;
+    let table_frames = count
+        .strip_suffix(" table frames")
+        .ok_or("missing table frame count")?
+        .parse::<u64>()?;
+    if loader_root == private_root
+        || !loader_root.is_multiple_of(FRAME_SIZE)
+        || !private_root.is_multiple_of(FRAME_SIZE)
+        || !(4..=frames).contains(&table_frames)
     {
-        return Err("unexpected panic diagnostics".into());
+        return Err("invalid private address-space transition".into());
+    }
+    if kernel_log.contains("PANIC:") != (mode == Probe::Panic)
+        || kernel_log.contains("FAULT:")
+            != matches!(
+                mode,
+                Probe::WriteProtection | Probe::RemovedLoaderAlias | Probe::ExecuteProtection
+            )
+    {
+        return Err("unexpected terminal diagnostic".into());
+    }
+    match mode {
+        Probe::Frames => {
+            let report = format!("{frames} frames, exhausted");
+            if serial_value(before_switch, "Frame probe: ")? != report {
+                return Err("inconsistent frame probe report".into());
+            }
+        }
+        Probe::Panic => {
+            serial_value(after_switch, "PANIC: ")?;
+            if !after_switch
+                .lines()
+                .any(|line| line == "Genesis panic probe")
+            {
+                return Err("unexpected panic diagnostics".into());
+            }
+        }
+        Probe::WriteProtection => verify_fault(after_switch, "write", 0x3)?,
+        Probe::RemovedLoaderAlias => verify_fault(after_switch, "read", 0)?,
+        Probe::ExecuteProtection => verify_fault(after_switch, "execute", 0x11)?,
     }
     Ok(usable)
 }
@@ -246,7 +331,14 @@ fn main() -> Result<()> {
                     "-D",
                     "warnings",
                 ]))?;
-                for feature in [None, Some("smoke"), Some("panic-probe")] {
+                for feature in [
+                    None,
+                    Some("smoke"),
+                    Some("panic-probe"),
+                    Some("fault-write-probe"),
+                    Some("fault-unmapped-probe"),
+                    Some("fault-execute-probe"),
+                ] {
                     kernel("clippy", feature)?;
                 }
                 Ok(())
@@ -254,14 +346,21 @@ fn main() -> Result<()> {
             "test" => {
                 checked(cargo().args(["test", "--locked"]))?;
                 let smoke = image(Some("smoke"))?;
-                let small = probe(&smoke, 128, false)?;
-                let large = probe(&smoke, 256, false)?;
+                let small = probe(&smoke, 128, Probe::Frames)?;
+                let large = probe(&smoke, 256, Probe::Frames)?;
                 if large.abs_diff(small + 128 * MIB) > MIB {
                     return Err(
                         "usable memory growth differs from 128 MiB by more than 1 MiB".into(),
                     );
                 }
-                probe(&image(Some("panic-probe"))?, 128, true)?;
+                for (feature, mode) in [
+                    ("panic-probe", Probe::Panic),
+                    ("fault-write-probe", Probe::WriteProtection),
+                    ("fault-unmapped-probe", Probe::RemovedLoaderAlias),
+                    ("fault-execute-probe", Probe::ExecuteProtection),
+                ] {
+                    probe(&image(Some(feature))?, 128, mode)?;
+                }
                 Ok(())
             }
             _ => Err("expected build, image, run, check or test".into()),

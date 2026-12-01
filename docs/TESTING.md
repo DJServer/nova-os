@@ -1,14 +1,17 @@
 # Testing NovaOS
 
-Run cargo xtask check to enforce rustfmt and Clippy with warnings denied on host targets and all three freestanding configurations. Run cargo xtask test to exercise map validation and allocation on the host, then boot three times with fresh firmware variables. Host tests cover overflow, alignment, overlapping ranges, explicit kernel bounds, fragmented maps, exhaustion and propagation of descriptor traversal errors.
+Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation and allocation on the host, then boot six times with fresh firmware variables. Each guest must report a different active CR3 from the loader's. The smoke builds check the remaining frame sequence after paging consumes its frames.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
 | Smoke, 128 MiB | Matching banner and map, exact frame sequence across usable ranges and exhaustion after the reported count | 33 |
 | Same smoke image, 256 MiB | Same checks, with usable memory growing by 128 MiB within a 1 MiB allowance for firmware overhead | 33 |
-| Panic probe, 128 MiB | Valid map and allocator capacity followed by a panic diagnostic with the probe's specific reason | 35 |
+| Panic probe, 128 MiB | Panic diagnostic with the probe's specific reason after switching CR3 | 35 |
+| Text write, 128 MiB | Page fault with error `0x3` and CR2 matching the protected text address | 37 |
+| Old direct map, 128 MiB | Page fault with error `0x0` and CR2 matching the old alias of the paging root | 37 |
+| Data execution, 128 MiB | Page fault with error `0x11`, with saved RIP and CR2 both matching the data address | 37 |
 
-The guest writes 0x10 or 0x11 to the isa-debug-exit device; QEMU reports twice the value plus one. Each run has a 60-second deadline. The supervisor kills and reaps overdue guests and rejects unexpected exits or serial results. Inspect target/genesis/*.serial after failures. Test images and build directories are separate from the ordinary image. The ordinary kernel uses CLI/HLT after reporting and has no debug-exit device.
+The test guest writes `0x10`, `0x11` or `0x12` to the isa-debug-exit device. QEMU reports twice the value plus one. Each run has a 60-second deadline. The supervisor kills and reaps overdue guests and rejects unexpected exits or serial results. Inspect `target/genesis/*.serial` after failures. For the ordinary image, the QEMU monitor's `info registers` reports the private CR3, kernel stack address, CPL 0, HLT and cleared IF.
 
 GitHub Actions runs the same commands on an Ubuntu 24.04 x86_64 runner. For a local reproduction comparison, build cargo xtask image in two fresh checkouts with the same tool versions and compare SHA-256 of both the ELF and raw image. The memory numbers can vary with firmware and kernel size, so tests check relationships and bounds.
 

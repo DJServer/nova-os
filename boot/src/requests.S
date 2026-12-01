@@ -14,6 +14,10 @@ nova_memory_response: .quad 0
 .quad 0
 .global nova_executable_address_response
 nova_executable_address_response: .quad 0
+.quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b, 0x48dcf1cb8ad2b852, 0x63984e959a98244b
+.quad 0
+.global nova_hhdm_response
+nova_hhdm_response: .quad 0
 .section .requests.end,"aw"
 .balign 8
 .quad 0xadc0e0531bb10d03, 0x9572709f31764c62

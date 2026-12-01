@@ -20,10 +20,17 @@ struct ExecutableAddressResponse {
     virtual_base: u64,
 }
 
+#[repr(C)]
+struct HhdmResponse {
+    _revision: u64,
+    offset: u64,
+}
+
 unsafe extern "C" {
     static nova_base_revision: u64;
     static nova_memory_response: *const MemoryResponse;
     static nova_executable_address_response: *const ExecutableAddressResponse;
+    static nova_hhdm_response: *const HhdmResponse;
     static __nova_kernel_start: u8;
     static __nova_kernel_end: u8;
 }
@@ -39,6 +46,7 @@ fn valid<T>(p: *const T, n: usize) -> bool {
 pub struct BootInfo<'a> {
     pub regions: &'a [Region],
     pub kernel: Range<u64>,
+    pub direct_map_offset: u64,
 }
 
 /// # Safety
@@ -46,19 +54,20 @@ pub struct BootInfo<'a> {
 /// response objects and, for the full claimed count, a pointer array and descriptors.
 pub unsafe fn boot_info(storage: &mut [Region]) -> Result<BootInfo<'_>, &'static str> {
     // SAFETY: The linker retains the aligned slots; Limine finished writing them before entry.
-    let (revision, memory, address) = unsafe {
+    let (revision, memory, address, hhdm) = unsafe {
         (
             ptr::read_volatile(&raw const nova_base_revision),
             ptr::read_volatile(&raw const nova_memory_response),
             ptr::read_volatile(&raw const nova_executable_address_response),
+            ptr::read_volatile(&raw const nova_hhdm_response),
         )
     };
-    if revision != 0 || !valid(memory, 1) || !valid(address, 1) {
+    if revision != 0 || !valid(memory, 1) || !valid(address, 1) || !valid(hhdm, 1) {
         return Err("missing Limine handoff");
     }
-    // SAFETY: The trusted handoff supplies both mapped, initialized response prefixes.
+    // SAFETY: The trusted handoff supplies the mapped, initialized response prefixes.
     // Newer feature responses preserve the revision-zero fields used here.
-    let (memory, address) = unsafe { (&*memory, &*address) };
+    let (memory, address, hhdm) = unsafe { (&*memory, &*address, &*hhdm) };
     let count = usize::try_from(memory.count).map_err(|_| "unsupported memory map")?;
     if !(1..=storage.len().min(MAX_MEMORY_ENTRIES)).contains(&count) {
         return Err("unsupported memory map");
@@ -92,5 +101,6 @@ pub unsafe fn boot_info(storage: &mut [Region]) -> Result<BootInfo<'_>, &'static
     Ok(BootInfo {
         regions,
         kernel: address.physical_base..physical_end,
+        direct_map_offset: hhdm.offset,
     })
 }
