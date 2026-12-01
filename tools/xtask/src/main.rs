@@ -166,6 +166,8 @@ enum Probe {
     WriteProtection,
     RemovedLoaderAlias,
     ExecuteProtection,
+    RetiredWindow,
+    WindowExecuteProtection,
 }
 
 fn serial_value<'a>(log: &'a str, prefix: &str) -> Result<&'a str> {
@@ -183,7 +185,7 @@ fn hex(value: &str) -> Result<u64> {
     )?)
 }
 
-fn verify_fault(log: &str, operation: &str, expected_error: u64) -> Result<()> {
+fn verify_fault(log: &str, operation: &str, expected_error: u64) -> Result<u64> {
     let probe = format!("Fault probe: {operation} ");
     let target = hex(serial_value(log, &probe)?)?;
     let fault = serial_value(log, "FAULT: vector=14 error=")?;
@@ -197,7 +199,30 @@ fn verify_fault(log: &str, operation: &str, expected_error: u64) -> Result<()> {
     {
         return Err("page fault does not match the probe".into());
     }
-    Ok(())
+    Ok(target)
+}
+
+fn verify_frame_window(log: &str) -> Result<u64> {
+    let report = serial_value(log, "Frame window: ")?;
+    let (address, frames) = report
+        .split_once(", frames ")
+        .ok_or("missing scratch frame addresses")?;
+    let frames = frames
+        .strip_suffix(", verified")
+        .ok_or("scratch test failed")?;
+    let (first, second) = frames
+        .split_once('/')
+        .ok_or("expected two scratch frames")?;
+    let (address, first, second) = (hex(address)?, hex(first)?, hex(second)?);
+    if address >> 47 != 0x1ffff
+        || first == second
+        || ![address, first, second]
+            .into_iter()
+            .all(|a| a.is_multiple_of(FRAME_SIZE))
+    {
+        return Err("invalid scratch frame window report".into());
+    }
+    Ok(address)
 }
 
 fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
@@ -230,7 +255,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     let expected_exit = match mode {
         Probe::Frames => 33,
         Probe::Panic => 35,
-        Probe::WriteProtection | Probe::RemovedLoaderAlias | Probe::ExecuteProtection => 37,
+        _ => 37,
     };
     if status.code() != Some(expected_exit) {
         return Err("unexpected QEMU exit".into());
@@ -275,23 +300,20 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     if loader_root == private_root
         || !loader_root.is_multiple_of(FRAME_SIZE)
         || !private_root.is_multiple_of(FRAME_SIZE)
-        || !(4..=frames).contains(&table_frames)
+        || !(7..=frames.saturating_sub(2)).contains(&table_frames)
     {
         return Err("invalid private address-space transition".into());
     }
+    let window = verify_frame_window(after_switch)?;
     if kernel_log.contains("PANIC:") != (mode == Probe::Panic)
-        || kernel_log.contains("FAULT:")
-            != matches!(
-                mode,
-                Probe::WriteProtection | Probe::RemovedLoaderAlias | Probe::ExecuteProtection
-            )
+        || kernel_log.contains("FAULT:") != (expected_exit == 37)
     {
         return Err("unexpected terminal diagnostic".into());
     }
     match mode {
         Probe::Frames => {
             let report = format!("{frames} frames, exhausted");
-            if serial_value(before_switch, "Frame probe: ")? != report {
+            if serial_value(after_switch, "Frame probe: ")? != report {
                 return Err("inconsistent frame probe report".into());
             }
         }
@@ -304,9 +326,29 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
                 return Err("unexpected panic diagnostics".into());
             }
         }
-        Probe::WriteProtection => verify_fault(after_switch, "write", 0x3)?,
-        Probe::RemovedLoaderAlias => verify_fault(after_switch, "read", 0)?,
-        Probe::ExecuteProtection => verify_fault(after_switch, "execute", 0x11)?,
+        Probe::WriteProtection => {
+            verify_fault(after_switch, "write", 0x3)?;
+        }
+        Probe::RemovedLoaderAlias => {
+            if verify_fault(after_switch, "read", 0)? == window {
+                return Err("loader alias probe used the scratch window".into());
+            }
+        }
+        Probe::ExecuteProtection => {
+            if verify_fault(after_switch, "execute", 0x11)? == window {
+                return Err("kernel data probe used the scratch window".into());
+            }
+        }
+        Probe::RetiredWindow => {
+            if verify_fault(after_switch, "read", 0)? != window {
+                return Err("unmapped-page probe missed the scratch window".into());
+            }
+        }
+        Probe::WindowExecuteProtection => {
+            if verify_fault(after_switch, "execute", 0x11)? != window {
+                return Err("instruction-fetch probe missed the scratch window".into());
+            }
+        }
     }
     Ok(usable)
 }
@@ -338,6 +380,8 @@ fn main() -> Result<()> {
                     Some("fault-write-probe"),
                     Some("fault-unmapped-probe"),
                     Some("fault-execute-probe"),
+                    Some("fault-window-unmapped-probe"),
+                    Some("fault-window-execute-probe"),
                 ] {
                     kernel("clippy", feature)?;
                 }
@@ -358,6 +402,8 @@ fn main() -> Result<()> {
                     ("fault-write-probe", Probe::WriteProtection),
                     ("fault-unmapped-probe", Probe::RemovedLoaderAlias),
                     ("fault-execute-probe", Probe::ExecuteProtection),
+                    ("fault-window-unmapped-probe", Probe::RetiredWindow),
+                    ("fault-window-execute-probe", Probe::WindowExecuteProtection),
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }

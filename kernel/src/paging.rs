@@ -1,10 +1,14 @@
-use core::{ops::Range, ptr};
-use nova_abi::{FRAME_SIZE, FrameAllocator};
+use core::{marker::PhantomData, mem::size_of, ops::Range, ptr};
+use nova_abi::{FRAME_SIZE, FrameAllocator, PhysicalFrame};
+use nova_hal::x86;
 
 const PRESENT: u64 = 1;
 const WRITE: u64 = 1 << 1;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+const WINDOW_TABLE_ADDRESS: u64 = 0xffff_ff00_0000_0000;
+pub const FRAME_WINDOW_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + FRAME_SIZE;
+pub const FRAME_WORDS: usize = FRAME_SIZE as usize / size_of::<u64>();
 
 unsafe extern "C" {
     static __nova_kernel_start: u8;
@@ -15,7 +19,7 @@ unsafe extern "C" {
 }
 
 pub struct KernelPageTables {
-    pub root: u64,
+    root: u64,
     pub loader_alias: u64,
     pub used_frames: u64,
 }
@@ -64,11 +68,130 @@ impl KernelPageTables {
                 builder.map(root, address, kernel.start + (address - start), flags)?;
             }
         }
+        let window_table = builder.leaf_table(root, WINDOW_TABLE_ADDRESS)?;
+        builder.map(
+            root,
+            WINDOW_TABLE_ADDRESS,
+            window_table.physical,
+            WRITE | NO_EXECUTE,
+        )?;
         Ok(Self {
             root: root.physical,
             loader_alias: root.entries.addr() as u64,
             used_frames: builder.used_frames,
         })
+    }
+
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+
+    /// # Safety
+    /// Call on the BSP after switching to this root. While the window is
+    /// live, keep this address space active and interrupts masked.
+    pub unsafe fn into_window(self) -> Result<FrameWindow, &'static str> {
+        // SAFETY: The BSP is at ring zero with PCID disabled.
+        if unsafe { x86::active_root() } != self.root {
+            return Err("frame window belongs to a different address space");
+        }
+        Ok(FrameWindow {
+            _local: PhantomData,
+        })
+    }
+}
+
+/// The owning handle for a frame accessed through the kernel's scratch page.
+pub struct WindowFrame {
+    physical: PhysicalFrame,
+    initialized: bool,
+}
+
+impl WindowFrame {
+    pub fn new(physical: PhysicalFrame) -> Self {
+        Self {
+            physical,
+            initialized: false,
+        }
+    }
+
+    pub fn start(&self) -> u64 {
+        self.physical.start()
+    }
+}
+
+/// Exclusive access to the single supervisor-only, writable, NX scratch page.
+pub struct FrameWindow {
+    _local: PhantomData<*mut ()>,
+}
+
+impl FrameWindow {
+    pub fn with_frame<T>(
+        &mut self,
+        frame: &mut WindowFrame,
+        operation: impl FnOnce(&mut MappedFrame<'_>) -> T,
+    ) -> Result<T, &'static str> {
+        let physical = frame.start();
+        if physical & !ADDRESS_MASK != 0 {
+            return Err("unsupported scratch-frame physical address");
+        }
+        // SAFETY: Activation verified this root and self owns its scratch PTE.
+        if unsafe { window_entry().read_volatile() } & PRESENT != 0 {
+            return Err("scratch page is already mapped");
+        }
+        self.set_entry(physical | PRESENT | WRITE | NO_EXECUTE);
+        let mut mapped = MappedFrame { window: self };
+        if !frame.initialized {
+            let words = ptr::with_exposed_provenance_mut::<u64>(FRAME_WINDOW_ADDRESS as usize);
+            // SAFETY: This mapping covers the entire owned frame, and the scratch PTE is writable.
+            unsafe { words.write_bytes(0, FRAME_WORDS) };
+            frame.initialized = true;
+        }
+        Ok(operation(&mut mapped))
+    }
+
+    fn set_entry(&mut self, value: u64) {
+        // SAFETY: The active control page maps its own leaf table. This aligned PTE
+        // is only updated by the BSP, and the flush covers the scratch address.
+        unsafe {
+            window_entry().write_volatile(value);
+            x86::invalidate_page(FRAME_WINDOW_ADDRESS);
+        }
+    }
+}
+
+fn window_entry() -> *mut u64 {
+    let table = ptr::with_exposed_provenance_mut::<u64>(WINDOW_TABLE_ADDRESS as usize);
+    table.wrapping_add(1)
+}
+
+pub struct MappedFrame<'a> {
+    window: &'a mut FrameWindow,
+}
+
+impl MappedFrame<'_> {
+    fn word(index: usize) -> Result<*mut u64, &'static str> {
+        if index >= FRAME_WORDS {
+            return Err("word is outside the scratch page");
+        }
+        let start = ptr::with_exposed_provenance_mut::<u64>(FRAME_WINDOW_ADDRESS as usize);
+        Ok(start.wrapping_add(index))
+    }
+
+    pub fn read_word(&self, index: usize) -> Result<u64, &'static str> {
+        // SAFETY: The frame was initialized before the callback and this word is in bounds.
+        Ok(unsafe { Self::word(index)?.read_volatile() })
+    }
+
+    pub fn write_word(&mut self, index: usize, value: u64) -> Result<(), &'static str> {
+        // SAFETY: This live exclusive mapping is writable and the word is in bounds.
+        unsafe { Self::word(index)?.write_volatile(value) };
+        Ok(())
+    }
+}
+
+impl Drop for MappedFrame<'_> {
+    fn drop(&mut self) {
+        self.window.set_entry(0);
     }
 }
 
@@ -131,7 +254,18 @@ impl Builder<'_, '_> {
         if physical & !ADDRESS_MASK != 0 {
             return Err("unsupported kernel page physical address");
         }
-        let mut table = root;
+        let leaf = self.leaf_table(root, address)?.slot(address, 12);
+        // SAFETY: The initialized leaf slot belongs to the builder and is in bounds.
+        unsafe {
+            if leaf.read() & PRESENT != 0 {
+                return Err("overlapping kernel virtual pages");
+            }
+            leaf.write(physical | PRESENT | flags);
+        }
+        Ok(())
+    }
+
+    fn leaf_table(&mut self, mut table: Table, address: u64) -> Result<Table, &'static str> {
         for shift in [39, 30, 21] {
             let slot = table.slot(address, shift);
             // SAFETY: The table is initialized and slot() masks the index to 512 entries.
@@ -146,14 +280,6 @@ impl Builder<'_, '_> {
                 self.table(entry & ADDRESS_MASK)?
             };
         }
-        let leaf = table.slot(address, 12);
-        // SAFETY: The initialized leaf slot belongs to the builder and is in bounds.
-        unsafe {
-            if leaf.read() & PRESENT != 0 {
-                return Err("overlapping kernel virtual pages");
-            }
-            leaf.write(physical | PRESENT | flags);
-        }
-        Ok(())
+        Ok(table)
     }
 }

@@ -1,6 +1,6 @@
 # Testing NovaOS
 
-Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation and allocation on the host, then boot six times with fresh firmware variables. Each guest must report a different active CR3 from the loader's. The smoke builds check the remaining frame sequence after paging consumes its frames.
+Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation and allocation on the host, then boot eight times with fresh firmware variables. Each guest must report a different active CR3 from the loader's. After the switch it verifies first-use zeroing, bounded access and distinct contents across repeated mappings of two frames. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
@@ -10,6 +10,8 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Text write, 128 MiB | Page fault with error `0x3` and CR2 matching the protected text address | 37 |
 | Old direct map, 128 MiB | Page fault with error `0x0` and CR2 matching the old alias of the paging root | 37 |
 | Data execution, 128 MiB | Page fault with error `0x11`, with saved RIP and CR2 both matching the data address | 37 |
+| Unmapped scratch, 128 MiB | Read the mapped page, remove it and verify error `0x0` with CR2 equal to the scratch address on a subsequent read | 37 |
+| Scratch execution, 128 MiB | Instruction fetch from a live writable scratch mapping faults with error `0x11`, with saved RIP and CR2 equal to the scratch address | 37 |
 
 The test guest writes `0x10`, `0x11` or `0x12` to the isa-debug-exit device. QEMU reports twice the value plus one. Each run has a 60-second deadline. The supervisor kills and reaps overdue guests and rejects unexpected exits or serial results. Inspect `target/genesis/*.serial` after failures. For the ordinary image, the QEMU monitor's `info registers` reports the private CR3, kernel stack address, CPL 0, HLT and cleared IF.
 

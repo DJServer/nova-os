@@ -58,8 +58,8 @@ unsafe extern "C" {
     fn nova_switch_address_space(
         root: u64,
         stack_top: usize,
-        entry: extern "C" fn(u64, u64) -> !,
-        argument: u64,
+        entry: extern "C" fn(u64, *mut ()) -> !,
+        argument: *mut (),
     ) -> !;
     fn nova_probe_instruction_fetch(address: u64);
 }
@@ -138,15 +138,24 @@ pub unsafe fn fault_address() -> u64 {
 /// # Safety
 /// The ring-zero caller must supply a valid, aligned four-level root and
 /// a 16-byte-aligned stack top. The code, stack and descriptor tables must
-/// be mapped in both address spaces. The old stack will not be used again.
+/// be mapped in both address spaces. The argument must remain valid across
+/// the switch. The old stack will not be used again.
 pub unsafe fn enter_address_space(
     root: u64,
     stack_top: usize,
-    entry: extern "C" fn(u64, u64) -> !,
-    argument: u64,
+    entry: extern "C" fn(u64, *mut ()) -> !,
+    argument: *mut (),
 ) -> ! {
     // SAFETY: The caller ensures the new tables and stack meet the switch ABI.
     unsafe { nova_switch_address_space(root, stack_top, entry, argument) }
+}
+
+/// # Safety
+/// Run at ring zero in the address space whose page entry was just updated.
+/// The linear address must be canonical.
+pub unsafe fn invalidate_page(address: u64) {
+    // SAFETY: The caller supplies a canonical page in the active address space.
+    unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
 }
 
 /// # Safety

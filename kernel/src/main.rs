@@ -3,11 +3,11 @@
 
 mod paging;
 
-use core::{fmt::Write, panic::PanicInfo};
+use core::{fmt::Write, mem::MaybeUninit, panic::PanicInfo};
 use nova_abi::{FRAME_SIZE, FrameAllocator, Region};
 use nova_boot::MAX_MEMORY_ENTRIES;
 use nova_hal::{Serial, x86};
-use paging::KernelPageTables;
+use paging::{FRAME_WINDOW_ADDRESS, FRAME_WORDS, FrameWindow, KernelPageTables, WindowFrame};
 
 const STACK_SIZE: usize = 64 * 1024;
 const FRAME_PROBE: bool = cfg!(all(
@@ -16,7 +16,9 @@ const FRAME_PROBE: bool = cfg!(all(
         feature = "panic-probe",
         feature = "fault-write-probe",
         feature = "fault-unmapped-probe",
-        feature = "fault-execute-probe"
+        feature = "fault-execute-probe",
+        feature = "fault-window-unmapped-probe",
+        feature = "fault-window-execute-probe"
     ))
 ));
 
@@ -37,6 +39,15 @@ static mut BOOT_REGIONS: [Region; MAX_MEMORY_ENTRIES] = [Region {
     length: 0,
     kind: 0,
 }; MAX_MEMORY_ENTRIES];
+
+struct PrivateState {
+    allocator: FrameAllocator<'static>,
+    regions: &'static [Region],
+    tables: KernelPageTables,
+}
+
+// _start initializes this on the BSP. private_entry moves it out after the switch.
+static mut SWITCH_STATE: MaybeUninit<PrivateState> = MaybeUninit::uninit();
 
 /// # Safety
 /// Limine enters once on the bootstrap CPU with a valid handoff and masked interrupts.
@@ -71,25 +82,30 @@ pub unsafe extern "C" fn _start() -> ! {
             .expect("cannot build private page tables");
     // SAFETY: The BSP is at ring zero and check_paging_mode confirmed PCID is disabled.
     let old_root = unsafe { x86::active_root() };
-    assert_ne!(old_root, tables.root);
+    let root = tables.root();
+    assert_ne!(old_root, root);
     writeln!(
         serial,
         "Paging: loader CR3 0x{old_root:x}, {} table frames",
         tables.used_frames
     )
     .unwrap();
-    if FRAME_PROBE {
-        probe_frames(allocator, boot.regions, frames, tables.used_frames);
-        writeln!(serial, "Frame probe: {frames} frames, exhausted").unwrap();
-    }
-
+    let state = (&raw mut SWITCH_STATE).cast::<PrivateState>();
+    // SAFETY: This is the BSP's only write to the mapped, aligned MaybeUninit slot.
+    unsafe {
+        state.write(PrivateState {
+            allocator,
+            regions: boot.regions,
+            tables,
+        })
+    };
     let stack_top = (&raw mut KERNEL_STACK).addr() + STACK_SIZE;
     // SAFETY: The bootstrap CPU owns this aligned stack. Both address spaces map the
-    // kernel image, including the stack, entry code, GDT and IDT. This call never returns.
-    unsafe { x86::enter_address_space(tables.root, stack_top, private_entry, tables.loader_alias) }
+    // kernel image, including the stack, state, entry code, GDT and IDT. This never returns.
+    unsafe { x86::enter_address_space(root, stack_top, private_entry, state.cast()) }
 }
 
-extern "C" fn private_entry(expected_root: u64, loader_alias: u64) -> ! {
+extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     // SAFETY: Only the ring-zero switch trampoline calls this entry; PCID is disabled.
     let root = unsafe { x86::active_root() };
     assert_eq!(root, expected_root);
@@ -97,6 +113,52 @@ extern "C" fn private_entry(expected_root: u64, loader_alias: u64) -> ! {
     let mut serial = unsafe { Serial::init() };
     writeln!(serial, "Paging: private CR3 0x{root:x} active").unwrap();
 
+    // SAFETY: _start moved this initialized kernel-owned state into the mapped slot for this entry.
+    let PrivateState {
+        mut allocator,
+        regions,
+        tables,
+    } = unsafe { state.cast::<PrivateState>().read() };
+    let loader_alias = tables.loader_alias;
+    let table_frames = tables.used_frames;
+    // SAFETY: This CPU stays on the verified root with interrupts masked through this entry.
+    let mut window = unsafe { tables.into_window() }.expect("cannot activate scratch page");
+    let mut first = WindowFrame::new(allocator.allocate().expect("first scratch frame"));
+    let mut second = WindowFrame::new(allocator.allocate().expect("second scratch frame"));
+    verify_frame_window(&mut window, &mut first, &mut second);
+    let window_frames = [first.start(), second.start()];
+    writeln!(
+        serial,
+        "Frame window: 0x{FRAME_WINDOW_ADDRESS:x}, frames 0x{:x}/0x{:x}, verified",
+        window_frames[0], window_frames[1],
+    )
+    .unwrap();
+
+    if FRAME_PROBE {
+        let frames = allocator.summary().usable_bytes / FRAME_SIZE;
+        probe_frames(allocator, regions, frames, table_frames, window_frames);
+        writeln!(serial, "Frame probe: {frames} frames, exhausted").unwrap();
+    }
+    if cfg!(feature = "fault-window-unmapped-probe") {
+        writeln!(serial, "Fault probe: read 0x{FRAME_WINDOW_ADDRESS:x}").unwrap();
+        window
+            .with_frame(&mut first, |page| page.read_word(0).unwrap())
+            .expect("warm scratch translation before removing it");
+        // SAFETY: The window address is canonical and this terminal probe expects an unmapped read.
+        unsafe { x86::probe_read(FRAME_WINDOW_ADDRESS) };
+        panic!("retired scratch mapping remains accessible");
+    }
+    if cfg!(feature = "fault-window-execute-probe") {
+        writeln!(serial, "Fault probe: execute 0x{FRAME_WINDOW_ADDRESS:x}").unwrap();
+        window
+            .with_frame(&mut first, |page| {
+                page.write_word(0, 0xc3).unwrap(); // RET if execution protection fails.
+                // SAFETY: This active NX mapping contains a RET instruction for this terminal probe.
+                unsafe { x86::probe_instruction_fetch(FRAME_WINDOW_ADDRESS) };
+            })
+            .expect("map scratch frame for the instruction-fetch probe");
+        panic!("writable scratch frame permitted an instruction fetch");
+    }
     if cfg!(feature = "fault-write-probe") {
         let address = _start as *const () as u64;
         writeln!(serial, "Fault probe: write 0x{address:x}").unwrap();
@@ -126,18 +188,54 @@ extern "C" fn private_entry(expected_root: u64, loader_alias: u64) -> ! {
     nova_hal::halt()
 }
 
+fn verify_frame_window(
+    window: &mut FrameWindow,
+    first: &mut WindowFrame,
+    second: &mut WindowFrame,
+) {
+    const FIRST_MARKER: u64 = 0x4e4f_5641_4652_414d;
+    const SECOND_MARKER: u64 = 0x4557_494e_444f_5721;
+    assert_ne!(first.start(), second.start());
+    for (frame, marker) in [(&mut *first, FIRST_MARKER), (&mut *second, SECOND_MARKER)] {
+        window
+            .with_frame(frame, |page| {
+                for index in 0..FRAME_WORDS {
+                    assert_eq!(page.read_word(index).unwrap(), 0);
+                }
+                page.write_word(0, marker).unwrap();
+                page.write_word(FRAME_WORDS - 1, !marker).unwrap();
+                assert!(page.read_word(FRAME_WORDS).is_err());
+                assert!(page.write_word(FRAME_WORDS, marker).is_err());
+            })
+            .expect("initialize scratch frame");
+    }
+    for (frame, marker) in [(first, FIRST_MARKER), (second, SECOND_MARKER)] {
+        window
+            .with_frame(frame, |page| {
+                assert_eq!(page.read_word(0).unwrap(), marker);
+                assert_eq!(page.read_word(FRAME_WORDS - 1).unwrap(), !marker);
+            })
+            .expect("reopen scratch frame");
+    }
+}
+
 fn probe_frames(
     mut allocator: FrameAllocator<'_>,
     regions: &[Region],
     frames: u64,
     table_frames: u64,
+    window_frames: [u64; 2],
 ) {
-    let remaining = regions
+    let mut remaining = regions
         .iter()
         .filter(|region| region.kind == nova_abi::USABLE)
         .flat_map(|region| (region.base..region.base + region.length).step_by(FRAME_SIZE as usize))
         .skip(table_frames as usize);
     let mut issued = table_frames;
+    for physical in window_frames {
+        assert_eq!(remaining.next(), Some(physical));
+        issued += 1;
+    }
     for expected in remaining {
         let frame = allocator.allocate().expect("premature frame exhaustion");
         assert_eq!(frame.start(), expected);
