@@ -167,11 +167,14 @@ _start:
     START_BACKGROUND
     WAIT_CONTEXT {reply_receive_handle} + {generation_stride}, {ok}, 0x13572468
     cmp rdx, {retry_reply}
+    jne .Luser_failure
+    IPC {receive_wait}, {reply_receive_handle} + {generation_stride}, {closed}
 .else
     WAIT_CONTEXT {reply_receive_handle}, {ok}, 0x13572468
     cmp rdx, {expected_reply}
-.endif
     jne .Luser_failure
+    IPC {receive_wait}, {reply_receive_handle}, {closed}
+.endif
     cmp byte ptr [rip + .Ltask_byte], 1
     jne .Luser_failure
     mov eax, 0x4e4f5641
