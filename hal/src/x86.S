@@ -94,6 +94,55 @@ nova_user_ipc_stub:
     pop rcx
     iretq
 
+.global nova_run_service_stub
+nova_run_service_stub:
+    // The 15 saved registers and five hardware slots align the Rust call.
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    cld
+    mov rdi, rsp
+    call nova_run_service_handler
+.Lrestore_user_context:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+
+.global nova_resume_user
+nova_resume_user:
+    mov cr3, rdi
+    sub rsp, {context_words} * 8
+    mov rdi, rsp
+    mov ecx, {context_words}
+    cld
+    rep movsq
+    jmp .Lrestore_user_context
+
 .macro EXCEPTION vector, error=0
 .Lexception_\vector:
     .if \error == 0

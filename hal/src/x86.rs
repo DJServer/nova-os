@@ -9,6 +9,7 @@ core::arch::global_asm!(
     user_code = const USER_CODE,
     user_data = const USER_DATA,
     user_exit = const USER_EXIT_VECTOR,
+    context_words = const size_of::<UserContext>() / size_of::<u64>(),
 );
 
 const KERNEL_CODE: u16 = 0x08;
@@ -18,7 +19,8 @@ const USER_DATA: u16 = 0x2b;
 const USER_CODE: u16 = 0x33;
 pub const USER_EXIT_VECTOR: u64 = 0x80;
 pub const USER_IPC_VECTOR: u64 = 0x81;
-const IDT_ENTRIES: usize = USER_IPC_VECTOR as usize + 1;
+pub const USER_RUN_SERVICE_VECTOR: u64 = 0x82;
+const IDT_ENTRIES: usize = USER_RUN_SERVICE_VECTOR as usize + 1;
 const DOUBLE_FAULT_IST: u8 = 1;
 pub const DOUBLE_FAULT_VECTOR: u64 = 8;
 pub const TSS_SELECTOR: u16 = 0x18;
@@ -112,6 +114,33 @@ impl Gate {
 
 static mut IDT: [Gate; IDT_ENTRIES] = [Gate::EMPTY; IDT_ENTRIES];
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UserContext {
+    registers: [u64; 14],
+    rax: u64,
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
+
+const _: () = {
+    assert!(size_of::<UserContext>() == 160);
+    assert!(offset_of!(UserContext, rip) == 120);
+};
+
+impl UserContext {
+    pub fn is_user(&self) -> bool {
+        self.cs & 3 == 3
+    }
+
+    pub fn set_status(&mut self, status: u64) {
+        self.rax = status;
+    }
+}
+
 unsafe extern "C" {
     static nova_exception_stubs: [unsafe extern "C" fn(); EXCEPTION_COUNT];
     fn nova_load_descriptor_tables(gdtr: *const TableRegister, idtr: *const TableRegister);
@@ -125,7 +154,9 @@ unsafe extern "C" {
     fn nova_probe_double_fault(unmapped_stack_top: u64) -> !;
     fn nova_user_exit_stub();
     fn nova_user_ipc_stub();
+    fn nova_run_service_stub();
     fn nova_enter_user(root: u64, entry: u64, stack_top: u64, task_id: u64) -> !;
+    fn nova_resume_user(root: u64, context: *const UserContext) -> !;
 }
 
 /// # Safety
@@ -167,7 +198,7 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack
                 .write(Gate::for_handler(*stub as usize as u64, ist, 0))
         };
     }
-    // SAFETY: The BSP owns both unused IDT slots reserved for user calls.
+    // SAFETY: The BSP owns the unused IDT slots reserved for user calls.
     unsafe {
         idt.add(USER_EXIT_VECTOR as usize).write(Gate::for_handler(
             nova_user_exit_stub as *const () as u64,
@@ -179,6 +210,12 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack
             0,
             3,
         ));
+        idt.add(USER_RUN_SERVICE_VECTOR as usize)
+            .write(Gate::for_handler(
+                nova_run_service_stub as *const () as u64,
+                0,
+                3,
+            ));
     };
     let gdtr = TableRegister {
         limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,
@@ -199,6 +236,14 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack
 pub unsafe fn enter_user(root: u64, entry: u64, stack_top: u64, task_id: u64) -> ! {
     // SAFETY: The caller supplies a complete root with the kernel and user mappings.
     unsafe { nova_enter_user(root, entry, stack_top, task_id) }
+}
+
+/// # Safety
+/// Supply a context saved from ring three under this root. The root must
+/// preserve the current kernel stack and the context source across the switch.
+pub unsafe fn resume_user(root: u64, context: &UserContext) -> ! {
+    // SAFETY: The caller supplies the complete frame captured at user entry.
+    unsafe { nova_resume_user(root, context) }
 }
 
 /// # Safety

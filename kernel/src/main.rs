@@ -18,15 +18,21 @@ core::arch::global_asm!(
     include_str!("user.S"),
     kernel_read = const cfg!(feature = "user-kernel-read-probe") as u8,
     user_ipc = const x86::USER_IPC_VECTOR,
+    run_service = const x86::USER_RUN_SERVICE_VECTOR,
+    service_fault = const cfg!(feature = "service-fault-probe") as u8,
     send = const nova_abi::ipc::SEND,
     receive = const nova_abi::ipc::RECEIVE,
     ok = const nova_abi::ipc::OK,
     denied = const nova_abi::ipc::DENIED,
     full = const nova_abi::ipc::FULL,
+    empty = const nova_abi::ipc::EMPTY,
     closed = const nova_abi::ipc::CLOSED,
     send_handle = const ipc::SEND_HANDLE,
     receive_handle = const ipc::RECEIVE_HANDLE,
-    message = const ipc::MESSAGE,
+    reply_send_handle = const ipc::REPLY_SEND_HANDLE,
+    reply_receive_handle = const ipc::REPLY_RECEIVE_HANDLE,
+    request = const ipc::REQUEST,
+    expected_reply = const ipc::EXPECTED_REPLY,
 );
 
 const STACK_SIZE: usize = 64 * 1024;
@@ -41,7 +47,8 @@ const FRAME_PROBE: bool = cfg!(all(
         feature = "fault-window-execute-probe",
         feature = "fault-double-probe",
         feature = "user-probe",
-        feature = "user-kernel-read-probe"
+        feature = "user-kernel-read-probe",
+        feature = "service-fault-probe"
     ))
 ));
 
@@ -241,7 +248,8 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     if cfg!(any(
         not(feature = "smoke"),
         feature = "user-probe",
-        feature = "user-kernel-read-probe"
+        feature = "user-kernel-read-probe",
+        feature = "service-fault-probe"
     )) {
         // SAFETY: This is the sole BSP launch. The TSS is installed, the scratch
         // window is empty, and both task roots preserve the kernel mappings.

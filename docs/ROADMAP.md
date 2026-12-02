@@ -10,6 +10,7 @@
 | 006 User-mode bootstrap | Run one built-in payload at CPL 3, enter the kernel on the TSS stack, and verify that a user read of a supervisor page faults. |
 | 007 Task address spaces | Boot two CPL-3 tasks with distinct roots and private stacks at the same virtual address. Verify separation and switch to the second task when the first exits. |
 | 008 Capability-checked IPC | Send and receive one word through a bounded mailbox. Verify allowed calls, denied handles and rights, backpressure, and draining after sender exit. |
-| Following milestones | Place the first service behind that boundary and define task lifecycle behavior around it before generalizing the interface. |
+| 009 First user service | Run an increment service behind capability-checked request and reply mailboxes. Resume the client after service exit or fault and verify its result. |
+| Following milestones | Define reclaimable task resources and extend the service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Scheduler policy, message formats and capability representation remain open until there are concrete clients and workloads.

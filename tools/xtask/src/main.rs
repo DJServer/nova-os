@@ -172,6 +172,7 @@ enum Probe {
     DoubleFault,
     UserExit,
     UserKernelRead,
+    ServiceFault,
 }
 
 fn serial_value<'a>(log: &'a str, prefix: &str) -> Result<&'a str> {
@@ -281,12 +282,12 @@ fn verify_task_launch(log: &str, id: u8) -> Result<(u64, u64)> {
     Ok((root, frame))
 }
 
-fn verify_user(log: &str, kernel_root: u64, blocked_read: bool) -> Result<()> {
+fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
     let (first_root, first_stack) = verify_task_launch(log, 1)?;
     if first_root == kernel_root {
         return Err("first task reused the kernel root".into());
     }
-    if blocked_read {
+    if mode == Probe::UserKernelRead {
         let fault = serial_value(log, "User FAULT: CPL=3 vector=14 error=")?;
         let (error, location) = fault.split_once(" rip=").ok_or("missing user RIP")?;
         let (rip, address) = location.split_once(" cr2=").ok_or("missing user CR2")?;
@@ -306,13 +307,40 @@ fn verify_user(log: &str, kernel_root: u64, blocked_read: bool) -> Result<()> {
         if second_root == kernel_root || second_root == first_root || second_stack == first_stack {
             return Err("tasks did not have distinct roots and stacks".into());
         }
-        let (first, second) = log.split_once("\nTask 2: ").ok_or("missing task switch")?;
-        let first_exit = format!("CPL=3 CR3=0x{first_root:x} marker=0x4e4f5641 rsp0=verified");
-        let second_exit = format!("CPL=3 CR3=0x{second_root:x} marker=0x4e4f5642 rsp0=verified");
-        if serial_value(first, "Task 1 exit: ")? != first_exit
-            || serial_value(second, "Task 2 exit: ")? != second_exit
+        let (first, rest) = log.split_once("\nTask 2: ").ok_or("missing task switch")?;
+        let (second, resumed) = rest
+            .split_once("\nTask 1 resume: ")
+            .ok_or("client did not resume after the service stopped")?;
+        let (resume, last) = resumed
+            .split_once('\n')
+            .ok_or("missing resumed client log")?;
+        let faulted = mode == Probe::ServiceFault;
+        let outcome = if faulted { "faulted" } else { "exited" };
+        if serial_value(first, "Task 1 suspend: ")? != format!("CR3=0x{first_root:x}")
+            || resume.trim_end() != format!("CR3=0x{first_root:x} service={outcome}")
+            || serial_value(second, "Service dispatch: ")? != "denied task=2"
         {
-            return Err("userspace did not confirm isolated stacks at the same address".into());
+            return Err("unexpected service dispatch or client continuation".into());
+        }
+        let first_exit = format!("CPL=3 CR3=0x{first_root:x} marker=0x4e4f5641 rsp0=verified");
+        if serial_value(last, "Task 1 exit: ")? != first_exit
+            || serial_value(last, "Service dispatch: ")? != "denied task=1"
+        {
+            return Err("client did not finish under its original root".into());
+        }
+        if faulted {
+            let rip = hex(serial_value(second, "User FAULT: task=2 vector=6 rip=")?)?;
+            if !(0x40_0000..0x40_0000 + FRAME_SIZE).contains(&rip)
+                || second.lines().any(|line| line.starts_with("Task 2 exit:"))
+            {
+                return Err("service did not fault in its user payload".into());
+            }
+        } else {
+            let second_exit =
+                format!("CPL=3 CR3=0x{second_root:x} marker=0x4e4f5642 rsp0=verified");
+            if serial_value(second, "Task 2 exit: ")? != second_exit {
+                return Err("service did not finish under its own root".into());
+            }
         }
         verify_ipc(
             first,
@@ -321,17 +349,27 @@ fn verify_user(log: &str, kernel_root: u64, blocked_read: bool) -> Result<()> {
                 "task=1 op=1 status=0 value=0x0",
                 "task=1 op=2 status=1 value=0x0",
                 "task=1 op=1 status=2 value=0x0",
+                "task=1 op=1 status=1 value=0x0",
+                "task=1 op=2 status=3 value=0x0",
             ],
         )?;
-        verify_ipc(
-            second,
-            &[
-                "task=2 op=2 status=1 value=0x0",
-                "task=2 op=1 status=1 value=0x0",
-                "task=2 op=2 status=0 value=0x4e4f564149504331",
-                "task=2 op=2 status=4 value=0x0",
-            ],
-        )?;
+        let service_calls = [
+            "task=2 op=2 status=1 value=0x0",
+            "task=2 op=1 status=1 value=0x0",
+            "task=2 op=2 status=0 value=0x29",
+            "task=2 op=1 status=0 value=0x0",
+        ];
+        let client_calls = [
+            "task=1 op=2 status=0 value=0x2a",
+            "task=1 op=2 status=4 value=0x0",
+        ];
+        if faulted {
+            verify_ipc(second, &service_calls[..3])?;
+            verify_ipc(last, &client_calls[1..])?;
+        } else {
+            verify_ipc(second, &service_calls)?;
+            verify_ipc(last, &client_calls)?;
+        }
     }
     Ok(())
 }
@@ -377,6 +415,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
         Probe::DoubleFault => 39,
         Probe::UserExit => 41,
         Probe::UserKernelRead => 43,
+        Probe::ServiceFault => 45,
         _ => 37,
     };
     if status.code() != Some(expected_exit) {
@@ -429,7 +468,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     let emergency = verify_emergency_stack(after_switch)?;
     let window = verify_frame_window(after_switch)?;
     if kernel_log.contains("PANIC:") != (mode == Probe::Panic)
-        || kernel_log.contains("FAULT:") != matches!(expected_exit, 37 | 39 | 43)
+        || kernel_log.contains("FAULT:") != matches!(expected_exit, 37 | 39 | 43 | 45)
     {
         return Err("unexpected terminal diagnostic".into());
     }
@@ -473,8 +512,9 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
             }
         }
         Probe::DoubleFault => verify_double_fault(after_switch, emergency)?,
-        Probe::UserExit => verify_user(after_switch, private_root, false)?,
-        Probe::UserKernelRead => verify_user(after_switch, private_root, true)?,
+        Probe::UserExit | Probe::UserKernelRead | Probe::ServiceFault => {
+            verify_user(after_switch, private_root, mode)?
+        }
     }
     Ok(usable)
 }
@@ -511,6 +551,7 @@ fn main() -> Result<()> {
                     Some("fault-double-probe"),
                     Some("user-probe"),
                     Some("user-kernel-read-probe"),
+                    Some("service-fault-probe"),
                 ] {
                     kernel("clippy", feature)?;
                 }
@@ -536,6 +577,7 @@ fn main() -> Result<()> {
                     ("fault-double-probe", Probe::DoubleFault),
                     ("user-probe", Probe::UserExit),
                     ("user-kernel-read-probe", Probe::UserKernelRead),
+                    ("service-fault-probe", Probe::ServiceFault),
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }

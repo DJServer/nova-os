@@ -1,32 +1,53 @@
 use core::fmt::Write;
-use nova_abi::ipc::{Capability, Mailbox, Reply, Right};
+use nova_abi::ipc::{Capability, DENIED, Mailbox, Reply, Right};
 use nova_hal::Serial;
 
 use crate::{paging::TASK_COUNT, tasks};
 
 pub const SEND_HANDLE: u64 = 0x10;
 pub const RECEIVE_HANDLE: u64 = 0x20;
-pub const MESSAGE: u64 = 0x4e4f564149504331;
+pub const REPLY_SEND_HANDLE: u64 = 0x30;
+pub const REPLY_RECEIVE_HANDLE: u64 = 0x40;
+pub const REQUEST: u64 = 41;
+pub const EXPECTED_REPLY: u64 = 42;
 
-const CAPABILITIES: [Capability; TASK_COUNT] = [
-    Capability {
-        handle: SEND_HANDLE,
-        right: Right::Send,
-    },
-    Capability {
-        handle: RECEIVE_HANDLE,
-        right: Right::Receive,
-    },
+#[derive(Clone, Copy)]
+struct Binding {
+    mailbox: usize,
+    capability: Capability,
+}
+
+impl Binding {
+    const fn new(mailbox: usize, handle: u64, right: Right) -> Self {
+        Self {
+            mailbox,
+            capability: Capability { handle, right },
+        }
+    }
+}
+
+const CAPABILITIES: [[Binding; 2]; TASK_COUNT] = [
+    [
+        Binding::new(0, SEND_HANDLE, Right::Send),
+        Binding::new(1, REPLY_RECEIVE_HANDLE, Right::Receive),
+    ],
+    [
+        Binding::new(0, RECEIVE_HANDLE, Right::Receive),
+        Binding::new(1, REPLY_SEND_HANDLE, Right::Send),
+    ],
 ];
 
-// The BSP owns the mailbox. Both the interrupt-gate handler and task-exit
+// The BSP owns both mailboxes. Both the interrupt-gate handler and task-exit
 // path run with maskable interrupts disabled.
-static mut MAILBOX: Mailbox = Mailbox::new();
+static mut MAILBOXES: [Mailbox; 2] = [Mailbox::new(), Mailbox::new()];
 
 pub fn close(task: usize) {
-    let mailbox = &raw mut MAILBOX;
+    let mailboxes = &raw mut MAILBOXES;
     // SAFETY: Task exit is serialized with IPC calls on the sole active CPU.
-    unsafe { (&mut *mailbox).close(CAPABILITIES[task].right) };
+    let mailboxes = unsafe { &mut *mailboxes };
+    for binding in CAPABILITIES[task] {
+        mailboxes[binding.mailbox].close(binding.capability.right);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -39,9 +60,21 @@ extern "C" fn nova_ipc_handler(
 ) -> Reply {
     assert_eq!(saved_cs & 3, 3);
     let (task, _) = tasks::current_task(frame_rsp);
-    let mailbox = &raw mut MAILBOX;
-    // SAFETY: The DPL-3 interrupt gate serializes the sole CPU's mailbox accesses.
-    let reply = unsafe { (&mut *mailbox).call(CAPABILITIES[task], operation, handle, value) };
+    let reply = if let Some(binding) = CAPABILITIES[task]
+        .iter()
+        .find(|binding| binding.capability.handle == handle)
+    {
+        let mailboxes = &raw mut MAILBOXES;
+        // SAFETY: The interrupt gate serializes the sole CPU's mailbox accesses.
+        unsafe {
+            (&mut *mailboxes)[binding.mailbox].call(binding.capability, operation, handle, value)
+        }
+    } else {
+        Reply {
+            status: DENIED,
+            value: 0,
+        }
+    };
     // SAFETY: The sole CPU owns the UART, and the interrupt gate masks interrupts.
     let mut serial = unsafe { Serial::init() };
     let _ = writeln!(
