@@ -87,6 +87,12 @@ _start:
     lea rdi, [rip + .Lexit]
     call .Lsame
     je .Lleave
+    lea rdi, [rip + .Lload_command]
+    call .Lsame
+    je .Lload
+    lea rdi, [rip + .Lsave_command]
+    call .Lsame
+    je .Lsave_usage
     lea rdi, [rip + .Lrun]
     call .Lsame
     je .Lusage
@@ -94,13 +100,27 @@ _start:
     cmp rax, r11
     ja .Lunknown
     cmp dword ptr [rsi], 0x206e7572 // "run " in little-endian byte order.
-    jne .Lunknown
+    jne .Lcheck_save
     mov r11, rax
 .Lskip_run_spaces:
     cmp byte ptr [r11], ' '
     jne .Lfind
     inc r11
     jmp .Lskip_run_spaces
+.Lcheck_save:
+    lea rax, [rsi + 5]
+    cmp rax, r11
+    ja .Lunknown
+    cmp dword ptr [rsi], 0x65766173 // "save" in little-endian byte order.
+    jne .Lunknown
+    cmp byte ptr [rsi + 4], ' '
+    jne .Lunknown
+    mov r10, rax
+.Lskip_save_spaces:
+    cmp byte ptr [r10], ' '
+    jne .Lsave
+    inc r10
+    jmp .Lskip_save_spaces
 
 .Llist:
     mov r8d, 1
@@ -151,6 +171,69 @@ _start:
     je .Lchild_faulted
     jmp .Lfatal
 
+.Lsave:
+    mov r8, r11
+    sub r8, r10
+    mov rsi, r8
+    mov edi, {storage_begin}
+    call .Ldisk_control
+    test eax, eax
+    jnz .Lstorage_failure
+    xor r9d, r9d
+.Lappend_byte:
+    movzx esi, byte ptr [r10 + r9]
+    mov edi, {storage_append}
+    call .Ldisk_control
+    test eax, eax
+    jnz .Lstorage_failure
+    inc r9d
+    cmp r9, r8
+    jb .Lappend_byte
+    mov edi, {storage_commit}
+    xor esi, esi
+    call .Ldisk_control
+    test eax, eax
+    jnz .Lstorage_failure
+    lea rbx, [rip + .Lsaved_text]
+    jmp .Lmessage
+.Lload:
+    mov edi, {storage_load}
+    xor esi, esi
+    call .Ldisk_control
+    test eax, eax
+    jnz .Lstorage_failure
+    mov r8, rdx
+    xor r9d, r9d
+.Lload_byte:
+    mov edi, {storage_byte}
+    mov rsi, r9
+    call .Ldisk_control
+    test eax, eax
+    jnz .Lstorage_failure
+    movzx edi, dl
+    call .Lwrite_byte
+    inc r9d
+    cmp r9, r8
+    jb .Lload_byte
+    call .Lnewline
+    jmp .Lprompt
+.Ldisk_control:
+    mov eax, {storage}
+    int {control}
+    ret
+.Lstorage_failure:
+    lea rbx, [rip + .Ldisk_unavailable_text]
+    cmp eax, {disk_unavailable}
+    je .Lmessage
+    lea rbx, [rip + .Ldisk_empty_text]
+    cmp eax, {disk_empty}
+    je .Lmessage
+    lea rbx, [rip + .Ldisk_invalid_text]
+    cmp eax, {disk_invalid}
+    je .Lmessage
+    lea rbx, [rip + .Ldisk_failure_text]
+    jmp .Lmessage
+
 // Read catalog entry R8 into the name buffer. Return the gate status in EAX.
 .Lread_name:
     xor r9d, r9d
@@ -189,6 +272,9 @@ _start:
     jmp .Lmessage
 .Lusage:
     lea rbx, [rip + .Lusage_text]
+    jmp .Lmessage
+.Lsave_usage:
+    lea rbx, [rip + .Lsave_usage_text]
     jmp .Lmessage
 .Lunknown:
     lea rbx, [rip + .Lunknown_text]
@@ -241,10 +327,18 @@ _start:
 .Lls: .asciz "ls"
 .Lexit: .asciz "exit"
 .Lrun: .asciz "run"
+.Lsave_command: .asciz "save"
+.Lload_command: .asciz "load"
 .Lbanner: .asciz "NovaOS user shell. Type help for commands.\n"
 .Lprompt_text: .asciz "nova$ "
-.Lhelp_text: .asciz "ls          List executables\nrun <name>  Run an ELF file\nexit        Return to the boot console\n"
+.Lhelp_text: .asciz "ls          List executables\nrun <name>  Run an ELF file\nsave <text> Save a note to the data disk\nload        Display the saved note\nexit        Return to the boot console\n"
 .Lusage_text: .asciz "Usage: run <name>\n"
+.Lsave_usage_text: .asciz "Usage: save <text>\n"
+.Lsaved_text: .asciz "Saved.\n"
+.Ldisk_unavailable_text: .asciz "Data disk unavailable.\n"
+.Ldisk_empty_text: .asciz "No saved note.\n"
+.Ldisk_invalid_text: .asciz "Invalid data disk or record.\n"
+.Ldisk_failure_text: .asciz "Storage request failed.\n"
 .Lunknown_text: .asciz "Unknown command. Type help for commands.\n"
 .Linvalid_text: .asciz "Invalid or too long command.\n"
 .Lnot_found_text: .asciz "File not found.\n"

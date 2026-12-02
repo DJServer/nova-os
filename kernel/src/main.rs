@@ -7,6 +7,8 @@ mod ipc;
 mod paging;
 #[cfg(feature = "serial-console")]
 mod ram_programs;
+#[cfg(feature = "serial-console")]
+mod storage;
 mod tasks;
 
 use core::{fmt::Write, mem::MaybeUninit, panic::PanicInfo};

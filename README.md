@@ -11,14 +11,16 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask build` | Kernel, demo, hello, shell and example app ELFs under `target/x86_64-unknown-none/release/` |
 | `cargo xtask image` | Bootable 16 MiB FAT disk at `target/genesis/novaos.img` containing `kernel.elf` and `user.elf` |
 | `cargo xtask run` | Build and boot the ordinary image, with COM1 on the terminal. Press Ctrl-A then X to quit QEMU. |
-| `cargo xtask console [ELF ...]` | Boot to `nova>`. Enter `run shell` to list and run programs in user mode. |
+| `cargo xtask console [--disk PATH] [ELF ...]` | Boot to `nova>`. Enter `run shell` to run programs and use an optional data disk. |
 | `cargo xtask console-image [ELF ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
-| `cargo xtask test` | Host unit and integration tests plus twenty-eight headless UEFI boots |
+| `cargo xtask test` | Host unit and integration tests plus thirty headless UEFI boots |
 | `cargo xtask release` | Checked production boot and deterministic ZIP with SHA-256 manifests. Uses Python 3. |
 
-For a custom firmware location, set both `OVMF_CODE` and `OVMF_VARS`. The runner copies the variable store before boot and uses a snapshot overlay for the disk. Once the Rust toolchain is available, these commands work offline. The UEFI loader and its license ship under `boot/vendor/limine`.
+For a custom firmware location, set both `OVMF_CODE` and `OVMF_VARS`. The runner copies the variable store before boot and uses a snapshot overlay for the boot disk. Once the Rust toolchain is available, these commands work offline. The UEFI loader and its license ship under `boot/vendor/limine`.
 
 At `nova>`, enter `run shell`. At `nova$`, enter `ls`, `run hello.elf` or `exit`. To supply an independently built application, run `cargo xtask console /path/to/myapp.elf` and then enter `run myapp.elf` in the shell. The runner packs the file into the read-only RAM filesystem without linking it into the kernel. The image accepts two extra ELFs with distinct names of at most 24 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. Applications use the [NovaOS ELF layout and register ABI](docs/specifications/ABI.md).
+
+Run `cargo xtask console --disk target/nova-data.img` to use a persistent note. The runner creates the image if it is missing. Enter `run shell`, then `save Hello from NovaOS`. Quit QEMU with Ctrl-A then X, run the same launcher again, and enter `run shell` followed by `load`. The shell accepts one note of up to 59 printable ASCII characters. Each new save replaces the current note. See the [data disk format](docs/specifications/STORAGE.md).
 
 Start with the [architecture](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md), [Genesis acceptance record](docs/milestones/001-genesis.md) and [first prototype acceptance guide](docs/milestones/016-prototype.md). NovaOS source is licensed under [Apache 2.0](LICENSE). The bundled loader has its [own license](boot/vendor/limine/LICENSE).

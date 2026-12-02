@@ -6,7 +6,7 @@ use nova_abi::{
         EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE, STACK_TOP,
         TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED, TASK_EXITED, TASK_FAILED, TASK_FAULTED,
         TASK_FILE_NAME, TASK_GRANT_IPC, TASK_INVALID_OPERATION, TASK_NO_MEMORY, TASK_NOT_FOUND,
-        TASK_OK, TASK_READ_CONSOLE, TASK_SPAWN, TASK_WAIT, WORKER_SERVICE_MODE,
+        TASK_OK, TASK_READ_CONSOLE, TASK_SPAWN, TASK_STORAGE, TASK_WAIT, WORKER_SERVICE_MODE,
     },
 };
 use nova_hal::{Serial, x86};
@@ -74,6 +74,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
         TASK_GRANT_IPC => grant_ipc(&mut serial, selection),
         TASK_READ_CONSOLE => read_console(&mut serial),
         TASK_FILE_NAME => file_name(selection, argument),
+        TASK_STORAGE => storage(selection, argument),
         TASK_WAIT => match wait(&mut serial, context, selection) {
             Ok(Wait::Ready(outcome)) => Ok(outcome),
             Ok(Wait::Switch(root, next)) => {
@@ -110,6 +111,21 @@ fn read_console(serial: &mut Serial) -> Result<u64, u64> {
         .read_byte()
         .map(u64::from)
         .map_err(|_| TASK_CONSOLE_ERROR)
+}
+
+fn storage(operation: u64, argument: u64) -> Result<u64, u64> {
+    with_runtime_mut(|runtime| {
+        if runtime.program != Program::Shell
+            || runtime.tasks[FIRST_CHILD_SLOT..]
+                .iter()
+                .any(Option::is_some)
+        {
+            return Err(TASK_DENIED);
+        }
+        // SAFETY: The shell's gate runs on the BSP with interrupts masked.
+        // The active shell is alone, and no other path owns the controller.
+        unsafe { runtime.storage.call(operation, argument) }
+    })
 }
 
 fn file_name(index: u64, offset: u64) -> Result<u64, u64> {

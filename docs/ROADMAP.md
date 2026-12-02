@@ -26,6 +26,7 @@
 | 022 User service supervisor | Run `init` in user mode, supervise two services, restart the faulted worker under a new ID and keep the health service running. |
 | 023 IPC endpoint grants | Let `init` grant request and reply rights to a child worker, revoke the grant and discard pending data on fault, and verify that the replacement receives fresh handles. |
 | 024 User shell and RAM filesystem | List and run named ELF files in a user shell, accept separately built files at image packaging, and return to the shell after a child exits or faults. |
-| Following milestones | Add virtual disk I/O and persistent storage. Extend the service and capability lifecycle as real clients require. |
+| 025 Virtual data disk | Add polled ATA sector I/O and a persistent shell note. Verify that a fresh guest reads the latest note from the same disk. |
+| Following milestones | Add persistent named files. Extend the service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. General ELF loading and transferable capabilities remain open.

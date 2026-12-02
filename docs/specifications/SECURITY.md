@@ -16,4 +16,6 @@ The boot console trusts the QEMU terminal operator. It has a fixed command set a
 
 Each console run starts with fresh IPC connection state and user contexts after every previous task and wait has retired. A new run may reuse a physical root or a numeric handle. Its authority belongs to the newly initialized task.
 
-The active workload grants the standalone task byte-write authority and grants the demo tasks service operations and mailbox IPC. The byte gate validates the complete register value and cannot dereference application buffers or emit terminal control bytes other than the kernel's newline sequence.
+The active workload grants the standalone task byte-write authority and grants the demo tasks service operations and mailbox IPC. The byte gate validates the complete register value and accepts printable ASCII and the kernel's newline sequence. The shell alone can echo Backspace. The gate never dereferences application buffers.
+
+The storage gate identifies the parent shell and requires it to be the only live task before polling the data controller. It uses register arguments and kernel-owned staging. Disk records have checksums to detect corruption. The host controls the backing image.

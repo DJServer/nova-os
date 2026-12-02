@@ -1,6 +1,7 @@
 #![no_std]
 use core::{arch::asm, fmt};
 
+pub mod ata;
 pub mod x86;
 
 const COM1: u16 = 0x3f8;

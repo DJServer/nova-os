@@ -136,6 +136,8 @@ struct Runtime {
     expected_returned_frames: usize,
     #[cfg(feature = "serial-console")]
     children: children::Children,
+    #[cfg(feature = "serial-console")]
+    storage: crate::storage::Storage,
     tasks: [Option<TaskAddressSpace>; TASK_COUNT],
     runnable: [Option<x86::UserContext>; TASK_COUNT],
     waiting_ipc: [Option<IpcWait>; TASK_COUNT],
@@ -257,6 +259,8 @@ pub unsafe fn start(
             expected_returned_frames: recycled.max(count * TASK_OWNED_FRAMES),
             #[cfg(feature = "serial-console")]
             children: children::Children::new(),
+            #[cfg(feature = "serial-console")]
+            storage: crate::storage::Storage::new(),
             tasks: spaces,
             runnable,
             waiting_ipc: [const { None }; TASK_COUNT],

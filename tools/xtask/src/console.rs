@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use nova_abi::{
@@ -13,7 +13,7 @@ use nova_abi::{
 };
 
 use crate::{
-    Result, expect_ordered_lines, qemu, release, serial_value, verify_reclaimed,
+    Result, expect_ordered_lines, qemu, release, serial_value, storage, verify_reclaimed,
     verify_task_launch, verify_task_launch_at,
 };
 
@@ -25,6 +25,7 @@ pub fn test(disk: &Path, faulty: &Path, invalid_hello: &Path, faulting_child: &P
     test_fault(faulty)?;
     test_invalid_hello(invalid_hello)?;
     test_shell(disk)?;
+    test_storage(disk)?;
     let mut guest = Guest::start(faulting_child, "child-fault")?;
     let root = release::bootstrap_root(&guest.prompt(1)?)?;
     verify_launcher(&guest.command(b"run launcher\r", 1)?, root, 0, 0, true)?;
@@ -404,6 +405,7 @@ fn test_shell(disk: &Path) -> Result<()> {
     }
     let commands: &[(&[u8], &str)] = &[
         (b"help\r", "run <name>  Run an ELF file"),
+        (b"load\r", "Data disk unavailable."),
         ("ж\r".as_bytes(), "Invalid or too long command."),
         (b"lsx\x7f\r", "hello.elf\r\nfault.elf\r\nbroken.elf\r\n"),
         (b"run absent.elf\r", "File not found."),
@@ -451,6 +453,55 @@ fn test_shell(disk: &Path) -> Result<()> {
     Ok(())
 }
 
+fn test_storage(disk: &Path) -> Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let data_path = disk.with_extension(format!("storage-{}-{nonce}.img", std::process::id()));
+    let backing = storage::prepare(&data_path)?;
+    let mut writer = Guest::start_with_storage(disk, "storage-write", Some(&backing))?;
+    writer.prompt(1)?;
+    writer.send(b"run shell\r")?;
+    writer.prompt_text(SHELL_PROMPT, 1)?;
+    let commands: &[(&[u8], &str)] = &[
+        (b"load\r", "No saved note.\r\n"),
+        (b"save\r", "Usage: save <text>\r\n"),
+        (b"save first note\r", "Saved.\r\n"),
+        (b"save persisted note after reboot\r", "Saved.\r\n"),
+    ];
+    for (index, (input, expected)) in commands.iter().enumerate() {
+        let trace = writer.command_at_prompt(SHELL_PROMPT, input, index + 1)?;
+        if !trace.ends_with(expected) {
+            return Err(format!("unexpected data disk write response: {trace:?}").into());
+        }
+    }
+    writer.send(b"exit\r")?;
+    writer.prompt(2)?;
+    writer.send(b"halt\r")?;
+    writer.exit(59)?;
+
+    let mut reader = Guest::start_with_storage(disk, "storage-read", Some(&backing))?;
+    reader.prompt(1)?;
+    reader.send(b"run shell\r")?;
+    reader.prompt_text(SHELL_PROMPT, 1)?;
+    let trace = reader.command_at_prompt(SHELL_PROMPT, b"load\r", 1)?;
+    if trace != "load\r\npersisted note after reboot\r\n" {
+        return Err(format!("data disk did not retain the last note: {trace:?}").into());
+    }
+    let hello = reader.command_at_prompt(SHELL_PROMPT, b"run hello.elf\r", 2)?;
+    if !hello.contains("Hello from a RAM filesystem program!")
+        || !hello.ends_with("Program exited.\r\n")
+    {
+        return Err("a shell child did not remain isolated from the attached disk".into());
+    }
+    reader.send(b"exit\r")?;
+    reader.prompt(2)?;
+    reader.send(b"halt\r")?;
+    reader.exit(59)?;
+    fs::remove_file(backing)?;
+    Ok(())
+}
+
 fn verify_return(demo: &str, reused: usize, status: &str) -> Result<()> {
     if !demo.starts_with("run\r\nStarting task demo.\r\n")
         || !demo
@@ -479,9 +530,17 @@ struct Guest {
 
 impl Guest {
     fn start(disk: &Path, case: &str) -> Result<Self> {
+        Self::start_with_storage(disk, case, None)
+    }
+
+    fn start_with_storage(disk: &Path, case: &str, backing: Option<&Path>) -> Result<Self> {
         let log = disk.with_extension(format!("{case}.serial"));
         fs::File::create(&log)?;
-        let child = qemu(disk, 128)?
+        let mut command = qemu(disk, 128)?;
+        if let Some(backing) = backing {
+            storage::attach(&mut command, backing)?;
+        }
+        let child = command
             .args([
                 "-chardev",
                 &format!("stdio,id=console,signal=off,logfile={}", log.display()),

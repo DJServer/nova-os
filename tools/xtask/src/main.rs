@@ -13,6 +13,7 @@ use std::{
 mod console;
 mod ramfs;
 mod release;
+mod storage;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TARGET: &str = "x86_64-unknown-none";
@@ -1127,7 +1128,7 @@ fn main() -> Result<()> {
             }
             "image" => image(None).map(|_| ()),
             "run" => checked(qemu(&image(None)?, 128)?.args(["-serial", "mon:stdio"])),
-            "console" => run_console(&[]),
+            "console" => run_console(&[], None),
             "console-image" => image(Some("serial-console")).map(|_| ()),
             "release" => release::build(),
             "check" => {
@@ -1226,19 +1227,28 @@ fn main() -> Result<()> {
             _ => Err("expected build, image, run, console, console-image, check, test or release".into()),
         },
         [task, apps @ ..] if matches!(task.as_str(), "console" | "console-image") => {
+            let (data_disk, apps) = if task == "console" && apps.first().is_some_and(|arg| arg == "--disk") {
+                let (path, rest) = apps[1..].split_first().ok_or("expected a path after --disk")?;
+                (Some(invoked_from.join(path)), rest)
+            } else {
+                (None, apps)
+            };
             let apps: Vec<_> = apps.iter().map(|path| invoked_from.join(path)).collect();
             if task == "console" {
-                run_console(&apps)
+                run_console(&apps, data_disk.as_deref())
             } else {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run|console [ELF ...]|console-image [ELF ...]|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run|console [--disk PATH] [ELF ...]|console-image [ELF ...]|check|test|release>".into()),
     }
 }
 
-fn run_console(apps: &[PathBuf]) -> Result<()> {
-    checked(
-        qemu(&image_with_apps(Some("serial-console"), apps)?, 128)?.args(["-serial", "mon:stdio"]),
-    )
+fn run_console(apps: &[PathBuf], data_disk: Option<&Path>) -> Result<()> {
+    let backing = data_disk.map(storage::prepare).transpose()?;
+    let mut command = qemu(&image_with_apps(Some("serial-console"), apps)?, 128)?;
+    if let Some(backing) = backing {
+        storage::attach(&mut command, &backing)?;
+    }
+    checked(command.args(["-serial", "mon:stdio"]))
 }

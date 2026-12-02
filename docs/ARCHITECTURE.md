@@ -43,3 +43,5 @@ The console can start a user launcher with permission to spawn and wait for a ch
 Each supervised worker receives an explicit directional mailbox grant from `init`. The kernel checks both the caller and the endpoint on each IPC operation. It revokes the grant on fault before freeing the worker's task frames. See [ADR 0024](adr/0024-child-ipc-grants.md).
 
 The boot console can start an independently linked user shell. It enumerates the read-only RAM filesystem and starts a named executable by catalog index. Its child uses a private address space and can write to COM1. See [ADR 0025](adr/0025-user-shell-ramfs.md).
+
+The console runner can attach a separate writable virtual ATA disk. The HAL moves sectors by programmed I/O, and the kernel manages the two on-disk note records. The user shell holds the storage authority. See [ADR 0026](adr/0026-persistent-data-disk.md).

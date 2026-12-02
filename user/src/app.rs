@@ -23,6 +23,11 @@ core::arch::global_asm!(
         int {control}
         cmp eax, {denied}
         jne .Lfailed
+        mov eax, {storage}
+        mov edi, {load}
+        int {control}
+        cmp eax, {denied}
+        jne .Lfailed
         lea rbx, [rip + .Lmessage]
     .Lprint:
         movzx edi, byte ptr [rbx]
@@ -46,6 +51,8 @@ core::arch::global_asm!(
     control = const user::TASK_CONTROL_VECTOR,
     read_console = const user::TASK_READ_CONSOLE,
     file_name = const user::TASK_FILE_NAME,
+    storage = const user::TASK_STORAGE,
+    load = const user::STORAGE_LOAD,
     denied = const user::TASK_DENIED,
     write_console = const user::CONSOLE_WRITE_VECTOR,
     exit = const user::EXIT_VECTOR,

@@ -22,6 +22,8 @@ RAX returns 0 for success, 1 for denied, 2 for an unknown executable or child, 3
 
 The user shell has two further task-control operations. Operation 4 receives one COM1 byte into RDX while no child is live. Operation 5 takes a catalog index in RDI and a byte offset in RSI. It returns an ASCII name byte or zero at the end of the name. Catalog entries start at index 1 and the shell passes that index to spawn. The shell can echo Backspace through vector 0x83. A shell child can write printable ASCII and LF through vector 0x83 and exit through vector 0x80 with status in RAX. Zero reports normal exit. A nonzero status reports failure, and an exception reports a fault. The shell's wait receives 0 for normal exit, 1 for fault and 2 for a reported failure.
 
+Task-control operation 6 accesses the note on the separate data disk. Only the parent shell may call it while no child is live. RDI selects begin save (0), append byte (1), commit (2), load (3) or read byte (4). RSI holds the byte count, appended ASCII byte or read offset when required. Load returns the saved length in RDX, and read byte returns the requested byte. Commit succeeds after the full declared length has been staged and the device has completed its flush. Storage-specific status values in RAX are disk unavailable (8), disk I/O failure (9), empty disk (10), invalid header or record set (11) and invalid transfer argument (12).
+
 | Status | Value |
 | --- | --- |
 | Success | 0 |
