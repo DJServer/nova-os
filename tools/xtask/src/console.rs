@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_abi::user::{HELLO_EXIT_MARKER, TEXT_BASE};
+use nova_abi::{
+    ipc::{RECEIVE, RECEIVE_WAIT},
+    user::{HELLO_EXIT_MARKER, TEXT_BASE},
+};
 
 use crate::{
     Result, qemu, release, serial_value, verify_reclaimed, verify_task_launch,
@@ -114,9 +117,15 @@ fn verify_increment(trace: &str, kernel_root: u64, input: u64) -> Result<()> {
     if !client.disjoint(&service)
         || !trace.starts_with(&format!("increment {input}\r\nStarting increment.\r\n"))
         || !trace.contains("Increment frames: 12 reused\n")
-        || !trace.contains("IPC: task=1 op=3 status=1 value=0x0\n")
-        || !trace.contains(&format!("IPC: task=2 op=2 status=0 value=0x{input:x}\n"))
-        || !trace.contains(&format!("IPC: task=1 op=2 status=0 value=0x{reply:x}\n"))
+        || !trace.contains(&format!(
+            "IPC: task=1 op={RECEIVE_WAIT} status=1 value=0x0\n"
+        ))
+        || !trace.contains(&format!(
+            "IPC: task=2 op={RECEIVE_WAIT} status=0 value=0x{input:x}\n"
+        ))
+        || !trace.contains(&format!(
+            "IPC: task=1 op={RECEIVE} status=0 value=0x{reply:x}\n"
+        ))
         || !trace.contains(&format!("Result: {reply}\r\n"))
         || !trace.ends_with("Increment completed.\r\n")
         || trace.contains("Task 3:")
@@ -124,7 +133,7 @@ fn verify_increment(trace: &str, kernel_root: u64, input: u64) -> Result<()> {
         || trace.contains("FAULT:")
         || trace.contains("PANIC:")
     {
-        return Err("increment did not complete with a reply from its isolated service".into());
+        return Err(format!("increment {input} did not complete with its isolated service").into());
     }
     verify_reclaimed(trace, 1, kernel_root, Some(client.root))?;
     verify_reclaimed(trace, 2, kernel_root, Some(service.root))?;
