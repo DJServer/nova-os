@@ -8,6 +8,8 @@ Task exit or fault revokes that task's endpoint rights before reclaiming its mem
 
 The typical client sends an unsigned 64-bit integer, starts its service asynchronously and waits for the reply. The services increment or double the integer modulo 2^64 and then exit. The synchronous dispatch operation remains available.
 
+The interactive increment command starts only the increment pair, with a fresh connection. Its client sends one word, dispatches the service synchronously and prints the reply it reads from the mailbox. The doubling connection remains inactive for that invocation.
+
 After a service stops, its client can request one replacement. This resets that pair's mailboxes, advances its generation from 1 to 2 and establishes the replacement's rights. Generation 2 adds 0x100 to that pair's original handles. Old handles are denied even when the replacement uses the same physical paging root. The other pair keeps its mailboxes and generation.
 
 The interface passes values in registers and uses fixed kernel storage on the bootstrap CPU. See [the register protocol](ABI.md) and [ADR 0010](../adr/0010-capability-mailbox.md).

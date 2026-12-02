@@ -11,7 +11,7 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask build` | Separate `nova-kernel`, `nova-user` and `nova-hello` ELFs under `target/x86_64-unknown-none/release/` |
 | `cargo xtask image` | Bootable 16 MiB FAT disk at `target/genesis/novaos.img` containing `kernel.elf` and `user.elf` |
 | `cargo xtask run` | Build and boot the ordinary image, with COM1 on the terminal. Press Ctrl-A then X to quit QEMU. |
-| `cargo xtask console` | Boot to the interactive `nova>` prompt. Type `run hello` to launch the standalone ELF or `run` for the task demo. |
+| `cargo xtask console` | Boot to the interactive `nova>` prompt. Type `increment 41` to get `Result: 42` from a user-mode service, `run hello` to launch the standalone ELF or `run` for the task demo. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
 | `cargo xtask test` | Host unit and integration tests plus twenty-six headless UEFI boots |
 | `cargo xtask release` | Checked production boot and deterministic ZIP with SHA-256 manifests. Uses Python 3. |

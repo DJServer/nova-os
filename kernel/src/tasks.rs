@@ -38,6 +38,23 @@ fn is_client(task: usize) -> bool {
 pub enum Program {
     Demo,
     Hello,
+    #[cfg(feature = "serial-console")]
+    Increment(u64),
+}
+
+impl Program {
+    fn uses_services(self) -> bool {
+        self != Self::Hello
+    }
+
+    #[cfg(feature = "serial-console")]
+    fn frame_label(self) -> &'static str {
+        match self {
+            Self::Demo => "Demo",
+            Self::Hello => "Program",
+            Self::Increment(_) => "Increment",
+        }
+    }
 }
 
 pub struct Programs {
@@ -89,7 +106,7 @@ struct Runtime {
     clients_clean: bool,
 }
 
-// The BSP owns this from demo startup until the last task retires.
+// The BSP owns this from program startup until the last task retires.
 static mut RUNTIME: Option<Runtime> = None;
 
 enum ServiceState {
@@ -139,6 +156,11 @@ pub unsafe fn start(
     let recycled = programs.allocator.recycled_frames();
     let template = match program {
         Program::Demo => &programs.template,
+        #[cfg(feature = "serial-console")]
+        Program::Increment(_) => {
+            assert_eq!(count, 2);
+            &programs.template
+        }
         Program::Hello => {
             assert_eq!(count, 1);
             programs.hello.as_ref().expect("missing hello ELF template")
@@ -155,16 +177,17 @@ pub unsafe fn start(
     writeln!(
         serial,
         "{} frames: {} reused",
-        if program == Program::Demo {
-            "Demo"
-        } else {
-            "Program"
-        },
+        program.frame_label(),
         recycled - programs.allocator.recycled_frames()
     )
     .unwrap();
+    let active_pairs = if program.uses_services() {
+        count / 2
+    } else {
+        0
+    };
     // SAFETY: No task or old saved frame is live. Bootstrap execution serializes IPC reset.
-    unsafe { ipc::reset() };
+    unsafe { ipc::reset(active_pairs) };
     let mut runnable = [None; TASK_COUNT];
     for (index, task) in spaces.iter().enumerate().skip(1) {
         if is_client(index)
@@ -217,14 +240,20 @@ fn with_runtime_mut<T>(access: impl FnOnce(&mut Runtime) -> T) -> T {
 }
 
 pub fn has_service_access() -> bool {
-    with_runtime(|runtime| runtime.program == Program::Demo)
+    with_runtime(|runtime| runtime.program.uses_services())
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
-    current_task((context as *mut x86::UserContext).addr() as u64);
-    if with_runtime(|runtime| runtime.program != Program::Hello) {
+    let (index, _) = current_task((context as *mut x86::UserContext).addr() as u64);
+    let allowed = with_runtime(|runtime| match runtime.program {
+        Program::Demo => false,
+        Program::Hello => index == 0,
+        #[cfg(feature = "serial-console")]
+        Program::Increment(_) => index == 0,
+    });
+    if !allowed {
         context.set_status(DENIED);
         return;
     }
@@ -271,9 +300,15 @@ fn report_task(serial: &mut Serial, index: usize) -> (u64, u64) {
 
 fn launch(serial: &mut Serial, index: usize) -> ! {
     let (root, entry) = report_task(serial, index);
+    let context = task_context(entry, index);
+    #[cfg(feature = "serial-console")]
+    let context = match (index, with_runtime(|runtime| runtime.program)) {
+        (0, Program::Increment(value)) => context.with_startup_argument(value),
+        _ => context,
+    };
     // SAFETY: The task root preserves the kernel, stack and TSS, with a private
     // user stack and the validated ELF entry. Arguments identify the task and connection.
-    unsafe { x86::resume_user(root, &task_context(entry, index)) }
+    unsafe { x86::resume_user(root, &context) }
 }
 
 fn switch_user_frame(context: &mut x86::UserContext, root: u64, next: x86::UserContext) {
@@ -572,9 +607,10 @@ pub fn terminal_trap(
     let (index, root) = current_task(frame_rsp);
     let id = index + 1;
     let program = with_runtime(|runtime| runtime.program);
-    let expected_marker = match program {
-        Program::Demo => EXIT_MARKERS[index],
-        Program::Hello => HELLO_EXIT_MARKER,
+    let expected_marker = if program == Program::Hello {
+        HELLO_EXIT_MARKER
+    } else {
+        EXIT_MARKERS[index]
     };
     let clean = vector == x86::USER_EXIT_VECTOR && marker == expected_marker;
     if clean {
@@ -596,17 +632,17 @@ pub fn terminal_trap(
     }
 
     let service = peer(index);
-    let cancel_service = program == Program::Demo
+    let cancel_service = program.uses_services()
         && is_client(index)
         && with_runtime(|runtime| runtime.tasks[service].is_some());
     if cancel_service {
         ipc::revoke(service, serial);
     }
-    if program == Program::Demo {
+    if program.uses_services() {
         ipc::revoke(index, serial);
     }
     reclaim(serial, index);
-    if program == Program::Demo && !is_client(index) {
+    if program.uses_services() && !is_client(index) {
         resume_client(serial, index, clean);
     }
     if cancel_service {
@@ -626,7 +662,7 @@ pub fn terminal_trap(
     {
         let slot = &raw mut RUNTIME;
         // SAFETY: Final retirement cleared every task and IRQs remain masked.
-        let runtime = unsafe { (&mut *slot).take() }.expect("missing retired demo");
+        let runtime = unsafe { (&mut *slot).take() }.expect("missing retired program");
         assert_eq!(
             runtime.programs.allocator.recycled_frames(),
             runtime.expected_returned_frames

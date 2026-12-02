@@ -163,6 +163,12 @@ impl UserContext {
         self.cs & 3 == 3
     }
 
+    pub fn with_startup_argument(mut self, argument: u64) -> Self {
+        self.rsi = argument;
+        self.rcx = 1;
+        self
+    }
+
     pub fn set_status(&mut self, status: u64) {
         self.rax = status;
     }

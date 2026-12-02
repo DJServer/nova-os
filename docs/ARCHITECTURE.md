@@ -33,3 +33,5 @@ The increment and doubling services each have a client, independent mailboxes an
 The optional boot console uses a bounded command line over COM1 while the bootstrap CPU owns the UART. It can inspect boot information or start the task demo. Final retirement returns the demo resources to a fresh console stack entry. See [ADR 0018](adr/0018-boot-console.md) and [ADR 0019](adr/0019-repeatable-console.md).
 
 The console image includes `hello.elf` as a second boot module. The kernel prepares a separate executable text frame for it and launches one task on demand. Its only service interface is console output through the byte-write gate. See [ADR 0020](adr/0020-standalone-program.md).
+
+The console can launch a single increment pair using the demo ELF and a numeric startup argument. Only the selected connection is active. The client reads the service reply and displays it through the byte-write gate. See [ADR 0021](adr/0021-interactive-increment.md).

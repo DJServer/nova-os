@@ -9,7 +9,10 @@ use std::{
 
 use nova_abi::user::{HELLO_EXIT_MARKER, TEXT_BASE};
 
-use crate::{Result, qemu, release, serial_value, verify_reclaimed, verify_task_launch_at};
+use crate::{
+    Result, qemu, release, serial_value, verify_reclaimed, verify_task_launch,
+    verify_task_launch_at,
+};
 
 const PROMPT: &str = "nova> ";
 
@@ -44,14 +47,18 @@ fn test_run(disk: &Path) -> Result<()> {
     let mut oversized = [b' '; 66];
     oversized[..3].copy_from_slice(b"run");
     oversized[65] = b'\n';
+    let increment_usage = "Usage: increment <unsigned 64-bit decimal integer>";
     let commands: &[(&[u8], &str)] = &[
-        (b"help\r\n", "run      Start the task demo"),
+        (b"help\r\n", "increment <number>  Ask the increment service"),
         (b"versionz\x7f\r\n", &version),
         (b"memoz\x08ry\n", &memory),
         (b"no-such-command\n", "Unknown command."),
         (&oversized, "Command is too long."),
         (b"r\x1bun\n", "Invalid console input."),
         (b"\r\n", "\r\n"),
+        (b"increment\r", increment_usage),
+        (b"increment -1\r", increment_usage),
+        (b"increment 18446744073709551616\r", increment_usage),
     ];
     for (index, &(input, expected)) in commands.iter().enumerate() {
         let prompts = index + 1;
@@ -81,14 +88,46 @@ fn test_run(disk: &Path) -> Result<()> {
         }
     }
     verify_hello(&guest.command(b"run hello\r", prompts)?, root, 6)?;
+    prompts += 1;
+    for input in [41u64, u64::MAX - 1, u64::MAX] {
+        let command = format!("increment {input}\r");
+        let response = guest.command(command.as_bytes(), prompts)?;
+        verify_increment(&response, root, input)?;
+        prompts += 1;
+    }
+    verify_hello(&guest.command(b"run hello\r", prompts)?, root, 6)?;
     guest.send(b"halt\r")?;
     let trace = guest.exit(59)?;
     if trace.matches("Paging: private CR3 ").count() != 1
         || trace.matches("NovaOS boot console.").count() != 1
         || !trace.ends_with("Halting NovaOS.\r\n")
     {
-        return Err("expected both workloads and halt in the same boot".into());
+        return Err("expected all console workloads and halt in the same boot".into());
     }
+    Ok(())
+}
+
+fn verify_increment(trace: &str, kernel_root: u64, input: u64) -> Result<()> {
+    let client = verify_task_launch(trace, 1)?;
+    let service = verify_task_launch(trace, 2)?;
+    let reply = input.wrapping_add(1);
+    if !client.disjoint(&service)
+        || !trace.starts_with(&format!("increment {input}\r\nStarting increment.\r\n"))
+        || !trace.contains("Increment frames: 12 reused\n")
+        || !trace.contains("IPC: task=1 op=3 status=1 value=0x0\n")
+        || !trace.contains(&format!("IPC: task=2 op=2 status=0 value=0x{input:x}\n"))
+        || !trace.contains(&format!("IPC: task=1 op=2 status=0 value=0x{reply:x}\n"))
+        || !trace.contains(&format!("Result: {reply}\r\n"))
+        || !trace.ends_with("Increment completed.\r\n")
+        || trace.contains("Task 3:")
+        || trace.contains("Task 4:")
+        || trace.contains("FAULT:")
+        || trace.contains("PANIC:")
+    {
+        return Err("increment did not complete with a reply from its isolated service".into());
+    }
+    verify_reclaimed(trace, 1, kernel_root, Some(client.root))?;
+    verify_reclaimed(trace, 2, kernel_root, Some(service.root))?;
     Ok(())
 }
 
@@ -153,6 +192,18 @@ fn test_fault(disk: &Path) -> Result<()> {
         for id in 1..=4 {
             verify_reclaimed(&demo, id, root, None)?;
         }
+    }
+    let increment = guest.command(b"increment 41\r", 3)?;
+    if serial_value(&increment, "Increment frames: ")? != "12 reused"
+        || !increment.contains("User FAULT: CPL=3 vector=14 error=0x5 ")
+        || !increment.ends_with("Increment finished with errors.\r\n")
+        || increment.contains("Task 2:")
+        || increment.contains("Result:")
+    {
+        return Err("faulting increment client did not return to the console".into());
+    }
+    for id in 1..=2 {
+        verify_reclaimed(&increment, id, root, None)?;
     }
     guest.send(b"halt\r")?;
     guest.exit(59)?;

@@ -64,6 +64,8 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         (Program::Demo, false) => "Task demo finished with errors.",
         (Program::Hello, true) => "Program hello completed.",
         (Program::Hello, false) => "Program hello finished with errors.",
+        (Program::Increment(_), true) => "Increment completed.",
+        (Program::Increment(_), false) => "Increment finished with errors.",
     };
     write!(serial, "\r\n{status}\r\n").expect("serial console output failed");
     read_and_start(&mut serial, programs)
@@ -75,6 +77,7 @@ fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
     let count = match program {
         Program::Demo => tasks::TASK_COUNT,
         Program::Hello => 1,
+        Program::Increment(_) => 2,
     };
     // SAFETY: The console only runs under the bootstrap root, with the TSS
     // installed and interrupts masked. Previous tasks have all been retired.
@@ -99,7 +102,9 @@ fn read_commands(
             "help" => serial.write_str(
                 "help     List commands\r\nversion  Show the NovaOS version\r\n\
                  memory   Show usable physical memory\r\nrun      Start the task demo\r\n\
-                 run hello  Start the standalone hello program\r\nhalt     Stop the guest CPU\r\n",
+                 run hello  Start the standalone hello program\r\n\
+                 increment <number>  Ask the increment service\r\n\
+                 halt     Stop the guest CPU\r\n",
             )?,
             "version" => write!(
                 serial,
@@ -120,6 +125,14 @@ fn read_commands(
                 return Ok(Program::Hello);
             }
             "run hello" => serial.write_str("Program hello is unavailable.\r\n")?,
+            command if command == "increment" || command.starts_with("increment ") => {
+                let argument = command["increment".len()..].trim_matches(' ');
+                if let Ok(value) = argument.parse::<u64>() {
+                    serial.write_str("Starting increment.\r\n")?;
+                    return Ok(Program::Increment(value));
+                }
+                serial.write_str("Usage: increment <unsigned 64-bit decimal integer>\r\n")?;
+            }
             "halt" => {
                 serial.write_str("Halting NovaOS.\r\n")?;
                 if cfg!(feature = "serial-console-probe") {

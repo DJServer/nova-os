@@ -129,6 +129,8 @@ _start:
     je .Lservice_b
     jmp .Luser_failure
 .Lclient_a:
+    test rcx, rcx
+    jnz .Lincrement
     mov edi, 'X'
     int {console_write}
     cmp eax, {denied}
@@ -158,6 +160,51 @@ _start:
     jne .Luser_failure
     mov eax, 0x4e4f5641
     jmp .Luser_exit
+.Lincrement:
+    mov r13, rsi
+    IPC {receive_wait}, {reply_receive_handle} + {service_stride}, {denied}
+    mov rsi, r13
+    IPC_REGISTER {send}, {send_handle}, {ok}
+    mov eax, {dispatch}
+    int {run_service}
+    cmp rax, {ok}
+    jne .Luser_failure
+    IPC {receive}, {reply_receive_handle}, {ok}
+    mov r13, rdx
+    IPC {receive}, {reply_receive_handle}, {closed}
+
+    lea rbx, [rip + .Lresult_prefix]
+.Lprint_prefix:
+    movzx edi, byte ptr [rbx]
+    test edi, edi
+    jz .Lformat_result
+    int {console_write}
+    test eax, eax
+    jne .Luser_failure
+    inc rbx
+    jmp .Lprint_prefix
+.Lformat_result:
+    // Store digits least significant first, then pop them up to the LF.
+    mov rax, r13
+    mov ecx, 10
+    push 10
+.Lresult_digit:
+    xor edx, edx
+    div rcx
+    add edx, '0'
+    push rdx
+    test rax, rax
+    jnz .Lresult_digit
+.Lprint_digit:
+    pop rdi
+    int {console_write}
+    test eax, eax
+    jne .Luser_failure
+    cmp edi, 10
+    jne .Lprint_digit
+    mov eax, 0x4e4f5641
+    jmp .Luser_exit
+.Lresult_prefix: .asciz "Result: "
 .Lservice_a:
 .if {multi_fault}
     cmp rdx, 2

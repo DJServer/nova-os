@@ -43,11 +43,11 @@ struct Connection {
 }
 
 impl Connection {
-    const fn new() -> Self {
+    const fn new(active: bool) -> Self {
         Self {
             generation: 1,
             mailboxes: [Mailbox::new(), Mailbox::new()],
-            live: [true; 2],
+            live: [active; 2],
         }
     }
 
@@ -97,15 +97,16 @@ fn mailbox_id(task: usize, mailbox: usize) -> usize {
 }
 
 // The BSP serializes connection and waiter changes with interrupts masked.
-static mut CONNECTIONS: [Connection; SERVICE_COUNT] = [const { Connection::new() }; SERVICE_COUNT];
+static mut CONNECTIONS: [Connection; SERVICE_COUNT] =
+    [const { Connection::new(false) }; SERVICE_COUNT];
 
 /// # Safety
 /// Run on the BSP with interrupts masked and no live user tasks or saved frames.
-pub unsafe fn reset() {
-    // SAFETY: Demo startup exclusively owns the connections before tasks are published.
-    unsafe {
-        (&raw mut CONNECTIONS).write([const { Connection::new() }; SERVICE_COUNT]);
-    }
+pub unsafe fn reset(active_pairs: usize) {
+    assert!(active_pairs <= SERVICE_COUNT);
+    let connections = core::array::from_fn(|pair| Connection::new(pair < active_pairs));
+    // SAFETY: Startup exclusively owns the connections before tasks are published.
+    unsafe { (&raw mut CONNECTIONS).write(connections) }
 }
 
 pub fn generation(task: usize) -> u64 {
