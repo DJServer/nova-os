@@ -1,17 +1,29 @@
 use core::{fmt::Write, mem};
 use nova_abi::ipc::{DENIED, OK};
+use nova_abi::{FrameAllocator, PhysicalFrame, RECYCLED_FRAME_CAPACITY};
 use nova_hal::{Serial, x86};
 
 use crate::{
     STACK_SIZE, ipc, kernel_stack_bottom,
-    paging::{TASK_COUNT, TaskAddressSpace, USER_ENTRY, USER_STACK_TOP},
+    paging::{
+        FRAME_WORDS, FrameWindow, TASK_COUNT, TASK_OWNED_FRAMES, TaskAddressSpace, USER_ENTRY,
+        USER_STACK_TOP, WindowFrame,
+    },
 };
 
 const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642];
 
-// Only start() initializes this slot, once on the BSP with interrupts masked.
-// The two roots and stack frames remain owned here throughout the demonstration.
-static mut TASKS: Option<[TaskAddressSpace; TASK_COUNT]> = None;
+const _: () = assert!(RECYCLED_FRAME_CAPACITY >= TASK_COUNT * TASK_OWNED_FRAMES);
+
+struct Runtime {
+    kernel_root: u64,
+    allocator: FrameAllocator<'static>,
+    window: FrameWindow,
+    tasks: [Option<TaskAddressSpace>; TASK_COUNT],
+}
+
+// The BSP initializes this once and owns it through all masked trap paths.
+static mut RUNTIME: Option<Runtime> = None;
 
 enum ServiceState {
     Ready,
@@ -23,26 +35,42 @@ enum ServiceState {
 static mut SERVICE: ServiceState = ServiceState::Ready;
 
 /// # Safety
-/// Call once on the BSP with the task roots built, TSS installed and interrupts masked.
-pub unsafe fn start(serial: &mut Serial, spaces: [TaskAddressSpace; TASK_COUNT]) -> ! {
+/// Call once on the BSP with the bootstrap root active, TSS installed and interrupts masked.
+pub unsafe fn start(
+    serial: &mut Serial,
+    kernel_root: u64,
+    allocator: FrameAllocator<'static>,
+    window: FrameWindow,
+    spaces: [TaskAddressSpace; TASK_COUNT],
+) -> ! {
     assert_ne!(spaces[0].root(), spaces[1].root());
     assert_ne!(spaces[0].stack_frame(), spaces[1].stack_frame());
     // SAFETY: This is the only initialization and no task can run before it.
-    unsafe { (&raw mut TASKS).write(Some(spaces)) };
+    unsafe {
+        (&raw mut RUNTIME).write(Some(Runtime {
+            kernel_root,
+            allocator,
+            window,
+            tasks: spaces.map(Some),
+        }))
+    };
     launch(serial, 0)
 }
 
-fn tasks() -> &'static [TaskAddressSpace; TASK_COUNT] {
-    let slot = &raw const TASKS;
-    // SAFETY: Only the BSP reads the slot. After initialization it is immutable.
-    unsafe { (&*slot).as_ref() }.expect("missing task address spaces")
+fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
+    let slot = &raw const RUNTIME;
+    // SAFETY: The sole BSP serializes the short read with resource retirement.
+    access(unsafe { (&*slot).as_ref() }.expect("missing task runtime"))
 }
 
 fn launch(serial: &mut Serial, index: usize) -> ! {
-    let task = &tasks()[index];
+    let (root, frame) = with_runtime(|runtime| {
+        let task = runtime.tasks[index]
+            .as_ref()
+            .expect("missing task address space");
+        (task.root(), task.stack_frame())
+    });
     let id = index + 1;
-    let root = task.root();
-    let frame = task.stack_frame();
     writeln!(
         serial,
         "Task {id}: CR3=0x{root:x} frame=0x{frame:x} entry=0x{USER_ENTRY:x} stack=0x{USER_STACK_TOP:x}"
@@ -83,12 +111,80 @@ fn resume_client(serial: &mut Serial, clean: bool) -> ! {
     else {
         panic!("missing suspended client");
     };
-    let root = tasks()[0].root();
+    let root = with_runtime(|runtime| runtime.tasks[0].as_ref().expect("missing client").root());
     let outcome = if clean { "exited" } else { "faulted" };
     writeln!(serial, "Task 1 resume: CR3=0x{root:x} service={outcome}").unwrap();
     // SAFETY: This frame was captured from the client under this root. Both
     // roots map the live kernel stack that supplies the saved context.
     unsafe { x86::resume_user(root, &context) }
+}
+
+fn reclaim(serial: &mut Serial, index: usize) {
+    let kernel_root = with_runtime(|runtime| runtime.kernel_root);
+    // SAFETY: The bootstrap root preserves all live supervisor mappings and
+    // PGE/PCID are disabled. Loading it invalidates the retired translations.
+    unsafe { x86::switch_root(kernel_root) };
+    // SAFETY: The BSP remains at ring zero with PCID disabled after the switch.
+    let active = unsafe { x86::active_root() };
+    assert_eq!(active, kernel_root);
+
+    let slot = &raw mut RUNTIME;
+    // SAFETY: This is the only mutable borrow in this serialized retire path.
+    let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
+    let task = runtime.tasks[index].take().expect("task already retired");
+    let retired = task.root();
+    assert_ne!(retired, active);
+    let frames = task.into_frames();
+    let addresses = frames.each_ref().map(|frame| frame.start());
+    let scrubbed = frames.map(|frame| {
+        let mut mapped = WindowFrame::new(frame);
+        runtime
+            .window
+            .with_frame(&mut mapped, |_| ())
+            .expect("scrub retired frame");
+        mapped.into_physical()
+    });
+    for frame in scrubbed {
+        // SAFETY: The active root has changed, the owner is removed, and the
+        // frame belongs only to the retired task. The scratch guard unmapped it.
+        unsafe { runtime.allocator.release(frame) }.expect("retired frame pool full");
+    }
+    let id = index + 1;
+    writeln!(
+        serial,
+        "Task {id} reclaim: retired=0x{retired:x} active=0x{active:x} frames={TASK_OWNED_FRAMES}"
+    )
+    .unwrap();
+    if cfg!(feature = "smoke") {
+        verify_recycled(runtime, addresses);
+        writeln!(serial, "Task {id} reuse: {TASK_OWNED_FRAMES} zeroed frames").unwrap();
+    }
+}
+
+fn verify_recycled(runtime: &mut Runtime, addresses: [u64; TASK_OWNED_FRAMES]) {
+    let frames: [PhysicalFrame; TASK_OWNED_FRAMES] = core::array::from_fn(|index| {
+        let frame = runtime
+            .allocator
+            .allocate()
+            .expect("missing recycled frame");
+        assert_eq!(frame.start(), addresses[TASK_OWNED_FRAMES - 1 - index]);
+        // SAFETY: The matching retired frame was initialized in the builder.
+        // Inspect it without the first-map zeroing step to verify the scrub.
+        let mut mapped = unsafe { WindowFrame::from_initialized(frame) };
+        runtime
+            .window
+            .with_frame(&mut mapped, |page| {
+                for word in 0..FRAME_WORDS {
+                    assert_eq!(page.read_word(word).unwrap(), 0);
+                }
+            })
+            .expect("inspect recycled frame");
+        mapped.into_physical()
+    });
+    for frame in frames.into_iter().rev() {
+        // SAFETY: This came from the same allocator and its temporary map is gone.
+        unsafe { runtime.allocator.release(frame) }.expect("recycled pool full");
+    }
 }
 
 pub fn terminal_trap(
@@ -122,8 +218,13 @@ pub fn terminal_trap(
         );
     }
 
+    reclaim(serial, index);
     if index == 1 {
         resume_client(serial, clean);
+    }
+    if with_runtime(|runtime| runtime.tasks[1].is_some()) {
+        ipc::close(1);
+        reclaim(serial, 1);
     }
     if cfg!(feature = "smoke") {
         let code = match (clean, address.is_some()) {
@@ -142,9 +243,12 @@ pub fn current_task(frame_rsp: u64) -> (usize, u64) {
     assert!((bottom..bottom + STACK_SIZE as u64).contains(&frame_rsp));
     // SAFETY: The ring-zero trap handler runs with PCID disabled.
     let root = unsafe { x86::active_root() };
-    let index = tasks()
-        .iter()
-        .position(|task| task.root() == root)
-        .expect("unexpected task CR3");
+    let index = with_runtime(|runtime| {
+        runtime
+            .tasks
+            .iter()
+            .position(|task| task.as_ref().is_some_and(|task| task.root() == root))
+    })
+    .expect("unexpected task CR3");
     (index, root)
 }

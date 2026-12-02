@@ -1,6 +1,55 @@
 use nova_abi::{
-    BOOTLOADER_RECLAIMABLE, FRAME_SIZE, FrameAllocator, Region, Summary, USABLE, summarize,
+    BOOTLOADER_RECLAIMABLE, FRAME_SIZE, FrameAllocator, RECYCLED_FRAME_CAPACITY, Region, Summary,
+    USABLE, summarize,
 };
+
+#[test]
+fn returned_frames_are_reused_before_untouched_frames() {
+    let regions = [Region {
+        base: FRAME_SIZE,
+        length: 3 * FRAME_SIZE,
+        kind: USABLE,
+    }];
+    let mut allocator = FrameAllocator::new(&regions, 0x10_0000..0x10_1000).unwrap();
+    let first = allocator.allocate().unwrap();
+    let second = allocator.allocate().unwrap();
+    // SAFETY: Both handles came from this allocator and were never mapped.
+    unsafe {
+        allocator.release(first).unwrap();
+        allocator.release(second).unwrap();
+    }
+    assert_eq!(allocator.allocate().unwrap().start(), 2 * FRAME_SIZE);
+    assert_eq!(allocator.allocate().unwrap().start(), FRAME_SIZE);
+    assert_eq!(allocator.allocate().unwrap().start(), 3 * FRAME_SIZE);
+    assert!(allocator.allocate().is_none());
+}
+
+#[test]
+fn full_pool_returns_the_unconsumed_frame() {
+    let count = RECYCLED_FRAME_CAPACITY + 1;
+    let regions = [Region {
+        base: FRAME_SIZE,
+        length: count as u64 * FRAME_SIZE,
+        kind: USABLE,
+    }];
+    let mut allocator = FrameAllocator::new(&regions, 0x10_0000..0x10_1000).unwrap();
+    let mut frames = (0..count)
+        .map(|_| allocator.allocate().unwrap())
+        .collect::<Vec<_>>();
+    let overflow = frames.pop().unwrap();
+    let address = overflow.start();
+    for frame in frames {
+        // SAFETY: This handle came from this allocator and was never mapped.
+        unsafe { allocator.release(frame) }.unwrap();
+    }
+    // SAFETY: The overflow handle also belongs to this allocator and is unmapped.
+    let returned = unsafe { allocator.release(overflow) }.unwrap_err();
+    assert_eq!(returned.start(), address);
+    assert_ne!(allocator.allocate().unwrap().start(), address);
+    // SAFETY: The rejected frame remained owned by this test and was never mapped.
+    unsafe { allocator.release(returned) }.unwrap();
+    assert_eq!(allocator.allocate().unwrap().start(), address);
+}
 
 #[test]
 fn accounts_only_immediately_usable_ranges() {

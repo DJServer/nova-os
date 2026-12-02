@@ -14,6 +14,9 @@ pub const USER_ENTRY: u64 = 0x40_0000;
 const USER_STACK: u64 = USER_ENTRY + 2 * FRAME_SIZE;
 pub const USER_STACK_TOP: u64 = USER_STACK + FRAME_SIZE;
 pub const TASK_COUNT: usize = 2;
+const TASK_TABLE_FRAMES: usize = 4;
+pub const TASK_OWNED_FRAMES: usize = TASK_TABLE_FRAMES + 1;
+const _: () = assert!(USER_ENTRY >> 21 == USER_STACK >> 21);
 
 unsafe extern "C" {
     static __nova_kernel_start: u8;
@@ -39,17 +42,22 @@ pub struct KernelPageTables {
 }
 
 pub struct TaskAddressSpace {
-    root: u64,
+    tables: [PhysicalFrame; TASK_TABLE_FRAMES],
     stack: PhysicalFrame,
 }
 
 impl TaskAddressSpace {
     pub fn root(&self) -> u64 {
-        self.root
+        self.tables[0].start()
     }
 
     pub fn stack_frame(&self) -> u64 {
         self.stack.start()
+    }
+
+    pub fn into_frames(self) -> [PhysicalFrame; TASK_OWNED_FRAMES] {
+        let [root, pdpt, directory, leaf] = self.tables;
+        [root, pdpt, directory, leaf, self.stack]
     }
 }
 
@@ -129,8 +137,8 @@ impl KernelPageTables {
     }
 
     /// # Safety
-    /// Call on the BSP after switching to this root. Keep the root active
-    /// and interrupts masked through the last use of the frame window.
+    /// Call on the BSP after switching to this root. Keep interrupts masked
+    /// and the root active through each frame-window operation.
     pub unsafe fn activate(
         self,
     ) -> Result<(FrameWindow, [TaskAddressSpace; TASK_COUNT]), &'static str> {
@@ -140,6 +148,7 @@ impl KernelPageTables {
         }
         Ok((
             FrameWindow {
+                root: self.root,
                 _local: PhantomData,
             },
             self.tasks,
@@ -164,10 +173,24 @@ impl WindowFrame {
     pub fn start(&self) -> u64 {
         self.physical.start()
     }
+
+    pub fn into_physical(self) -> PhysicalFrame {
+        self.physical
+    }
+
+    /// # Safety
+    /// Every word of the frame must already be initialized and safe to read.
+    pub unsafe fn from_initialized(physical: PhysicalFrame) -> Self {
+        Self {
+            physical,
+            initialized: true,
+        }
+    }
 }
 
 /// Exclusive access to the single supervisor-only, writable, NX scratch page.
 pub struct FrameWindow {
+    root: u64,
     _local: PhantomData<*mut ()>,
 }
 
@@ -177,6 +200,10 @@ impl FrameWindow {
         frame: &mut WindowFrame,
         operation: impl FnOnce(&mut MappedFrame<'_>) -> T,
     ) -> Result<T, &'static str> {
+        // SAFETY: The BSP is at ring zero with PCID disabled.
+        if unsafe { x86::active_root() } != self.root {
+            return Err("scratch page requires the bootstrap kernel root");
+        }
         let physical = frame.start();
         if physical & !ADDRESS_MASK != 0 {
             return Err("unsupported scratch-frame physical address");
@@ -253,6 +280,27 @@ impl Table {
         self.entries
             .wrapping_add(((address >> shift) & 511) as usize)
     }
+
+    fn install(
+        self,
+        address: u64,
+        shift: u32,
+        physical: u64,
+        flags: u64,
+    ) -> Result<(), &'static str> {
+        if physical & !ADDRESS_MASK != 0 {
+            return Err("unsupported mapped physical address");
+        }
+        let slot = self.slot(address, shift);
+        // SAFETY: The initialized slot belongs to the bootstrap builder and is in bounds.
+        unsafe {
+            if slot.read() & PRESENT != 0 {
+                return Err("overlapping virtual pages");
+            }
+            slot.write(physical | PRESENT | flags);
+        }
+        Ok(())
+    }
 }
 
 // Only KernelPageTables::build can construct this builder. Its direct-map
@@ -301,19 +349,29 @@ impl Builder<'_, '_> {
         kernel_root: Table,
         user_code: u64,
     ) -> Result<TaskAddressSpace, &'static str> {
-        let root = self.new_table()?;
+        let tables = [
+            self.new_zeroed_frame()?,
+            self.new_zeroed_frame()?,
+            self.new_zeroed_frame()?,
+            self.new_zeroed_frame()?,
+        ];
+        self.used_frames += TASK_TABLE_FRAMES as u64;
+        let root = self.table(tables[0].start())?;
+        let pdpt = self.table(tables[1].start())?;
+        let directory = self.table(tables[2].start())?;
+        let leaf = self.table(tables[3].start())?;
         // SAFETY: The roots are distinct initialized frames with 512 entries.
         // The upper half holds only the shared supervisor mappings.
         unsafe {
             ptr::copy_nonoverlapping(kernel_root.entries.add(256), root.entries.add(256), 256);
         }
         let stack = self.new_zeroed_frame()?;
-        self.map(root, USER_ENTRY, user_code, USER)?;
-        self.map(root, USER_STACK, stack.start(), USER | WRITE | NO_EXECUTE)?;
-        Ok(TaskAddressSpace {
-            root: root.physical,
-            stack,
-        })
+        root.install(USER_ENTRY, 39, pdpt.physical, USER | WRITE)?;
+        pdpt.install(USER_ENTRY, 30, directory.physical, USER | WRITE)?;
+        directory.install(USER_ENTRY, 21, leaf.physical, USER | WRITE)?;
+        leaf.install(USER_ENTRY, 12, user_code, USER)?;
+        leaf.install(USER_STACK, 12, stack.start(), USER | WRITE | NO_EXECUTE)?;
+        Ok(TaskAddressSpace { tables, stack })
     }
 
     fn map(
@@ -323,20 +381,8 @@ impl Builder<'_, '_> {
         physical: u64,
         flags: u64,
     ) -> Result<(), &'static str> {
-        if physical & !ADDRESS_MASK != 0 {
-            return Err("unsupported kernel page physical address");
-        }
-        let leaf = self
-            .leaf_table(root, address, flags & USER)?
-            .slot(address, 12);
-        // SAFETY: The initialized leaf slot belongs to the builder and is in bounds.
-        unsafe {
-            if leaf.read() & PRESENT != 0 {
-                return Err("overlapping kernel virtual pages");
-            }
-            leaf.write(physical | PRESENT | flags);
-        }
-        Ok(())
+        self.leaf_table(root, address, flags & USER)?
+            .install(address, 12, physical, flags)
     }
 
     fn leaf_table(

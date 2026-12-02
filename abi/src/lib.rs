@@ -5,6 +5,7 @@ use core::{ops::Range, slice};
 pub mod ipc;
 
 pub const FRAME_SIZE: u64 = 4096;
+pub const RECYCLED_FRAME_CAPACITY: usize = 16;
 pub const USABLE: u64 = 0;
 pub const BOOTLOADER_RECLAIMABLE: u64 = 5;
 
@@ -78,13 +79,15 @@ impl PhysicalFrame {
     }
 }
 
-/// Hands out each usable frame once in ascending physical-address order.
-/// The kernel must create a single allocator for its boot memory map.
+/// Uses returned frames first, then issues untouched usable frames in physical order.
+/// The kernel creates a single allocator for its boot memory map.
 pub struct FrameAllocator<'a> {
     remaining: slice::Iter<'a, Region>,
     next: u64,
     end: u64,
     summary: Summary,
+    recycled: [Option<PhysicalFrame>; RECYCLED_FRAME_CAPACITY],
+    recycled_count: usize,
 }
 
 impl<'a> FrameAllocator<'a> {
@@ -104,6 +107,8 @@ impl<'a> FrameAllocator<'a> {
             next: 0,
             end: 0,
             summary,
+            recycled: [const { None }; RECYCLED_FRAME_CAPACITY],
+            recycled_count: 0,
         })
     }
 
@@ -112,6 +117,10 @@ impl<'a> FrameAllocator<'a> {
     }
 
     pub fn allocate(&mut self) -> Option<PhysicalFrame> {
+        if self.recycled_count != 0 {
+            self.recycled_count -= 1;
+            return self.recycled[self.recycled_count].take();
+        }
         if self.next == self.end {
             let region = self.remaining.find(|r| r.kind == USABLE)?;
             self.next = region.base;
@@ -120,6 +129,20 @@ impl<'a> FrameAllocator<'a> {
         let frame = PhysicalFrame(self.next);
         self.next += FRAME_SIZE;
         Some(frame)
+    }
+
+    /// Returns the frame to the caller if the recycled pool is full.
+    ///
+    /// # Safety
+    /// The frame must come from this allocator, with its prior mappings,
+    /// hardware references and software borrows ended.
+    pub unsafe fn release(&mut self, frame: PhysicalFrame) -> Result<(), PhysicalFrame> {
+        if self.recycled_count == self.recycled.len() {
+            return Err(frame);
+        }
+        self.recycled[self.recycled_count] = Some(frame);
+        self.recycled_count += 1;
+        Ok(())
     }
 }
 

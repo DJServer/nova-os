@@ -293,6 +293,14 @@ pub unsafe fn active_root() -> u64 {
 }
 
 /// # Safety
+/// Run at ring zero with PCID and PGE disabled. The new root must map the
+/// active kernel code, stack, descriptor tables and data needed by the caller.
+pub unsafe fn switch_root(root: u64) {
+    // SAFETY: The caller supplies a valid root with the live kernel mappings.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
+}
+
+/// # Safety
 /// Read CR2 at ring zero immediately after a page fault.
 pub unsafe fn fault_address() -> u64 {
     let cr2: u64;

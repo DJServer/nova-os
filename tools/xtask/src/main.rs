@@ -282,6 +282,31 @@ fn verify_task_launch(log: &str, id: u8) -> Result<(u64, u64)> {
     Ok((root, frame))
 }
 
+fn verify_reclaimed(log: &str, id: u8, kernel_root: u64, retired_root: Option<u64>) -> Result<u64> {
+    let prefix = format!("\nTask {id} reclaim: retired=");
+    let (_, trace) = log.split_once(&prefix).ok_or("missing task reclamation")?;
+    let (line, after) = trace
+        .split_once('\n')
+        .ok_or("incomplete task reclamation")?;
+    let (retired, active) = line
+        .split_once(" active=")
+        .ok_or("missing active reclaim root")?;
+    let (active, count) = active
+        .split_once(" frames=")
+        .ok_or("missing reclaimed frame count")?;
+    let retired = hex(retired)?;
+    if hex(active)? != kernel_root
+        || retired == kernel_root
+        || !retired.is_multiple_of(FRAME_SIZE)
+        || retired_root.is_some_and(|expected| retired != expected)
+        || count.trim_end() != "5"
+        || serial_value(after, &format!("Task {id} reuse: "))? != "5 zeroed frames"
+    {
+        return Err("task frames were not scrubbed and recycled under the bootstrap root".into());
+    }
+    Ok(retired)
+}
+
 fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
     let (first_root, first_stack) = verify_task_launch(log, 1)?;
     if first_root == kernel_root {
@@ -301,6 +326,10 @@ fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
             || log.lines().any(|line| line.starts_with("IPC: "))
         {
             return Err("user read did not fault on the supervisor page".into());
+        }
+        verify_reclaimed(log, 1, kernel_root, Some(first_root))?;
+        if verify_reclaimed(log, 2, kernel_root, None)? == first_root {
+            return Err("unstarted service reused the retired client root".into());
         }
     } else {
         let (second_root, second_stack) = verify_task_launch(log, 2)?;
@@ -328,6 +357,8 @@ fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
         {
             return Err("client did not finish under its original root".into());
         }
+        verify_reclaimed(second, 2, kernel_root, Some(second_root))?;
+        verify_reclaimed(last, 1, kernel_root, Some(first_root))?;
         if faulted {
             let rip = hex(serial_value(second, "User FAULT: task=2 vector=6 rip=")?)?;
             if !(0x40_0000..0x40_0000 + FRAME_SIZE).contains(&rip)

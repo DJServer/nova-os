@@ -187,7 +187,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     if FRAME_PROBE {
         let frames = allocator.summary().usable_bytes / FRAME_SIZE;
         probe_frames(
-            allocator,
+            &mut allocator,
             regions,
             frames,
             table_frames + TASK_COUNT as u64,
@@ -253,7 +253,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     )) {
         // SAFETY: This is the sole BSP launch. The TSS is installed, the scratch
         // window is empty, and both task roots preserve the kernel mappings.
-        unsafe { tasks::start(&mut serial, task_spaces) };
+        unsafe { tasks::start(&mut serial, root, allocator, window, task_spaces) };
     }
     if cfg!(feature = "smoke") {
         nova_hal::test_exit(0x10);
@@ -293,7 +293,7 @@ fn verify_frame_window(
 }
 
 fn probe_frames(
-    mut allocator: FrameAllocator<'_>,
+    allocator: &mut FrameAllocator<'_>,
     regions: &[Region],
     frames: u64,
     bootstrap_frames: u64,

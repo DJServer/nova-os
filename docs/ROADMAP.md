@@ -11,6 +11,7 @@
 | 007 Task address spaces | Boot two CPL-3 tasks with distinct roots and private stacks at the same virtual address. Verify separation and switch to the second task when the first exits. |
 | 008 Capability-checked IPC | Send and receive one word through a bounded mailbox. Verify allowed calls, denied handles and rights, backpressure, and draining after sender exit. |
 | 009 First user service | Run an increment service behind capability-checked request and reply mailboxes. Resume the client after service exit or fault and verify its result. |
-| Following milestones | Define reclaimable task resources and extend the service and capability lifecycle as real clients require. |
+| 010 Task frame reclamation | Retire each task under the bootstrap root, scrub its private frames, and verify that the frame allocator can issue them again. |
+| Following milestones | Extend the service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Scheduler policy, message formats and capability representation remain open until there are concrete clients and workloads.

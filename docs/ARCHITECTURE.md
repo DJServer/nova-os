@@ -18,3 +18,5 @@ The microkernel design and implementation boundary are recorded in [ADR 0001](ad
 The kernel root uses supervisor mappings only. Both task roots share its upper-half mappings and have independent lower-half page tables. The tasks share the read-only payload code and each owns a separate writable stack frame. The client can suspend at a dispatch gate. The service's terminal gate closes its capabilities and restores the saved client context. See [ADR 0009](adr/0009-task-address-spaces.md) and [ADR 0011](adr/0011-first-user-service.md).
 
 The returning IPC gate identifies the caller from its hardware root and accesses the applicable kernel-owned request or reply mailbox through per-task capabilities. See [ADR 0010](adr/0010-capability-mailbox.md).
+
+Terminal paths switch to the bootstrap root, remove the task and scrub and recycle its five private frames. The service's frames are reusable before the kernel restores the client. See [ADR 0012](adr/0012-task-frame-reclamation.md).
