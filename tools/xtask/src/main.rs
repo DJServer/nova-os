@@ -84,9 +84,12 @@ fn image(feature: Option<&str>) -> Result<PathBuf> {
             | "user-data-execute-probe"
             | "user-fpu-probe",
         ) => (Some("user-probe"), feature),
-        Some("service-fault-probe" | "service-restart-probe" | "scheduler-probe") => {
-            (feature, feature)
-        }
+        Some(
+            "service-fault-probe"
+            | "service-restart-probe"
+            | "scheduler-probe"
+            | "multi-service-probe",
+        ) => (feature, feature),
         Some("ipc-wait-probe" | "ipc-wait-fault-probe" | "ipc-wait-cancel-probe") => {
             (Some("ipc-wait-probe"), feature)
         }
@@ -218,6 +221,7 @@ enum Probe {
     IpcWait,
     IpcWaitFault,
     IpcWaitCancel,
+    MultiService,
 }
 
 fn serial_value<'a>(log: &'a str, prefix: &str) -> Result<&'a str> {
@@ -387,6 +391,9 @@ fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
     if mode == Probe::Scheduler {
         return verify_timer_schedule(log, kernel_root, first_root);
     }
+    if mode == Probe::MultiService {
+        return verify_service_isolation(log, kernel_root, client);
+    }
     if matches!(
         mode,
         Probe::IpcWait | Probe::IpcWaitFault | Probe::IpcWaitCancel
@@ -511,6 +518,88 @@ fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
         } else {
             verify_ipc(second, &service_calls)?;
             verify_ipc(last, &client_calls)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_service_isolation(log: &str, kernel_root: u64, client: TaskLaunch) -> Result<()> {
+    let tasks = [
+        client,
+        verify_task_launch(log, 2)?,
+        verify_task_launch(log, 3)?,
+        verify_task_launch(log, 4)?,
+    ];
+    for (index, task) in tasks.iter().enumerate() {
+        if task.root == kernel_root || tasks[..index].iter().any(|peer| !task.disjoint(peer)) {
+            return Err("the two service pairs do not own disjoint task frames".into());
+        }
+    }
+    let rip = hex(serial_value(log, "User FAULT: task=2 vector=6 rip=")?)?;
+    let (before_fault, after_fault) = log
+        .split_once("\nUser FAULT: task=2 vector=6 rip=")
+        .ok_or("missing isolated service fault")?;
+    if !(user::TEXT_BASE..user::TEXT_BASE + FRAME_SIZE).contains(&rip)
+        || after_fault.contains("FAULT:")
+    {
+        return Err("unexpected fault outside the first service".into());
+    }
+    expect_ordered_lines(
+        before_fault,
+        &[
+            "IPC: task=1 op=3 status=1 value=0x0",
+            "IPC: task=3 op=1 status=1 value=0x0",
+            "IPC wait: task=3 mailbox=3",
+            "IPC: task=4 op=3 status=1 value=0x0",
+            "IPC: task=4 op=3 status=0 value=0x3b",
+        ],
+    )?;
+    let (retired, restarted) = after_fault
+        .split_once("\nService restart: ")
+        .ok_or("first service did not restart")?;
+    verify_reclaimed(retired, 2, kernel_root, Some(tasks[1].root))?;
+    if !restarted.starts_with(&format!(
+        "generation=2 root=0x{:x} stack_frame=0x{:x} reused=6",
+        tasks[1].root, tasks[1].stack,
+    )) {
+        return Err("first service did not reuse its own frames".into());
+    }
+    expect_ordered_lines(
+        after_fault,
+        &[
+            "IPC revoke: task=2 generation=1",
+            "IPC wake: task=1 mailbox=1 status=4 value=0x0",
+            "IPC: task=1 op=3 status=1 value=0x0",
+            "IPC wake: task=1 mailbox=1 status=0 value=0x64",
+            "IPC revoke: task=2 generation=2",
+            "IPC revoke: task=1 generation=2",
+            "IPC: task=4 op=1 status=0 value=0x0",
+            "IPC wake: task=3 mailbox=3 status=0 value=0x76",
+            "IPC revoke: task=4 generation=1",
+            "IPC revoke: task=3 generation=1",
+        ],
+    )?;
+    for (index, task) in tasks.iter().enumerate() {
+        let id = index as u8 + 1;
+        let marker = 0x4e4f5641 + index;
+        if serial_value(restarted, &format!("Task {id} exit: "))?
+            != format!(
+                "CPL=3 CR3=0x{:x} marker=0x{marker:x} rsp0=verified",
+                task.root
+            )
+        {
+            return Err("a task did not exit under its own paging root".into());
+        }
+        verify_reclaimed(restarted, id, kernel_root, Some(task.root))?;
+    }
+    Ok(())
+}
+
+fn expect_ordered_lines(log: &str, expected: &[&str]) -> Result<()> {
+    let mut lines = log.lines();
+    for &line in expected {
+        if !lines.any(|actual| actual == line) {
+            return Err(format!("missing ordered serial line {line:?}").into());
         }
     }
     Ok(())
@@ -787,7 +876,11 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     let mut command = qemu(img, ram)?;
     if matches!(
         mode,
-        Probe::Scheduler | Probe::IpcWait | Probe::IpcWaitFault | Probe::IpcWaitCancel
+        Probe::Scheduler
+            | Probe::IpcWait
+            | Probe::IpcWaitFault
+            | Probe::IpcWaitCancel
+            | Probe::MultiService
     ) {
         command.args(["-icount", "shift=5,align=off,sleep=off"]);
     }
@@ -826,6 +919,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
         Probe::InvalidUserElf => 49,
         Probe::Scheduler => 51,
         Probe::IpcWait | Probe::IpcWaitFault | Probe::IpcWaitCancel => 53,
+        Probe::MultiService => 55,
         _ => 37,
     };
     if status.code() != Some(expected_exit) {
@@ -892,7 +986,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     }
     if kernel_log.contains("PANIC:") != (mode == Probe::Panic)
         || kernel_log.contains("FAULT:")
-            != (matches!(expected_exit, 37 | 39 | 43 | 45 | 47) || mode == Probe::IpcWaitFault)
+            != (matches!(expected_exit, 37 | 39 | 43 | 45 | 47 | 55) || mode == Probe::IpcWaitFault)
     {
         return Err("unexpected terminal diagnostic".into());
     }
@@ -946,6 +1040,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
         | Probe::IpcWait
         | Probe::IpcWaitFault
         | Probe::IpcWaitCancel
+        | Probe::MultiService
         | Probe::Scheduler => verify_user(after_switch, private_root, mode)?,
         Probe::InvalidUserElf => {
             if serial_value(after_switch, "User ELF rejected: ")? != "unsupported ELF header"
@@ -998,6 +1093,7 @@ fn main() -> Result<()> {
                     Some("service-restart-probe"),
                     Some("scheduler-probe"),
                     Some("ipc-wait-probe"),
+                    Some("multi-service-probe"),
                 ] {
                     freestanding("clippy", "nova-kernel", feature)?;
                 }
@@ -1014,6 +1110,7 @@ fn main() -> Result<()> {
                     Some("ipc-wait-probe"),
                     Some("ipc-wait-fault-probe"),
                     Some("ipc-wait-cancel-probe"),
+                    Some("multi-service-probe"),
                 ] {
                     freestanding("clippy", "nova-user", feature)?;
                 }
@@ -1049,6 +1146,7 @@ fn main() -> Result<()> {
                     ("ipc-wait-probe", Probe::IpcWait),
                     ("ipc-wait-fault-probe", Probe::IpcWaitFault),
                     ("ipc-wait-cancel-probe", Probe::IpcWaitCancel),
+                    ("multi-service-probe", Probe::MultiService),
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }

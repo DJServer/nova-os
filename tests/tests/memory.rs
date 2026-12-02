@@ -26,6 +26,31 @@ fn returned_frames_are_reused_before_untouched_frames() {
 }
 
 #[test]
+fn taking_a_specific_recycled_frame_preserves_the_other_returns() {
+    let regions = [region(FRAME_SIZE, 4 * FRAME_SIZE, USABLE)];
+    let mut allocator = FrameAllocator::new(&regions, 0x10_0000..0x10_1000).unwrap();
+    let first = allocator.allocate().unwrap();
+    let second = allocator.allocate().unwrap();
+    let third = allocator.allocate().unwrap();
+    for frame in [first, second, third] {
+        // SAFETY: These frames came from this allocator and were never mapped.
+        unsafe { allocator.release(frame) }.unwrap();
+    }
+    assert!(allocator.take_recycled(4 * FRAME_SIZE).is_none());
+    assert_eq!(
+        allocator.take_recycled(2 * FRAME_SIZE).unwrap().start(),
+        2 * FRAME_SIZE
+    );
+    assert!(allocator.take_recycled(2 * FRAME_SIZE).is_none());
+    assert_eq!(
+        allocator.allocate_recycled().unwrap().start(),
+        3 * FRAME_SIZE
+    );
+    assert_eq!(allocator.allocate_recycled().unwrap().start(), FRAME_SIZE);
+    assert_eq!(allocator.allocate().unwrap().start(), 4 * FRAME_SIZE);
+}
+
+#[test]
 fn full_pool_returns_the_unconsumed_frame() {
     let count = RECYCLED_FRAME_CAPACITY + 1;
     let regions = [Region {

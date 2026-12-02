@@ -3,11 +3,12 @@ use nova_abi::{
     ipc::{Capability, DENIED, EMPTY, Mailbox, OK, RECEIVE_WAIT, Reply, Right, SEND, WOULD_BLOCK},
     user::{
         GENERATION_STRIDE, RECEIVE_HANDLE, REPLY_RECEIVE_HANDLE, REPLY_SEND_HANDLE, SEND_HANDLE,
+        SERVICE_HANDLE_STRIDE,
     },
 };
 use nova_hal::{Serial, x86};
 
-use crate::{paging::TASK_COUNT, tasks};
+use crate::tasks::{self, SERVICE_COUNT};
 
 #[derive(Clone, Copy)]
 struct Binding {
@@ -24,7 +25,7 @@ impl Binding {
     }
 }
 
-const CAPABILITIES: [[Binding; 2]; TASK_COUNT] = [
+const CAPABILITIES: [[Binding; 2]; 2] = [
     [
         Binding::new(0, SEND_HANDLE, Right::Send),
         Binding::new(1, REPLY_RECEIVE_HANDLE, Right::Receive),
@@ -38,28 +39,40 @@ const CAPABILITIES: [[Binding; 2]; TASK_COUNT] = [
 struct Connection {
     generation: u64,
     mailboxes: [Mailbox; 2],
-    live: [bool; TASK_COUNT],
+    live: [bool; 2],
 }
 
 impl Connection {
+    const fn new() -> Self {
+        Self {
+            generation: 1,
+            mailboxes: [Mailbox::new(), Mailbox::new()],
+            live: [true; 2],
+        }
+    }
+
     fn binding(&self, task: usize, handle: u64) -> Option<Binding> {
-        if !self.live[task] {
+        let role = task % 2;
+        if !self.live[role] {
             return None;
         }
-        let offset = (self.generation - 1) * GENERATION_STRIDE;
-        CAPABILITIES[task]
+        let offset = (self.generation - 1) * GENERATION_STRIDE
+            + tasks::service_group(task) as u64 * SERVICE_HANDLE_STRIDE;
+        CAPABILITIES[role]
             .iter()
             .copied()
             .find(|binding| binding.capability.handle + offset == handle)
     }
 
     fn wake_receiver(&mut self, sender: usize, mailbox: usize, serial: &mut Serial) {
-        let receiver = 1 - sender;
-        if !self.live[receiver] {
+        let receiver = tasks::peer(sender);
+        let role = receiver % 2;
+        if !self.live[role] {
             return;
         }
-        let reply = tasks::wake_ipc(receiver, mailbox, || {
-            let capability = CAPABILITIES[receiver]
+        let id = mailbox_id(sender, mailbox);
+        let reply = tasks::wake_ipc(receiver, id, || {
+            let capability = CAPABILITIES[role]
                 .iter()
                 .find(|b| b.mailbox == mailbox && matches!(b.capability.right, Right::Receive))
                 .expect("waiter has no receive capability")
@@ -69,7 +82,7 @@ impl Connection {
         if let Some(reply) = reply {
             writeln!(
                 serial,
-                "IPC wake: task={} mailbox={mailbox} status={} value=0x{:x}",
+                "IPC wake: task={} mailbox={id} status={} value=0x{:x}",
                 receiver + 1,
                 reply.status,
                 reply.value
@@ -79,23 +92,24 @@ impl Connection {
     }
 }
 
-// The BSP serializes connection and waiter changes with interrupts masked.
-static mut CONNECTION: Connection = Connection {
-    generation: 1,
-    mailboxes: [Mailbox::new(), Mailbox::new()],
-    live: [true; TASK_COUNT],
-};
-
-pub fn generation() -> u64 {
-    let state = &raw const CONNECTION;
-    // SAFETY: The BSP serializes this read with connection changes.
-    unsafe { (*state).generation }
+fn mailbox_id(task: usize, mailbox: usize) -> usize {
+    2 * tasks::service_group(task) + mailbox
 }
 
-pub fn restart() -> u64 {
-    let state = &raw mut CONNECTION;
+// The BSP serializes connection and waiter changes with interrupts masked.
+static mut CONNECTIONS: [Connection; SERVICE_COUNT] = [const { Connection::new() }; SERVICE_COUNT];
+
+pub fn generation(task: usize) -> u64 {
+    let states = &raw const CONNECTIONS;
+    // SAFETY: The BSP serializes this read with connection changes.
+    unsafe { (&*states)[tasks::service_group(task)].generation }
+}
+
+pub fn restart(task: usize) -> u64 {
+    let states = &raw mut CONNECTIONS;
     // SAFETY: Only the BSP can replace a finished connection, with interrupts masked.
-    let state = unsafe { &mut *state };
+    let states = unsafe { &mut *states };
+    let state = &mut states[tasks::service_group(task)];
     assert_eq!(state.generation, 1);
     assert_eq!(state.live, [true, false]);
     state.mailboxes = [Mailbox::new(), Mailbox::new()];
@@ -105,11 +119,13 @@ pub fn restart() -> u64 {
 }
 
 pub fn revoke(task: usize, serial: &mut Serial) {
-    let state = &raw mut CONNECTION;
+    let states = &raw mut CONNECTIONS;
     // SAFETY: Task exit is serialized with IPC calls on the sole active CPU.
-    let state = unsafe { &mut *state };
-    assert!(state.live[task]);
-    state.live[task] = false;
+    let states = unsafe { &mut *states };
+    let state = &mut states[tasks::service_group(task)];
+    let role = task % 2;
+    assert!(state.live[role]);
+    state.live[role] = false;
     writeln!(
         serial,
         "IPC revoke: task={} generation={}",
@@ -117,7 +133,7 @@ pub fn revoke(task: usize, serial: &mut Serial) {
         state.generation
     )
     .unwrap();
-    for binding in CAPABILITIES[task] {
+    for binding in CAPABILITIES[role] {
         let right = binding.capability.right;
         state.mailboxes[binding.mailbox].close(right);
         if matches!(right, Right::Send) {
@@ -132,9 +148,10 @@ extern "C" fn nova_ipc_handler(context: &mut x86::UserContext) {
     let (task, _) = tasks::current_task((context as *mut x86::UserContext).addr() as u64);
     let operation = context.operation();
     let (handle, value) = context.ipc_arguments();
-    let state = &raw mut CONNECTION;
+    let states = &raw mut CONNECTIONS;
     // SAFETY: The interrupt gate serializes the sole CPU's connection accesses.
-    let state = unsafe { &mut *state };
+    let states = unsafe { &mut *states };
+    let state = &mut states[tasks::service_group(task)];
     let binding = state.binding(task, handle);
     let mut reply = binding.map_or(Reply::status(DENIED), |binding| {
         state.mailboxes[binding.mailbox].call(
@@ -148,7 +165,7 @@ extern "C" fn nova_ipc_handler(context: &mut x86::UserContext) {
     let mut serial = unsafe { Serial::init() };
     if operation == RECEIVE_WAIT && reply.status == EMPTY {
         let mailbox = binding.expect("empty receive without a binding").mailbox;
-        if tasks::block_for_ipc(task, mailbox, context, &mut serial) {
+        if tasks::block_for_ipc(task, mailbox_id(task, mailbox), context, &mut serial) {
             return;
         }
         reply = Reply::status(WOULD_BLOCK);

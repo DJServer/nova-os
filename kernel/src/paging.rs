@@ -10,7 +10,6 @@ const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const WINDOW_TABLE_ADDRESS: u64 = 0xffff_ff00_0000_0000;
 pub const FRAME_WINDOW_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + FRAME_SIZE;
 pub const FRAME_WORDS: usize = FRAME_SIZE as usize / size_of::<u64>();
-pub const TASK_COUNT: usize = 2;
 const TASK_TABLE_FRAMES: usize = 4;
 pub const TASK_OWNED_FRAMES: usize = TASK_TABLE_FRAMES + 2;
 const _: () = assert!(user::TEXT_BASE >> 21 == user::STACK_BASE >> 21);

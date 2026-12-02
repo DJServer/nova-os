@@ -27,3 +27,5 @@ The client can request one restart after the service stops. The kernel rebuilds 
 The q35 PIT supplies timer interrupts while a user task runs. An asynchronous service launch lets the timer alternate the client and service contexts. Kernel paths keep interrupts masked, including page ownership changes and IPC. See [ADR 0015](adr/0015-timer-scheduling.md).
 
 A blocking receive keeps the task frame out of the run queue until the matching mailbox delivers a word or its sender closes. Task retirement removes the task's endpoint rights and discards its saved frame before reclaiming memory. See [ADR 0016](adr/0016-blocking-ipc.md).
+
+The increment and doubling services each have a client, independent mailboxes and a separate generation. The bootstrap scheduler runs both pairs. Retirement and restart affect the service's own connection. See [ADR 0017](adr/0017-service-isolation.md).

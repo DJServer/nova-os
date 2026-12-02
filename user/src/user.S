@@ -118,6 +118,91 @@ _start:
     IPC_REGISTER {send}, {reply_send_handle}, {ok}
     mov eax, 0x4e4f5642
     jmp .Luser_exit
+.elseif {multi_service}
+    cmp edi, 1
+    je .Lclient_a
+    cmp edi, 2
+    je .Lservice_a
+    cmp edi, 3
+    je .Lclient_b
+    cmp edi, 4
+    je .Lservice_b
+    jmp .Luser_failure
+.Lclient_a:
+    IPC {receive_wait}, {reply_receive_handle} + {service_stride}, {denied}
+    IPC {send}, {send_handle}, {ok}, {request}
+    START_BACKGROUND
+.if {multi_fault}
+    WAIT_CONTEXT {reply_receive_handle}, {closed}, 0x13572468
+    mov eax, {restart}
+    int {run_service}
+    cmp rax, {ok}
+    jne .Luser_failure
+    cmp rdx, 2
+    jne .Luser_failure
+    IPC {receive_wait}, {reply_receive_handle}, {denied}
+    IPC {send}, {send_handle} + {generation_stride}, {ok}, {retry_request}
+    START_BACKGROUND
+    WAIT_CONTEXT {reply_receive_handle} + {generation_stride}, {ok}, 0x13572468
+    cmp rdx, {retry_reply}
+.else
+    WAIT_CONTEXT {reply_receive_handle}, {ok}, 0x13572468
+    cmp rdx, {expected_reply}
+.endif
+    jne .Luser_failure
+    cmp byte ptr [rip + .Ltask_byte], 1
+    jne .Luser_failure
+    mov eax, 0x4e4f5641
+    jmp .Luser_exit
+.Lservice_a:
+.if {multi_fault}
+    cmp rdx, 2
+    je .Lservice_a_restarted
+.endif
+    WAIT_CONTEXT {receive_handle}, {ok}, 0x24681357
+.if {multi_fault}
+    SPIN 400000, 0x24681357
+    ud2
+.Lservice_a_restarted:
+    IPC {receive_wait}, {receive_handle}, {denied}
+    WAIT_CONTEXT {receive_handle} + {generation_stride}, {ok}, 0x24681357
+    lea rsi, [rdx + 1]
+    IPC_REGISTER {send}, {reply_send_handle} + {generation_stride}, {ok}
+.else
+    lea rsi, [rdx + 1]
+    IPC_REGISTER {send}, {reply_send_handle}, {ok}
+.endif
+    cmp byte ptr [rip + .Ltask_byte], 2
+    jne .Luser_failure
+    mov eax, 0x4e4f5642
+    jmp .Luser_exit
+.Lclient_b:
+    IPC {send}, {send_handle}, {denied}, 7
+    IPC {send}, {send_handle} + {service_stride}, {ok}, 59
+    START_BACKGROUND
+    WAIT_CONTEXT {reply_receive_handle} + {service_stride}, {ok}, 0x35792468
+    cmp rdx, 118
+    jne .Luser_failure
+    IPC {receive_wait}, {reply_receive_handle} + {service_stride}, {closed}
+    cmp byte ptr [rip + .Ltask_byte], 3
+    jne .Luser_failure
+    mov eax, 0x4e4f5643
+    jmp .Luser_exit
+.Lservice_b:
+    cmp rdx, 1
+    jne .Luser_failure
+    IPC {receive_wait}, {receive_handle}, {denied}
+    WAIT_CONTEXT {receive_handle} + {service_stride}, {ok}, 0x46813579
+    mov r13, rdx
+.if {multi_fault}
+    SPIN 2000000, 0x46813579
+.endif
+    cmp byte ptr [rip + .Ltask_byte], 4
+    jne .Luser_failure
+    lea rsi, [r13 + r13]
+    IPC_REGISTER {send}, {reply_send_handle} + {service_stride}, {ok}
+    mov eax, 0x4e4f5644
+    jmp .Luser_exit
 .elseif !{sync} && !{service_fault} && !{service_restart}
     cmp edi, 1
     jne .Lwait_service

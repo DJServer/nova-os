@@ -17,3 +17,4 @@ pub const RECEIVE_HANDLE: u64 = 0x20;
 pub const REPLY_SEND_HANDLE: u64 = 0x30;
 pub const REPLY_RECEIVE_HANDLE: u64 = 0x40;
 pub const GENERATION_STRIDE: u64 = 0x100;
+pub const SERVICE_HANDLE_STRIDE: u64 = 0x1000;

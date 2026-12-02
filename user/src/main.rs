@@ -11,6 +11,15 @@ core::arch::global_asm!(
     data_execute = const cfg!(feature = "user-data-execute-probe") as u8,
     fpu = const cfg!(feature = "user-fpu-probe") as u8,
     scheduler = const cfg!(feature = "scheduler-probe") as u8,
+    multi_service = const !cfg!(any(
+        feature = "sync-ipc-probe",
+        feature = "service-fault-probe",
+        feature = "service-restart-probe",
+        feature = "ipc-wait-probe",
+        feature = "ipc-wait-fault-probe",
+        feature = "ipc-wait-cancel-probe"
+    )) as u8,
+    multi_fault = const cfg!(feature = "multi-service-probe") as u8,
     sync = const cfg!(feature = "sync-ipc-probe") as u8,
     wait_peer = const cfg!(any(feature = "ipc-wait-probe", feature = "ipc-wait-cancel-probe")) as u8,
     wait_fault = const cfg!(feature = "ipc-wait-fault-probe") as u8,
@@ -39,6 +48,7 @@ core::arch::global_asm!(
     request = const 41,
     expected_reply = const 42,
     generation_stride = const user::GENERATION_STRIDE,
+    service_stride = const user::SERVICE_HANDLE_STRIDE,
     retry_request = const 99,
     retry_reply = const 100,
 );

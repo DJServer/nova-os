@@ -9,15 +9,27 @@ use nova_hal::{Serial, x86};
 use crate::{
     STACK_SIZE, ipc, kernel_stack_bottom,
     paging::{
-        FRAME_WORDS, FrameWindow, TASK_COUNT, TASK_OWNED_FRAMES, TaskAddressSpace, TaskTemplate,
-        WindowFrame,
+        FRAME_WORDS, FrameWindow, TASK_OWNED_FRAMES, TaskAddressSpace, TaskTemplate, WindowFrame,
     },
 };
 
-const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642];
+pub const SERVICE_COUNT: usize = 2;
+pub const TASK_COUNT: usize = 2 * SERVICE_COUNT;
+const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642, 0x4e4f5643, 0x4e4f5644];
 
 const _: () = assert!(RECYCLED_FRAME_CAPACITY >= TASK_COUNT * TASK_OWNED_FRAMES);
-const _: () = assert!(TASK_COUNT == 2);
+
+pub const fn service_group(task: usize) -> usize {
+    task / 2
+}
+
+pub const fn peer(task: usize) -> usize {
+    task ^ 1
+}
+
+fn is_client(task: usize) -> bool {
+    task.is_multiple_of(2)
+}
 
 struct Runtime {
     kernel_root: u64,
@@ -27,8 +39,9 @@ struct Runtime {
     tasks: [Option<TaskAddressSpace>; TASK_COUNT],
     runnable: [Option<x86::UserContext>; TASK_COUNT],
     waiting_ipc: [Option<IpcWait>; TASK_COUNT],
-    service: ServiceState,
-    retired_service: Option<[u64; TASK_OWNED_FRAMES]>,
+    services: [ServiceState; SERVICE_COUNT],
+    retired_services: [Option<[u64; TASK_OWNED_FRAMES]>; SERVICE_COUNT],
+    clients_clean: bool,
 }
 
 // The BSP initializes this once and owns it through all masked trap paths.
@@ -52,6 +65,16 @@ impl Runtime {
         let task = self.tasks[index].as_ref().expect("missing runnable task");
         Some((task.root(), context))
     }
+
+    fn take_next(&mut self, current: usize) -> Option<(usize, u64, x86::UserContext)> {
+        for offset in 1..TASK_COUNT {
+            let index = (current + offset) % TASK_COUNT;
+            if let Some((root, context)) = self.take_runnable(index) {
+                return Some((index, root, context));
+            }
+        }
+        None
+    }
 }
 
 /// # Safety
@@ -62,11 +85,17 @@ pub unsafe fn start(
     allocator: FrameAllocator<'static>,
     window: FrameWindow,
     template: TaskTemplate,
-    spaces: [TaskAddressSpace; TASK_COUNT],
+    spaces: [Option<TaskAddressSpace>; TASK_COUNT],
 ) -> ! {
-    assert_ne!(spaces[0].root(), spaces[1].root());
-    assert_ne!(spaces[0].stack_frame(), spaces[1].stack_frame());
-    assert_ne!(spaces[0].data_frame(), spaces[1].data_frame());
+    let mut runnable = [None; TASK_COUNT];
+    for (index, task) in spaces.iter().enumerate().skip(1) {
+        if is_client(index)
+            && let Some(task) = task
+        {
+            runnable[index] = Some(task_context(task.entry, index));
+        }
+    }
+    let multi = spaces[2].is_some();
     // SAFETY: This is the only initialization and no task can run before it.
     unsafe {
         (&raw mut RUNTIME).write(Some(Runtime {
@@ -74,11 +103,12 @@ pub unsafe fn start(
             allocator,
             window,
             template,
-            tasks: spaces.map(Some),
-            runnable: [None; TASK_COUNT],
-            waiting_ipc: [None, None],
-            service: ServiceState::Ready,
-            retired_service: None,
+            tasks: spaces,
+            runnable,
+            waiting_ipc: [const { None }; TASK_COUNT],
+            services: [const { ServiceState::Ready }; SERVICE_COUNT],
+            retired_services: [None; SERVICE_COUNT],
+            clients_clean: true,
         }))
     };
     // SAFETY: The IRQ gates are installed and the BSP keeps IF clear in ring zero.
@@ -88,6 +118,11 @@ pub unsafe fn start(
         x86::start_timer();
     }
     writeln!(serial, "Scheduler: PIT IRQ0 at {} Hz", x86::TIMER_HZ).unwrap();
+    if multi {
+        for index in 1..TASK_COUNT {
+            report_task(serial, index);
+        }
+    }
     launch(serial, 0)
 }
 
@@ -104,10 +139,10 @@ fn with_runtime_mut<T>(access: impl FnOnce(&mut Runtime) -> T) -> T {
 }
 
 fn task_context(entry: u64, index: usize) -> x86::UserContext {
-    x86::UserContext::initial(entry, STACK_TOP, (index + 1) as u64, ipc::generation())
+    x86::UserContext::initial(entry, STACK_TOP, (index + 1) as u64, ipc::generation(index))
 }
 
-fn launch(serial: &mut Serial, index: usize) -> ! {
+fn report_task(serial: &mut Serial, index: usize) -> (u64, u64) {
     let (root, frame, data, entry) = with_runtime(|runtime| {
         let task = runtime.tasks[index]
             .as_ref()
@@ -125,6 +160,11 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
         "Task {id}: CR3=0x{root:x} frame=0x{frame:x} data=0x{data:x} entry=0x{entry:x} stack=0x{STACK_TOP:x}"
     )
     .unwrap();
+    (root, entry)
+}
+
+fn launch(serial: &mut Serial, index: usize) -> ! {
+    let (root, entry) = report_task(serial, index);
     // SAFETY: The task root preserves the kernel, stack and TSS, with a private
     // user stack and the validated ELF entry. Arguments identify the task and connection.
     unsafe { x86::resume_user(root, &task_context(entry, index)) }
@@ -144,7 +184,7 @@ pub fn block_for_ipc(
     serial: &mut Serial,
 ) -> bool {
     let Some((root, next)) = with_runtime_mut(|runtime| {
-        let peer = runtime.take_runnable(1 - task)?;
+        let peer = runtime.take_runnable(peer(task))?;
         assert!(runtime.waiting_ipc[task].is_none() && runtime.runnable[task].is_none());
         runtime.waiting_ipc[task] = Some(IpcWait {
             mailbox,
@@ -179,9 +219,8 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     // SAFETY: This ring-zero interrupt gate masks interrupts and handles IRQ0.
     unsafe { x86::acknowledge_timer() };
 
-    let peer = 1 - current;
-    let Some((next_root, next)) = with_runtime_mut(|runtime| {
-        let next = runtime.take_runnable(peer)?;
+    let Some((next_task, next_root, next)) = with_runtime_mut(|runtime| {
+        let next = runtime.take_next(current)?;
         assert!(runtime.waiting_ipc[current].is_none() && runtime.runnable[current].is_none());
         runtime.runnable[current] = Some(*context);
         Some(next)
@@ -195,7 +234,7 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
             serial,
             "Timer switch: from={} to={} root=0x{root:x} next=0x{next_root:x} rip=0x{:x}",
             current + 1,
-            peer + 1,
+            next_task + 1,
             context.instruction_pointer()
         )
         .unwrap();
@@ -207,22 +246,25 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
 extern "C" fn nova_run_service_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
     let (index, root) = current_task((context as *mut x86::UserContext).addr() as u64);
+    let group = service_group(index);
+    let service = peer(index);
     let (ready, finished) = with_runtime(|runtime| {
         (
-            matches!(runtime.service, ServiceState::Ready),
-            matches!(runtime.service, ServiceState::Finished),
+            matches!(runtime.services[group], ServiceState::Ready),
+            matches!(runtime.services[group], ServiceState::Finished),
         )
     });
     // SAFETY: The caller came through an interrupt gate on the sole active CPU.
     let mut serial = unsafe { Serial::init() };
-    if index == 0 && context.operation() == RESTART && finished && ipc::generation() == 1 {
-        let generation = restart_service(&mut serial, root);
-        with_runtime_mut(|runtime| runtime.service = ServiceState::Ready);
+    if is_client(index) && context.operation() == RESTART && finished && ipc::generation(index) == 1
+    {
+        let generation = restart_service(&mut serial, root, service);
+        with_runtime_mut(|runtime| runtime.services[group] = ServiceState::Ready);
         context.set_status(OK);
         context.set_value(generation);
         return;
     }
-    if index != 0 || !ready || !matches!(context.operation(), DISPATCH | START_ASYNC) {
+    if !is_client(index) || !ready || !matches!(context.operation(), DISPATCH | START_ASYNC) {
         context.set_status(DENIED);
         writeln!(serial, "Service dispatch: denied task={}", index + 1).unwrap();
         return;
@@ -232,33 +274,47 @@ extern "C" fn nova_run_service_handler(context: &mut x86::UserContext) {
     context.set_status(OK);
     if operation == START_ASYNC {
         with_runtime_mut(|runtime| {
-            let task = runtime.tasks[1].as_ref().expect("missing ready service");
-            assert!(runtime.runnable[1].is_none());
-            runtime.runnable[1] = Some(task_context(task.entry, 1));
-            runtime.service = ServiceState::RunningAsync;
+            let task = runtime.tasks[service]
+                .as_ref()
+                .expect("missing ready service");
+            assert!(runtime.runnable[service].is_none());
+            runtime.runnable[service] = Some(task_context(task.entry, service));
+            runtime.services[group] = ServiceState::RunningAsync;
         });
-        writeln!(serial, "Service async: queued task=2").unwrap();
+        writeln!(serial, "Service async: queued task={}", service + 1).unwrap();
         return;
     }
-    with_runtime_mut(|runtime| runtime.service = ServiceState::BlockingClient(*context));
-    writeln!(serial, "Task 1 suspend: CR3=0x{root:x}").unwrap();
-    launch(&mut serial, 1)
+    with_runtime_mut(|runtime| runtime.services[group] = ServiceState::BlockingClient(*context));
+    writeln!(serial, "Task {} suspend: CR3=0x{root:x}", index + 1).unwrap();
+    launch(&mut serial, service)
 }
 
-fn resume_client(serial: &mut Serial, clean: bool) -> ! {
+fn resume_client(serial: &mut Serial, service: usize, clean: bool) -> ! {
+    let client = peer(service);
     let (root, context) = with_runtime_mut(|runtime| {
-        let context = match mem::replace(&mut runtime.service, ServiceState::Finished) {
+        let context = match mem::replace(
+            &mut runtime.services[service_group(service)],
+            ServiceState::Finished,
+        ) {
             ServiceState::BlockingClient(context) => context,
-            ServiceState::RunningAsync => {
-                runtime.runnable[0].take().expect("missing runnable client")
-            }
+            ServiceState::RunningAsync => runtime.runnable[client]
+                .take()
+                .expect("missing runnable client"),
             _ => panic!("missing active service"),
         };
-        let root = runtime.tasks[0].as_ref().expect("missing client").root();
+        let root = runtime.tasks[client]
+            .as_ref()
+            .expect("missing client")
+            .root();
         (root, context)
     });
     let outcome = if clean { "exited" } else { "faulted" };
-    writeln!(serial, "Task 1 resume: CR3=0x{root:x} service={outcome}").unwrap();
+    writeln!(
+        serial,
+        "Task {} resume: CR3=0x{root:x} service={outcome}",
+        client + 1
+    )
+    .unwrap();
     // SAFETY: This frame was captured from the client under this root. Both
     // roots map the live kernel stack that supplies the saved context.
     unsafe { x86::resume_user(root, &context) }
@@ -275,35 +331,31 @@ fn enter_bootstrap_root() -> u64 {
     active
 }
 
-fn restart_service(serial: &mut Serial, client_root: u64) -> u64 {
+fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64 {
     enter_bootstrap_root();
     let (root, stack) = {
         let slot = &raw mut RUNTIME;
         // SAFETY: Only the BSP mutates the runtime, with interrupts masked.
         let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
-        assert!(runtime.tasks[1].is_none());
-        let expected = runtime
-            .retired_service
+        assert!(runtime.tasks[service].is_none());
+        let expected = runtime.retired_services[service_group(service)]
             .take()
             .expect("missing retired service frames");
-        let mut frames: [PhysicalFrame; TASK_OWNED_FRAMES] = core::array::from_fn(|index| {
-            let frame = runtime
+        let frames = expected.map(|address| {
+            runtime
                 .allocator
-                .allocate_recycled()
-                .expect("missing recycled service frame");
-            assert_eq!(frame.start(), expected[TASK_OWNED_FRAMES - 1 - index]);
-            frame
+                .take_recycled(address)
+                .expect("missing recycled service frame")
         });
-        frames.reverse();
         let task = runtime
             .template
             .rebuild(&mut runtime.window, frames)
             .expect("rebuild service");
         let addresses = (task.root(), task.stack_frame());
-        runtime.tasks[1] = Some(task);
+        runtime.tasks[service] = Some(task);
         addresses
     };
-    let generation = ipc::restart();
+    let generation = ipc::restart(service);
     writeln!(
         serial,
         "Service restart: generation={generation} root=0x{root:x} stack_frame=0x{stack:x} reused={TASK_OWNED_FRAMES}"
@@ -334,8 +386,8 @@ fn reclaim(serial: &mut Serial, index: usize) {
     assert_ne!(retired, active);
     let frames = task.into_frames();
     let addresses = frames.each_ref().map(|frame| frame.start());
-    if index == 1 {
-        runtime.retired_service = Some(addresses);
+    if !is_client(index) {
+        runtime.retired_services[service_group(index)] = Some(addresses);
     }
     let scrubbed = frames.map(|frame| {
         let mut mapped = WindowFrame::new(frame);
@@ -418,20 +470,39 @@ pub fn terminal_trap(
         );
     }
 
-    let cancel_service = index == 0 && with_runtime(|runtime| runtime.tasks[1].is_some());
+    let service = peer(index);
+    let cancel_service =
+        is_client(index) && with_runtime(|runtime| runtime.tasks[service].is_some());
     if cancel_service {
-        ipc::revoke(1, serial);
+        ipc::revoke(service, serial);
     }
     ipc::revoke(index, serial);
     reclaim(serial, index);
-    if index == 1 {
-        resume_client(serial, clean);
+    if !is_client(index) {
+        resume_client(serial, index, clean);
     }
     if cancel_service {
-        reclaim(serial, 1);
+        reclaim(serial, service);
+    }
+    let (next, clients_clean) = with_runtime_mut(|runtime| {
+        runtime.clients_clean &= clean;
+        let next = runtime.take_next(index);
+        assert!(next.is_some() || runtime.tasks.iter().all(Option::is_none));
+        (next, runtime.clients_clean)
+    });
+    if let Some((_, root, next)) = next {
+        // SAFETY: The captured frame belongs to the next runnable task and its root.
+        unsafe { x86::resume_user(root, &next) };
     }
     if cfg!(feature = "smoke") {
         let code = match (clean, address.is_some()) {
+            _ if cfg!(feature = "multi-service-probe") => {
+                if clients_clean {
+                    0x1b
+                } else {
+                    0x12
+                }
+            }
             (true, _) if cfg!(feature = "ipc-wait-probe") => 0x1a,
             (true, _) if cfg!(feature = "scheduler-probe") => 0x19,
             (true, _) if cfg!(feature = "service-restart-probe") => 0x17,

@@ -7,7 +7,7 @@ pub mod ipc;
 pub mod user;
 
 pub const FRAME_SIZE: u64 = 4096;
-pub const RECYCLED_FRAME_CAPACITY: usize = 16;
+pub const RECYCLED_FRAME_CAPACITY: usize = 24;
 pub const USABLE: u64 = 0;
 pub const BOOTLOADER_RECLAIMABLE: u64 = 5;
 
@@ -135,6 +135,18 @@ impl<'a> FrameAllocator<'a> {
     pub fn allocate_recycled(&mut self) -> Option<PhysicalFrame> {
         self.recycled_count = self.recycled_count.checked_sub(1)?;
         self.recycled[self.recycled_count].take()
+    }
+
+    /// Reissue one previously returned frame while preserving the other frames' order.
+    pub fn take_recycled(&mut self, address: u64) -> Option<PhysicalFrame> {
+        let frames = &mut self.recycled[..self.recycled_count];
+        let index = frames
+            .iter()
+            .position(|frame| frame.as_ref().is_some_and(|frame| frame.start() == address))?;
+        let frame = frames[index].take();
+        frames[index..].rotate_left(1);
+        self.recycled_count -= 1;
+        frame
     }
 
     /// Returns the frame to the caller if the recycled pool is full.

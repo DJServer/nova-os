@@ -260,16 +260,21 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         let template = tables
             .load_user(&mut window, &mut allocator, elf)
             .expect("cannot load user ELF");
-        let task_spaces = [
-            template
-                .allocate(&mut allocator, &mut window)
-                .expect("cannot create client"),
-            template
-                .allocate(&mut allocator, &mut window)
-                .expect("cannot create service"),
-        ];
+        let count = if cfg!(any(not(feature = "smoke"), feature = "multi-service-probe")) {
+            tasks::TASK_COUNT
+        } else {
+            2
+        };
+        let mut task_spaces = [const { None }; tasks::TASK_COUNT];
+        for space in &mut task_spaces[..count] {
+            *space = Some(
+                template
+                    .allocate(&mut allocator, &mut window)
+                    .expect("cannot create task"),
+            );
+        }
         // SAFETY: This is the sole BSP launch. The TSS is installed, the scratch
-        // window is empty, and both task roots preserve the kernel mappings.
+        // window is empty, and every task root preserves the kernel mappings.
         unsafe { tasks::start(&mut serial, root, allocator, window, template, task_spaces) };
     }
     if cfg!(feature = "smoke") {
