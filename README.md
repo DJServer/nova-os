@@ -13,7 +13,8 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask run` | Build and boot the ordinary image, with COM1 on the terminal. Press Ctrl-A then X to quit QEMU. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
 | `cargo xtask test` | Host unit and integration tests plus twenty-two headless UEFI boots |
+| `cargo xtask release` | Checked production boot and deterministic ZIP with SHA-256 manifests. Uses Python 3. |
 
 For a custom firmware location, set both `OVMF_CODE` and `OVMF_VARS`. The runner copies the variable store before boot and uses a snapshot overlay for the disk. Once the Rust toolchain is available, these commands work offline. The UEFI loader and its license ship under `boot/vendor/limine`.
 
-Start with the [architecture](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md) and [Genesis acceptance record](docs/milestones/001-genesis.md). NovaOS source is licensed under [Apache 2.0](LICENSE). The bundled loader has its [own license](boot/vendor/limine/LICENSE).
+Start with the [architecture](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md), [Genesis acceptance record](docs/milestones/001-genesis.md) and [first prototype acceptance guide](docs/milestones/016-prototype.md). NovaOS source is licensed under [Apache 2.0](LICENSE). The bundled loader has its [own license](boot/vendor/limine/LICENSE).

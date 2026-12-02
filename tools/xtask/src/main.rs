@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod release;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TARGET: &str = "x86_64-unknown-none";
 const OUTPUT: &str = "target/genesis";
@@ -1068,6 +1070,7 @@ fn main() -> Result<()> {
             }
             "image" => image(None).map(|_| ()),
             "run" => checked(qemu(&image(None)?, 128)?.args(["-serial", "mon:stdio"])),
+            "release" => release::build(),
             "check" => {
                 checked(cargo().args(["fmt", "--all", "--", "--check"]))?;
                 checked(cargo().args([
@@ -1152,8 +1155,8 @@ fn main() -> Result<()> {
                 }
                 Ok(())
             }
-            _ => Err("expected build, image, run, check or test".into()),
+            _ => Err("expected build, image, run, check, test or release".into()),
         },
-        _ => Err("usage: cargo xtask <build|image|run|check|test>".into()),
+        _ => Err("usage: cargo xtask <build|image|run|check|test|release>".into()),
     }
 }

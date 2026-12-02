@@ -16,7 +16,30 @@ jobs:
         run: |
           sha256sum -c boot/vendor/limine/SHA256SUMS
           rustc -Vv
+          qemu-system-x86_64 --version
+          mformat -V
+          dpkg-query -W ovmf
       - run: cargo xtask check
       - run: cargo xtask build
       - run: cargo xtask image
       - run: cargo xtask test
+      - run: cargo xtask release
+      - name: Compare the release with a clean source archive
+        shell: bash
+        run: |
+          clean_dir=$(mktemp -d "$RUNNER_TEMP/novaos-repro.XXXXXX")
+          git archive HEAD | tar -xf - -C "$clean_dir"
+          (cd "$clean_dir" && cargo xtask release)
+          for file in target/genesis/novaos-*-x86_64.zip target/genesis/novaos-*-x86_64.zip.sha256; do
+            cmp "$file" "$clean_dir/$file"
+          done
+          (cd target/genesis && sha256sum -c novaos-*-x86_64.zip.sha256)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: novaos-prototype-x86_64
+          path: |
+            target/genesis/novaos-*-x86_64.zip
+            target/genesis/novaos-*-x86_64.zip.sha256
+            target/genesis/release.serial
+            target/genesis/release.monitor
+          if-no-files-found: error
