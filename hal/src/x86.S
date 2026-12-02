@@ -45,10 +45,10 @@ nova_enter_user:
     push {user_code}
     push rsi
     mov rdi, rcx
+    mov rdx, r8
     xor eax, eax
     xor ebx, ebx
     xor ecx, ecx
-    xor edx, edx
     xor esi, esi
     xor ebp, ebp
     xor r8d, r8d

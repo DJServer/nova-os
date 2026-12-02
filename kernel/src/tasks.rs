@@ -6,12 +6,14 @@ use nova_hal::{Serial, x86};
 use crate::{
     STACK_SIZE, ipc, kernel_stack_bottom,
     paging::{
-        FRAME_WORDS, FrameWindow, TASK_COUNT, TASK_OWNED_FRAMES, TaskAddressSpace, USER_ENTRY,
-        USER_STACK_TOP, WindowFrame,
+        FRAME_WORDS, FrameWindow, TASK_COUNT, TASK_OWNED_FRAMES, TaskAddressSpace, TaskTemplate,
+        USER_ENTRY, USER_STACK_TOP, WindowFrame,
     },
 };
 
 const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642];
+pub const DISPATCH: u64 = 0;
+pub const RESTART: u64 = 1;
 
 const _: () = assert!(RECYCLED_FRAME_CAPACITY >= TASK_COUNT * TASK_OWNED_FRAMES);
 
@@ -19,7 +21,9 @@ struct Runtime {
     kernel_root: u64,
     allocator: FrameAllocator<'static>,
     window: FrameWindow,
+    template: TaskTemplate,
     tasks: [Option<TaskAddressSpace>; TASK_COUNT],
+    retired_service: Option<[u64; TASK_OWNED_FRAMES]>,
 }
 
 // The BSP initializes this once and owns it through all masked trap paths.
@@ -41,6 +45,7 @@ pub unsafe fn start(
     kernel_root: u64,
     allocator: FrameAllocator<'static>,
     window: FrameWindow,
+    template: TaskTemplate,
     spaces: [TaskAddressSpace; TASK_COUNT],
 ) -> ! {
     assert_ne!(spaces[0].root(), spaces[1].root());
@@ -51,7 +56,9 @@ pub unsafe fn start(
             kernel_root,
             allocator,
             window,
+            template,
             tasks: spaces.map(Some),
+            retired_service: None,
         }))
     };
     launch(serial, 0)
@@ -77,8 +84,16 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
     )
     .unwrap();
     // SAFETY: The task root preserves the kernel, stack and TSS, with a private
-    // user stack and the linked payload. Task IDs are the only user arguments.
-    unsafe { x86::enter_user(root, USER_ENTRY, USER_STACK_TOP, id as u64) }
+    // user stack and the linked payload. The arguments identify the task and connection.
+    unsafe {
+        x86::enter_user(
+            root,
+            USER_ENTRY,
+            USER_STACK_TOP,
+            id as u64,
+            ipc::generation(),
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -87,10 +102,22 @@ extern "C" fn nova_run_service_handler(context: &mut x86::UserContext) {
     let (index, root) = current_task((context as *mut x86::UserContext).addr() as u64);
     let state = &raw mut SERVICE;
     // SAFETY: The interrupt gate serializes service state on the sole active CPU.
-    let ready = matches!(unsafe { &*state }, ServiceState::Ready);
+    let (ready, finished) = match unsafe { &*state } {
+        ServiceState::Ready => (true, false),
+        ServiceState::Running(_) => (false, false),
+        ServiceState::Finished => (false, true),
+    };
     // SAFETY: The caller came through an interrupt gate on the sole active CPU.
     let mut serial = unsafe { Serial::init() };
-    if index != 0 || !ready {
+    if index == 0 && context.operation() == RESTART && finished && ipc::generation() == 1 {
+        let generation = restart_service(&mut serial, root);
+        // SAFETY: The BSP is transitioning from Finished to a new ready generation.
+        unsafe { state.write(ServiceState::Ready) };
+        context.set_status(OK);
+        context.set_value(generation);
+        return;
+    }
+    if index != 0 || context.operation() != DISPATCH || !ready {
         context.set_status(DENIED);
         writeln!(serial, "Service dispatch: denied task={}", index + 1).unwrap();
         return;
@@ -119,7 +146,7 @@ fn resume_client(serial: &mut Serial, clean: bool) -> ! {
     unsafe { x86::resume_user(root, &context) }
 }
 
-fn reclaim(serial: &mut Serial, index: usize) {
+fn enter_bootstrap_root() -> u64 {
     let kernel_root = with_runtime(|runtime| runtime.kernel_root);
     // SAFETY: The bootstrap root preserves all live supervisor mappings and
     // PGE/PCID are disabled. Loading it invalidates the retired translations.
@@ -127,7 +154,50 @@ fn reclaim(serial: &mut Serial, index: usize) {
     // SAFETY: The BSP remains at ring zero with PCID disabled after the switch.
     let active = unsafe { x86::active_root() };
     assert_eq!(active, kernel_root);
+    active
+}
 
+fn restart_service(serial: &mut Serial, client_root: u64) -> u64 {
+    enter_bootstrap_root();
+    let (root, stack) = {
+        let slot = &raw mut RUNTIME;
+        // SAFETY: Only the BSP mutates the runtime, with interrupts masked.
+        let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
+        assert!(runtime.tasks[1].is_none());
+        let expected = runtime
+            .retired_service
+            .take()
+            .expect("missing retired service frames");
+        let mut frames: [PhysicalFrame; TASK_OWNED_FRAMES] = core::array::from_fn(|index| {
+            let frame = runtime
+                .allocator
+                .allocate_recycled()
+                .expect("missing recycled service frame");
+            assert_eq!(frame.start(), expected[TASK_OWNED_FRAMES - 1 - index]);
+            frame
+        });
+        frames.reverse();
+        let task = runtime
+            .template
+            .rebuild(&mut runtime.window, frames)
+            .expect("rebuild service");
+        let addresses = (task.root(), task.stack_frame());
+        runtime.tasks[1] = Some(task);
+        addresses
+    };
+    let generation = ipc::restart();
+    writeln!(
+        serial,
+        "Service restart: generation={generation} root=0x{root:x} stack_frame=0x{stack:x} reused={TASK_OWNED_FRAMES}"
+    )
+    .unwrap();
+    // SAFETY: The client is live and maps the kernel stack containing this trap frame.
+    unsafe { x86::switch_root(client_root) };
+    generation
+}
+
+fn reclaim(serial: &mut Serial, index: usize) {
+    let active = enter_bootstrap_root();
     let slot = &raw mut RUNTIME;
     // SAFETY: This is the only mutable borrow in this serialized retire path.
     let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
@@ -136,6 +206,9 @@ fn reclaim(serial: &mut Serial, index: usize) {
     assert_ne!(retired, active);
     let frames = task.into_frames();
     let addresses = frames.each_ref().map(|frame| frame.start());
+    if index == 1 {
+        runtime.retired_service = Some(addresses);
+    }
     let scrubbed = frames.map(|frame| {
         let mut mapped = WindowFrame::new(frame);
         runtime
@@ -228,6 +301,7 @@ pub fn terminal_trap(
     }
     if cfg!(feature = "smoke") {
         let code = match (clean, address.is_some()) {
+            (true, _) if cfg!(feature = "service-restart-probe") => 0x17,
             (true, _) if cfg!(feature = "service-fault-probe") => 0x16,
             (true, _) => 0x14,
             (false, true) => 0x15,

@@ -10,6 +10,9 @@ pub const REPLY_SEND_HANDLE: u64 = 0x30;
 pub const REPLY_RECEIVE_HANDLE: u64 = 0x40;
 pub const REQUEST: u64 = 41;
 pub const EXPECTED_REPLY: u64 = 42;
+pub const GENERATION_STRIDE: u64 = 0x100;
+pub const RETRY_REQUEST: u64 = 99;
+pub const RETRY_REPLY: u64 = 100;
 
 #[derive(Clone, Copy)]
 struct Binding {
@@ -37,16 +40,39 @@ const CAPABILITIES: [[Binding; 2]; TASK_COUNT] = [
     ],
 ];
 
-// The BSP owns both mailboxes. Both the interrupt-gate handler and task-exit
-// path run with maskable interrupts disabled.
-static mut MAILBOXES: [Mailbox; 2] = [Mailbox::new(), Mailbox::new()];
+struct Connection {
+    generation: u64,
+    mailboxes: [Mailbox; 2],
+}
+
+// The BSP serializes access to the generation and mailboxes with interrupts masked.
+static mut CONNECTION: Connection = Connection {
+    generation: 1,
+    mailboxes: [Mailbox::new(), Mailbox::new()],
+};
+
+pub fn generation() -> u64 {
+    let state = &raw const CONNECTION;
+    // SAFETY: The BSP serializes this read with connection changes.
+    unsafe { (*state).generation }
+}
+
+pub fn restart() -> u64 {
+    let state = &raw mut CONNECTION;
+    // SAFETY: Only the BSP can replace a finished connection, with interrupts masked.
+    let state = unsafe { &mut *state };
+    assert_eq!(state.generation, 1);
+    state.mailboxes = [Mailbox::new(), Mailbox::new()];
+    state.generation = 2;
+    state.generation
+}
 
 pub fn close(task: usize) {
-    let mailboxes = &raw mut MAILBOXES;
+    let state = &raw mut CONNECTION;
     // SAFETY: Task exit is serialized with IPC calls on the sole active CPU.
-    let mailboxes = unsafe { &mut *mailboxes };
+    let state = unsafe { &mut *state };
     for binding in CAPABILITIES[task] {
-        mailboxes[binding.mailbox].close(binding.capability.right);
+        state.mailboxes[binding.mailbox].close(binding.capability.right);
     }
 }
 
@@ -60,15 +86,20 @@ extern "C" fn nova_ipc_handler(
 ) -> Reply {
     assert_eq!(saved_cs & 3, 3);
     let (task, _) = tasks::current_task(frame_rsp);
+    let state = &raw mut CONNECTION;
+    // SAFETY: The interrupt gate serializes the sole CPU's connection accesses.
+    let state = unsafe { &mut *state };
+    let offset = (state.generation - 1) * GENERATION_STRIDE;
     let reply = if let Some(binding) = CAPABILITIES[task]
         .iter()
-        .find(|binding| binding.capability.handle == handle)
+        .find(|binding| binding.capability.handle + offset == handle)
     {
-        let mailboxes = &raw mut MAILBOXES;
-        // SAFETY: The interrupt gate serializes the sole CPU's mailbox accesses.
-        unsafe {
-            (&mut *mailboxes)[binding.mailbox].call(binding.capability, operation, handle, value)
-        }
+        state.mailboxes[binding.mailbox].call(
+            binding.capability,
+            operation,
+            binding.capability.handle,
+            value,
+        )
     } else {
         Reply {
             status: DENIED,

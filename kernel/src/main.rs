@@ -20,6 +20,9 @@ core::arch::global_asm!(
     user_ipc = const x86::USER_IPC_VECTOR,
     run_service = const x86::USER_RUN_SERVICE_VECTOR,
     service_fault = const cfg!(feature = "service-fault-probe") as u8,
+    service_restart = const cfg!(feature = "service-restart-probe") as u8,
+    dispatch = const tasks::DISPATCH,
+    restart = const tasks::RESTART,
     send = const nova_abi::ipc::SEND,
     receive = const nova_abi::ipc::RECEIVE,
     ok = const nova_abi::ipc::OK,
@@ -33,6 +36,9 @@ core::arch::global_asm!(
     reply_receive_handle = const ipc::REPLY_RECEIVE_HANDLE,
     request = const ipc::REQUEST,
     expected_reply = const ipc::EXPECTED_REPLY,
+    generation_stride = const ipc::GENERATION_STRIDE,
+    retry_request = const ipc::RETRY_REQUEST,
+    retry_reply = const ipc::RETRY_REPLY,
 );
 
 const STACK_SIZE: usize = 64 * 1024;
@@ -48,7 +54,8 @@ const FRAME_PROBE: bool = cfg!(all(
         feature = "fault-double-probe",
         feature = "user-probe",
         feature = "user-kernel-read-probe",
-        feature = "service-fault-probe"
+        feature = "service-fault-probe",
+        feature = "service-restart-probe"
     ))
 ));
 
@@ -172,7 +179,8 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     let loader_alias = tables.loader_alias;
     let table_frames = tables.used_frames;
     // SAFETY: This CPU stays on the verified root with interrupts masked through this entry.
-    let (mut window, task_spaces) = unsafe { tables.activate() }.expect("cannot activate paging");
+    let (mut window, task_spaces, template) =
+        unsafe { tables.activate() }.expect("cannot activate paging");
     let mut first = WindowFrame::new(allocator.allocate().expect("first scratch frame"));
     let mut second = WindowFrame::new(allocator.allocate().expect("second scratch frame"));
     verify_frame_window(&mut window, &mut first, &mut second);
@@ -249,11 +257,12 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         not(feature = "smoke"),
         feature = "user-probe",
         feature = "user-kernel-read-probe",
-        feature = "service-fault-probe"
+        feature = "service-fault-probe",
+        feature = "service-restart-probe"
     )) {
         // SAFETY: This is the sole BSP launch. The TSS is installed, the scratch
         // window is empty, and both task roots preserve the kernel mappings.
-        unsafe { tasks::start(&mut serial, root, allocator, window, task_spaces) };
+        unsafe { tasks::start(&mut serial, root, allocator, window, template, task_spaces) };
     }
     if cfg!(feature = "smoke") {
         nova_hal::test_exit(0x10);

@@ -37,6 +37,7 @@ pub fn double_fault_stack() -> Range<u64> {
 pub struct KernelPageTables {
     root: u64,
     tasks: [TaskAddressSpace; TASK_COUNT],
+    template: TaskTemplate,
     pub loader_alias: u64,
     pub used_frames: u64,
 }
@@ -58,6 +59,59 @@ impl TaskAddressSpace {
     pub fn into_frames(self) -> [PhysicalFrame; TASK_OWNED_FRAMES] {
         let [root, pdpt, directory, leaf] = self.tables;
         [root, pdpt, directory, leaf, self.stack]
+    }
+}
+
+pub struct TaskTemplate {
+    upper: [u64; 256],
+    user_code: u64,
+}
+
+impl TaskTemplate {
+    fn build(
+        &self,
+        frames: [PhysicalFrame; TASK_OWNED_FRAMES],
+        mut write: impl FnMut(PhysicalFrame, &[u64; FRAME_WORDS]) -> Result<PhysicalFrame, &'static str>,
+    ) -> Result<TaskAddressSpace, &'static str> {
+        let [root, pdpt, directory, leaf, stack] = frames;
+        let branch = PRESENT | WRITE | USER;
+        let mut words = [0; FRAME_WORDS];
+        words[256..].copy_from_slice(&self.upper);
+        words[table_index(USER_ENTRY, 39)] = pdpt.start() | branch;
+        let root = write(root, &words)?;
+        words.fill(0);
+        words[table_index(USER_ENTRY, 30)] = directory.start() | branch;
+        let pdpt = write(pdpt, &words)?;
+        words.fill(0);
+        words[table_index(USER_ENTRY, 21)] = leaf.start() | branch;
+        let directory = write(directory, &words)?;
+        words.fill(0);
+        words[table_index(USER_ENTRY, 12)] = self.user_code | PRESENT | USER;
+        words[table_index(USER_STACK, 12)] = stack.start() | branch | NO_EXECUTE;
+        let leaf = write(leaf, &words)?;
+        words.fill(0);
+        let stack = write(stack, &words)?;
+        Ok(TaskAddressSpace {
+            tables: [root, pdpt, directory, leaf],
+            stack,
+        })
+    }
+
+    pub fn rebuild(
+        &self,
+        window: &mut FrameWindow,
+        frames: [PhysicalFrame; TASK_OWNED_FRAMES],
+    ) -> Result<TaskAddressSpace, &'static str> {
+        self.build(frames, |frame, words| {
+            let mut mapped = WindowFrame::new(frame);
+            window.with_frame(&mut mapped, |page| {
+                for (index, &word) in words.iter().enumerate().filter(|(_, word)| **word != 0) {
+                    page.write_word(index, word)?;
+                }
+                Ok(())
+            })??;
+            Ok(mapped.into_physical())
+        })
     }
 }
 
@@ -120,13 +174,25 @@ impl KernelPageTables {
             WRITE | NO_EXECUTE,
         )?;
         let user_image = kernel.start + (emergency.end - start);
+        if user_image & !ADDRESS_MASK != 0 {
+            return Err("unsupported linked user physical address");
+        }
+        let mut template = TaskTemplate {
+            upper: [0; 256],
+            user_code: user_image,
+        };
+        // SAFETY: The initialized bootstrap root has 512 words and is still directly mapped.
+        unsafe {
+            ptr::copy_nonoverlapping(root.entries.add(256), template.upper.as_mut_ptr(), 256);
+        }
         let tasks = [
-            builder.task_address_space(root, user_image)?,
-            builder.task_address_space(root, user_image)?,
+            builder.task_address_space(&template)?,
+            builder.task_address_space(&template)?,
         ];
         Ok(Self {
             root: root.physical,
             tasks,
+            template,
             loader_alias: root.entries.addr() as u64,
             used_frames: builder.used_frames,
         })
@@ -141,7 +207,7 @@ impl KernelPageTables {
     /// and the root active through each frame-window operation.
     pub unsafe fn activate(
         self,
-    ) -> Result<(FrameWindow, [TaskAddressSpace; TASK_COUNT]), &'static str> {
+    ) -> Result<(FrameWindow, [TaskAddressSpace; TASK_COUNT], TaskTemplate), &'static str> {
         // SAFETY: The BSP is at ring zero with PCID disabled.
         if unsafe { x86::active_root() } != self.root {
             return Err("frame window belongs to a different address space");
@@ -152,6 +218,7 @@ impl KernelPageTables {
                 _local: PhantomData,
             },
             self.tasks,
+            self.template,
         ))
     }
 }
@@ -277,8 +344,7 @@ struct Table {
 
 impl Table {
     fn slot(self, address: u64, shift: u32) -> *mut u64 {
-        self.entries
-            .wrapping_add(((address >> shift) & 511) as usize)
+        self.entries.wrapping_add(table_index(address, shift))
     }
 
     fn install(
@@ -301,6 +367,10 @@ impl Table {
         }
         Ok(())
     }
+}
+
+fn table_index(address: u64, shift: u32) -> usize {
+    ((address >> shift) & 511) as usize
 }
 
 // Only KernelPageTables::build can construct this builder. Its direct-map
@@ -328,10 +398,7 @@ impl Builder<'_, '_> {
     }
 
     fn new_zeroed_frame(&mut self) -> Result<PhysicalFrame, &'static str> {
-        let frame = self
-            .allocator
-            .allocate()
-            .ok_or("out of address-space frames")?;
+        let frame = self.allocate_frame()?;
         let backing = self.table(frame.start())?;
         // SAFETY: The allocator just assigned this entire mapped frame to the builder.
         unsafe { backing.entries.write_bytes(0, 512) };
@@ -346,32 +413,28 @@ impl Builder<'_, '_> {
 
     fn task_address_space(
         &mut self,
-        kernel_root: Table,
-        user_code: u64,
+        template: &TaskTemplate,
     ) -> Result<TaskAddressSpace, &'static str> {
-        let tables = [
-            self.new_zeroed_frame()?,
-            self.new_zeroed_frame()?,
-            self.new_zeroed_frame()?,
-            self.new_zeroed_frame()?,
+        let frames = [
+            self.allocate_frame()?,
+            self.allocate_frame()?,
+            self.allocate_frame()?,
+            self.allocate_frame()?,
+            self.allocate_frame()?,
         ];
         self.used_frames += TASK_TABLE_FRAMES as u64;
-        let root = self.table(tables[0].start())?;
-        let pdpt = self.table(tables[1].start())?;
-        let directory = self.table(tables[2].start())?;
-        let leaf = self.table(tables[3].start())?;
-        // SAFETY: The roots are distinct initialized frames with 512 entries.
-        // The upper half holds only the shared supervisor mappings.
-        unsafe {
-            ptr::copy_nonoverlapping(kernel_root.entries.add(256), root.entries.add(256), 256);
-        }
-        let stack = self.new_zeroed_frame()?;
-        root.install(USER_ENTRY, 39, pdpt.physical, USER | WRITE)?;
-        pdpt.install(USER_ENTRY, 30, directory.physical, USER | WRITE)?;
-        directory.install(USER_ENTRY, 21, leaf.physical, USER | WRITE)?;
-        leaf.install(USER_ENTRY, 12, user_code, USER)?;
-        leaf.install(USER_STACK, 12, stack.start(), USER | WRITE | NO_EXECUTE)?;
-        Ok(TaskAddressSpace { tables, stack })
+        template.build(frames, |frame, words| {
+            let mapped = self.table(frame.start())?;
+            // SAFETY: Each unique allocated frame is directly mapped and has FRAME_WORDS slots.
+            unsafe { ptr::copy_nonoverlapping(words.as_ptr(), mapped.entries, FRAME_WORDS) };
+            Ok(frame)
+        })
+    }
+
+    fn allocate_frame(&mut self) -> Result<PhysicalFrame, &'static str> {
+        self.allocator
+            .allocate()
+            .ok_or("out of address-space frames")
     }
 
     fn map(

@@ -20,3 +20,5 @@ The kernel root uses supervisor mappings only. Both task roots share its upper-h
 The returning IPC gate identifies the caller from its hardware root and accesses the applicable kernel-owned request or reply mailbox through per-task capabilities. See [ADR 0010](adr/0010-capability-mailbox.md).
 
 Terminal paths switch to the bootstrap root, remove the task and scrub and recycle its five private frames. The service's frames are reusable before the kernel restores the client. See [ADR 0012](adr/0012-task-frame-reclamation.md).
+
+The client can request one restart after the service stops. The kernel rebuilds the service address space using its reclaimed frames and establishes a new generation of capabilities and mailboxes. See [ADR 0013](adr/0013-service-restart.md).

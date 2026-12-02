@@ -1,6 +1,6 @@
 # Testing NovaOS
 
-Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation and mailbox behavior on the host, then boot twelve times with fresh firmware variables. Each guest must report a different active CR3 from the loader's and task-register selector `0x18` with the linked IST1 bounds. After the switch it verifies first-use zeroing, bounded access and distinct contents across repeated mappings of two frames. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
+Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation and mailbox behavior on the host, then boot thirteen times with fresh firmware variables. Each guest must report a different active CR3 from the loader's and task-register selector `0x18` with the linked IST1 bounds. After the switch it verifies first-use zeroing, bounded access and distinct contents across repeated mappings of two frames. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
@@ -16,10 +16,11 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Task isolation and service reply, 128 MiB | Distinct roots and private stacks, denied handles and dispatch, full and empty mailbox results, a request of 41, and reply of 42 after the client resumes on its original root. | 41 |
 | User reads kernel, 128 MiB | A read of the kernel page faults at CPL 3 with error `0x5` and a frame on the RSP0 stack. | 43 |
 | Service fault, 128 MiB | The service takes vector 6 after receiving request 41. The client resumes, sees closed on the reply mailbox, and exits. | 45 |
+| Service restart, 128 MiB | After a vector 6 fault, the client sees closed and restarts the service on the same five physical frames. Both tasks reject old handles, the new mailboxes start empty, and the new service returns 100 for request 99. The client resumes on its original root and verifies the restart limit. | 47 |
 
-The three user-mode probes also require each retired task to return five frames under the bootstrap root. The kernel allocates those exact frames again and reads all words before applying the normal first-map clear, then returns them to the pool. The rejected kernel-read probe must also reclaim the unstarted service.
+The user-mode probes also require each retired task to return five frames under the bootstrap root. The kernel allocates those exact frames again and reads all words before applying the normal first-map clear, then returns them to the pool. The rejected kernel-read probe must also reclaim the unstarted service.
 
-The test guest writes the values `0x10` through `0x16` to the isa-debug-exit device. QEMU reports twice the value plus one. Each run has a 60-second deadline. The supervisor kills and reaps overdue guests and rejects unexpected exits or serial results. Inspect `target/genesis/*.serial` after failures. For the ordinary image, the QEMU monitor's `info registers` reports the final CR3, task register, kernel stack address, CPL 0, HLT and cleared IF.
+The test guest writes the values `0x10` through `0x17` to the isa-debug-exit device. QEMU reports twice the value plus one. Each run has a 60-second deadline. The supervisor kills and reaps overdue guests and rejects unexpected exits or serial results. Inspect `target/genesis/*.serial` after failures. For the ordinary image, the QEMU monitor's `info registers` reports the final CR3, task register, kernel stack address, CPL 0, HLT and cleared IF.
 
 GitHub Actions runs the same commands on an Ubuntu 24.04 x86_64 runner. For a local reproduction comparison, build cargo xtask image in two fresh checkouts with the same tool versions and compare SHA-256 of both the ELF and raw image. The memory numbers can vary with firmware and kernel size, so tests check relationships and bounds.
 

@@ -117,9 +117,8 @@ impl<'a> FrameAllocator<'a> {
     }
 
     pub fn allocate(&mut self) -> Option<PhysicalFrame> {
-        if self.recycled_count != 0 {
-            self.recycled_count -= 1;
-            return self.recycled[self.recycled_count].take();
+        if let Some(frame) = self.allocate_recycled() {
+            return Some(frame);
         }
         if self.next == self.end {
             let region = self.remaining.find(|r| r.kind == USABLE)?;
@@ -129,6 +128,11 @@ impl<'a> FrameAllocator<'a> {
         let frame = PhysicalFrame(self.next);
         self.next += FRAME_SIZE;
         Some(frame)
+    }
+
+    pub fn allocate_recycled(&mut self) -> Option<PhysicalFrame> {
+        self.recycled_count = self.recycled_count.checked_sub(1)?;
+        self.recycled[self.recycled_count].take()
     }
 
     /// Returns the frame to the caller if the recycled pool is full.

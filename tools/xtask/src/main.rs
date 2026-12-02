@@ -173,6 +173,7 @@ enum Probe {
     UserExit,
     UserKernelRead,
     ServiceFault,
+    ServiceRestart,
 }
 
 fn serial_value<'a>(log: &'a str, prefix: &str) -> Result<&'a str> {
@@ -312,6 +313,9 @@ fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
     if first_root == kernel_root {
         return Err("first task reused the kernel root".into());
     }
+    if mode == Probe::ServiceRestart {
+        return verify_service_restart(log, kernel_root, first_root, first_stack);
+    }
     if mode == Probe::UserKernelRead {
         let fault = serial_value(log, "User FAULT: CPL=3 vector=14 error=")?;
         let (error, location) = fault.split_once(" rip=").ok_or("missing user RIP")?;
@@ -405,6 +409,93 @@ fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
     Ok(())
 }
 
+fn verify_service_restart(
+    log: &str,
+    kernel_root: u64,
+    client_root: u64,
+    client_stack: u64,
+) -> Result<()> {
+    let (first, restart) = log
+        .split_once("\nService restart: ")
+        .ok_or("missing service restart")?;
+    let (report, second) = restart
+        .split_once('\n')
+        .ok_or("incomplete restart report")?;
+    let (service_root, service_stack) = verify_task_launch(first, 2)?;
+    if service_root == client_root || service_root == kernel_root || service_stack == client_stack {
+        return Err("first service lacked an independent address space".into());
+    }
+    let (fault_service, first_resume) = first
+        .split_once("\nTask 1 resume: ")
+        .ok_or("missing first client resume")?;
+    let rip = hex(serial_value(
+        fault_service,
+        "User FAULT: task=2 vector=6 rip=",
+    )?)?;
+    if !(0x40_0000..0x40_0000 + FRAME_SIZE).contains(&rip)
+        || !first_resume.starts_with(&format!("CR3=0x{client_root:x} service=faulted"))
+    {
+        return Err("first service fault did not return to the live client".into());
+    }
+    verify_reclaimed(fault_service, 2, kernel_root, Some(service_root))?;
+    verify_ipc(first_resume, &["task=1 op=2 status=4 value=0x0"])?;
+    let (new_root, new_stack) = verify_task_launch(second, 2)?;
+    let expected =
+        format!("generation=2 root=0x{service_root:x} stack_frame=0x{service_stack:x} reused=5");
+    if report.trim_end() != expected || (new_root, new_stack) != (service_root, service_stack) {
+        return Err("restarted service did not reuse its retired frames".into());
+    }
+
+    let (renewed_client, service) = second
+        .split_once("\nTask 2: ")
+        .ok_or("missing second service launch")?;
+    let (service, last) = service
+        .split_once("\nTask 1 resume: ")
+        .ok_or("client did not resume after restart")?;
+    if !last.starts_with(&format!("CR3=0x{client_root:x} service=exited"))
+        || second.contains("FAULT:")
+        || serial_value(last, "Task 1 exit: ")?
+            != format!("CPL=3 CR3=0x{client_root:x} marker=0x4e4f5641 rsp0=verified")
+    {
+        return Err("restarted service did not return cleanly to the client".into());
+    }
+    verify_reclaimed(service, 2, kernel_root, Some(service_root))?;
+    verify_reclaimed(last, 1, kernel_root, Some(client_root))?;
+    verify_ipc(
+        renewed_client,
+        &[
+            "task=1 op=1 status=1 value=0x0",
+            "task=1 op=2 status=1 value=0x0",
+            "task=1 op=2 status=3 value=0x0",
+            "task=1 op=1 status=0 value=0x0",
+        ],
+    )?;
+    verify_ipc(
+        service,
+        &[
+            "task=2 op=2 status=1 value=0x0",
+            "task=2 op=2 status=0 value=0x63",
+            "task=2 op=1 status=0 value=0x0",
+        ],
+    )?;
+    verify_ipc(
+        last,
+        &[
+            "task=1 op=2 status=0 value=0x64",
+            "task=1 op=2 status=4 value=0x0",
+        ],
+    )?;
+    if last
+        .lines()
+        .filter(|line| line.starts_with("Service dispatch: denied task=1"))
+        .count()
+        != 2
+    {
+        return Err("one-shot restart limit was not enforced".into());
+    }
+    Ok(())
+}
+
 fn verify_ipc(log: &str, expected: &[&str]) -> Result<()> {
     let actual = log.lines().filter_map(|line| line.strip_prefix("IPC: "));
     if !actual.eq(expected.iter().copied()) {
@@ -447,6 +538,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
         Probe::UserExit => 41,
         Probe::UserKernelRead => 43,
         Probe::ServiceFault => 45,
+        Probe::ServiceRestart => 47,
         _ => 37,
     };
     if status.code() != Some(expected_exit) {
@@ -499,7 +591,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     let emergency = verify_emergency_stack(after_switch)?;
     let window = verify_frame_window(after_switch)?;
     if kernel_log.contains("PANIC:") != (mode == Probe::Panic)
-        || kernel_log.contains("FAULT:") != matches!(expected_exit, 37 | 39 | 43 | 45)
+        || kernel_log.contains("FAULT:") != matches!(expected_exit, 37 | 39 | 43 | 45 | 47)
     {
         return Err("unexpected terminal diagnostic".into());
     }
@@ -543,7 +635,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
             }
         }
         Probe::DoubleFault => verify_double_fault(after_switch, emergency)?,
-        Probe::UserExit | Probe::UserKernelRead | Probe::ServiceFault => {
+        Probe::UserExit | Probe::UserKernelRead | Probe::ServiceFault | Probe::ServiceRestart => {
             verify_user(after_switch, private_root, mode)?
         }
     }
@@ -583,6 +675,7 @@ fn main() -> Result<()> {
                     Some("user-probe"),
                     Some("user-kernel-read-probe"),
                     Some("service-fault-probe"),
+                    Some("service-restart-probe"),
                 ] {
                     kernel("clippy", feature)?;
                 }
@@ -609,6 +702,7 @@ fn main() -> Result<()> {
                     ("user-probe", Probe::UserExit),
                     ("user-kernel-read-probe", Probe::UserKernelRead),
                     ("service-fault-probe", Probe::ServiceFault),
+                    ("service-restart-probe", Probe::ServiceRestart),
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }

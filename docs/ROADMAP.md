@@ -12,6 +12,7 @@
 | 008 Capability-checked IPC | Send and receive one word through a bounded mailbox. Verify allowed calls, denied handles and rights, backpressure, and draining after sender exit. |
 | 009 First user service | Run an increment service behind capability-checked request and reply mailboxes. Resume the client after service exit or fault and verify its result. |
 | 010 Task frame reclamation | Retire each task under the bootstrap root, scrub its private frames, and verify that the frame allocator can issue them again. |
+| 011 Service restart | Rebuild the service once on its five reclaimed frames. Reject the previous generation's IPC handles and verify a new reply after a service fault. |
 | Following milestones | Extend the service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Scheduler policy, message formats and capability representation remain open until there are concrete clients and workloads.

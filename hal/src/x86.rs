@@ -117,7 +117,9 @@ static mut IDT: [Gate; IDT_ENTRIES] = [Gate::EMPTY; IDT_ENTRIES];
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct UserContext {
-    registers: [u64; 14],
+    registers: [u64; 12],
+    rdx: u64,
+    rcx: u64,
     rax: u64,
     rip: u64,
     cs: u64,
@@ -129,6 +131,7 @@ pub struct UserContext {
 const _: () = {
     assert!(size_of::<UserContext>() == 160);
     assert!(offset_of!(UserContext, rip) == 120);
+    assert!(offset_of!(UserContext, rdx) == 96);
 };
 
 impl UserContext {
@@ -138,6 +141,14 @@ impl UserContext {
 
     pub fn set_status(&mut self, status: u64) {
         self.rax = status;
+    }
+
+    pub fn operation(&self) -> u64 {
+        self.rax
+    }
+
+    pub fn set_value(&mut self, value: u64) {
+        self.rdx = value;
     }
 }
 
@@ -155,7 +166,7 @@ unsafe extern "C" {
     fn nova_user_exit_stub();
     fn nova_user_ipc_stub();
     fn nova_run_service_stub();
-    fn nova_enter_user(root: u64, entry: u64, stack_top: u64, task_id: u64) -> !;
+    fn nova_enter_user(root: u64, entry: u64, stack_top: u64, task_id: u64, generation: u64) -> !;
     fn nova_resume_user(root: u64, context: *const UserContext) -> !;
 }
 
@@ -233,9 +244,15 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack
 /// Enter only from ring zero with the user segments and RSP0 installed.
 /// The root must preserve the active kernel code, stack and descriptor mappings.
 /// Its entry and user stack must be mapped at ring three. This abandons the caller.
-pub unsafe fn enter_user(root: u64, entry: u64, stack_top: u64, task_id: u64) -> ! {
+pub unsafe fn enter_user(
+    root: u64,
+    entry: u64,
+    stack_top: u64,
+    task_id: u64,
+    generation: u64,
+) -> ! {
     // SAFETY: The caller supplies a complete root with the kernel and user mappings.
-    unsafe { nova_enter_user(root, entry, stack_top, task_id) }
+    unsafe { nova_enter_user(root, entry, stack_top, task_id, generation) }
 }
 
 /// # Safety

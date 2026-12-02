@@ -19,7 +19,8 @@ fn returned_frames_are_reused_before_untouched_frames() {
         allocator.release(second).unwrap();
     }
     assert_eq!(allocator.allocate().unwrap().start(), 2 * FRAME_SIZE);
-    assert_eq!(allocator.allocate().unwrap().start(), FRAME_SIZE);
+    assert_eq!(allocator.allocate_recycled().unwrap().start(), FRAME_SIZE);
+    assert!(allocator.allocate_recycled().is_none());
     assert_eq!(allocator.allocate().unwrap().start(), 3 * FRAME_SIZE);
     assert!(allocator.allocate().is_none());
 }
