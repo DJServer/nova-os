@@ -2,7 +2,9 @@
 
 use core::{ops::Range, slice};
 
+pub mod elf;
 pub mod ipc;
+pub mod user;
 
 pub const FRAME_SIZE: u64 = 4096;
 pub const RECYCLED_FRAME_CAPACITY: usize = 16;

@@ -17,9 +17,10 @@ const EXCEPTION_COUNT: usize = 32;
 const GDT_ENTRIES: usize = 7;
 const USER_DATA: u16 = 0x2b;
 const USER_CODE: u16 = 0x33;
-pub const USER_EXIT_VECTOR: u64 = 0x80;
-pub const USER_IPC_VECTOR: u64 = 0x81;
-pub const USER_RUN_SERVICE_VECTOR: u64 = 0x82;
+pub use nova_abi::user::{
+    EXIT_VECTOR as USER_EXIT_VECTOR, IPC_VECTOR as USER_IPC_VECTOR,
+    RUN_SERVICE_VECTOR as USER_RUN_SERVICE_VECTOR,
+};
 const IDT_ENTRIES: usize = USER_RUN_SERVICE_VECTOR as usize + 1;
 const DOUBLE_FAULT_IST: u8 = 1;
 pub const DOUBLE_FAULT_VECTOR: u64 = 8;

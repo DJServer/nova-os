@@ -1,5 +1,5 @@
 [workspace]
-members = ["abi", "boot", "hal", "kernel", "tools/xtask", "tests"]
+members = ["abi", "boot", "hal", "kernel", "user", "tools/xtask", "tests"]
 default-members = ["abi", "tools/xtask", "tests"]
 resolver = "3"
 

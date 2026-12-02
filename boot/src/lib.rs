@@ -26,13 +26,64 @@ struct HhdmResponse {
     offset: u64,
 }
 
+#[repr(C)]
+struct ModuleResponse {
+    _revision: u64,
+    count: u64,
+    files: *const *const ModuleFile,
+}
+
+#[repr(C)]
+struct ModuleFile {
+    _revision: u64,
+    address: *const u8,
+    size: u64,
+}
+
 unsafe extern "C" {
     static nova_base_revision: u64;
     static nova_memory_response: *const MemoryResponse;
     static nova_executable_address_response: *const ExecutableAddressResponse;
     static nova_hhdm_response: *const HhdmResponse;
+    static nova_module_response: *const ModuleResponse;
     static __nova_kernel_start: u8;
     static __nova_kernel_end: u8;
+}
+
+/// Copy the single configured file while Limine's mappings are still active.
+///
+/// # Safety
+/// Limine must supply immutable, initialized objects and module bytes for the
+/// claimed extent. The destination must belong to the kernel and be disjoint.
+pub unsafe fn copy_user_module(storage: &mut [u8]) -> Result<&[u8], &'static str> {
+    // SAFETY: Limine finished writing the retained request slot before entry.
+    let response = unsafe { (&raw const nova_module_response).read_volatile() };
+    if !valid(response, 1) {
+        return Err("missing Limine module response");
+    }
+    // SAFETY: The trusted loader initialized the checked response prefix.
+    let response = unsafe { &*response };
+    if response.count != 1 || !valid(response.files, 1) {
+        return Err("expected one Limine module");
+    }
+    // SAFETY: The loader supplies the one pointer checked above.
+    let file = unsafe { response.files.read() };
+    if !valid(file, 1) {
+        return Err("invalid Limine module descriptor");
+    }
+    // SAFETY: The loader supplies the checked revision-zero descriptor prefix.
+    let file = unsafe { &*file };
+    let size = usize::try_from(file.size).map_err(|_| "Limine module too large")?;
+    let destination = storage
+        .get_mut(..size)
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or("invalid Limine module size")?;
+    if !valid(file.address, size) {
+        return Err("invalid Limine module address");
+    }
+    // SAFETY: The loader supplies initialized bytes, bounded by the kernel's storage.
+    destination.copy_from_slice(unsafe { slice::from_raw_parts(file.address, size) });
+    Ok(destination)
 }
 
 fn valid<T>(p: *const T, n: usize) -> bool {

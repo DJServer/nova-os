@@ -16,6 +16,9 @@ dependencies = [
 [[package]]
 name = "nova-hal"
 version = "0.1.0"
+dependencies = [
+ "nova-abi",
+]
 
 [[package]]
 name = "nova-kernel"
@@ -34,5 +37,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-user"
+version = "0.1.0"
+dependencies = [
+ "nova-abi",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "nova-abi",
+]

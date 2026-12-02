@@ -1,0 +1,18 @@
+use crate::FRAME_SIZE;
+
+pub const TEXT_BASE: u64 = 0x40_0000;
+pub const DATA_BASE: u64 = TEXT_BASE + FRAME_SIZE;
+pub const STACK_BASE: u64 = DATA_BASE + 2 * FRAME_SIZE;
+pub const STACK_TOP: u64 = STACK_BASE + FRAME_SIZE;
+
+pub const EXIT_VECTOR: u64 = 0x80;
+pub const IPC_VECTOR: u64 = 0x81;
+pub const RUN_SERVICE_VECTOR: u64 = 0x82;
+pub const DISPATCH: u64 = 0;
+pub const RESTART: u64 = 1;
+
+pub const SEND_HANDLE: u64 = 0x10;
+pub const RECEIVE_HANDLE: u64 = 0x20;
+pub const REPLY_SEND_HANDLE: u64 = 0x30;
+pub const REPLY_RECEIVE_HANDLE: u64 = 0x40;
+pub const GENERATION_STRIDE: u64 = 0x100;

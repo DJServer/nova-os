@@ -8,6 +8,7 @@ On QEMU's q35 PC, EDK II opens the fallback EFI executable from a FAT volume. Li
 | abi | Physical memory descriptor, map validation and physical frame allocation |
 | hal | x86 port I/O, descriptor tables and TSS, CR3 and stack switch, and exception stubs |
 | kernel | Entry, frame ownership, page-table layout, scoped frame mapping and fatal exception diagnostics |
+| user | Separately linked demonstration executable for the client and increment service |
 | tools/xtask | Host-side build orchestration, disk packaging and QEMU supervision |
 | tests | Integration coverage of memory validation and frame allocation from a consumer crate |
 
@@ -15,10 +16,10 @@ The linker separates loader-writable requests, executable text, read-only consta
 
 The microkernel design and implementation boundary are recorded in [ADR 0001](adr/0001-kernel-architecture.md). The boot protocol and toolchain pins are recorded in [ADR 0002](adr/0002-boot-protocol.md) and [ADR 0003](adr/0003-language-and-toolchain.md). See [ADR 0004](adr/0004-physical-frame-ownership.md), [ADR 0005](adr/0005-kernel-address-space.md), [ADR 0006](adr/0006-frame-window.md) and [ADR 0007](adr/0007-double-fault-stack.md) for memory ownership, address-space policy, temporary mappings and the double-fault stack.
 
-The kernel root uses supervisor mappings only. Both task roots share its upper-half mappings and have independent lower-half page tables. The tasks share the read-only payload code and each owns a separate writable stack frame. The client can suspend at a dispatch gate. The service's terminal gate closes its capabilities and restores the saved client context. See [ADR 0009](adr/0009-task-address-spaces.md) and [ADR 0011](adr/0011-first-user-service.md).
+The kernel root uses supervisor mappings only. Both task roots share its upper-half mappings and have independent lower-half page tables. Limine supplies the separate user ELF, and the kernel validates its headers and copies its text to a shared read-only executable page. Each task owns private data and stack pages. The client can suspend at a dispatch gate. The service's terminal gate closes its capabilities and restores the saved client context. See [ADR 0009](adr/0009-task-address-spaces.md), [ADR 0011](adr/0011-first-user-service.md) and [ADR 0014](adr/0014-user-elf.md).
 
 The returning IPC gate identifies the caller from its hardware root and accesses the applicable kernel-owned request or reply mailbox through per-task capabilities. See [ADR 0010](adr/0010-capability-mailbox.md).
 
-Terminal paths switch to the bootstrap root, remove the task and scrub and recycle its five private frames. The service's frames are reusable before the kernel restores the client. See [ADR 0012](adr/0012-task-frame-reclamation.md).
+Terminal paths switch to the bootstrap root, remove the task and scrub and recycle its six private frames. The service's frames are reusable before the kernel restores the client. See [ADR 0012](adr/0012-task-frame-reclamation.md).
 
 The client can request one restart after the service stops. The kernel rebuilds the service address space using its reclaimed frames and establishes a new generation of capabilities and mailboxes. See [ADR 0013](adr/0013-service-restart.md).

@@ -1,3 +1,4 @@
+use nova_abi::{FRAME_SIZE, user};
 use std::{
     env,
     error::Error,
@@ -14,7 +15,6 @@ const TARGET: &str = "x86_64-unknown-none";
 const OUTPUT: &str = "target/genesis";
 const EFI: &str = "boot/vendor/limine/BOOTX64.EFI";
 const MIB: u64 = 1024 * 1024;
-const FRAME_SIZE: u64 = 4096;
 
 fn checked(command: &mut Command) -> Result<()> {
     let status = command.status()?;
@@ -37,7 +37,7 @@ fn build_dir(feature: Option<&str>) -> PathBuf {
     }
 }
 
-fn kernel(action: &str, feature: Option<&str>) -> Result<()> {
+fn freestanding(action: &str, package: &str, feature: Option<&str>) -> Result<()> {
     let mut cmd = cargo();
     cmd.env("CARGO_TARGET_DIR", build_dir(feature));
     cmd.args([
@@ -47,7 +47,7 @@ fn kernel(action: &str, feature: Option<&str>) -> Result<()> {
         "--target",
         TARGET,
         "-p",
-        "nova-kernel",
+        package,
     ]);
     if let Some(f) = feature {
         cmd.args(["--features", f]);
@@ -56,6 +56,13 @@ fn kernel(action: &str, feature: Option<&str>) -> Result<()> {
         cmd.args(["--", "-D", "warnings"]);
     }
     checked(&mut cmd)
+}
+
+fn artifact(package: &str, feature: Option<&str>) -> PathBuf {
+    build_dir(feature)
+        .join(TARGET)
+        .join("release")
+        .join(package)
 }
 
 fn mtool(name: &str, img: &Path, args: &[&str]) -> Result<()> {
@@ -70,7 +77,23 @@ fn mtool(name: &str, img: &Path, args: &[&str]) -> Result<()> {
 }
 
 fn image(feature: Option<&str>) -> Result<PathBuf> {
-    kernel("build", feature)?;
+    let (kernel_feature, user_feature) = match feature {
+        Some("user-kernel-read-probe" | "user-text-write-probe" | "user-data-execute-probe") => {
+            (Some("user-probe"), feature)
+        }
+        Some("service-fault-probe" | "service-restart-probe") => (feature, feature),
+        Some("invalid-user-elf-probe") => (Some("smoke"), None),
+        _ => (feature, None),
+    };
+    freestanding("build", "nova-kernel", kernel_feature)?;
+    let user_elf = if feature == Some("invalid-user-elf-probe") {
+        let path = Path::new(OUTPUT).join("invalid-user.elf");
+        fs::write(&path, b"invalid user ELF")?;
+        path
+    } else {
+        freestanding("build", "nova-user", user_feature)?;
+        artifact("nova-user", user_feature)
+    };
     let name = feature.unwrap_or("novaos");
     let img = Path::new(OUTPUT).join("staging.img");
     fs::File::create(&img)?.set_len(16 * 1024 * 1024)?;
@@ -84,12 +107,16 @@ fn image(feature: Option<&str>) -> Result<PathBuf> {
     ] {
         mtool("mcopy", &img, &[src, dst])?;
     }
-    let elf = build_dir(feature).join(TARGET).join("release/nova-kernel");
-    mtool(
-        "mcopy",
-        &img,
-        &[elf.to_str().ok_or("invalid ELF path")?, "::/kernel.elf"],
-    )?;
+    for (src, dst) in [
+        (artifact("nova-kernel", kernel_feature), "::/kernel.elf"),
+        (user_elf, "::/user.elf"),
+    ] {
+        mtool(
+            "mcopy",
+            &img,
+            &[src.to_str().ok_or("invalid ELF path")?, dst],
+        )?;
+    }
     let dest = Path::new(OUTPUT).join(format!("{name}.img"));
     fs::rename(img, &dest)?;
     println!("Image {}", dest.display());
@@ -172,6 +199,9 @@ enum Probe {
     DoubleFault,
     UserExit,
     UserKernelRead,
+    UserTextWrite,
+    UserDataExecute,
+    InvalidUserElf,
     ServiceFault,
     ServiceRestart,
 }
@@ -263,24 +293,50 @@ fn verify_double_fault(log: &str, stack: Range<u64>) -> Result<()> {
     Ok(())
 }
 
-fn verify_task_launch(log: &str, id: u8) -> Result<(u64, u64)> {
+const DEMO_ENTRY: u64 = user::TEXT_BASE + 16;
+
+#[derive(PartialEq, Eq)]
+struct TaskLaunch {
+    root: u64,
+    stack: u64,
+    data: u64,
+}
+
+impl TaskLaunch {
+    fn disjoint(&self, other: &Self) -> bool {
+        let frames = [self.root, self.stack, self.data];
+        [other.root, other.stack, other.data]
+            .iter()
+            .all(|frame| !frames.contains(frame))
+    }
+}
+
+fn verify_task_launch(log: &str, id: u8) -> Result<TaskLaunch> {
     let setup = serial_value(log, &format!("Task {id}: CR3="))?;
     let (root, rest) = setup
         .split_once(" frame=")
         .ok_or("missing physical stack frame")?;
-    let (frame, rest) = rest.split_once(" entry=").ok_or("missing user entry")?;
+    let (frame, rest) = rest.split_once(" data=").ok_or("missing user data frame")?;
+    let (data, rest) = rest.split_once(" entry=").ok_or("missing user entry")?;
     let (entry, stack) = rest.split_once(" stack=").ok_or("missing user stack")?;
-    let (root, frame) = (hex(root)?, hex(frame)?);
+    let (root, frame, data) = (hex(root)?, hex(frame)?, hex(data)?);
     let (entry, stack) = (hex(entry)?, hex(stack)?);
-    if entry != 0x40_0000
-        || stack != entry + 3 * FRAME_SIZE
+    if entry != DEMO_ENTRY
+        || stack != user::STACK_TOP
         || root == frame
-        || !root.is_multiple_of(FRAME_SIZE)
-        || !frame.is_multiple_of(FRAME_SIZE)
+        || frame == data
+        || data == root
+        || [root, frame, data]
+            .iter()
+            .any(|addr| !addr.is_multiple_of(FRAME_SIZE))
     {
         return Err("unexpected user mappings".into());
     }
-    Ok((root, frame))
+    Ok(TaskLaunch {
+        root,
+        stack: frame,
+        data,
+    })
 }
 
 fn verify_reclaimed(log: &str, id: u8, kernel_root: u64, retired_root: Option<u64>) -> Result<u64> {
@@ -300,8 +356,8 @@ fn verify_reclaimed(log: &str, id: u8, kernel_root: u64, retired_root: Option<u6
         || retired == kernel_root
         || !retired.is_multiple_of(FRAME_SIZE)
         || retired_root.is_some_and(|expected| retired != expected)
-        || count.trim_end() != "5"
-        || serial_value(after, &format!("Task {id} reuse: "))? != "5 zeroed frames"
+        || count.trim_end() != "6"
+        || serial_value(after, &format!("Task {id} reuse: "))? != "6 zeroed frames"
     {
         return Err("task frames were not scrubbed and recycled under the bootstrap root".into());
     }
@@ -309,36 +365,52 @@ fn verify_reclaimed(log: &str, id: u8, kernel_root: u64, retired_root: Option<u6
 }
 
 fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
-    let (first_root, first_stack) = verify_task_launch(log, 1)?;
+    let client = verify_task_launch(log, 1)?;
+    let first_root = client.root;
     if first_root == kernel_root {
         return Err("first task reused the kernel root".into());
     }
     if mode == Probe::ServiceRestart {
-        return verify_service_restart(log, kernel_root, first_root, first_stack);
+        return verify_service_restart(log, kernel_root, client);
     }
-    if mode == Probe::UserKernelRead {
+    if matches!(
+        mode,
+        Probe::UserKernelRead | Probe::UserTextWrite | Probe::UserDataExecute
+    ) {
+        let (expected_error, target) = match mode {
+            Probe::UserKernelRead => (0x5, 0xffff_ffff_8000_0000),
+            Probe::UserTextWrite => (0x7, DEMO_ENTRY),
+            _ => (0x15, user::DATA_BASE + 4),
+        };
         let fault = serial_value(log, "User FAULT: CPL=3 vector=14 error=")?;
         let (error, location) = fault.split_once(" rip=").ok_or("missing user RIP")?;
         let (rip, address) = location.split_once(" cr2=").ok_or("missing user CR2")?;
         let address = address
             .strip_suffix(" rsp0=verified")
             .ok_or("unverified ring-zero stack")?;
-        if hex(error)? != 0x5
-            || hex(address)? != 0xffff_ffff_8000_0000
-            || !(0x40_0000..0x40_0000 + FRAME_SIZE).contains(&hex(rip)?)
+        let rip = hex(rip)?;
+        let expected_rip = if mode == Probe::UserDataExecute {
+            target..target + 1
+        } else {
+            user::TEXT_BASE..user::TEXT_BASE + FRAME_SIZE
+        };
+        if hex(error)? != expected_error
+            || hex(address)? != target
+            || !expected_rip.contains(&rip)
             || log.lines().any(|line| line.starts_with("Task 2:"))
             || log.lines().any(|line| line.starts_with("IPC: "))
         {
-            return Err("user read did not fault on the supervisor page".into());
+            return Err("user page fault did not match the permission probe".into());
         }
         verify_reclaimed(log, 1, kernel_root, Some(first_root))?;
         if verify_reclaimed(log, 2, kernel_root, None)? == first_root {
             return Err("unstarted service reused the retired client root".into());
         }
     } else {
-        let (second_root, second_stack) = verify_task_launch(log, 2)?;
-        if second_root == kernel_root || second_root == first_root || second_stack == first_stack {
-            return Err("tasks did not have distinct roots and stacks".into());
+        let service = verify_task_launch(log, 2)?;
+        let second_root = service.root;
+        if second_root == kernel_root || !service.disjoint(&client) {
+            return Err("tasks did not have distinct roots, stacks and data".into());
         }
         let (first, rest) = log.split_once("\nTask 2: ").ok_or("missing task switch")?;
         let (second, resumed) = rest
@@ -365,7 +437,7 @@ fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
         verify_reclaimed(last, 1, kernel_root, Some(first_root))?;
         if faulted {
             let rip = hex(serial_value(second, "User FAULT: task=2 vector=6 rip=")?)?;
-            if !(0x40_0000..0x40_0000 + FRAME_SIZE).contains(&rip)
+            if !(user::TEXT_BASE..user::TEXT_BASE + FRAME_SIZE).contains(&rip)
                 || second.lines().any(|line| line.starts_with("Task 2 exit:"))
             {
                 return Err("service did not fault in its user payload".into());
@@ -409,20 +481,18 @@ fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
     Ok(())
 }
 
-fn verify_service_restart(
-    log: &str,
-    kernel_root: u64,
-    client_root: u64,
-    client_stack: u64,
-) -> Result<()> {
+fn verify_service_restart(log: &str, kernel_root: u64, client: TaskLaunch) -> Result<()> {
+    let client_root = client.root;
     let (first, restart) = log
         .split_once("\nService restart: ")
         .ok_or("missing service restart")?;
     let (report, second) = restart
         .split_once('\n')
         .ok_or("incomplete restart report")?;
-    let (service_root, service_stack) = verify_task_launch(first, 2)?;
-    if service_root == client_root || service_root == kernel_root || service_stack == client_stack {
+    let service_layout = verify_task_launch(first, 2)?;
+    let service_root = service_layout.root;
+    let service_stack = service_layout.stack;
+    if service_root == kernel_root || !service_layout.disjoint(&client) {
         return Err("first service lacked an independent address space".into());
     }
     let (fault_service, first_resume) = first
@@ -432,17 +502,17 @@ fn verify_service_restart(
         fault_service,
         "User FAULT: task=2 vector=6 rip=",
     )?)?;
-    if !(0x40_0000..0x40_0000 + FRAME_SIZE).contains(&rip)
+    if !(user::TEXT_BASE..user::TEXT_BASE + FRAME_SIZE).contains(&rip)
         || !first_resume.starts_with(&format!("CR3=0x{client_root:x} service=faulted"))
     {
         return Err("first service fault did not return to the live client".into());
     }
     verify_reclaimed(fault_service, 2, kernel_root, Some(service_root))?;
     verify_ipc(first_resume, &["task=1 op=2 status=4 value=0x0"])?;
-    let (new_root, new_stack) = verify_task_launch(second, 2)?;
+    let replacement = verify_task_launch(second, 2)?;
     let expected =
-        format!("generation=2 root=0x{service_root:x} stack_frame=0x{service_stack:x} reused=5");
-    if report.trim_end() != expected || (new_root, new_stack) != (service_root, service_stack) {
+        format!("generation=2 root=0x{service_root:x} stack_frame=0x{service_stack:x} reused=6");
+    if report.trim_end() != expected || replacement != service_layout {
         return Err("restarted service did not reuse its retired frames".into());
     }
 
@@ -536,9 +606,10 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
         Probe::Panic => 35,
         Probe::DoubleFault => 39,
         Probe::UserExit => 41,
-        Probe::UserKernelRead => 43,
+        Probe::UserKernelRead | Probe::UserTextWrite | Probe::UserDataExecute => 43,
         Probe::ServiceFault => 45,
         Probe::ServiceRestart => 47,
+        Probe::InvalidUserElf => 49,
         _ => 37,
     };
     if status.code() != Some(expected_exit) {
@@ -584,12 +655,25 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     if loader_root == private_root
         || !loader_root.is_multiple_of(FRAME_SIZE)
         || !private_root.is_multiple_of(FRAME_SIZE)
-        || !(15..=frames.saturating_sub(4)).contains(&table_frames)
+        || !(7..=frames.saturating_sub(2)).contains(&table_frames)
     {
         return Err("invalid private address-space transition".into());
     }
     let emergency = verify_emergency_stack(after_switch)?;
     let window = verify_frame_window(after_switch)?;
+    if mode != Probe::InvalidUserElf {
+        let report = serial_value(after_switch, "User ELF: ")?;
+        let (entry, segments) = report.split_once(" text=").ok_or("missing ELF text size")?;
+        let (size, data) = segments
+            .split_once(" data=")
+            .ok_or("missing ELF data size")?;
+        if entry != format!("entry=0x{DEMO_ENTRY:x}")
+            || !(17..=FRAME_SIZE).contains(&size.parse()?)
+            || data != "5 bss=1"
+        {
+            return Err("unexpected user ELF layout".into());
+        }
+    }
     if kernel_log.contains("PANIC:") != (mode == Probe::Panic)
         || kernel_log.contains("FAULT:") != matches!(expected_exit, 37 | 39 | 43 | 45 | 47)
     {
@@ -635,8 +719,20 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
             }
         }
         Probe::DoubleFault => verify_double_fault(after_switch, emergency)?,
-        Probe::UserExit | Probe::UserKernelRead | Probe::ServiceFault | Probe::ServiceRestart => {
-            verify_user(after_switch, private_root, mode)?
+        Probe::UserExit
+        | Probe::UserKernelRead
+        | Probe::UserTextWrite
+        | Probe::UserDataExecute
+        | Probe::ServiceFault
+        | Probe::ServiceRestart => verify_user(after_switch, private_root, mode)?,
+        Probe::InvalidUserElf => {
+            if serial_value(after_switch, "User ELF rejected: ")? != "unsupported ELF header"
+                || after_switch
+                    .lines()
+                    .any(|line| line.starts_with("Task ") || line.starts_with("User ELF: "))
+            {
+                return Err("invalid user ELF was not rejected before starting a task".into());
+            }
         }
     }
     Ok(usable)
@@ -649,7 +745,10 @@ fn main() -> Result<()> {
     lock.lock()?;
     match env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [task] => match task.as_str() {
-            "build" => kernel("build", None),
+            "build" => {
+                freestanding("build", "nova-kernel", None)?;
+                freestanding("build", "nova-user", None)
+            }
             "image" => image(None).map(|_| ()),
             "run" => checked(qemu(&image(None)?, 128)?.args(["-serial", "mon:stdio"])),
             "check" => {
@@ -673,11 +772,20 @@ fn main() -> Result<()> {
                     Some("fault-window-execute-probe"),
                     Some("fault-double-probe"),
                     Some("user-probe"),
-                    Some("user-kernel-read-probe"),
                     Some("service-fault-probe"),
                     Some("service-restart-probe"),
                 ] {
-                    kernel("clippy", feature)?;
+                    freestanding("clippy", "nova-kernel", feature)?;
+                }
+                for feature in [
+                    None,
+                    Some("user-kernel-read-probe"),
+                    Some("user-text-write-probe"),
+                    Some("user-data-execute-probe"),
+                    Some("service-fault-probe"),
+                    Some("service-restart-probe"),
+                ] {
+                    freestanding("clippy", "nova-user", feature)?;
                 }
                 Ok(())
             }
@@ -703,6 +811,9 @@ fn main() -> Result<()> {
                     ("user-kernel-read-probe", Probe::UserKernelRead),
                     ("service-fault-probe", Probe::ServiceFault),
                     ("service-restart-probe", Probe::ServiceRestart),
+                    ("user-text-write-probe", Probe::UserTextWrite),
+                    ("user-data-execute-probe", Probe::UserDataExecute),
+                    ("invalid-user-elf-probe", Probe::InvalidUserElf),
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }

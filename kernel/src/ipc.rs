@@ -4,15 +4,9 @@ use nova_hal::Serial;
 
 use crate::{paging::TASK_COUNT, tasks};
 
-pub const SEND_HANDLE: u64 = 0x10;
-pub const RECEIVE_HANDLE: u64 = 0x20;
-pub const REPLY_SEND_HANDLE: u64 = 0x30;
-pub const REPLY_RECEIVE_HANDLE: u64 = 0x40;
-pub const REQUEST: u64 = 41;
-pub const EXPECTED_REPLY: u64 = 42;
-pub const GENERATION_STRIDE: u64 = 0x100;
-pub const RETRY_REQUEST: u64 = 99;
-pub const RETRY_REPLY: u64 = 100;
+use nova_abi::user::{
+    GENERATION_STRIDE, RECEIVE_HANDLE, REPLY_RECEIVE_HANDLE, REPLY_SEND_HANDLE, SEND_HANDLE,
+};
 
 #[derive(Clone, Copy)]
 struct Binding {

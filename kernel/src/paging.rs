@@ -1,5 +1,5 @@
 use core::{marker::PhantomData, mem::size_of, ops::Range, ptr};
-use nova_abi::{FRAME_SIZE, FrameAllocator, PhysicalFrame};
+use nova_abi::{FRAME_SIZE, FrameAllocator, PhysicalFrame, elf::UserElf, user};
 use nova_hal::x86;
 
 const PRESENT: u64 = 1;
@@ -10,13 +10,10 @@ const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const WINDOW_TABLE_ADDRESS: u64 = 0xffff_ff00_0000_0000;
 pub const FRAME_WINDOW_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + FRAME_SIZE;
 pub const FRAME_WORDS: usize = FRAME_SIZE as usize / size_of::<u64>();
-pub const USER_ENTRY: u64 = 0x40_0000;
-const USER_STACK: u64 = USER_ENTRY + 2 * FRAME_SIZE;
-pub const USER_STACK_TOP: u64 = USER_STACK + FRAME_SIZE;
 pub const TASK_COUNT: usize = 2;
 const TASK_TABLE_FRAMES: usize = 4;
-pub const TASK_OWNED_FRAMES: usize = TASK_TABLE_FRAMES + 1;
-const _: () = assert!(USER_ENTRY >> 21 == USER_STACK >> 21);
+pub const TASK_OWNED_FRAMES: usize = TASK_TABLE_FRAMES + 2;
+const _: () = assert!(user::TEXT_BASE >> 21 == user::STACK_BASE >> 21);
 
 unsafe extern "C" {
     static __nova_kernel_start: u8;
@@ -24,27 +21,28 @@ unsafe extern "C" {
     static __nova_rodata_start: u8;
     static __nova_data_start: u8;
     static __nova_double_fault_stack_bottom: u8;
-    static __nova_user_image: u8;
+    static __nova_double_fault_stack_top: u8;
     static __nova_kernel_end: u8;
 }
 
 pub fn double_fault_stack() -> Range<u64> {
     let bottom = (&raw const __nova_double_fault_stack_bottom).addr() as u64;
-    let top = (&raw const __nova_user_image).addr() as u64;
+    let top = (&raw const __nova_double_fault_stack_top).addr() as u64;
     bottom..top
 }
 
 pub struct KernelPageTables {
     root: u64,
-    tasks: [TaskAddressSpace; TASK_COUNT],
-    template: TaskTemplate,
+    upper: [u64; 256],
     pub loader_alias: u64,
     pub used_frames: u64,
 }
 
 pub struct TaskAddressSpace {
     tables: [PhysicalFrame; TASK_TABLE_FRAMES],
+    data: PhysicalFrame,
     stack: PhysicalFrame,
+    pub entry: u64,
 }
 
 impl TaskAddressSpace {
@@ -56,45 +54,40 @@ impl TaskAddressSpace {
         self.stack.start()
     }
 
+    pub fn data_frame(&self) -> u64 {
+        self.data.start()
+    }
+
     pub fn into_frames(self) -> [PhysicalFrame; TASK_OWNED_FRAMES] {
         let [root, pdpt, directory, leaf] = self.tables;
-        [root, pdpt, directory, leaf, self.stack]
+        [root, pdpt, directory, leaf, self.data, self.stack]
     }
 }
 
 pub struct TaskTemplate {
     upper: [u64; 256],
-    user_code: u64,
+    code: PhysicalFrame,
+    data: &'static [u8],
+    entry: u64,
 }
 
 impl TaskTemplate {
-    fn build(
+    pub fn allocate(
         &self,
-        frames: [PhysicalFrame; TASK_OWNED_FRAMES],
-        mut write: impl FnMut(PhysicalFrame, &[u64; FRAME_WORDS]) -> Result<PhysicalFrame, &'static str>,
+        allocator: &mut FrameAllocator<'_>,
+        window: &mut FrameWindow,
     ) -> Result<TaskAddressSpace, &'static str> {
-        let [root, pdpt, directory, leaf, stack] = frames;
-        let branch = PRESENT | WRITE | USER;
-        let mut words = [0; FRAME_WORDS];
-        words[256..].copy_from_slice(&self.upper);
-        words[table_index(USER_ENTRY, 39)] = pdpt.start() | branch;
-        let root = write(root, &words)?;
-        words.fill(0);
-        words[table_index(USER_ENTRY, 30)] = directory.start() | branch;
-        let pdpt = write(pdpt, &words)?;
-        words.fill(0);
-        words[table_index(USER_ENTRY, 21)] = leaf.start() | branch;
-        let directory = write(directory, &words)?;
-        words.fill(0);
-        words[table_index(USER_ENTRY, 12)] = self.user_code | PRESENT | USER;
-        words[table_index(USER_STACK, 12)] = stack.start() | branch | NO_EXECUTE;
-        let leaf = write(leaf, &words)?;
-        words.fill(0);
-        let stack = write(stack, &words)?;
-        Ok(TaskAddressSpace {
-            tables: [root, pdpt, directory, leaf],
-            stack,
-        })
+        self.rebuild(
+            window,
+            [
+                allocate_frame(allocator)?,
+                allocate_frame(allocator)?,
+                allocate_frame(allocator)?,
+                allocate_frame(allocator)?,
+                allocate_frame(allocator)?,
+                allocate_frame(allocator)?,
+            ],
+        )
     }
 
     pub fn rebuild(
@@ -102,17 +95,68 @@ impl TaskTemplate {
         window: &mut FrameWindow,
         frames: [PhysicalFrame; TASK_OWNED_FRAMES],
     ) -> Result<TaskAddressSpace, &'static str> {
-        self.build(frames, |frame, words| {
-            let mut mapped = WindowFrame::new(frame);
-            window.with_frame(&mut mapped, |page| {
-                for (index, &word) in words.iter().enumerate().filter(|(_, word)| **word != 0) {
-                    page.write_word(index, word)?;
-                }
-                Ok(())
-            })??;
-            Ok(mapped.into_physical())
+        let [root, pdpt, directory, leaf, data, stack] = frames;
+        let branch = PRESENT | WRITE | USER;
+        let mut words = [0; FRAME_WORDS];
+        words[256..].copy_from_slice(&self.upper);
+        words[table_index(user::TEXT_BASE, 39)] = pdpt.start() | branch;
+        let root = initialize_table(window, root, &words)?;
+        words.fill(0);
+        words[table_index(user::TEXT_BASE, 30)] = directory.start() | branch;
+        let pdpt = initialize_table(window, pdpt, &words)?;
+        words.fill(0);
+        words[table_index(user::TEXT_BASE, 21)] = leaf.start() | branch;
+        let directory = initialize_table(window, directory, &words)?;
+        words.fill(0);
+        words[table_index(user::TEXT_BASE, 12)] = self.code.start() | PRESENT | USER;
+        words[table_index(user::DATA_BASE, 12)] = data.start() | branch | NO_EXECUTE;
+        words[table_index(user::STACK_BASE, 12)] = stack.start() | branch | NO_EXECUTE;
+        let leaf = initialize_table(window, leaf, &words)?;
+        let data = initialize_bytes(window, data, self.data)?;
+        let stack = initialize_bytes(window, stack, &[])?;
+        Ok(TaskAddressSpace {
+            tables: [root, pdpt, directory, leaf],
+            data,
+            stack,
+            entry: self.entry,
         })
     }
+}
+
+fn allocate_frame(allocator: &mut FrameAllocator<'_>) -> Result<PhysicalFrame, &'static str> {
+    allocator.allocate().ok_or("out of address-space frames")
+}
+
+fn initialize_table(
+    window: &mut FrameWindow,
+    frame: PhysicalFrame,
+    words: &[u64; FRAME_WORDS],
+) -> Result<PhysicalFrame, &'static str> {
+    let mut mapped = WindowFrame::new(frame);
+    window.with_frame(&mut mapped, |page| {
+        for (index, &word) in words.iter().enumerate().filter(|(_, word)| **word != 0) {
+            page.write_word(index, word)?;
+        }
+        Ok(())
+    })??;
+    Ok(mapped.into_physical())
+}
+
+fn initialize_bytes(
+    window: &mut FrameWindow,
+    frame: PhysicalFrame,
+    bytes: &[u8],
+) -> Result<PhysicalFrame, &'static str> {
+    let mut mapped = WindowFrame::new(frame);
+    window.with_frame(&mut mapped, |page| {
+        for (index, chunk) in bytes.chunks(size_of::<u64>()).enumerate() {
+            let mut word = [0; size_of::<u64>()];
+            word[..chunk.len()].copy_from_slice(chunk);
+            page.write_word(index, u64::from_le_bytes(word))?;
+        }
+        Ok(())
+    })??;
+    Ok(mapped.into_physical())
 }
 
 impl KernelPageTables {
@@ -138,7 +182,6 @@ impl KernelPageTables {
             .checked_sub(start)
             .ok_or("invalid linked kernel range")?;
         if start >> 47 != 0x1ffff
-            || end.checked_sub(emergency.end) != Some(FRAME_SIZE)
             || kernel.end.checked_sub(kernel.start) != Some(length)
             || !direct_map.is_multiple_of(FRAME_SIZE)
             || direct_map >> 47 != 0x1ffff
@@ -173,26 +216,14 @@ impl KernelPageTables {
             window_table.physical,
             WRITE | NO_EXECUTE,
         )?;
-        let user_image = kernel.start + (emergency.end - start);
-        if user_image & !ADDRESS_MASK != 0 {
-            return Err("unsupported linked user physical address");
-        }
-        let mut template = TaskTemplate {
-            upper: [0; 256],
-            user_code: user_image,
-        };
+        let mut upper = [0; 256];
         // SAFETY: The initialized bootstrap root has 512 words and is still directly mapped.
         unsafe {
-            ptr::copy_nonoverlapping(root.entries.add(256), template.upper.as_mut_ptr(), 256);
+            ptr::copy_nonoverlapping(root.entries.add(256), upper.as_mut_ptr(), 256);
         }
-        let tasks = [
-            builder.task_address_space(&template)?,
-            builder.task_address_space(&template)?,
-        ];
         Ok(Self {
             root: root.physical,
-            tasks,
-            template,
+            upper,
             loader_alias: root.entries.addr() as u64,
             used_frames: builder.used_frames,
         })
@@ -205,21 +236,29 @@ impl KernelPageTables {
     /// # Safety
     /// Call on the BSP after switching to this root. Keep interrupts masked
     /// and the root active through each frame-window operation.
-    pub unsafe fn activate(
-        self,
-    ) -> Result<(FrameWindow, [TaskAddressSpace; TASK_COUNT], TaskTemplate), &'static str> {
+    pub unsafe fn activate(&self) -> Result<FrameWindow, &'static str> {
         // SAFETY: The BSP is at ring zero with PCID disabled.
         if unsafe { x86::active_root() } != self.root {
             return Err("frame window belongs to a different address space");
         }
-        Ok((
-            FrameWindow {
-                root: self.root,
-                _local: PhantomData,
-            },
-            self.tasks,
-            self.template,
-        ))
+        Ok(FrameWindow {
+            root: self.root,
+            _local: PhantomData,
+        })
+    }
+
+    pub fn load_user(
+        self,
+        window: &mut FrameWindow,
+        allocator: &mut FrameAllocator<'_>,
+        elf: UserElf<'static>,
+    ) -> Result<TaskTemplate, &'static str> {
+        Ok(TaskTemplate {
+            upper: self.upper,
+            code: initialize_bytes(window, allocate_frame(allocator)?, elf.text)?,
+            data: elf.data,
+            entry: elf.entry,
+        })
     }
 }
 
@@ -398,7 +437,7 @@ impl Builder<'_, '_> {
     }
 
     fn new_zeroed_frame(&mut self) -> Result<PhysicalFrame, &'static str> {
-        let frame = self.allocate_frame()?;
+        let frame = allocate_frame(self.allocator)?;
         let backing = self.table(frame.start())?;
         // SAFETY: The allocator just assigned this entire mapped frame to the builder.
         unsafe { backing.entries.write_bytes(0, 512) };
@@ -409,32 +448,6 @@ impl Builder<'_, '_> {
         let frame = self.new_zeroed_frame()?;
         self.used_frames += 1;
         self.table(frame.start())
-    }
-
-    fn task_address_space(
-        &mut self,
-        template: &TaskTemplate,
-    ) -> Result<TaskAddressSpace, &'static str> {
-        let frames = [
-            self.allocate_frame()?,
-            self.allocate_frame()?,
-            self.allocate_frame()?,
-            self.allocate_frame()?,
-            self.allocate_frame()?,
-        ];
-        self.used_frames += TASK_TABLE_FRAMES as u64;
-        template.build(frames, |frame, words| {
-            let mapped = self.table(frame.start())?;
-            // SAFETY: Each unique allocated frame is directly mapped and has FRAME_WORDS slots.
-            unsafe { ptr::copy_nonoverlapping(words.as_ptr(), mapped.entries, FRAME_WORDS) };
-            Ok(frame)
-        })
-    }
-
-    fn allocate_frame(&mut self) -> Result<PhysicalFrame, &'static str> {
-        self.allocator
-            .allocate()
-            .ok_or("out of address-space frames")
     }
 
     fn map(

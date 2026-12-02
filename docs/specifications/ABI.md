@@ -1,8 +1,10 @@
 # ABI boundaries
 
-The pinned Limine x86_64 handoff is the only external binary interface. `nova_abi::Region` represents its memory descriptor layout. The boot crate owns the response headers, pointer array access and assembly request records. The kernel receives a view of its own descriptor buffer, the physical range occupied by the linked executable and the loader's direct-map offset.
+The pinned Limine x86_64 handoff supplies the memory map, kernel base, direct-map offset and user ELF. `nova_abi::Region` represents the memory descriptor layout. The boot crate owns the response headers, pointer array access and assembly request records.
 
-These Rust types can evolve with the workspace. The built-in payload starts with its task ID in RDI and its IPC generation in RDX. It reports a test marker in EAX through interrupt vector 0x80, which completes the current task in the demonstration.
+The experimental user ABI starts the task at the ELF entry with its task ID in RDI and its IPC generation in RDX. It sets RSP to the 16-byte-aligned address 0x404000 and clears the remaining general-purpose registers. Context switches preserve integer registers only. The demonstration reports a test marker in EAX through interrupt vector 0x80, which completes the current task.
+
+The executable is a little-endian x86_64 ELF64 ET_EXEC with exactly two program headers. Both are page-aligned PT_LOAD segments of at most 4 KiB each. The first maps RX at 0x400000, and the second maps RW at 0x401000. File ranges are disjoint and appear in the same order. The entry must fall within file-backed RX bytes. The kernel fills the rest of each page with zeros. This format uses fixed addresses and has no interpreter or dynamic relocations. See the [ELF program-loading specification](https://gabi.xinuos.com/elf/07-pheader.html).
 
 The experimental mailbox gate uses interrupt vector 0x81. RAX selects send (1) or receive (2), RDI carries the caller-local capability handle, and RSI carries the word to send. On return, RAX contains the status and RDX contains the received word on a successful receive or zero otherwise. The gate preserves the other general-purpose registers and restores the user flags and stack.
 

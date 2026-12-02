@@ -1,19 +1,20 @@
 use core::{fmt::Write, mem};
-use nova_abi::ipc::{DENIED, OK};
-use nova_abi::{FrameAllocator, PhysicalFrame, RECYCLED_FRAME_CAPACITY};
+use nova_abi::{
+    FrameAllocator, PhysicalFrame, RECYCLED_FRAME_CAPACITY,
+    ipc::{DENIED, OK},
+    user::{DISPATCH, RESTART, STACK_TOP},
+};
 use nova_hal::{Serial, x86};
 
 use crate::{
     STACK_SIZE, ipc, kernel_stack_bottom,
     paging::{
         FRAME_WORDS, FrameWindow, TASK_COUNT, TASK_OWNED_FRAMES, TaskAddressSpace, TaskTemplate,
-        USER_ENTRY, USER_STACK_TOP, WindowFrame,
+        WindowFrame,
     },
 };
 
 const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642];
-pub const DISPATCH: u64 = 0;
-pub const RESTART: u64 = 1;
 
 const _: () = assert!(RECYCLED_FRAME_CAPACITY >= TASK_COUNT * TASK_OWNED_FRAMES);
 
@@ -50,6 +51,7 @@ pub unsafe fn start(
 ) -> ! {
     assert_ne!(spaces[0].root(), spaces[1].root());
     assert_ne!(spaces[0].stack_frame(), spaces[1].stack_frame());
+    assert_ne!(spaces[0].data_frame(), spaces[1].data_frame());
     // SAFETY: This is the only initialization and no task can run before it.
     unsafe {
         (&raw mut RUNTIME).write(Some(Runtime {
@@ -71,29 +73,26 @@ fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
 }
 
 fn launch(serial: &mut Serial, index: usize) -> ! {
-    let (root, frame) = with_runtime(|runtime| {
+    let (root, frame, data, entry) = with_runtime(|runtime| {
         let task = runtime.tasks[index]
             .as_ref()
             .expect("missing task address space");
-        (task.root(), task.stack_frame())
+        (
+            task.root(),
+            task.stack_frame(),
+            task.data_frame(),
+            task.entry,
+        )
     });
     let id = index + 1;
     writeln!(
         serial,
-        "Task {id}: CR3=0x{root:x} frame=0x{frame:x} entry=0x{USER_ENTRY:x} stack=0x{USER_STACK_TOP:x}"
+        "Task {id}: CR3=0x{root:x} frame=0x{frame:x} data=0x{data:x} entry=0x{entry:x} stack=0x{STACK_TOP:x}"
     )
     .unwrap();
     // SAFETY: The task root preserves the kernel, stack and TSS, with a private
-    // user stack and the linked payload. The arguments identify the task and connection.
-    unsafe {
-        x86::enter_user(
-            root,
-            USER_ENTRY,
-            USER_STACK_TOP,
-            id as u64,
-            ipc::generation(),
-        )
-    }
+    // user stack and the validated ELF entry. Arguments identify the task and connection.
+    unsafe { x86::enter_user(root, entry, STACK_TOP, id as u64, ipc::generation()) }
 }
 
 #[unsafe(no_mangle)]

@@ -1,4 +1,4 @@
-.section .user.text,"ax"
+.section .text.entry,"ax"
 .macro IPC operation, handle, status, value=0
     movabs rsi, \value
     IPC_REGISTER \operation, \handle, \status
@@ -12,9 +12,23 @@
     jne .Luser_failure
 .endm
 
+.fill 16, 1, 0xcc
+.global _start
+_start:
+    cmp dword ptr [rip + .Linitial_word], 0x13572468
+    jne .Luser_failure
+    cmp byte ptr [rip + .Ltask_byte], 0
+    jne .Luser_failure
+    mov byte ptr [rip + .Ltask_byte], dil
 .if {kernel_read}
     movabs rax, 0xffffffff80000000
     mov al, byte ptr [rax]
+.elseif {text_write}
+    mov byte ptr [rip + _start], 0x90
+    ud2
+.elseif {data_execute}
+    call .Lreturn_byte
+    ud2
 .else
     cmp dword ptr [rsp - 4], 0
     jne .Luser_failure
@@ -35,6 +49,8 @@
     cmp r11d, 0x13572468
     jne .Luser_failure
     cmp dword ptr [rsp - 4], 0x4e4f5641
+    jne .Luser_failure
+    cmp byte ptr [rip + .Ltask_byte], 1
     jne .Luser_failure
 .if {service_fault} || {service_restart}
     IPC {receive}, {reply_receive_handle}, {closed}
@@ -62,6 +78,8 @@
     cmp r11d, 0x13572468
     jne .Luser_failure
     cmp dword ptr [rsp - 4], 0x4e4f5641
+    jne .Luser_failure
+    cmp byte ptr [rip + .Ltask_byte], 1
     jne .Luser_failure
     IPC {receive}, {reply_receive_handle} + {generation_stride}, {ok}
     cmp rdx, {retry_reply}
@@ -110,6 +128,13 @@
     mov eax, dword ptr [rsp - 4]
 .endif
 .Luser_exit:
-    int 0x80
+    int {user_exit}
 .Luser_failure:
     ud2
+
+.section .data.user,"aw"
+.Linitial_word: .long 0x13572468
+.Lreturn_byte: .byte 0xc3
+
+.section .bss.user,"aw",@nobits
+.Ltask_byte: .zero 1

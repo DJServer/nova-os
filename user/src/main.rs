@@ -1,0 +1,41 @@
+#![no_std]
+#![no_main]
+
+use core::panic::PanicInfo;
+use nova_abi::{ipc, user};
+
+core::arch::global_asm!(
+    include_str!("user.S"),
+    kernel_read = const cfg!(feature = "user-kernel-read-probe") as u8,
+    text_write = const cfg!(feature = "user-text-write-probe") as u8,
+    data_execute = const cfg!(feature = "user-data-execute-probe") as u8,
+    service_fault = const cfg!(feature = "service-fault-probe") as u8,
+    service_restart = const cfg!(feature = "service-restart-probe") as u8,
+    user_exit = const user::EXIT_VECTOR,
+    user_ipc = const user::IPC_VECTOR,
+    run_service = const user::RUN_SERVICE_VECTOR,
+    dispatch = const user::DISPATCH,
+    restart = const user::RESTART,
+    send = const ipc::SEND,
+    receive = const ipc::RECEIVE,
+    ok = const ipc::OK,
+    denied = const ipc::DENIED,
+    full = const ipc::FULL,
+    empty = const ipc::EMPTY,
+    closed = const ipc::CLOSED,
+    send_handle = const user::SEND_HANDLE,
+    receive_handle = const user::RECEIVE_HANDLE,
+    reply_send_handle = const user::REPLY_SEND_HANDLE,
+    reply_receive_handle = const user::REPLY_RECEIVE_HANDLE,
+    request = const 41,
+    expected_reply = const 42,
+    generation_stride = const user::GENERATION_STRIDE,
+    retry_request = const 99,
+    retry_reply = const 100,
+);
+
+#[panic_handler]
+fn panic(_: &PanicInfo<'_>) -> ! {
+    // SAFETY: A user exception deliberately terminates this task on panic.
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
+}
