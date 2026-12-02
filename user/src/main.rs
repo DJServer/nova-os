@@ -28,6 +28,21 @@ core::arch::global_asm!(
     service_restart = const cfg!(feature = "service-restart-probe") as u8,
     user_exit = const user::EXIT_VECTOR,
     console_write = const user::CONSOLE_WRITE_VECTOR,
+    task_control = const user::TASK_CONTROL_VECTOR,
+    increment_mode = const user::INCREMENT_MODE,
+    launcher_mode = const user::LAUNCHER_MODE,
+    task_spawn = const user::TASK_SPAWN,
+    task_wait = const user::TASK_WAIT,
+    hello_executable = const user::EXECUTABLE_HELLO,
+    task_ok = const user::TASK_OK,
+    task_not_found = const user::TASK_NOT_FOUND,
+    task_busy = const user::TASK_BUSY,
+    task_invalid_operation = const user::TASK_INVALID_OPERATION,
+    child_outcome = const if cfg!(feature = "launch-fault-probe") {
+        user::TASK_FAULTED
+    } else {
+        user::TASK_EXITED
+    },
     user_ipc = const user::IPC_VECTOR,
     run_service = const user::RUN_SERVICE_VECTOR,
     dispatch = const user::DISPATCH,

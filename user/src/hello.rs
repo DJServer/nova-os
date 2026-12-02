@@ -15,6 +15,12 @@ core::arch::global_asm!(
     run_service = const user::RUN_SERVICE_VECTOR,
     start_async = const user::START_ASYNC,
     denied = const ipc::DENIED,
+    task_control = const user::TASK_CONTROL_VECTOR,
+    task_spawn = const user::TASK_SPAWN,
+    task_wait = const user::TASK_WAIT,
+    hello_executable = const user::EXECUTABLE_HELLO,
+    task_denied = const user::TASK_DENIED,
+    launch_fault = const cfg!(feature = "launch-fault-probe") as u8,
 );
 
 #[panic_handler]

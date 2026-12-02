@@ -22,6 +22,7 @@
 | 018 Repeatable console sessions | Return to the prompt after task completion or fault, reset IPC state and reuse all 24 private task frames on subsequent runs. |
 | 019 Standalone user program | Select and run a second ELF from the console. Give it character output through a capability-checked user gate and verify isolated failure handling. |
 | 020 Interactive increment service | Pass a console-supplied number to a user client. Start only the increment pair, deliver the request and reply over capability-checked IPC, and verify decimal output, fault recovery and frame reuse. |
+| 021 User task launch | Let a permitted user task start a validated boot ELF, get its task ID, wait for exit or fault, and start a replacement while reusing the retired frames. |
 | Following milestones | Extend the service and capability lifecycle as real clients require. |
 
-SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic task creation and transferable capabilities remain open.
+SMP work requires per-CPU ownership and interrupt-safe primitives. Supervisor-managed services, general executable loading and transferable capabilities remain open.

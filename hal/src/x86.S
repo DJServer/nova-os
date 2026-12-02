@@ -87,6 +87,11 @@ nova_run_service_stub:
 .global nova_console_write_stub
 nova_console_write_stub:
     CALL_WITH_USER_CONTEXT nova_console_write_handler
+    jmp .Lrestore_user_context
+
+.global nova_task_control_stub
+nova_task_control_stub:
+    CALL_WITH_USER_CONTEXT nova_task_control_handler
 .Lrestore_user_context:
     pop r15
     pop r14

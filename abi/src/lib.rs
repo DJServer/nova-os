@@ -141,6 +141,25 @@ impl<'a> FrameAllocator<'a> {
         self.recycled[self.recycled_count].take()
     }
 
+    /// Allocate the whole batch or leave the allocator untouched.
+    pub fn allocate_batch<const N: usize>(&mut self) -> Option<[PhysicalFrame; N]> {
+        let mut available = self.recycled_count as u64 + (self.end - self.next) / FRAME_SIZE;
+        for region in self.remaining.as_slice() {
+            if available >= N as u64 {
+                break;
+            }
+            if region.kind == USABLE {
+                available += region.length / FRAME_SIZE;
+            }
+        }
+        if available < N as u64 {
+            return None;
+        }
+        Some(core::array::from_fn(|_| {
+            self.allocate().expect("reserved frame batch")
+        }))
+    }
+
     /// Reissue one previously returned frame while preserving the other frames' order.
     pub fn take_recycled(&mut self, address: u64) -> Option<PhysicalFrame> {
         let frames = &mut self.recycled[..self.recycled_count];

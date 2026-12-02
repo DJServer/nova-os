@@ -16,6 +16,9 @@ use crate::{
     },
 };
 
+#[cfg(feature = "serial-console")]
+mod children;
+
 pub const SERVICE_COUNT: usize = 2;
 pub const TASK_COUNT: usize = 2 * SERVICE_COUNT;
 const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642, 0x4e4f5643, 0x4e4f5644];
@@ -40,11 +43,20 @@ pub enum Program {
     Hello,
     #[cfg(feature = "serial-console")]
     Increment(u64),
+    #[cfg(feature = "serial-console")]
+    Launcher,
 }
 
 impl Program {
     fn uses_services(self) -> bool {
-        self != Self::Hello
+        match self {
+            Self::Demo => true,
+            Self::Hello => false,
+            #[cfg(feature = "serial-console")]
+            Self::Increment(_) => true,
+            #[cfg(feature = "serial-console")]
+            Self::Launcher => false,
+        }
     }
 
     #[cfg(feature = "serial-console")]
@@ -53,6 +65,7 @@ impl Program {
             Self::Demo => "Demo",
             Self::Hello => "Program",
             Self::Increment(_) => "Increment",
+            Self::Launcher => "Launcher",
         }
     }
 }
@@ -98,6 +111,8 @@ struct Runtime {
     program: Program,
     #[cfg(feature = "serial-console")]
     expected_returned_frames: usize,
+    #[cfg(feature = "serial-console")]
+    child: children::Child,
     tasks: [Option<TaskAddressSpace>; TASK_COUNT],
     runnable: [Option<x86::UserContext>; TASK_COUNT],
     waiting_ipc: [Option<IpcWait>; TASK_COUNT],
@@ -161,6 +176,11 @@ pub unsafe fn start(
             assert_eq!(count, 2);
             &programs.template
         }
+        #[cfg(feature = "serial-console")]
+        Program::Launcher => {
+            assert_eq!(count, 1);
+            &programs.template
+        }
         Program::Hello => {
             assert_eq!(count, 1);
             programs.hello.as_ref().expect("missing hello ELF template")
@@ -204,6 +224,8 @@ pub unsafe fn start(
             program,
             #[cfg(feature = "serial-console")]
             expected_returned_frames: recycled.max(count * TASK_OWNED_FRAMES),
+            #[cfg(feature = "serial-console")]
+            child: children::Child::new(),
             tasks: spaces,
             runnable,
             waiting_ipc: [const { None }; TASK_COUNT],
@@ -252,6 +274,8 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
         Program::Hello => index == 0,
         #[cfg(feature = "serial-console")]
         Program::Increment(_) => index == 0,
+        #[cfg(feature = "serial-console")]
+        Program::Launcher => index == children::CHILD_SLOT,
     });
     if !allowed {
         context.set_status(DENIED);
@@ -271,6 +295,21 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
         serial.write_char(char::from(byte as u8))
     };
     context.set_status(if result.is_ok() { OK } else { CONSOLE_IO_ERROR });
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
+    assert!(context.is_user());
+    #[cfg(feature = "serial-console")]
+    {
+        let (index, root) = current_task((context as *mut x86::UserContext).addr() as u64);
+        if index == 0 && with_runtime(|runtime| runtime.program == Program::Launcher) {
+            children::control(context, root);
+            return;
+        }
+    }
+    context.set_status(nova_abi::user::TASK_DENIED);
+    context.set_value(0);
 }
 
 fn task_context(entry: u64, index: usize) -> x86::UserContext {
@@ -303,7 +342,10 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
     let context = task_context(entry, index);
     #[cfg(feature = "serial-console")]
     let context = match (index, with_runtime(|runtime| runtime.program)) {
-        (0, Program::Increment(value)) => context.with_startup_argument(value),
+        (0, Program::Increment(value)) => {
+            context.with_startup_argument(nova_abi::user::INCREMENT_MODE, value)
+        }
+        (0, Program::Launcher) => context.with_startup_argument(nova_abi::user::LAUNCHER_MODE, 0),
         _ => context,
     };
     // SAFETY: The task root preserves the kernel, stack and TSS, with a private
@@ -538,7 +580,7 @@ fn reclaim(serial: &mut Serial, index: usize) {
     assert_ne!(retired, active);
     let frames = task.into_frames();
     let addresses = frames.each_ref().map(|frame| frame.start());
-    if !is_client(index) {
+    if runtime.program.uses_services() && !is_client(index) {
         runtime.retired_services[service_group(index)] = Some(addresses);
     }
     let scrubbed = frames.map(|frame| {
@@ -607,7 +649,11 @@ pub fn terminal_trap(
     let (index, root) = current_task(frame_rsp);
     let id = index + 1;
     let program = with_runtime(|runtime| runtime.program);
-    let expected_marker = if program == Program::Hello {
+    #[cfg(feature = "serial-console")]
+    let launcher_child = program == Program::Launcher && index == children::CHILD_SLOT;
+    #[cfg(not(feature = "serial-console"))]
+    let launcher_child = false;
+    let expected_marker = if program == Program::Hello || launcher_child {
         HELLO_EXIT_MARKER
     } else {
         EXIT_MARKERS[index]
@@ -648,8 +694,18 @@ pub fn terminal_trap(
     if cancel_service {
         reclaim(serial, service);
     }
+    #[cfg(feature = "serial-console")]
+    if program == Program::Launcher {
+        if launcher_child {
+            children::complete(serial, clean);
+        } else if with_runtime(|runtime| runtime.tasks[children::CHILD_SLOT].is_some()) {
+            reclaim(serial, children::CHILD_SLOT);
+        }
+    }
     let (next, clients_clean) = with_runtime_mut(|runtime| {
-        runtime.clients_clean &= clean;
+        if !launcher_child {
+            runtime.clients_clean &= clean;
+        }
         let next = runtime.take_next(index);
         assert!(next.is_some() || runtime.tasks.iter().all(Option::is_none));
         (next, runtime.clients_clean)

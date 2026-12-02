@@ -2,6 +2,9 @@
 .fill 32, 1, 0xcc
 .global _start
 _start:
+.if {launch_fault}
+    ud2
+.endif
     cmp byte ptr [rip + .Linitialized], 0x5a
     jne .Lfailure
     cmp byte ptr [rip + .Lzeroed], 0
@@ -12,6 +15,16 @@ _start:
     mov edi, {send_handle}
     int {user_ipc}
     cmp eax, {denied}
+    jne .Lfailure
+
+    mov eax, {task_spawn}
+    mov edi, {hello_executable}
+    int {task_control}
+    cmp eax, {task_denied}
+    jne .Lfailure
+    mov eax, {task_wait}
+    int {task_control}
+    cmp eax, {task_denied}
     jne .Lfailure
     mov eax, {start_async}
     int {run_service}

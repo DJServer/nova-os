@@ -26,6 +26,29 @@ fn returned_frames_are_reused_before_untouched_frames() {
 }
 
 #[test]
+fn frame_batch_failure_preserves_recycled_and_untouched_frames() {
+    let regions = [
+        region(FRAME_SIZE, 2 * FRAME_SIZE, USABLE),
+        region(3 * FRAME_SIZE, FRAME_SIZE, BOOTLOADER_RECLAIMABLE),
+        region(4 * FRAME_SIZE, FRAME_SIZE, USABLE),
+    ];
+    let mut allocator = FrameAllocator::new(&regions, 0x10_0000..0x10_1000).unwrap();
+    let first = allocator.allocate().unwrap();
+    // SAFETY: This frame came from the allocator and was never mapped.
+    unsafe { allocator.release(first) }.unwrap();
+    assert!(allocator.allocate_batch::<4>().is_none());
+    assert_eq!(allocator.recycled_frames(), 1);
+    assert_eq!(
+        allocator
+            .allocate_batch::<3>()
+            .unwrap()
+            .map(|frame| frame.start()),
+        [FRAME_SIZE, 2 * FRAME_SIZE, 4 * FRAME_SIZE],
+    );
+    assert!(allocator.allocate().is_none());
+}
+
+#[test]
 fn taking_a_specific_recycled_frame_preserves_the_other_returns() {
     let regions = [region(FRAME_SIZE, 4 * FRAME_SIZE, USABLE)];
     let mut allocator = FrameAllocator::new(&regions, 0x10_0000..0x10_1000).unwrap();

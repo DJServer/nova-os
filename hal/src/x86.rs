@@ -21,8 +21,9 @@ const USER_CODE: u16 = 0x33;
 pub use nova_abi::user::{
     CONSOLE_WRITE_VECTOR as USER_CONSOLE_WRITE_VECTOR, EXIT_VECTOR as USER_EXIT_VECTOR,
     IPC_VECTOR as USER_IPC_VECTOR, RUN_SERVICE_VECTOR as USER_RUN_SERVICE_VECTOR,
+    TASK_CONTROL_VECTOR as USER_TASK_CONTROL_VECTOR,
 };
-const IDT_ENTRIES: usize = USER_CONSOLE_WRITE_VECTOR as usize + 1;
+const IDT_ENTRIES: usize = USER_TASK_CONTROL_VECTOR as usize + 1;
 const DOUBLE_FAULT_IST: u8 = 1;
 pub const DOUBLE_FAULT_VECTOR: u64 = 8;
 pub const TSS_SELECTOR: u16 = 0x18;
@@ -163,9 +164,9 @@ impl UserContext {
         self.cs & 3 == 3
     }
 
-    pub fn with_startup_argument(mut self, argument: u64) -> Self {
+    pub fn with_startup_argument(mut self, mode: u64, argument: u64) -> Self {
         self.rsi = argument;
-        self.rcx = 1;
+        self.rcx = mode;
         self
     }
 
@@ -214,6 +215,7 @@ unsafe extern "C" {
     fn nova_user_ipc_stub();
     fn nova_run_service_stub();
     fn nova_console_write_stub();
+    fn nova_task_control_stub();
     fn nova_timer_stub();
     fn nova_spurious_pic_stub();
     fn nova_resume_user(root: u64, context: *const UserContext) -> !;
@@ -287,6 +289,12 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack
         idt.add(USER_CONSOLE_WRITE_VECTOR as usize)
             .write(Gate::for_handler(
                 nova_console_write_stub as *const () as u64,
+                0,
+                3,
+            ));
+        idt.add(USER_TASK_CONTROL_VECTOR as usize)
+            .write(Gate::for_handler(
+                nova_task_control_stub as *const () as u64,
                 0,
                 3,
             ));

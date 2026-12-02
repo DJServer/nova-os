@@ -46,6 +46,14 @@
     jne .Luser_failure
 .endm
 
+.macro TASK_CONTROL operation, argument, status
+    mov eax, \operation
+    mov rdi, \argument
+    int {task_control}
+    cmp rax, \status
+    jne .Luser_failure
+.endm
+
 .macro WAIT_CONTEXT handle, status, marker
     mov r11d, \marker
     push r11
@@ -129,8 +137,10 @@ _start:
     je .Lservice_b
     jmp .Luser_failure
 .Lclient_a:
-    test rcx, rcx
-    jnz .Lincrement
+    cmp rcx, {increment_mode}
+    je .Lincrement
+    cmp rcx, {launcher_mode}
+    je .Llauncher
     mov edi, 'X'
     int {console_write}
     cmp eax, {denied}
@@ -205,6 +215,27 @@ _start:
     mov eax, 0x4e4f5641
     jmp .Luser_exit
 .Lresult_prefix: .asciz "Result: "
+.Llauncher:
+    TASK_CONTROL 255, 0, {task_invalid_operation}
+    TASK_CONTROL {task_spawn}, 0, {task_not_found}
+    TASK_CONTROL {task_wait}, 2, {task_not_found}
+    mov r12d, 2
+.Llaunch_child:
+    TASK_CONTROL {task_spawn}, {hello_executable}, {task_ok}
+    cmp rdx, r12
+    jne .Luser_failure
+    TASK_CONTROL {task_spawn}, {hello_executable}, {task_busy}
+    lea r13, [r12 - 1]
+    TASK_CONTROL {task_wait}, r13, {task_not_found}
+    TASK_CONTROL {task_wait}, r12, {task_ok}
+    cmp rdx, {child_outcome}
+    jne .Luser_failure
+    TASK_CONTROL {task_wait}, r12, {task_not_found}
+    inc r12d
+    cmp r12d, 4
+    jb .Llaunch_child
+    mov eax, 0x4e4f5641
+    jmp .Luser_exit
 .Lservice_a:
 .if {multi_fault}
     cmp rdx, 2

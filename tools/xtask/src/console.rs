@@ -19,10 +19,15 @@ use crate::{
 
 const PROMPT: &str = "nova> ";
 
-pub fn test(disk: &Path, faulty: &Path, invalid_hello: &Path) -> Result<()> {
+pub fn test(disk: &Path, faulty: &Path, invalid_hello: &Path, faulting_child: &Path) -> Result<()> {
     test_run(disk)?;
     test_fault(faulty)?;
     test_invalid_hello(invalid_hello)?;
+    let mut guest = Guest::start(faulting_child, "child-fault")?;
+    let root = release::bootstrap_root(&guest.prompt(1)?)?;
+    verify_launcher(&guest.command(b"run launcher\r", 1)?, root, 0, 0, true)?;
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
     let mut guest = Guest::start(disk, "halt")?;
     guest.prompt(1)?;
     guest.send(b"halt\r")?;
@@ -99,6 +104,14 @@ fn test_run(disk: &Path) -> Result<()> {
         prompts += 1;
     }
     verify_hello(&guest.command(b"run hello\r", prompts)?, root, 6)?;
+    prompts += 1;
+    verify_launcher(
+        &guest.command(b"run launcher\r", prompts)?,
+        root,
+        6,
+        6,
+        false,
+    )?;
     guest.send(b"halt\r")?;
     let trace = guest.exit(59)?;
     if trace.matches("Paging: private CR3 ").count() != 1
@@ -166,6 +179,47 @@ fn verify_hello(trace: &str, kernel_root: u64, reused: usize) -> Result<()> {
     Ok(())
 }
 
+fn verify_launcher(
+    trace: &str,
+    kernel_root: u64,
+    parent_reused: usize,
+    first_child_reused: usize,
+    faulted: bool,
+) -> Result<()> {
+    let parent = verify_task_launch(trace, 1)?;
+    let child_traces = trace.split("Task spawn: id=").skip(1).collect::<Vec<_>>();
+    if parent.root == kernel_root
+        || !trace.starts_with("run launcher\r\nStarting launcher.\r\n")
+        || serial_value(trace, "Launcher frames: ")? != format!("{parent_reused} reused")
+        || !trace.contains("Task 1 exit: CPL=3")
+        || !trace.ends_with("Launcher completed.\r\n")
+        || child_traces.len() != 2
+        || trace.contains("PANIC:")
+    {
+        return Err("launcher did not finish after waiting for two children".into());
+    }
+    let mut first_root = None;
+    let state = if faulted { "faulted" } else { "exited" };
+    for (offset, child) in child_traces.into_iter().enumerate() {
+        let id = 2 + offset;
+        let reused = if offset == 0 { first_child_reused } else { 6 };
+        let task = verify_task_launch_at(child, 2, TEXT_BASE + 32)?;
+        if !parent.disjoint(&task)
+            || first_root.is_some_and(|root| root != task.root)
+            || !child.starts_with(&format!("{id} executable=1 reused={reused}\n"))
+            || !child.contains(&format!("Task child: id={id} {state}\n"))
+            || faulted != child.contains("User FAULT: task=2 vector=6 ")
+            || faulted == child.contains("Hello from NovaOS user space!")
+        {
+            return Err(format!("unexpected result for launcher child {id}").into());
+        }
+        verify_reclaimed(child, 2, kernel_root, Some(task.root))?;
+        first_root = Some(task.root);
+    }
+    verify_reclaimed(trace, 1, kernel_root, Some(parent.root))?;
+    Ok(())
+}
+
 fn test_invalid_hello(disk: &Path) -> Result<()> {
     let mut guest = Guest::start(disk, "reject")?;
     let boot = guest.prompt(1)?;
@@ -176,7 +230,11 @@ fn test_invalid_hello(disk: &Path) -> Result<()> {
     if trace != "run hello\r\nProgram hello is unavailable.\r\n" {
         return Err("invalid executable was not rejected at the prompt".into());
     }
-    let demo = guest.command(b"run\r", 2)?;
+    let launch = guest.command(b"run launcher\r", 2)?;
+    if launch != "run launcher\r\nLauncher child hello is unavailable.\r\n" {
+        return Err("launcher started with an invalid child executable".into());
+    }
+    let demo = guest.command(b"run\r", 3)?;
     verify_return(&demo, 0, "Task demo completed.")?;
     release::verify_demo(&demo, release::bootstrap_root(&boot)?)?;
     guest.send(b"halt\r")?;

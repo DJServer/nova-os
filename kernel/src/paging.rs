@@ -76,17 +76,10 @@ impl TaskTemplate {
         allocator: &mut FrameAllocator<'_>,
         window: &mut FrameWindow,
     ) -> Result<TaskAddressSpace, &'static str> {
-        self.rebuild(
-            window,
-            [
-                allocate_frame(allocator)?,
-                allocate_frame(allocator)?,
-                allocate_frame(allocator)?,
-                allocate_frame(allocator)?,
-                allocate_frame(allocator)?,
-                allocate_frame(allocator)?,
-            ],
-        )
+        let frames = allocator
+            .allocate_batch()
+            .ok_or("out of address-space frames")?;
+        self.rebuild(window, frames)
     }
 
     pub fn rebuild(

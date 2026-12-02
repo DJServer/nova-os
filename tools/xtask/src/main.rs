@@ -101,6 +101,9 @@ fn image(feature: Option<&str>) -> Result<PathBuf> {
             (Some("serial-console-probe"), Some("user-kernel-read-probe"))
         }
         Some("serial-console-invalid-hello-probe") => (Some("serial-console-probe"), None),
+        Some("serial-console-launch-fault-probe") => {
+            (Some("serial-console-probe"), Some("launch-fault-probe"))
+        }
         Some("invalid-user-elf-probe") => (Some("smoke"), None),
         _ => (feature, None),
     };
@@ -1154,6 +1157,7 @@ fn main() -> Result<()> {
                     Some("ipc-wait-fault-probe"),
                     Some("ipc-wait-cancel-probe"),
                     Some("multi-service-probe"),
+                    Some("launch-fault-probe"),
                 ] {
                     freestanding("clippy", "nova-user", feature)?;
                 }
@@ -1197,6 +1201,7 @@ fn main() -> Result<()> {
                     &image(Some("serial-console-probe"))?,
                     &image(Some("serial-console-fault-probe"))?,
                     &image(Some("serial-console-invalid-hello-probe"))?,
+                    &image(Some("serial-console-launch-fault-probe"))?,
                 )
             }
             _ => Err("expected build, image, run, console, check, test or release".into()),
