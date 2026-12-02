@@ -78,6 +78,21 @@ _start:
     jmp .Ltrim_right
 .Ldispatch:
     mov byte ptr [r11], 0
+    mov r10, rsi
+.Lfind_separator:
+    cmp r10, r11
+    je .Ldispatch_word
+    cmp byte ptr [r10], ' '
+    je .Lsplit_command
+    inc r10
+    jmp .Lfind_separator
+.Lsplit_command:
+    mov byte ptr [r10], 0
+.Lskip_argument_spaces:
+    inc r10
+    cmp byte ptr [r10], ' '
+    je .Lskip_argument_spaces
+.Ldispatch_word:
     lea rdi, [rip + .Lhelp]
     call .Lsame
     je .Lshow_help
@@ -90,39 +105,29 @@ _start:
     lea rdi, [rip + .Lload_command]
     call .Lsame
     je .Lload
+    lea rdi, [rip + .Lfiles_command]
+    call .Lsame
+    je .Lfiles
     lea rdi, [rip + .Lsave_command]
     call .Lsame
-    je .Lsave_usage
+    je .Lsave
     lea rdi, [rip + .Lrun]
     call .Lsame
-    je .Lusage
-    lea rax, [rsi + 4]
-    cmp rax, r11
-    ja .Lunknown
-    cmp dword ptr [rsi], 0x206e7572 // "run " in little-endian byte order.
-    jne .Lcheck_save
-    mov r11, rax
-.Lskip_run_spaces:
-    cmp byte ptr [r11], ' '
-    jne .Lfind
-    inc r11
-    jmp .Lskip_run_spaces
-.Lcheck_save:
-    lea rax, [rsi + 5]
-    cmp rax, r11
-    ja .Lunknown
-    cmp dword ptr [rsi], 0x65766173 // "save" in little-endian byte order.
-    jne .Lunknown
-    cmp byte ptr [rsi + 4], ' '
-    jne .Lunknown
-    mov r10, rax
-.Lskip_save_spaces:
-    cmp byte ptr [r10], ' '
-    jne .Lsave
-    inc r10
-    jmp .Lskip_save_spaces
+    je .Lrun_file
+    lea rdi, [rip + .Lwrite_command]
+    call .Lsame
+    je .Lwrite_file
+    lea rdi, [rip + .Lcat_command]
+    call .Lsame
+    je .Lcat_file
+    lea rdi, [rip + .Lrm_command]
+    call .Lsame
+    je .Lremove_file
+    jmp .Lunknown
 
 .Llist:
+    cmp r10, r11
+    jne .Lunknown
     mov r8d, 1
 .Llist_next:
     call .Lread_name
@@ -135,7 +140,10 @@ _start:
     cmp r8d, {file_limit}
     jb .Llist_next
     jmp .Lprompt
-.Lfind:
+.Lrun_file:
+    cmp r10, r11
+    je .Lusage
+    mov r11, r10
     mov r8d, 1
 .Lsearch_next:
     call .Lread_name
@@ -172,23 +180,12 @@ _start:
     jmp .Lfatal
 
 .Lsave:
-    mov r8, r11
-    sub r8, r10
-    mov rsi, r8
+    cmp r10, r11
+    je .Lsave_usage
     mov edi, {storage_begin}
-    call .Ldisk_control
+    call .Lstage_bytes
     test eax, eax
     jnz .Lstorage_failure
-    xor r9d, r9d
-.Lappend_byte:
-    movzx esi, byte ptr [r10 + r9]
-    mov edi, {storage_append}
-    call .Ldisk_control
-    test eax, eax
-    jnz .Lstorage_failure
-    inc r9d
-    cmp r9, r8
-    jb .Lappend_byte
     mov edi, {storage_commit}
     xor esi, esi
     call .Ldisk_control
@@ -196,12 +193,36 @@ _start:
     jnz .Lstorage_failure
     lea rbx, [rip + .Lsaved_text]
     jmp .Lmessage
+
+// Stage the bytes between R10 and R11. EDI selects note or file staging.
+.Lstage_bytes:
+    mov r8, r11
+    sub r8, r10
+    mov rsi, r8
+    call .Ldisk_control
+    test eax, eax
+    jnz .Lreturn
+    xor r9d, r9d
+.Lappend_byte:
+    movzx esi, byte ptr [r10 + r9]
+    mov edi, {storage_append}
+    call .Ldisk_control
+    test eax, eax
+    jnz .Lreturn
+    inc r9d
+    cmp r9, r8
+    jb .Lappend_byte
+    ret
+
 .Lload:
+    cmp r10, r11
+    jne .Lunknown
     mov edi, {storage_load}
     xor esi, esi
     call .Ldisk_control
     test eax, eax
     jnz .Lstorage_failure
+.Lshow_loaded:
     mov r8, rdx
     xor r9d, r9d
 .Lload_byte:
@@ -217,6 +238,80 @@ _start:
     jb .Lload_byte
     call .Lnewline
     jmp .Lprompt
+
+.Lfiles:
+    cmp r10, r11
+    jne .Lunknown
+    mov edi, {files_list}
+    xor esi, esi
+    call .Ldisk_control
+    test eax, eax
+    jnz .Lstorage_failure
+    lea rbx, [rip + .Lno_files_text]
+    test rdx, rdx
+    jz .Lmessage
+    mov r8, rdx
+    xor r9d, r9d
+.Lfiles_next:
+    xor r10d, r10d
+.Lfile_name_byte:
+    mov edi, {files_name}
+    mov rsi, r9
+    shl rsi, 8
+    or rsi, r10
+    call .Ldisk_control
+    test eax, eax
+    jnz .Lstorage_failure
+    test dl, dl
+    jz .Lfile_name_end
+    movzx edi, dl
+    call .Lwrite_byte
+    inc r10d
+    jmp .Lfile_name_byte
+.Lfile_name_end:
+    call .Lnewline
+    inc r9d
+    cmp r9, r8
+    jb .Lfiles_next
+    jmp .Lprompt
+
+.Lwrite_file:
+    lea rbx, [rip + .Lwrite_usage_text]
+    cmp r10, r11
+    je .Lmessage
+    mov r13d, {files_write}
+    jmp .Lfile_command
+.Lcat_file:
+    lea rbx, [rip + .Lcat_usage_text]
+    cmp r10, r11
+    je .Lmessage
+    mov r13d, {files_read}
+    jmp .Lfile_command
+.Lremove_file:
+    lea rbx, [rip + .Lrm_usage_text]
+    cmp r10, r11
+    je .Lmessage
+    mov r13d, {files_remove}
+.Lfile_command:
+    mov edi, {files_begin}
+    call .Lstage_bytes
+    test eax, eax
+    jnz .Lstorage_failure
+    mov edi, r13d
+    xor esi, esi
+    call .Ldisk_control
+    cmp eax, {bad_argument}
+    je .Lmessage
+    test eax, eax
+    jnz .Lstorage_failure
+    cmp r13d, {files_read}
+    je .Lshow_loaded
+    lea rbx, [rip + .Lwritten_text]
+    cmp r13d, {files_write}
+    je .Lmessage
+    lea rbx, [rip + .Lremoved_text]
+    jmp .Lmessage
+
 .Ldisk_control:
     mov eax, {storage}
     int {control}
@@ -230,6 +325,15 @@ _start:
     je .Lmessage
     lea rbx, [rip + .Ldisk_invalid_text]
     cmp eax, {disk_invalid}
+    je .Lmessage
+    lea rbx, [rip + .Lfile_missing_text]
+    cmp eax, {file_missing}
+    je .Lmessage
+    lea rbx, [rip + .Ldisk_full_text]
+    cmp eax, {directory_full}
+    je .Lmessage
+    lea rbx, [rip + .Linvalid_file_name_text]
+    cmp eax, {invalid_file_name}
     je .Lmessage
     lea rbx, [rip + .Ldisk_failure_text]
     jmp .Lmessage
@@ -268,6 +372,8 @@ _start:
     ret
 
 .Lshow_help:
+    cmp r10, r11
+    jne .Lunknown
     lea rbx, [rip + .Lhelp_text]
     jmp .Lmessage
 .Lusage:
@@ -303,6 +409,8 @@ _start:
     call .Lprint
     jmp .Lprompt
 .Lleave:
+    cmp r10, r11
+    jne .Lunknown
     xor eax, eax
     int {exit}
 .Lfatal:
@@ -329,12 +437,25 @@ _start:
 .Lrun: .asciz "run"
 .Lsave_command: .asciz "save"
 .Lload_command: .asciz "load"
+.Lfiles_command: .asciz "files"
+.Lwrite_command: .asciz "write"
+.Lcat_command: .asciz "cat"
+.Lrm_command: .asciz "rm"
 .Lbanner: .asciz "NovaOS user shell. Type help for commands.\n"
 .Lprompt_text: .asciz "nova$ "
-.Lhelp_text: .asciz "ls          List executables\nrun <name>  Run an ELF file\nsave <text> Save a note to the data disk\nload        Display the saved note\nexit        Return to the boot console\n"
+.Lhelp_text: .asciz "ls          List executables\nrun <name>  Run an ELF file\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
 .Lusage_text: .asciz "Usage: run <name>\n"
 .Lsave_usage_text: .asciz "Usage: save <text>\n"
 .Lsaved_text: .asciz "Saved.\n"
+.Lno_files_text: .asciz "No saved files.\n"
+.Lwritten_text: .asciz "Written.\n"
+.Lremoved_text: .asciz "Removed.\n"
+.Lwrite_usage_text: .asciz "Usage: write <name> <text>\n"
+.Lcat_usage_text: .asciz "Usage: cat <name>\n"
+.Lrm_usage_text: .asciz "Usage: rm <name>\n"
+.Lfile_missing_text: .asciz "Saved file not found.\n"
+.Ldisk_full_text: .asciz "File directory full.\n"
+.Linvalid_file_name_text: .asciz "Invalid file name.\n"
 .Ldisk_unavailable_text: .asciz "Data disk unavailable.\n"
 .Ldisk_empty_text: .asciz "No saved note.\n"
 .Ldisk_invalid_text: .asciz "Invalid data disk or record.\n"

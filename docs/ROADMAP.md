@@ -27,6 +27,7 @@
 | 023 IPC endpoint grants | Let `init` grant request and reply rights to a child worker, revoke the grant and discard pending data on fault, and verify that the replacement receives fresh handles. |
 | 024 User shell and RAM filesystem | List and run named ELF files in a user shell, accept separately built files at image packaging, and return to the shell after a child exits or faults. |
 | 025 Virtual data disk | Add polled ATA sector I/O and a persistent shell note. Verify that a fresh guest reads the latest note from the same disk. |
-| Following milestones | Add persistent named files. Extend the service and capability lifecycle as real clients require. |
+| 026 Persistent named files | Store a bounded directory of text files on the existing data disk. Verify listing, replacement, deletion and recovery while preserving the earlier note format. |
+| Following milestones | Extend the file format, storage service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. General ELF loading and transferable capabilities remain open.

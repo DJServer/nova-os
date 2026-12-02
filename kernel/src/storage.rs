@@ -1,36 +1,54 @@
 use core::mem;
 
 use nova_abi::{
-    storage::{MAX_TEXT, RECORD_SECTORS, Sector, encode, header, latest, printable},
+    ramfs::{MAX_NAME, valid_name},
+    storage::{
+        MAX_TEXT, RECORD_SECTORS, Sector, encode,
+        files::{DIRECTORY_SECTORS, Directory, FileError, latest_directory},
+        header, latest, printable,
+    },
     user::{
-        STORAGE_APPEND, STORAGE_BEGIN, STORAGE_BYTE, STORAGE_COMMIT, STORAGE_LOAD,
-        TASK_BAD_ARGUMENT, TASK_DISK_EMPTY, TASK_DISK_INVALID, TASK_DISK_IO_ERROR,
-        TASK_DISK_UNAVAILABLE, TASK_INVALID_OPERATION,
+        FILES_BEGIN, FILES_LIST, FILES_NAME, FILES_READ, FILES_REMOVE, FILES_WRITE, STORAGE_APPEND,
+        STORAGE_BEGIN, STORAGE_BYTE, STORAGE_COMMIT, STORAGE_LOAD, TASK_BAD_ARGUMENT,
+        TASK_DIRECTORY_FULL, TASK_DISK_EMPTY, TASK_DISK_INVALID, TASK_DISK_IO_ERROR,
+        TASK_DISK_UNAVAILABLE, TASK_FILE_MISSING, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
     },
 };
 use nova_hal::ata::{DataDisk, Error};
 
 pub struct Storage {
     transfer: Transfer,
+    directory: Directory,
+}
+
+const MAX_STAGED: usize = MAX_NAME + MAX_TEXT + 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Staging {
+    Note,
+    File,
 }
 
 enum Transfer {
     Idle,
     Writing {
-        bytes: [u8; MAX_TEXT],
+        bytes: [u8; MAX_STAGED],
         length: usize,
         written: usize,
+        kind: Staging,
     },
     Reading {
         bytes: [u8; MAX_TEXT],
         length: usize,
     },
+    Listing,
 }
 
 impl Storage {
     pub const fn new() -> Self {
         Self {
             transfer: Transfer::Idle,
+            directory: Directory::new(),
         }
     }
 
@@ -38,29 +56,17 @@ impl Storage {
     /// The BSP owns the data controller, with interrupts masked and no live child.
     pub unsafe fn call(&mut self, operation: u64, argument: u64) -> Result<u64, u64> {
         match operation {
-            STORAGE_BEGIN => self.begin(argument),
+            STORAGE_BEGIN => self.begin(argument, Staging::Note),
+            FILES_BEGIN => self.begin(argument, Staging::File),
             STORAGE_APPEND => self.append(argument),
             STORAGE_COMMIT => {
-                let Transfer::Writing {
-                    bytes,
-                    length,
-                    written,
-                } = mem::replace(&mut self.transfer, Transfer::Idle)
-                else {
-                    return Err(TASK_BAD_ARGUMENT);
-                };
-                if written != length {
-                    return Err(TASK_BAD_ARGUMENT);
-                }
+                let (bytes, length) = self.take_stage(Staging::Note)?;
                 // SAFETY: This call owns the controller for the whole commit.
-                let (mut disk, sectors) = unsafe { open_catalog()? };
-                let (sector, generation) = match latest(&sectors).map_err(|_| TASK_DISK_INVALID)? {
-                    Some((slot, record)) => {
-                        let next = record.generation.checked_add(1).ok_or(TASK_DISK_INVALID)?;
-                        (RECORD_SECTORS[1 - slot], next)
-                    }
-                    None => (RECORD_SECTORS[0], 1),
-                };
+                let (mut disk, sectors) = unsafe { open_pair(RECORD_SECTORS)? };
+                let prior = latest(&sectors)
+                    .map_err(|_| TASK_DISK_INVALID)?
+                    .map(|(slot, record)| (slot, record.generation));
+                let (sector, generation) = next_slot(RECORD_SECTORS, prior)?;
                 let data = encode(generation, &bytes[..length]).map_err(|_| TASK_BAD_ARGUMENT)?;
                 disk.write(sector, &data).map_err(disk_error)?;
                 Ok(0)
@@ -68,15 +74,11 @@ impl Storage {
             STORAGE_LOAD => {
                 self.transfer = Transfer::Idle;
                 // SAFETY: This call owns the controller until both reads finish.
-                let (_, sectors) = unsafe { open_catalog()? };
+                let (_, sectors) = unsafe { open_pair(RECORD_SECTORS)? };
                 let (_, record) = latest(&sectors)
                     .map_err(|_| TASK_DISK_INVALID)?
                     .ok_or(TASK_DISK_EMPTY)?;
-                let length = record.text.len();
-                let mut bytes = [0; MAX_TEXT];
-                bytes[..length].copy_from_slice(record.text);
-                self.transfer = Transfer::Reading { bytes, length };
-                Ok(length as u64)
+                Ok(self.stage_read(record.text))
             }
             STORAGE_BYTE => {
                 let Transfer::Reading { bytes, length } = &self.transfer else {
@@ -89,20 +91,51 @@ impl Storage {
                     .map(u64::from)
                     .ok_or(TASK_BAD_ARGUMENT)
             }
+            FILES_LIST => {
+                self.transfer = Transfer::Idle;
+                // SAFETY: The caller granted this operation exclusive disk access.
+                let (_, sectors) = unsafe { open_pair(DIRECTORY_SECTORS)? };
+                let directory = latest_directory(&sectors)
+                    .map_err(|_| TASK_DISK_INVALID)?
+                    .map(|(_, _, directory)| directory)
+                    .unwrap_or_default();
+                let count = directory.count();
+                self.directory = directory;
+                self.transfer = Transfer::Listing;
+                Ok(count as u64)
+            }
+            FILES_NAME => {
+                if !matches!(self.transfer, Transfer::Listing) {
+                    return Err(TASK_BAD_ARGUMENT);
+                }
+                let index = usize::try_from(argument >> 8).map_err(|_| TASK_BAD_ARGUMENT)?;
+                let file = self.directory.file(index).ok_or(TASK_FILE_MISSING)?;
+                let byte = file.name().as_bytes().get((argument & 0xff) as usize);
+                Ok(byte.copied().map_or(0, u64::from))
+            }
+            FILES_WRITE | FILES_READ | FILES_REMOVE => {
+                // SAFETY: The caller granted this operation exclusive disk access.
+                unsafe { self.file_operation(operation) }
+            }
             _ => Err(TASK_INVALID_OPERATION),
         }
     }
 
-    fn begin(&mut self, length: u64) -> Result<u64, u64> {
+    fn begin(&mut self, length: u64, kind: Staging) -> Result<u64, u64> {
         self.transfer = Transfer::Idle;
         let length = usize::try_from(length).map_err(|_| TASK_BAD_ARGUMENT)?;
-        if !(1..=MAX_TEXT).contains(&length) {
+        let limit = match kind {
+            Staging::Note => MAX_TEXT,
+            Staging::File => MAX_STAGED,
+        };
+        if !(1..=limit).contains(&length) {
             return Err(TASK_BAD_ARGUMENT);
         }
         self.transfer = Transfer::Writing {
-            bytes: [0; MAX_TEXT],
+            bytes: [0; MAX_STAGED],
             length,
             written: 0,
+            kind,
         };
         Ok(0)
     }
@@ -112,6 +145,7 @@ impl Storage {
             bytes,
             length,
             written,
+            ..
         } = &mut self.transfer
         else {
             return Err(TASK_BAD_ARGUMENT);
@@ -124,17 +158,101 @@ impl Storage {
         *written += 1;
         Ok(0)
     }
+
+    fn take_stage(&mut self, expected: Staging) -> Result<([u8; MAX_STAGED], usize), u64> {
+        match mem::replace(&mut self.transfer, Transfer::Idle) {
+            Transfer::Writing {
+                bytes,
+                length,
+                written,
+                kind,
+            } if written == length && kind == expected => Ok((bytes, length)),
+            _ => Err(TASK_BAD_ARGUMENT),
+        }
+    }
+
+    fn stage_read(&mut self, text: &[u8]) -> u64 {
+        let length = text.len();
+        let mut bytes = [0; MAX_TEXT];
+        bytes[..length].copy_from_slice(text);
+        self.transfer = Transfer::Reading { bytes, length };
+        length as u64
+    }
+
+    unsafe fn file_operation(&mut self, operation: u64) -> Result<u64, u64> {
+        let (bytes, length) = self.take_stage(Staging::File)?;
+        let input = &bytes[..length];
+        let (name, text) = if operation == FILES_WRITE {
+            let split = input
+                .iter()
+                .position(|byte| *byte == b' ')
+                .ok_or(TASK_BAD_ARGUMENT)?;
+            let (name, text) = input.split_at(split);
+            let text = text.trim_ascii_start();
+            if !(1..=MAX_TEXT).contains(&text.len()) {
+                return Err(TASK_BAD_ARGUMENT);
+            }
+            (name, text)
+        } else {
+            (input, &[][..])
+        };
+        let name = core::str::from_utf8(name)
+            .ok()
+            .filter(|name| valid_name(name))
+            .ok_or(TASK_INVALID_FILE_NAME)?;
+        // SAFETY: The caller granted this operation exclusive disk access.
+        let (mut disk, sectors) = unsafe { open_pair(DIRECTORY_SECTORS)? };
+        let (prior, mut directory) =
+            match latest_directory(&sectors).map_err(|_| TASK_DISK_INVALID)? {
+                Some((slot, generation, directory)) => (Some((slot, generation)), directory),
+                None => (None, Directory::default()),
+            };
+        match operation {
+            FILES_READ => {
+                let file = directory.find(name).ok_or(TASK_FILE_MISSING)?;
+                return Ok(self.stage_read(file.text()));
+            }
+            FILES_WRITE => directory.write(name, text).map_err(file_error)?,
+            FILES_REMOVE => directory.remove(name).map_err(file_error)?,
+            _ => unreachable!(),
+        }
+        let (sector, generation) = next_slot(DIRECTORY_SECTORS, prior)?;
+        let data = directory
+            .encode(generation)
+            .map_err(|_| TASK_DISK_INVALID)?;
+        disk.write(sector, &data).map_err(disk_error)?;
+        Ok(0)
+    }
 }
 
-unsafe fn open_catalog() -> Result<(DataDisk, [Sector; 2]), u64> {
+fn next_slot(sectors: [u32; 2], prior: Option<(usize, u64)>) -> Result<(u32, u64), u64> {
+    match prior {
+        Some((slot, generation)) => {
+            let next = generation.checked_add(1).ok_or(TASK_DISK_INVALID)?;
+            Ok((sectors[1 - slot], next))
+        }
+        None => Ok((sectors[0], 1)),
+    }
+}
+
+unsafe fn open_pair(sectors: [u32; 2]) -> Result<(DataDisk, [Sector; 2]), u64> {
     // SAFETY: The caller holds exclusive controller ownership on the BSP.
     let mut disk = unsafe { DataDisk::open().map_err(disk_error)? };
     if disk.read(0).map_err(disk_error)? != header() {
         return Err(TASK_DISK_INVALID);
     }
-    let first = disk.read(RECORD_SECTORS[0]).map_err(disk_error)?;
-    let second = disk.read(RECORD_SECTORS[1]).map_err(disk_error)?;
+    let first = disk.read(sectors[0]).map_err(disk_error)?;
+    let second = disk.read(sectors[1]).map_err(disk_error)?;
     Ok((disk, [first, second]))
+}
+
+fn file_error(error: FileError) -> u64 {
+    match error {
+        FileError::Full => TASK_DIRECTORY_FULL,
+        FileError::Missing => TASK_FILE_MISSING,
+        FileError::InvalidName => TASK_INVALID_FILE_NAME,
+        FileError::InvalidText => TASK_BAD_ARGUMENT,
+    }
 }
 
 fn disk_error(error: Error) -> u64 {

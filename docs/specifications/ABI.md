@@ -24,6 +24,8 @@ The user shell has two further task-control operations. Operation 4 receives one
 
 Task-control operation 6 accesses the note on the separate data disk. Only the parent shell may call it while no child is live. RDI selects begin save (0), append byte (1), commit (2), load (3) or read byte (4). RSI holds the byte count, appended ASCII byte or read offset when required. Load returns the saved length in RDX, and read byte returns the requested byte. Commit succeeds after the full declared length has been staged and the device has completed its flush. Storage-specific status values in RAX are disk unavailable (8), disk I/O failure (9), empty disk (10), invalid header or record set (11) and invalid transfer argument (12).
 
+Storage operations also include list files (5), read file name byte (6), begin file request (7), write file (8), read file (9) and remove file (10). Listing returns the file count in RDX. For a name byte, RSI holds the zero-based file index in the high bits and the byte offset in the low eight bits. RDX returns zero at the end of a name. A file request stages bytes with append byte (1). Write expects the name followed by a space and the text, while read and remove expect the name alone. Read returns the file length and makes the bytes available through operation 4. Further status values are file missing (13), directory full (14) and invalid file name (15).
+
 | Status | Value |
 | --- | --- |
 | Success | 0 |

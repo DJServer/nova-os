@@ -45,3 +45,5 @@ Each supervised worker receives an explicit directional mailbox grant from `init
 The boot console can start an independently linked user shell. It enumerates the read-only RAM filesystem and starts a named executable by catalog index. Its child uses a private address space and can write to COM1. See [ADR 0025](adr/0025-user-shell-ramfs.md).
 
 The console runner can attach a separate writable virtual ATA disk. The HAL moves sectors by programmed I/O, and the kernel manages the two on-disk note records. The user shell holds the storage authority. See [ADR 0026](adr/0026-persistent-data-disk.md).
+
+The same storage gate manages a small flat directory of named files. The kernel commits each directory update as an alternate checksummed sector and keeps the legacy note records at their original addresses. See [ADR 0027](adr/0027-persistent-named-files.md).

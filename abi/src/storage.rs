@@ -36,42 +36,47 @@ pub fn encode(generation: u64, text: &[u8]) -> Result<Sector, InvalidRecord> {
     {
         return Err(InvalidRecord);
     }
-    let mut sector = [0; SECTOR_BYTES];
-    sector[..RECORD_MAGIC.len()].copy_from_slice(RECORD_MAGIC);
-    sector[8..16].copy_from_slice(&generation.to_le_bytes());
+    let mut sector = record_sector(RECORD_MAGIC, generation);
     sector[16] = text.len() as u8;
     sector[TEXT_OFFSET..TEXT_OFFSET + text.len()].copy_from_slice(text);
-    let digest = checksum(&sector[..CHECKSUM_OFFSET]);
-    sector[CHECKSUM_OFFSET..].copy_from_slice(&digest.to_le_bytes());
-    Ok(sector)
+    Ok(seal(sector))
 }
 
 fn decode(sector: &Sector) -> Option<Record<'_>> {
     let length = usize::from(sector[16]);
-    if !sector.starts_with(RECORD_MAGIC) || !(1..=MAX_TEXT).contains(&length) {
+    if !(1..=MAX_TEXT).contains(&length) {
         return None;
     }
-    let generation = u64::from_le_bytes(sector[8..16].try_into().unwrap());
-    let expected = u32::from_le_bytes(sector[CHECKSUM_OFFSET..].try_into().unwrap());
+    let generation = record_generation(sector, RECORD_MAGIC)?;
     let text = &sector[TEXT_OFFSET..TEXT_OFFSET + length];
-    if generation == 0
-        || checksum(&sector[..CHECKSUM_OFFSET]) != expected
-        || !text.iter().copied().all(printable)
-    {
+    if !text.iter().copied().all(printable) {
         return None;
     }
     Some(Record { generation, text })
 }
 
 pub fn latest(sectors: &[Sector; 2]) -> Result<Option<(usize, Record<'_>)>, InvalidRecord> {
-    let records = sectors.each_ref().map(decode);
-    if let Some((index, record)) = records
-        .into_iter()
+    Ok(latest_record(sectors, |sector| {
+        let record = decode(sector)?;
+        Some((record.generation, record))
+    })?
+    .map(|(index, _, record)| (index, record)))
+}
+
+fn latest_record<'a, T>(
+    sectors: &'a [Sector; 2],
+    decode: impl Fn(&'a Sector) -> Option<(u64, T)>,
+) -> Result<Option<(usize, u64, T)>, InvalidRecord> {
+    if let Some(record) = sectors
+        .iter()
         .enumerate()
-        .filter_map(|(index, record)| Some((index, record?)))
-        .max_by_key(|(_, record)| record.generation)
+        .filter_map(|(index, sector)| {
+            let (generation, record) = decode(sector)?;
+            Some((index, generation, record))
+        })
+        .max_by_key(|(_, generation, _)| *generation)
     {
-        return Ok(Some((index, record)));
+        return Ok(Some(record));
     }
     if sectors.iter().all(|sector| *sector == [0; SECTOR_BYTES]) {
         Ok(None)
@@ -80,8 +85,31 @@ pub fn latest(sectors: &[Sector; 2]) -> Result<Option<(usize, Record<'_>)>, Inva
     }
 }
 
+fn record_sector(magic: &[u8; 8], generation: u64) -> Sector {
+    let mut sector = [0; SECTOR_BYTES];
+    sector[..8].copy_from_slice(magic);
+    sector[8..16].copy_from_slice(&generation.to_le_bytes());
+    sector
+}
+
+fn seal(mut sector: Sector) -> Sector {
+    let digest = checksum(&sector[..CHECKSUM_OFFSET]);
+    sector[CHECKSUM_OFFSET..].copy_from_slice(&digest.to_le_bytes());
+    sector
+}
+
+fn record_generation(sector: &Sector, magic: &[u8; 8]) -> Option<u64> {
+    if !sector.starts_with(magic) {
+        return None;
+    }
+    let generation = u64::from_le_bytes(sector[8..16].try_into().unwrap());
+    let expected = u32::from_le_bytes(sector[CHECKSUM_OFFSET..].try_into().unwrap());
+    (generation != 0 && checksum(&sector[..CHECKSUM_OFFSET]) == expected).then_some(generation)
+}
+
 fn checksum(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0x811c9dc5, |hash, &byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
     })
 }
+pub mod files;

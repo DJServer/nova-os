@@ -23,4 +23,6 @@ At `nova>`, enter `run shell`. At `nova$`, enter `ls`, `run hello.elf` or `exit`
 
 Run `cargo xtask console --disk target/nova-data.img` to use a persistent note. The runner creates the image if it is missing. Enter `run shell`, then `save Hello from NovaOS`. Quit QEMU with Ctrl-A then X, run the same launcher again, and enter `run shell` followed by `load`. The shell accepts one note of up to 59 printable ASCII characters. Each new save replaces the current note. See the [data disk format](docs/specifications/STORAGE.md).
 
+The same data disk also stores up to four named text files. In the shell, use `write plans.txt Hello from NovaOS`, `files`, `cat plans.txt` and `rm plans.txt`. Writing to an existing name replaces its contents. File names use the same ASCII rules as the RAM filesystem. The files and the note have separate records and persist when the same disk is attached again.
+
 Start with the [architecture](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md), [Genesis acceptance record](docs/milestones/001-genesis.md) and [first prototype acceptance guide](docs/milestones/016-prototype.md). NovaOS source is licensed under [Apache 2.0](LICENSE). The bundled loader has its [own license](boot/vendor/limine/LICENSE).

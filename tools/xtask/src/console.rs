@@ -468,6 +468,15 @@ fn test_storage(disk: &Path) -> Result<()> {
         (b"save\r", "Usage: save <text>\r\n"),
         (b"save first note\r", "Saved.\r\n"),
         (b"save persisted note after reboot\r", "Saved.\r\n"),
+        (b"files\r", "No saved files.\r\n"),
+        (b"write alpha.txt original text\r", "Written.\r\n"),
+        (b"write beta.txt second file\r", "Written.\r\n"),
+        (b"write obsolete.txt remove this\r", "Written.\r\n"),
+        (b"write alpha.txt latest  file text\r", "Written.\r\n"),
+        (b"rm obsolete.txt\r", "Removed.\r\n"),
+        (b"write ../invalid.txt rejected\r", "Invalid file name.\r\n"),
+        (b"write beta.txt\r", "Usage: write <name> <text>\r\n"),
+        (b"files\r", "alpha.txt\r\nbeta.txt\r\n"),
     ];
     for (index, (input, expected)) in commands.iter().enumerate() {
         let trace = writer.command_at_prompt(SHELL_PROMPT, input, index + 1)?;
@@ -484,11 +493,23 @@ fn test_storage(disk: &Path) -> Result<()> {
     reader.prompt(1)?;
     reader.send(b"run shell\r")?;
     reader.prompt_text(SHELL_PROMPT, 1)?;
-    let trace = reader.command_at_prompt(SHELL_PROMPT, b"load\r", 1)?;
-    if trace != "load\r\npersisted note after reboot\r\n" {
-        return Err(format!("data disk did not retain the last note: {trace:?}").into());
+    let reads: &[(&[u8], &str)] = &[
+        (b"load\r", "load\r\npersisted note after reboot\r\n"),
+        (b"files\r", "files\r\nalpha.txt\r\nbeta.txt\r\n"),
+        (b"cat alpha.txt\r", "cat alpha.txt\r\nlatest  file text\r\n"),
+        (b"cat beta.txt\r", "cat beta.txt\r\nsecond file\r\n"),
+        (
+            b"cat obsolete.txt\r",
+            "cat obsolete.txt\r\nSaved file not found.\r\n",
+        ),
+    ];
+    for (index, (input, expected)) in reads.iter().enumerate() {
+        let trace = reader.command_at_prompt(SHELL_PROMPT, input, index + 1)?;
+        if trace != *expected {
+            return Err(format!("data disk did not retain the expected state: {trace:?}").into());
+        }
     }
-    let hello = reader.command_at_prompt(SHELL_PROMPT, b"run hello.elf\r", 2)?;
+    let hello = reader.command_at_prompt(SHELL_PROMPT, b"run hello.elf\r", reads.len() + 1)?;
     if !hello.contains("Hello from a RAM filesystem program!")
         || !hello.ends_with("Program exited.\r\n")
     {

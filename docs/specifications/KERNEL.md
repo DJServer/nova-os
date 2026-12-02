@@ -24,4 +24,4 @@ A worker starts pending. `init` grants it IPC endpoints and queues its first req
 
 `run shell` starts the first ELF in the RAM filesystem under a private user root. The shell owns serial input while it has no live child. It reads names through the validated catalog and starts one child at a time. Child exit or fault returns to the shell and frees private frames. A validated executable's shared text frame and its original data bytes stay in the kernel-owned catalog for the boot session.
 
-The shell may save or load a note on the attached data disk while it has no live child. The kernel stages transfer bytes in its private runtime and validates the volume header before disk access to the note records. The HAL performs one bounded polled sector operation at a time. See the [data disk specification](STORAGE.md).
+The shell may access the note and the named-file directory on the attached data disk while it has no live child. The kernel stages transfer bytes in its private runtime and validates the volume header before disk access to either record set. The HAL performs one bounded polled sector operation at a time. See the [data disk specification](STORAGE.md).
