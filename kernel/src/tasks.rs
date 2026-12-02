@@ -1,7 +1,7 @@
 use core::{fmt::Write, mem};
 use nova_abi::{
     FrameAllocator, PhysicalFrame, RECYCLED_FRAME_CAPACITY,
-    ipc::{DENIED, OK},
+    ipc::{CLOSED, DENIED, OK, Reply},
     user::{DISPATCH, RESTART, STACK_TOP, START_ASYNC},
 };
 use nova_hal::{Serial, x86};
@@ -26,6 +26,7 @@ struct Runtime {
     template: TaskTemplate,
     tasks: [Option<TaskAddressSpace>; TASK_COUNT],
     runnable: [Option<x86::UserContext>; TASK_COUNT],
+    waiting_ipc: [Option<IpcWait>; TASK_COUNT],
     service: ServiceState,
     retired_service: Option<[u64; TASK_OWNED_FRAMES]>,
 }
@@ -38,6 +39,19 @@ enum ServiceState {
     BlockingClient(x86::UserContext),
     RunningAsync,
     Finished,
+}
+
+struct IpcWait {
+    mailbox: usize,
+    context: x86::UserContext,
+}
+
+impl Runtime {
+    fn take_runnable(&mut self, index: usize) -> Option<(u64, x86::UserContext)> {
+        let context = self.runnable[index].take()?;
+        let task = self.tasks[index].as_ref().expect("missing runnable task");
+        Some((task.root(), context))
+    }
 }
 
 /// # Safety
@@ -62,6 +76,7 @@ pub unsafe fn start(
             template,
             tasks: spaces.map(Some),
             runnable: [None; TASK_COUNT],
+            waiting_ipc: [None, None],
             service: ServiceState::Ready,
             retired_service: None,
         }))
@@ -115,6 +130,48 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
     unsafe { x86::resume_user(root, &task_context(entry, index)) }
 }
 
+fn switch_user_frame(context: &mut x86::UserContext, root: u64, next: x86::UserContext) {
+    *context = next;
+    // SAFETY: The caller selects a live task and its captured frame, with IF
+    // masked. Its root maps the supervisor RSP0 stack in use by this gate.
+    unsafe { x86::switch_root(root) };
+}
+
+pub fn block_for_ipc(
+    task: usize,
+    mailbox: usize,
+    context: &mut x86::UserContext,
+    serial: &mut Serial,
+) -> bool {
+    let Some((root, next)) = with_runtime_mut(|runtime| {
+        let peer = runtime.take_runnable(1 - task)?;
+        assert!(runtime.waiting_ipc[task].is_none() && runtime.runnable[task].is_none());
+        runtime.waiting_ipc[task] = Some(IpcWait {
+            mailbox,
+            context: *context,
+        });
+        Some(peer)
+    }) else {
+        return false;
+    };
+    writeln!(serial, "IPC wait: task={} mailbox={mailbox}", task + 1).unwrap();
+    switch_user_frame(context, root, next);
+    true
+}
+
+pub fn wake_ipc(task: usize, mailbox: usize, receive: impl FnOnce() -> Reply) -> Option<Reply> {
+    with_runtime_mut(|runtime| {
+        let mut waiter = runtime.waiting_ipc[task].take_if(|wait| wait.mailbox == mailbox)?;
+        assert!(runtime.tasks[task].is_some() && runtime.runnable[task].is_none());
+        // The callback consumes the ready word or observes closure from this mailbox.
+        let reply = receive();
+        assert!(matches!(reply.status, OK | CLOSED));
+        waiter.context.set_ipc_reply(reply);
+        runtime.runnable[task] = Some(waiter.context);
+        Some(reply)
+    })
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
@@ -124,11 +181,10 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
 
     let peer = 1 - current;
     let Some((next_root, next)) = with_runtime_mut(|runtime| {
-        let next = runtime.runnable[peer].take()?;
-        assert!(runtime.runnable[current].is_none());
+        let next = runtime.take_runnable(peer)?;
+        assert!(runtime.waiting_ipc[current].is_none() && runtime.runnable[current].is_none());
         runtime.runnable[current] = Some(*context);
-        let task = runtime.tasks[peer].as_ref().expect("missing runnable task");
-        Some((task.root(), next))
+        Some(next)
     }) else {
         return;
     };
@@ -144,9 +200,7 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         )
         .unwrap();
     }
-    *context = next;
-    // SAFETY: The replacement frame belongs to next_root, which maps the live RSP0 stack.
-    unsafe { x86::switch_root(next_root) };
+    switch_user_frame(context, next_root, next);
 }
 
 #[unsafe(no_mangle)]
@@ -267,6 +321,15 @@ fn reclaim(serial: &mut Serial, index: usize) {
     let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
     let task = runtime.tasks[index].take().expect("task already retired");
     runtime.runnable[index] = None;
+    if let Some(wait) = runtime.waiting_ipc[index].take() {
+        writeln!(
+            serial,
+            "IPC cancel: task={} mailbox={}",
+            index + 1,
+            wait.mailbox
+        )
+        .unwrap();
+    }
     let retired = task.root();
     assert_ne!(retired, active);
     let frames = task.into_frames();
@@ -336,7 +399,6 @@ pub fn terminal_trap(
 ) -> ! {
     let (index, root) = current_task(frame_rsp);
     let id = index + 1;
-    ipc::close(index);
     let clean = vector == x86::USER_EXIT_VECTOR && marker == EXIT_MARKERS[index];
     if clean {
         writeln!(
@@ -356,16 +418,21 @@ pub fn terminal_trap(
         );
     }
 
+    let cancel_service = index == 0 && with_runtime(|runtime| runtime.tasks[1].is_some());
+    if cancel_service {
+        ipc::revoke(1, serial);
+    }
+    ipc::revoke(index, serial);
     reclaim(serial, index);
     if index == 1 {
         resume_client(serial, clean);
     }
-    if with_runtime(|runtime| runtime.tasks[1].is_some()) {
-        ipc::close(1);
+    if cancel_service {
         reclaim(serial, 1);
     }
     if cfg!(feature = "smoke") {
         let code = match (clean, address.is_some()) {
+            (true, _) if cfg!(feature = "ipc-wait-probe") => 0x1a,
             (true, _) if cfg!(feature = "scheduler-probe") => 0x19,
             (true, _) if cfg!(feature = "service-restart-probe") => 0x17,
             (true, _) if cfg!(feature = "service-fault-probe") => 0x16,

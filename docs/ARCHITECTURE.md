@@ -25,3 +25,5 @@ Terminal paths switch to the bootstrap root, remove the task and scrub and recyc
 The client can request one restart after the service stops. The kernel rebuilds the service address space using its reclaimed frames and establishes a new generation of capabilities and mailboxes. See [ADR 0013](adr/0013-service-restart.md).
 
 The q35 PIT supplies timer interrupts while a user task runs. An asynchronous service launch lets the timer alternate the client and service contexts. Kernel paths keep interrupts masked, including page ownership changes and IPC. See [ADR 0015](adr/0015-timer-scheduling.md).
+
+A blocking receive keeps the task frame out of the run queue until the matching mailbox delivers a word or its sender closes. Task retirement removes the task's endpoint rights and discards its saved frame before reclaiming memory. See [ADR 0016](adr/0016-blocking-ipc.md).

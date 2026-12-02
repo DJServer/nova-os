@@ -121,7 +121,8 @@ static mut IDT: [Gate; IDT_ENTRIES] = [Gate::EMPTY; IDT_ENTRIES];
 pub struct UserContext {
     high_registers: [u64; 8],
     rdi: u64,
-    rsi_rbp_rbx: [u64; 3],
+    rsi: u64,
+    rbp_rbx: [u64; 2],
     rdx: u64,
     rcx: u64,
     rax: u64,
@@ -137,6 +138,7 @@ const _: () = {
     assert!(offset_of!(UserContext, rip) == 120);
     assert!(offset_of!(UserContext, rdx) == 96);
     assert!(offset_of!(UserContext, rdi) == 64);
+    assert!(offset_of!(UserContext, rsi) == 72);
 };
 
 impl UserContext {
@@ -144,7 +146,8 @@ impl UserContext {
         Self {
             high_registers: [0; 8],
             rdi: task_id,
-            rsi_rbp_rbx: [0; 3],
+            rsi: 0,
+            rbp_rbx: [0; 2],
             rdx: generation,
             rcx: 0,
             rax: 0,
@@ -166,6 +169,15 @@ impl UserContext {
 
     pub fn operation(&self) -> u64 {
         self.rax
+    }
+
+    pub fn ipc_arguments(&self) -> (u64, u64) {
+        (self.rdi, self.rsi)
+    }
+
+    pub fn set_ipc_reply(&mut self, reply: nova_abi::ipc::Reply) {
+        self.set_status(reply.status);
+        self.set_value(reply.value);
     }
 
     pub fn instruction_pointer(&self) -> u64 {

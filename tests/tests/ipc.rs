@@ -1,6 +1,6 @@
 use nova_abi::ipc::{
-    CLOSED, Capability, DENIED, EMPTY, FULL, INVALID_OPERATION, Mailbox, OK, RECEIVE, Reply, Right,
-    SEND,
+    CLOSED, Capability, DENIED, EMPTY, FULL, INVALID_OPERATION, Mailbox, OK, RECEIVE, RECEIVE_WAIT,
+    Reply, Right, SEND,
 };
 
 const SENDER: Capability = Capability {
@@ -45,4 +45,22 @@ fn sender_closes_after_draining_and_receiver_closes_by_discarding() {
     mailbox.close(Right::Receive);
     assert_eq!(mailbox.call(RECEIVER, RECEIVE, 32, 0), reply(CLOSED, 0));
     assert_eq!(mailbox.call(SENDER, SEND, 16, 7), reply(CLOSED, 0));
+}
+
+#[test]
+fn wait_receive_checks_rights_and_drains_a_closed_sender_once() {
+    let mut mailbox = Mailbox::new();
+    assert_eq!(mailbox.call(RECEIVER, RECEIVE_WAIT, 32, 0), reply(EMPTY, 0));
+    assert_eq!(mailbox.call(SENDER, SEND, 16, 21), reply(OK, 0));
+    mailbox.close(Right::Send);
+    assert_eq!(mailbox.call(SENDER, RECEIVE_WAIT, 16, 0), reply(DENIED, 0));
+    assert_eq!(
+        mailbox.call(RECEIVER, RECEIVE_WAIT, 16, 0),
+        reply(DENIED, 0)
+    );
+    assert_eq!(mailbox.call(RECEIVER, RECEIVE_WAIT, 32, 0), reply(OK, 21));
+    assert_eq!(
+        mailbox.call(RECEIVER, RECEIVE_WAIT, 32, 0),
+        reply(CLOSED, 0)
+    );
 }

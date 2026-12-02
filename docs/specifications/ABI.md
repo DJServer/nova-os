@@ -6,7 +6,7 @@ The experimental user ABI starts the task at the ELF entry with its task ID in R
 
 The executable is a little-endian x86_64 ELF64 ET_EXEC with exactly two program headers. Both are page-aligned PT_LOAD segments of at most 4 KiB each. The first maps RX at 0x400000, and the second maps RW at 0x401000. File ranges are disjoint and appear in the same order. The entry must fall within file-backed RX bytes. The kernel fills the rest of each page with zeros. This format uses fixed addresses and has no interpreter or dynamic relocations. See the [ELF program-loading specification](https://gabi.xinuos.com/elf/07-pheader.html).
 
-The experimental mailbox gate uses interrupt vector 0x81. RAX selects send (1) or receive (2), RDI carries the caller-local capability handle, and RSI carries the word to send. On return, RAX contains the status and RDX contains the received word on a successful receive or zero otherwise. The gate preserves the other general-purpose registers and restores the user flags and stack.
+The experimental mailbox gate uses interrupt vector 0x81. RAX selects send (1), nonblocking receive (2) or blocking receive (3). RDI carries the caller-local capability handle and RSI carries the word to send. On return, RAX contains the status and RDX contains the received word on a successful receive or zero otherwise. A blocking receive on an empty open mailbox yields to its runnable sender or returns Would block when the sender cannot run. The gate preserves the other general-purpose registers and restores the user flags and stack.
 
 Vector 0x82 takes the operation in RAX and returns a status in RAX. Operation 0 dispatches the ready service and returns success to the client after the service stops. Operation 1 prepares a replacement after the first service stops and returns the new IPC generation in RDX on success. Operation 2 makes the ready service runnable for the next timer interrupt and returns success immediately. Each service generation can be started once. These operations require the client and a valid service state. Only successful operation 1 changes RDX. The gate restores the remaining general-purpose registers, user flags and stack.
 
@@ -18,3 +18,4 @@ Vector 0x82 takes the operation in RAX and returns a status in RAX. Operation 0 
 | Empty | 3 |
 | Closed | 4 |
 | Invalid operation | 5 |
+| Would block | 6 |

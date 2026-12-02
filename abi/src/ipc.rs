@@ -1,12 +1,14 @@
 /// Register protocol for the bounded bootstrap mailbox.
 pub const SEND: u64 = 1;
 pub const RECEIVE: u64 = 2;
+pub const RECEIVE_WAIT: u64 = 3;
 pub const OK: u64 = 0;
 pub const DENIED: u64 = 1;
 pub const FULL: u64 = 2;
 pub const EMPTY: u64 = 3;
 pub const CLOSED: u64 = 4;
 pub const INVALID_OPERATION: u64 = 5;
+pub const WOULD_BLOCK: u64 = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,7 +18,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn status(status: u64) -> Self {
+    pub const fn status(status: u64) -> Self {
         Self { status, value: 0 }
     }
 }
@@ -62,8 +64,8 @@ impl Mailbox {
         }
         match (operation, capability.right) {
             (SEND, Right::Send) => self.send(value),
-            (RECEIVE, Right::Receive) => self.receive(),
-            (SEND | RECEIVE, _) => Reply::status(DENIED),
+            (RECEIVE | RECEIVE_WAIT, Right::Receive) => self.receive(),
+            (SEND | RECEIVE | RECEIVE_WAIT, _) => Reply::status(DENIED),
             _ => Reply::status(INVALID_OPERATION),
         }
     }

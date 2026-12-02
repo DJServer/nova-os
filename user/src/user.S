@@ -39,6 +39,30 @@
     jne .Luser_failure
 .endm
 
+.macro START_BACKGROUND
+    mov eax, {start_async}
+    int {run_service}
+    cmp rax, {ok}
+    jne .Luser_failure
+.endm
+
+.macro WAIT_CONTEXT handle, status, marker
+    mov r11d, \marker
+    push r11
+    std
+    IPC {receive_wait}, \handle, \status
+    pushfq
+    pop rcx
+    cld
+    test ecx, 0x400
+    jz .Luser_failure
+    pop rcx
+    cmp rcx, r11
+    jne .Luser_failure
+    cmp r11d, \marker
+    jne .Luser_failure
+.endm
+
 .fill 16, 1, 0xcc
 .global _start
 _start:
@@ -92,6 +116,77 @@ _start:
     jne .Luser_failure
     lea rsi, [r13 + 1]
     IPC_REGISTER {send}, {reply_send_handle}, {ok}
+    mov eax, 0x4e4f5642
+    jmp .Luser_exit
+.elseif !{sync} && !{service_fault} && !{service_restart}
+    cmp edi, 1
+    jne .Lwait_service
+.if {wait_peer} || {wait_fault}
+    IPC {receive_wait}, {send_handle}, {denied}
+    IPC {receive_wait}, {reply_receive_handle}, {would_block}
+.endif
+.if {wait_peer}
+    START_BACKGROUND
+    // Give the service a timer slice to block on the empty request mailbox.
+    SPIN 220000, 0x13572468
+    IPC {receive_wait}, {reply_receive_handle}, {would_block}
+.endif
+.if !{wait_cancel}
+    IPC {send}, {send_handle}, {ok}, {request}
+.if !{wait_peer}
+    START_BACKGROUND
+.endif
+.if {wait_fault}
+    WAIT_CONTEXT {reply_receive_handle}, {closed}, 0x13572468
+    test rdx, rdx
+    jne .Luser_failure
+    IPC {receive_wait}, {reply_receive_handle}, {closed}
+    IPC {send}, {send_handle}, {closed}, 7
+    mov eax, {restart}
+    int {run_service}
+    cmp rax, {ok}
+    jne .Luser_failure
+    cmp rdx, 2
+    jne .Luser_failure
+    IPC {receive_wait}, {reply_receive_handle}, {denied}
+    IPC {send}, {send_handle}, {denied}, 7
+    IPC {receive_wait}, {reply_receive_handle} + {generation_stride}, {would_block}
+    IPC {send}, {send_handle} + {generation_stride}, {ok}, {retry_request}
+    START_BACKGROUND
+    WAIT_CONTEXT {reply_receive_handle} + {generation_stride}, {ok}, 0x13572468
+    cmp rdx, {retry_reply}
+    jne .Luser_failure
+    IPC {receive_wait}, {reply_receive_handle} + {generation_stride}, {closed}
+.else
+    WAIT_CONTEXT {reply_receive_handle}, {ok}, 0x13572468
+    cmp rdx, {expected_reply}
+    jne .Luser_failure
+    IPC {receive_wait}, {reply_receive_handle}, {closed}
+.endif
+.endif
+    cmp byte ptr [rip + .Ltask_byte], 1
+    jne .Luser_failure
+    mov eax, 0x4e4f5641
+    jmp .Luser_exit
+.Lwait_service:
+.if {wait_fault}
+    cmp rdx, 2
+    je .Lwait_replacement
+.endif
+    WAIT_CONTEXT {receive_handle}, {ok}, 0x24681357
+.if {wait_fault}
+    ud2
+.Lwait_replacement:
+    IPC {receive_wait}, {receive_handle}, {denied}
+    WAIT_CONTEXT {receive_handle} + {generation_stride}, {ok}, 0x24681357
+    lea rsi, [rdx + 1]
+    IPC_REGISTER {send}, {reply_send_handle} + {generation_stride}, {ok}
+.else
+    lea rsi, [rdx + 1]
+    IPC_REGISTER {send}, {reply_send_handle}, {ok}
+.endif
+    cmp byte ptr [rip + .Ltask_byte], 2
+    jne .Luser_failure
     mov eax, 0x4e4f5642
     jmp .Luser_exit
 .else

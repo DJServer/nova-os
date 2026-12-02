@@ -87,6 +87,10 @@ fn image(feature: Option<&str>) -> Result<PathBuf> {
         Some("service-fault-probe" | "service-restart-probe" | "scheduler-probe") => {
             (feature, feature)
         }
+        Some("ipc-wait-probe" | "ipc-wait-fault-probe" | "ipc-wait-cancel-probe") => {
+            (Some("ipc-wait-probe"), feature)
+        }
+        Some("user-probe") => (feature, Some("sync-ipc-probe")),
         Some("invalid-user-elf-probe") => (Some("smoke"), None),
         _ => (feature, None),
     };
@@ -211,6 +215,9 @@ enum Probe {
     ServiceFault,
     ServiceRestart,
     Scheduler,
+    IpcWait,
+    IpcWaitFault,
+    IpcWaitCancel,
 }
 
 fn serial_value<'a>(log: &'a str, prefix: &str) -> Result<&'a str> {
@@ -380,6 +387,12 @@ fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
     if mode == Probe::Scheduler {
         return verify_timer_schedule(log, kernel_root, first_root);
     }
+    if matches!(
+        mode,
+        Probe::IpcWait | Probe::IpcWaitFault | Probe::IpcWaitCancel
+    ) {
+        return verify_ipc_wait(log, kernel_root, first_root, mode);
+    }
     if mode == Probe::UserFpu {
         let rip = hex(serial_value(log, "User FAULT: task=1 vector=7 rip=")?)?;
         if !(user::TEXT_BASE..user::TEXT_BASE + FRAME_SIZE).contains(&rip)
@@ -499,6 +512,107 @@ fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
             verify_ipc(second, &service_calls)?;
             verify_ipc(last, &client_calls)?;
         }
+    }
+    Ok(())
+}
+
+fn verify_ipc_wait(log: &str, kernel_root: u64, client_root: u64, mode: Probe) -> Result<()> {
+    let expected: &[&str] = match mode {
+        Probe::IpcWait => &[
+            "IPC: task=1 op=3 status=1 value=0x0",
+            "IPC: task=1 op=3 status=6 value=0x0",
+            "Service async: queued task=2",
+            "IPC wait: task=2 mailbox=0",
+            "IPC: task=1 op=3 status=6 value=0x0",
+            "IPC: task=1 op=1 status=0 value=0x0",
+            "IPC wake: task=2 mailbox=0 status=0 value=0x29",
+            "IPC wait: task=1 mailbox=1",
+            "IPC: task=2 op=1 status=0 value=0x0",
+            "IPC wake: task=1 mailbox=1 status=0 value=0x2a",
+            "IPC revoke: task=2 generation=1",
+            "IPC: task=1 op=3 status=4 value=0x0",
+            "IPC revoke: task=1 generation=1",
+        ],
+        Probe::IpcWaitFault => &[
+            "IPC: task=1 op=3 status=1 value=0x0",
+            "IPC: task=1 op=3 status=6 value=0x0",
+            "IPC: task=1 op=1 status=0 value=0x0",
+            "Service async: queued task=2",
+            "IPC wait: task=1 mailbox=1",
+            "IPC: task=2 op=3 status=0 value=0x29",
+            "IPC revoke: task=2 generation=1",
+            "IPC wake: task=1 mailbox=1 status=4 value=0x0",
+            "IPC: task=1 op=3 status=4 value=0x0",
+            "IPC: task=1 op=1 status=4 value=0x0",
+            "IPC: task=1 op=3 status=1 value=0x0",
+            "IPC: task=1 op=1 status=1 value=0x0",
+            "IPC: task=1 op=3 status=6 value=0x0",
+            "IPC: task=1 op=1 status=0 value=0x0",
+            "Service async: queued task=2",
+            "IPC wait: task=1 mailbox=1",
+            "IPC: task=2 op=3 status=1 value=0x0",
+            "IPC: task=2 op=3 status=0 value=0x63",
+            "IPC: task=2 op=1 status=0 value=0x0",
+            "IPC wake: task=1 mailbox=1 status=0 value=0x64",
+            "IPC revoke: task=2 generation=2",
+            "IPC: task=1 op=3 status=4 value=0x0",
+            "IPC revoke: task=1 generation=2",
+        ],
+        Probe::IpcWaitCancel => &[
+            "IPC: task=1 op=3 status=1 value=0x0",
+            "IPC: task=1 op=3 status=6 value=0x0",
+            "Service async: queued task=2",
+            "IPC wait: task=2 mailbox=0",
+            "IPC: task=1 op=3 status=6 value=0x0",
+            "IPC revoke: task=2 generation=1",
+            "IPC revoke: task=1 generation=1",
+            "IPC cancel: task=2 mailbox=0",
+        ],
+        _ => unreachable!("not an IPC wait probe"),
+    };
+    let actual = log
+        .lines()
+        .filter(|line| line.starts_with("IPC") || line.starts_with("Service async:"));
+    if !actual.eq(expected.iter().copied()) {
+        return Err("unexpected IPC wait, wake or revocation transcript".into());
+    }
+    verify_reclaimed(log, 1, kernel_root, Some(client_root))?;
+    let service_root = verify_reclaimed(log, 2, kernel_root, None)?;
+    if service_root == client_root
+        || serial_value(log, "Task 1 exit: ")?
+            != format!("CPL=3 CR3=0x{client_root:x} marker=0x4e4f5641 rsp0=verified")
+    {
+        return Err("IPC completion did not preserve the client root".into());
+    }
+    if mode == Probe::IpcWaitCancel {
+        if log.contains("Task 2 exit:") || log.contains("Task 1 resume:") {
+            return Err("canceled IPC task ran after its wait was removed".into());
+        }
+        return Ok(());
+    }
+    let successful = if mode == Probe::IpcWaitFault {
+        let (before, replacement) = log
+            .split_once("\nService restart: ")
+            .ok_or("faulted IPC service was not restarted")?;
+        let rip = hex(serial_value(before, "User FAULT: task=2 vector=6 rip=")?)?;
+        if !(user::TEXT_BASE..user::TEXT_BASE + FRAME_SIZE).contains(&rip)
+            || serial_value(before, "Task 1 resume: ")?
+                != format!("CR3=0x{client_root:x} service=faulted")
+            || !replacement.starts_with(&format!("generation=2 root=0x{service_root:x} "))
+        {
+            return Err("fault did not resume the waiting client before restart".into());
+        }
+        verify_reclaimed(replacement, 2, kernel_root, Some(service_root))?;
+        replacement
+    } else {
+        log
+    };
+    if serial_value(successful, "Task 2 exit: ")?
+        != format!("CPL=3 CR3=0x{service_root:x} marker=0x4e4f5642 rsp0=verified")
+        || serial_value(successful, "Task 1 resume: ")?
+            != format!("CR3=0x{client_root:x} service=exited")
+    {
+        return Err("IPC service exit did not restore the client".into());
     }
     Ok(())
 }
@@ -671,7 +785,10 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     let log = img.with_extension(format!("{ram}.serial"));
     fs::File::create(&log)?;
     let mut command = qemu(img, ram)?;
-    if mode == Probe::Scheduler {
+    if matches!(
+        mode,
+        Probe::Scheduler | Probe::IpcWait | Probe::IpcWaitFault | Probe::IpcWaitCancel
+    ) {
         command.args(["-icount", "shift=5,align=off,sleep=off"]);
     }
     let mut vm = command
@@ -708,6 +825,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
         Probe::ServiceRestart => 47,
         Probe::InvalidUserElf => 49,
         Probe::Scheduler => 51,
+        Probe::IpcWait | Probe::IpcWaitFault | Probe::IpcWaitCancel => 53,
         _ => 37,
     };
     if status.code() != Some(expected_exit) {
@@ -773,7 +891,8 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
         }
     }
     if kernel_log.contains("PANIC:") != (mode == Probe::Panic)
-        || kernel_log.contains("FAULT:") != matches!(expected_exit, 37 | 39 | 43 | 45 | 47)
+        || kernel_log.contains("FAULT:")
+            != (matches!(expected_exit, 37 | 39 | 43 | 45 | 47) || mode == Probe::IpcWaitFault)
     {
         return Err("unexpected terminal diagnostic".into());
     }
@@ -824,6 +943,9 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
         | Probe::UserFpu
         | Probe::ServiceFault
         | Probe::ServiceRestart
+        | Probe::IpcWait
+        | Probe::IpcWaitFault
+        | Probe::IpcWaitCancel
         | Probe::Scheduler => verify_user(after_switch, private_root, mode)?,
         Probe::InvalidUserElf => {
             if serial_value(after_switch, "User ELF rejected: ")? != "unsupported ELF header"
@@ -875,6 +997,7 @@ fn main() -> Result<()> {
                     Some("service-fault-probe"),
                     Some("service-restart-probe"),
                     Some("scheduler-probe"),
+                    Some("ipc-wait-probe"),
                 ] {
                     freestanding("clippy", "nova-kernel", feature)?;
                 }
@@ -887,6 +1010,10 @@ fn main() -> Result<()> {
                     Some("service-fault-probe"),
                     Some("service-restart-probe"),
                     Some("scheduler-probe"),
+                    Some("sync-ipc-probe"),
+                    Some("ipc-wait-probe"),
+                    Some("ipc-wait-fault-probe"),
+                    Some("ipc-wait-cancel-probe"),
                 ] {
                     freestanding("clippy", "nova-user", feature)?;
                 }
@@ -919,6 +1046,9 @@ fn main() -> Result<()> {
                     ("invalid-user-elf-probe", Probe::InvalidUserElf),
                     ("user-fpu-probe", Probe::UserFpu),
                     ("scheduler-probe", Probe::Scheduler),
+                    ("ipc-wait-probe", Probe::IpcWait),
+                    ("ipc-wait-fault-probe", Probe::IpcWaitFault),
+                    ("ipc-wait-cancel-probe", Probe::IpcWaitCancel),
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }
