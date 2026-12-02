@@ -473,7 +473,19 @@ fn test_storage(disk: &Path) -> Result<()> {
         (b"write beta.txt second file\r", "Written.\r\n"),
         (b"write obsolete.txt remove this\r", "Written.\r\n"),
         (b"write alpha.txt latest  file text\r", "Written.\r\n"),
+        (
+            b"append alpha.txt second line is longer than before\r",
+            "Appended.\r\n",
+        ),
+        (
+            b"append alpha.txt third line persists across boots\r",
+            "Appended.\r\n",
+        ),
         (b"rm obsolete.txt\r", "Removed.\r\n"),
+        (
+            b"append obsolete.txt stays deleted\r",
+            "Saved file not found.\r\n",
+        ),
         (b"write ../invalid.txt rejected\r", "Invalid file name.\r\n"),
         (b"write beta.txt\r", "Usage: write <name> <text>\r\n"),
         (b"files\r", "alpha.txt\r\nbeta.txt\r\n"),
@@ -496,7 +508,10 @@ fn test_storage(disk: &Path) -> Result<()> {
     let reads: &[(&[u8], &str)] = &[
         (b"load\r", "load\r\npersisted note after reboot\r\n"),
         (b"files\r", "files\r\nalpha.txt\r\nbeta.txt\r\n"),
-        (b"cat alpha.txt\r", "cat alpha.txt\r\nlatest  file text\r\n"),
+        (
+            b"cat alpha.txt\r",
+            "cat alpha.txt\r\nlatest  file text\r\nsecond line is longer than before\r\nthird line persists across boots\r\n",
+        ),
         (b"cat beta.txt\r", "cat beta.txt\r\nsecond file\r\n"),
         (
             b"cat obsolete.txt\r",

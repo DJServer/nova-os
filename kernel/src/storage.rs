@@ -4,14 +4,15 @@ use nova_abi::{
     ramfs::{MAX_NAME, valid_name},
     storage::{
         MAX_TEXT, RECORD_SECTORS, Sector, encode,
-        files::{DIRECTORY_SECTORS, Directory, FileError, latest_directory},
+        files::{DIRECTORY_SECTORS, Directory, FileError, MAX_FILE_TEXT, latest_directory},
         header, latest, printable,
     },
     user::{
-        FILES_BEGIN, FILES_LIST, FILES_NAME, FILES_READ, FILES_REMOVE, FILES_WRITE, STORAGE_APPEND,
-        STORAGE_BEGIN, STORAGE_BYTE, STORAGE_COMMIT, STORAGE_LOAD, TASK_BAD_ARGUMENT,
-        TASK_DIRECTORY_FULL, TASK_DISK_EMPTY, TASK_DISK_INVALID, TASK_DISK_IO_ERROR,
-        TASK_DISK_UNAVAILABLE, TASK_FILE_MISSING, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
+        FILES_APPEND, FILES_BEGIN, FILES_LIST, FILES_NAME, FILES_READ, FILES_REMOVE, FILES_WRITE,
+        STORAGE_APPEND, STORAGE_BEGIN, STORAGE_BYTE, STORAGE_COMMIT, STORAGE_LOAD,
+        TASK_BAD_ARGUMENT, TASK_DIRECTORY_FULL, TASK_DISK_EMPTY, TASK_DISK_INVALID,
+        TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE, TASK_FILE_MISSING, TASK_FILE_TOO_LONG,
+        TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
     },
 };
 use nova_hal::ata::{DataDisk, Error};
@@ -19,9 +20,11 @@ use nova_hal::ata::{DataDisk, Error};
 pub struct Storage {
     transfer: Transfer,
     directory: Directory,
+    buffer: [u8; MAX_FILE_TEXT],
 }
 
 const MAX_STAGED: usize = MAX_NAME + MAX_TEXT + 1;
+const _: () = assert!(MAX_STAGED <= MAX_FILE_TEXT);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Staging {
@@ -32,13 +35,11 @@ enum Staging {
 enum Transfer {
     Idle,
     Writing {
-        bytes: [u8; MAX_STAGED],
         length: usize,
         written: usize,
         kind: Staging,
     },
     Reading {
-        bytes: [u8; MAX_TEXT],
         length: usize,
     },
     Listing,
@@ -49,6 +50,7 @@ impl Storage {
         Self {
             transfer: Transfer::Idle,
             directory: Directory::new(),
+            buffer: [0; MAX_FILE_TEXT],
         }
     }
 
@@ -60,14 +62,14 @@ impl Storage {
             FILES_BEGIN => self.begin(argument, Staging::File),
             STORAGE_APPEND => self.append(argument),
             STORAGE_COMMIT => {
-                let (bytes, length) = self.take_stage(Staging::Note)?;
+                let text = self.take_stage(Staging::Note)?;
                 // SAFETY: This call owns the controller for the whole commit.
                 let (mut disk, sectors) = unsafe { open_pair(RECORD_SECTORS)? };
                 let prior = latest(&sectors)
                     .map_err(|_| TASK_DISK_INVALID)?
                     .map(|(slot, record)| (slot, record.generation));
                 let (sector, generation) = next_slot(RECORD_SECTORS, prior)?;
-                let data = encode(generation, &bytes[..length]).map_err(|_| TASK_BAD_ARGUMENT)?;
+                let data = encode(generation, text).map_err(|_| TASK_BAD_ARGUMENT)?;
                 disk.write(sector, &data).map_err(disk_error)?;
                 Ok(0)
             }
@@ -81,11 +83,11 @@ impl Storage {
                 Ok(self.stage_read(record.text))
             }
             STORAGE_BYTE => {
-                let Transfer::Reading { bytes, length } = &self.transfer else {
+                let Transfer::Reading { length } = self.transfer else {
                     return Err(TASK_BAD_ARGUMENT);
                 };
                 let index = usize::try_from(argument).map_err(|_| TASK_BAD_ARGUMENT)?;
-                bytes[..*length]
+                self.buffer[..length]
                     .get(index)
                     .copied()
                     .map(u64::from)
@@ -113,7 +115,7 @@ impl Storage {
                 let byte = file.name().as_bytes().get((argument & 0xff) as usize);
                 Ok(byte.copied().map_or(0, u64::from))
             }
-            FILES_WRITE | FILES_READ | FILES_REMOVE => {
+            FILES_WRITE | FILES_READ | FILES_REMOVE | FILES_APPEND => {
                 // SAFETY: The caller granted this operation exclusive disk access.
                 unsafe { self.file_operation(operation) }
             }
@@ -132,7 +134,6 @@ impl Storage {
             return Err(TASK_BAD_ARGUMENT);
         }
         self.transfer = Transfer::Writing {
-            bytes: [0; MAX_STAGED],
             length,
             written: 0,
             kind,
@@ -142,10 +143,7 @@ impl Storage {
 
     fn append(&mut self, byte: u64) -> Result<u64, u64> {
         let Transfer::Writing {
-            bytes,
-            length,
-            written,
-            ..
+            length, written, ..
         } = &mut self.transfer
         else {
             return Err(TASK_BAD_ARGUMENT);
@@ -154,35 +152,32 @@ impl Storage {
         if *written == *length || !printable(byte) {
             return Err(TASK_BAD_ARGUMENT);
         }
-        bytes[*written] = byte;
+        self.buffer[*written] = byte;
         *written += 1;
         Ok(0)
     }
 
-    fn take_stage(&mut self, expected: Staging) -> Result<([u8; MAX_STAGED], usize), u64> {
+    fn take_stage(&mut self, expected: Staging) -> Result<&[u8], u64> {
         match mem::replace(&mut self.transfer, Transfer::Idle) {
             Transfer::Writing {
-                bytes,
                 length,
                 written,
                 kind,
-            } if written == length && kind == expected => Ok((bytes, length)),
+            } if written == length && kind == expected => Ok(&self.buffer[..length]),
             _ => Err(TASK_BAD_ARGUMENT),
         }
     }
 
     fn stage_read(&mut self, text: &[u8]) -> u64 {
         let length = text.len();
-        let mut bytes = [0; MAX_TEXT];
-        bytes[..length].copy_from_slice(text);
-        self.transfer = Transfer::Reading { bytes, length };
+        self.buffer[..length].copy_from_slice(text);
+        self.transfer = Transfer::Reading { length };
         length as u64
     }
 
     unsafe fn file_operation(&mut self, operation: u64) -> Result<u64, u64> {
-        let (bytes, length) = self.take_stage(Staging::File)?;
-        let input = &bytes[..length];
-        let (name, text) = if operation == FILES_WRITE {
+        let input = self.take_stage(Staging::File)?;
+        let (name, text) = if matches!(operation, FILES_WRITE | FILES_APPEND) {
             let split = input
                 .iter()
                 .position(|byte| *byte == b' ')
@@ -213,6 +208,7 @@ impl Storage {
                 return Ok(self.stage_read(file.text()));
             }
             FILES_WRITE => directory.write(name, text).map_err(file_error)?,
+            FILES_APPEND => directory.append(name, text).map_err(file_error)?,
             FILES_REMOVE => directory.remove(name).map_err(file_error)?,
             _ => unreachable!(),
         }
@@ -252,6 +248,7 @@ fn file_error(error: FileError) -> u64 {
         FileError::Missing => TASK_FILE_MISSING,
         FileError::InvalidName => TASK_INVALID_FILE_NAME,
         FileError::InvalidText => TASK_BAD_ARGUMENT,
+        FileError::TooLong => TASK_FILE_TOO_LONG,
     }
 }
 

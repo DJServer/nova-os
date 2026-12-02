@@ -47,3 +47,5 @@ The boot console can start an independently linked user shell. It enumerates the
 The console runner can attach a separate writable virtual ATA disk. The HAL moves sectors by programmed I/O, and the kernel manages the two on-disk note records. The user shell holds the storage authority. See [ADR 0026](adr/0026-persistent-data-disk.md).
 
 The same storage gate manages a small flat directory of named files. The kernel commits each directory update as an alternate checksummed sector and keeps the legacy note records at their original addresses. See [ADR 0027](adr/0027-persistent-named-files.md).
+
+The packed directory stores only the bytes used by file names and text, including line separators. The kernel accepts a legacy snapshot beside a packed copy and selects the newest valid generation. See [ADR 0028](adr/0028-packed-multiline-files.md).

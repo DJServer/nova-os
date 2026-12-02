@@ -1,3 +1,5 @@
+pub mod files;
+
 pub const SECTOR_BYTES: usize = 512;
 pub const DISK_BYTES: u64 = 1024 * 1024;
 pub const MAX_TEXT: usize = 64;
@@ -112,4 +114,3 @@ fn checksum(bytes: &[u8]) -> u32 {
         (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
     })
 }
-pub mod files;

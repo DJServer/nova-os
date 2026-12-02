@@ -117,6 +117,9 @@ _start:
     lea rdi, [rip + .Lwrite_command]
     call .Lsame
     je .Lwrite_file
+    lea rdi, [rip + .Lappend_command]
+    call .Lsame
+    je .Lappend_file
     lea rdi, [rip + .Lcat_command]
     call .Lsame
     je .Lcat_file
@@ -281,6 +284,12 @@ _start:
     je .Lmessage
     mov r13d, {files_write}
     jmp .Lfile_command
+.Lappend_file:
+    lea rbx, [rip + .Lappend_usage_text]
+    cmp r10, r11
+    je .Lmessage
+    mov r13d, {files_append}
+    jmp .Lfile_command
 .Lcat_file:
     lea rbx, [rip + .Lcat_usage_text]
     cmp r10, r11
@@ -306,6 +315,9 @@ _start:
     jnz .Lstorage_failure
     cmp r13d, {files_read}
     je .Lshow_loaded
+    lea rbx, [rip + .Lappended_text]
+    cmp r13d, {files_append}
+    je .Lmessage
     lea rbx, [rip + .Lwritten_text]
     cmp r13d, {files_write}
     je .Lmessage
@@ -334,6 +346,9 @@ _start:
     je .Lmessage
     lea rbx, [rip + .Linvalid_file_name_text]
     cmp eax, {invalid_file_name}
+    je .Lmessage
+    lea rbx, [rip + .Lfile_too_long_text]
+    cmp eax, {file_too_long}
     je .Lmessage
     lea rbx, [rip + .Ldisk_failure_text]
     jmp .Lmessage
@@ -439,23 +454,27 @@ _start:
 .Lload_command: .asciz "load"
 .Lfiles_command: .asciz "files"
 .Lwrite_command: .asciz "write"
+.Lappend_command: .asciz "append"
 .Lcat_command: .asciz "cat"
 .Lrm_command: .asciz "rm"
 .Lbanner: .asciz "NovaOS user shell. Type help for commands.\n"
 .Lprompt_text: .asciz "nova$ "
-.Lhelp_text: .asciz "ls          List executables\nrun <name>  Run an ELF file\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
+.Lhelp_text: .asciz "ls          List executables\nrun <name>  Run an ELF file\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\nappend <name> <text> Add a line to a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
 .Lusage_text: .asciz "Usage: run <name>\n"
 .Lsave_usage_text: .asciz "Usage: save <text>\n"
 .Lsaved_text: .asciz "Saved.\n"
 .Lno_files_text: .asciz "No saved files.\n"
 .Lwritten_text: .asciz "Written.\n"
+.Lappended_text: .asciz "Appended.\n"
 .Lremoved_text: .asciz "Removed.\n"
 .Lwrite_usage_text: .asciz "Usage: write <name> <text>\n"
+.Lappend_usage_text: .asciz "Usage: append <name> <text>\n"
 .Lcat_usage_text: .asciz "Usage: cat <name>\n"
 .Lrm_usage_text: .asciz "Usage: rm <name>\n"
 .Lfile_missing_text: .asciz "Saved file not found.\n"
 .Ldisk_full_text: .asciz "File directory full.\n"
 .Linvalid_file_name_text: .asciz "Invalid file name.\n"
+.Lfile_too_long_text: .asciz "File too long.\n"
 .Ldisk_unavailable_text: .asciz "Data disk unavailable.\n"
 .Ldisk_empty_text: .asciz "No saved note.\n"
 .Ldisk_invalid_text: .asciz "Invalid data disk or record.\n"

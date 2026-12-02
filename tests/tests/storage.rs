@@ -1,4 +1,4 @@
-use nova_abi::storage::files::{Directory, FileError, MAX_FILES, latest_directory};
+use nova_abi::storage::files::{Directory, FileError, MAX_FILE_TEXT, MAX_FILES, latest_directory};
 use nova_abi::storage::{MAX_TEXT, SECTOR_BYTES, encode, latest};
 
 #[test]
@@ -84,4 +84,53 @@ fn directory_bounds_names_and_frees_a_slot_on_removal() {
     directory.write("new", b"new file").unwrap();
     assert_eq!(directory.file(1).unwrap().name(), "file2");
     assert_eq!(directory.file(MAX_FILES - 1).unwrap().name(), "new");
+}
+
+#[test]
+fn reads_legacy_directory_then_recovers_it_if_packed_update_is_damaged() {
+    let mut legacy = [0; SECTOR_BYTES];
+    legacy[..8].copy_from_slice(b"NOVA-FS1");
+    legacy[8] = 7;
+    legacy[16..19].copy_from_slice(&[1, 9, 3]);
+    legacy[19..28].copy_from_slice(b"alpha.txt");
+    legacy[43..46].copy_from_slice(b"old");
+    legacy[508..].copy_from_slice(&0x43ce_ce1du32.to_le_bytes());
+    let (_, generation, mut directory) = latest_directory(&[legacy, [0; SECTOR_BYTES]])
+        .unwrap()
+        .unwrap();
+    assert_eq!(generation, 7);
+    directory.append("alpha.txt", b"next line").unwrap();
+    let mut pair = [legacy, directory.encode(8).unwrap()];
+    let (index, generation, current) = latest_directory(&pair).unwrap().unwrap();
+    assert_eq!((index, generation), (1, 8));
+    assert_eq!(current.find("alpha.txt").unwrap().text(), b"old\nnext line");
+    pair[1][32] ^= 1;
+    let (index, generation, previous) = latest_directory(&pair).unwrap().unwrap();
+    assert_eq!((index, generation), (0, 7));
+    assert_eq!(previous.find("alpha.txt").unwrap().text(), b"old");
+}
+
+#[test]
+fn rejects_overflow_without_changing_the_file() {
+    let mut directory = Directory::new();
+    let initial = [b'a'; MAX_FILE_TEXT - 2];
+    directory.write("a", &initial).unwrap();
+    assert_eq!(directory.append("a", b"too much"), Err(FileError::TooLong));
+    assert_eq!(directory.find("a").unwrap().text(), initial);
+    directory.append("a", b"b").unwrap();
+    assert_eq!(directory.write("b", b"no space"), Err(FileError::Full));
+    let record = directory.encode(1).unwrap();
+    let (_, _, decoded) = latest_directory(&[record, [0; SECTOR_BYTES]])
+        .unwrap()
+        .unwrap();
+    let text = decoded.find("a").unwrap().text();
+    assert_eq!(text.len(), MAX_FILE_TEXT);
+    assert_eq!(&text[initial.len()..], b"\nb");
+
+    let mut directory = Directory::new();
+    directory.write("a", &[b'a'; MAX_FILE_TEXT - 8]).unwrap();
+    directory.write("b", b"keep").unwrap();
+    assert_eq!(directory.append("a", b"more"), Err(FileError::Full));
+    assert_eq!(directory.find("a").unwrap().text().len(), MAX_FILE_TEXT - 8);
+    assert_eq!(directory.find("b").unwrap().text(), b"keep");
 }

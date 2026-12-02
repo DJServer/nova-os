@@ -26,6 +26,8 @@ Task-control operation 6 accesses the note on the separate data disk. Only the p
 
 Storage operations also include list files (5), read file name byte (6), begin file request (7), write file (8), read file (9) and remove file (10). Listing returns the file count in RDX. For a name byte, RSI holds the zero-based file index in the high bits and the byte offset in the low eight bits. RDX returns zero at the end of a name. A file request stages bytes with append byte (1). Write expects the name followed by a space and the text, while read and remove expect the name alone. Read returns the file length and makes the bytes available through operation 4. Further status values are file missing (13), directory full (14) and invalid file name (15).
 
+Append line (11) stages the existing file name, a space and the line to add. The kernel inserts one LF before the appended text. A file's own length limit returns file too long (16). Directory full also covers the case where a bound on the combined packed size prevents the update. Read byte can return LF from a saved file.
+
 | Status | Value |
 | --- | --- |
 | Success | 0 |
