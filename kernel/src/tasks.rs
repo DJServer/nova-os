@@ -31,11 +31,36 @@ fn is_client(task: usize) -> bool {
     task.is_multiple_of(2)
 }
 
-struct Runtime {
-    kernel_root: u64,
+pub struct Demo {
+    pub kernel_root: u64,
     allocator: FrameAllocator<'static>,
     window: FrameWindow,
     template: TaskTemplate,
+}
+
+impl Demo {
+    pub fn new(
+        kernel_root: u64,
+        allocator: FrameAllocator<'static>,
+        window: FrameWindow,
+        template: TaskTemplate,
+    ) -> Self {
+        Self {
+            kernel_root,
+            allocator,
+            window,
+            template,
+        }
+    }
+
+    #[cfg(feature = "serial-console")]
+    pub fn memory(&self) -> &nova_abi::Summary {
+        self.allocator.summary()
+    }
+}
+
+struct Runtime {
+    demo: Demo,
     tasks: [Option<TaskAddressSpace>; TASK_COUNT],
     runnable: [Option<x86::UserContext>; TASK_COUNT],
     waiting_ipc: [Option<IpcWait>; TASK_COUNT],
@@ -44,7 +69,7 @@ struct Runtime {
     clients_clean: bool,
 }
 
-// The BSP initializes this once and owns it through all masked trap paths.
+// The BSP owns this from demo startup until the last task retires.
 static mut RUNTIME: Option<Runtime> = None;
 
 enum ServiceState {
@@ -78,15 +103,31 @@ impl Runtime {
 }
 
 /// # Safety
-/// Call once on the BSP with the bootstrap root active, TSS installed and interrupts masked.
-pub unsafe fn start(
-    serial: &mut Serial,
-    kernel_root: u64,
-    allocator: FrameAllocator<'static>,
-    window: FrameWindow,
-    template: TaskTemplate,
-    spaces: [Option<TaskAddressSpace>; TASK_COUNT],
-) -> ! {
+/// Call on the BSP with no live tasks, the bootstrap root active, the TSS
+/// installed and interrupts masked.
+pub unsafe fn start(serial: &mut Serial, mut demo: Demo, count: usize) -> ! {
+    let slot = &raw mut RUNTIME;
+    // SAFETY: The BSP has exclusive use of the slot before allocating tasks.
+    assert!(unsafe { (&*slot).is_none() });
+    let mut spaces = [const { None }; TASK_COUNT];
+    #[cfg(feature = "serial-console")]
+    let recycled = demo.allocator.recycled_frames();
+    for space in &mut spaces[..count] {
+        *space = Some(
+            demo.template
+                .allocate(&mut demo.allocator, &mut demo.window)
+                .expect("cannot create task"),
+        );
+    }
+    #[cfg(feature = "serial-console")]
+    writeln!(
+        serial,
+        "Demo frames: {} reused",
+        recycled - demo.allocator.recycled_frames()
+    )
+    .unwrap();
+    // SAFETY: No task or old saved frame is live. Bootstrap execution serializes IPC reset.
+    unsafe { ipc::reset() };
     let mut runnable = [None; TASK_COUNT];
     for (index, task) in spaces.iter().enumerate().skip(1) {
         if is_client(index)
@@ -96,13 +137,10 @@ pub unsafe fn start(
         }
     }
     let multi = spaces[2].is_some();
-    // SAFETY: This is the only initialization and no task can run before it.
+    // SAFETY: The runtime slot is empty and tasks cannot execute before publication.
     unsafe {
-        (&raw mut RUNTIME).write(Some(Runtime {
-            kernel_root,
-            allocator,
-            window,
-            template,
+        slot.write(Some(Runtime {
+            demo,
             tasks: spaces,
             runnable,
             waiting_ipc: [const { None }; TASK_COUNT],
@@ -321,7 +359,7 @@ fn resume_client(serial: &mut Serial, service: usize, clean: bool) -> ! {
 }
 
 fn enter_bootstrap_root() -> u64 {
-    let kernel_root = with_runtime(|runtime| runtime.kernel_root);
+    let kernel_root = with_runtime(|runtime| runtime.demo.kernel_root);
     // SAFETY: The bootstrap root preserves all live supervisor mappings and
     // PGE/PCID are disabled. Loading it invalidates the retired translations.
     unsafe { x86::switch_root(kernel_root) };
@@ -343,13 +381,15 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
             .expect("missing retired service frames");
         let frames = expected.map(|address| {
             runtime
+                .demo
                 .allocator
                 .take_recycled(address)
                 .expect("missing recycled service frame")
         });
         let task = runtime
+            .demo
             .template
-            .rebuild(&mut runtime.window, frames)
+            .rebuild(&mut runtime.demo.window, frames)
             .expect("rebuild service");
         let addresses = (task.root(), task.stack_frame());
         runtime.tasks[service] = Some(task);
@@ -392,6 +432,7 @@ fn reclaim(serial: &mut Serial, index: usize) {
     let scrubbed = frames.map(|frame| {
         let mut mapped = WindowFrame::new(frame);
         runtime
+            .demo
             .window
             .with_frame(&mut mapped, |_| ())
             .expect("scrub retired frame");
@@ -400,7 +441,7 @@ fn reclaim(serial: &mut Serial, index: usize) {
     for frame in scrubbed {
         // SAFETY: The active root has changed, the owner is removed, and the
         // frame belongs only to the retired task. The scratch guard unmapped it.
-        unsafe { runtime.allocator.release(frame) }.expect("retired frame pool full");
+        unsafe { runtime.demo.allocator.release(frame) }.expect("retired frame pool full");
     }
     let id = index + 1;
     writeln!(
@@ -417,6 +458,7 @@ fn reclaim(serial: &mut Serial, index: usize) {
 fn verify_recycled(runtime: &mut Runtime, addresses: [u64; TASK_OWNED_FRAMES]) {
     let frames: [PhysicalFrame; TASK_OWNED_FRAMES] = core::array::from_fn(|index| {
         let frame = runtime
+            .demo
             .allocator
             .allocate()
             .expect("missing recycled frame");
@@ -425,6 +467,7 @@ fn verify_recycled(runtime: &mut Runtime, addresses: [u64; TASK_OWNED_FRAMES]) {
         // Inspect it without the first-map zeroing step to verify the scrub.
         let mut mapped = unsafe { WindowFrame::from_initialized(frame) };
         runtime
+            .demo
             .window
             .with_frame(&mut mapped, |page| {
                 for word in 0..FRAME_WORDS {
@@ -436,7 +479,7 @@ fn verify_recycled(runtime: &mut Runtime, addresses: [u64; TASK_OWNED_FRAMES]) {
     });
     for frame in frames.into_iter().rev() {
         // SAFETY: This came from the same allocator and its temporary map is gone.
-        unsafe { runtime.allocator.release(frame) }.expect("recycled pool full");
+        unsafe { runtime.demo.allocator.release(frame) }.expect("recycled pool full");
     }
 }
 
@@ -494,15 +537,27 @@ pub fn terminal_trap(
         // SAFETY: The captured frame belongs to the next runnable task and its root.
         unsafe { x86::resume_user(root, &next) };
     }
+    #[cfg(feature = "serial-console")]
+    {
+        let slot = &raw mut RUNTIME;
+        // SAFETY: Final retirement cleared every task and IRQs remain masked.
+        let runtime = unsafe { (&mut *slot).take() }.expect("missing retired demo");
+        assert_eq!(
+            runtime.demo.allocator.recycled_frames(),
+            TASK_COUNT * TASK_OWNED_FRAMES
+        );
+        // SAFETY: The active root is the bootstrap root and no user task remains.
+        unsafe { x86::mask_timer() };
+        crate::console::resume(runtime.demo, clients_clean);
+    }
+    #[cfg(not(feature = "serial-console"))]
+    finish_terminal(clean, address.is_some(), clients_clean)
+}
+
+#[cfg(not(feature = "serial-console"))]
+fn finish_terminal(clean: bool, page_fault: bool, clients_clean: bool) -> ! {
     if cfg!(feature = "smoke") {
-        let code = match (clean, address.is_some()) {
-            _ if cfg!(feature = "serial-console-probe") => {
-                if clients_clean {
-                    0x1c
-                } else {
-                    0x12
-                }
-            }
+        let code = match (clean, page_fault) {
             _ if cfg!(feature = "multi-service-probe") => {
                 if clients_clean {
                     0x1b

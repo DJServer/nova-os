@@ -4,7 +4,7 @@ use core::{
 };
 
 mod timer;
-pub use timer::{TIMER_HZ, acknowledge_timer, start_timer};
+pub use timer::{TIMER_HZ, acknowledge_timer, mask_timer, start_timer};
 
 core::arch::global_asm!(
     include_str!("x86.S"),

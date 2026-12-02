@@ -67,7 +67,8 @@ fn verify_ordinary_boot(disk: &Path) -> Result<()> {
     }
     let serial = result?;
     let monitor = fs::read_to_string(monitor_log)?;
-    let kernel_root = verify_demo(&serial)?;
+    let kernel_root = bootstrap_root(&serial)?;
+    verify_demo(&serial, kernel_root)?;
     let flags = u64::from_str_radix(monitor_register(&monitor, "RFL")?, 16)?;
     let root = u64::from_str_radix(monitor_register(&monitor, "CR3")?, 16)?;
     if monitor_register(&monitor, "CPL")? != "0"
@@ -81,13 +82,16 @@ fn verify_ordinary_boot(disk: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn verify_demo(serial: &str) -> Result<u64> {
+pub(super) fn bootstrap_root(serial: &str) -> Result<u64> {
+    hex(serial_value(serial, "Paging: private CR3 ")?
+        .strip_suffix(" active")
+        .ok_or("inactive bootstrap root")?)
+}
+
+pub(super) fn verify_demo(serial: &str, kernel_root: u64) -> Result<()> {
     if serial.contains("FAULT:") || serial.contains("PANIC:") {
         return Err("task demo reported a fault or panic".into());
     }
-    let kernel_root = hex(serial_value(serial, "Paging: private CR3 ")?
-        .strip_suffix(" active")
-        .ok_or("inactive bootstrap root")?)?;
     let tasks = [
         verify_task_launch(serial, 1)?,
         verify_task_launch(serial, 2)?,
@@ -120,7 +124,7 @@ pub(super) fn verify_demo(serial: &str) -> Result<u64> {
             return Err(format!("missing demo reply {value} for client {client}").into());
         }
     }
-    Ok(kernel_root)
+    Ok(())
 }
 
 fn finish_boot(guest: &mut Child, serial: &Path) -> Result<String> {

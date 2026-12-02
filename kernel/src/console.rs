@@ -1,12 +1,72 @@
-use core::fmt::{self, Write};
+use core::{
+    fmt::{self, Write},
+    mem::MaybeUninit,
+};
 
 use nova_abi::Summary;
-use nova_hal::Serial;
+use nova_hal::{Serial, x86};
+
+use crate::{
+    STACK_SIZE, kernel_stack_bottom,
+    tasks::{self, Demo},
+};
 
 const LINE_LIMIT: usize = 64;
 
-pub fn run(serial: &mut Serial, map: &Summary) -> fmt::Result {
-    serial.write_str("\r\nNovaOS boot console. Type help for commands.\r\n")?;
+struct ReturnedDemo {
+    demo: Demo,
+    clean: bool,
+}
+
+// Only the BSP uses this handoff. The trampoline abandons the old trap stack.
+static mut RETURNED_DEMO: MaybeUninit<ReturnedDemo> = MaybeUninit::uninit();
+
+pub fn enter(serial: &mut Serial, demo: Demo) -> ! {
+    serial
+        .write_str("\r\nNovaOS boot console. Type help for commands.\r\n")
+        .expect("serial console output failed");
+    read_and_start(serial, demo)
+}
+
+pub fn resume(demo: Demo, clean: bool) -> ! {
+    let root = demo.kernel_root;
+    let state = (&raw mut RETURNED_DEMO).cast::<ReturnedDemo>();
+    // SAFETY: All tasks are retired, the BSP owns this slot, and the new stack
+    // entry reads it once. The bootstrap root maps the slot, stacks and code.
+    unsafe {
+        state.write(ReturnedDemo { demo, clean });
+        x86::enter_address_space(
+            root,
+            kernel_stack_bottom() + STACK_SIZE,
+            resume_entry,
+            state.cast(),
+        )
+    }
+}
+
+extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
+    // SAFETY: Only the stack trampoline enters here, with the one live handoff.
+    let ReturnedDemo { demo, clean } = unsafe { state.cast::<ReturnedDemo>().read() };
+    assert_eq!(root, demo.kernel_root);
+    // SAFETY: This is the BSP with interrupts masked and no live tasks.
+    let mut serial = unsafe { Serial::init() };
+    let status = if clean {
+        "Task demo completed."
+    } else {
+        "Task demo finished with errors."
+    };
+    write!(serial, "\r\n{status}\r\n").expect("serial console output failed");
+    read_and_start(&mut serial, demo)
+}
+
+fn read_and_start(serial: &mut Serial, demo: Demo) -> ! {
+    read_commands(serial, demo.memory()).expect("serial console output failed");
+    // SAFETY: The console only runs under the bootstrap root, with the TSS
+    // installed and interrupts masked. Previous tasks have all been retired.
+    unsafe { tasks::start(serial, demo, tasks::TASK_COUNT) }
+}
+
+fn read_commands(serial: &mut Serial, map: &Summary) -> fmt::Result {
     let mut buffer = [0; LINE_LIMIT];
     let mut skip_lf = false;
     loop {

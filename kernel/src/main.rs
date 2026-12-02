@@ -254,8 +254,6 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     if cfg!(feature = "panic-probe") {
         panic!("Genesis panic probe");
     }
-    #[cfg(feature = "serial-console")]
-    console::run(&mut serial, allocator.summary()).expect("serial console output failed");
     if cfg!(any(
         not(feature = "smoke"),
         feature = "user-probe",
@@ -266,26 +264,20 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         let template = tables
             .load_user(&mut window, &mut allocator, elf)
             .expect("cannot load user ELF");
-        let count = if cfg!(any(
-            not(feature = "smoke"),
-            feature = "multi-service-probe",
-            feature = "serial-console"
-        )) {
-            tasks::TASK_COUNT
-        } else {
-            2
-        };
-        let mut task_spaces = [const { None }; tasks::TASK_COUNT];
-        for space in &mut task_spaces[..count] {
-            *space = Some(
-                template
-                    .allocate(&mut allocator, &mut window)
-                    .expect("cannot create task"),
-            );
+        let demo = tasks::Demo::new(root, allocator, window, template);
+        #[cfg(feature = "serial-console")]
+        console::enter(&mut serial, demo);
+        #[cfg(not(feature = "serial-console"))]
+        {
+            let count = if cfg!(any(not(feature = "smoke"), feature = "multi-service-probe")) {
+                tasks::TASK_COUNT
+            } else {
+                2
+            };
+            // SAFETY: This is the first launch on the BSP. The kernel root,
+            // TSS and empty scratch window are active, with interrupts masked.
+            unsafe { tasks::start(&mut serial, demo, count) };
         }
-        // SAFETY: This is the sole BSP launch. The TSS is installed, the scratch
-        // window is empty, and every task root preserves the kernel mappings.
-        unsafe { tasks::start(&mut serial, root, allocator, window, template, task_spaces) };
     }
     if cfg!(feature = "smoke") {
         nova_hal::test_exit(0x10);

@@ -19,6 +19,7 @@
 | 015 Service isolation | Run two clients and two services. Verify that the doubling service completes an in-flight request while the increment service faults and restarts on its own frames. |
 | 016 First prototype acceptance | Boot the production disk, validate both service replies and final CPU state, and compare the release ZIP against a clean source archive in CI. See the [prototype acceptance guide](milestones/016-prototype.md). |
 | 017 Interactive boot console | Read commands over COM1 and inspect boot information before choosing to start the demo or halt. Verify both choices and invalid input in QEMU. |
+| 018 Repeatable console sessions | Return to the prompt after task completion or fault, reset IPC state and reuse all 24 private task frames on subsequent runs. |
 | Following milestones | Extend the service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic task creation and transferable capabilities remain open.

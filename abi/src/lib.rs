@@ -118,6 +118,10 @@ impl<'a> FrameAllocator<'a> {
         &self.summary
     }
 
+    pub fn recycled_frames(&self) -> usize {
+        self.recycled_count
+    }
+
     pub fn allocate(&mut self) -> Option<PhysicalFrame> {
         if let Some(frame) = self.allocate_recycled() {
             return Some(frame);

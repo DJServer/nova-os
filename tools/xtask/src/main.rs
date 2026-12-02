@@ -97,6 +97,9 @@ fn image(feature: Option<&str>) -> Result<PathBuf> {
             (Some("ipc-wait-probe"), feature)
         }
         Some("user-probe") => (feature, Some("sync-ipc-probe")),
+        Some("serial-console-fault-probe") => {
+            (Some("serial-console-probe"), Some("user-kernel-read-probe"))
+        }
         Some("invalid-user-elf-probe") => (Some("smoke"), None),
         _ => (feature, None),
     };
@@ -1159,7 +1162,10 @@ fn main() -> Result<()> {
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }
-                console::test(&image(Some("serial-console-probe"))?)
+                console::test(
+                    &image(Some("serial-console-probe"))?,
+                    &image(Some("serial-console-fault-probe"))?,
+                )
             }
             _ => Err("expected build, image, run, console, check, test or release".into()),
         },

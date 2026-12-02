@@ -99,6 +99,15 @@ fn mailbox_id(task: usize, mailbox: usize) -> usize {
 // The BSP serializes connection and waiter changes with interrupts masked.
 static mut CONNECTIONS: [Connection; SERVICE_COUNT] = [const { Connection::new() }; SERVICE_COUNT];
 
+/// # Safety
+/// Run on the BSP with interrupts masked and no live user tasks or saved frames.
+pub unsafe fn reset() {
+    // SAFETY: Demo startup exclusively owns the connections before tasks are published.
+    unsafe {
+        (&raw mut CONNECTIONS).write([const { Connection::new() }; SERVICE_COUNT]);
+    }
+}
+
 pub fn generation(task: usize) -> u64 {
     let states = &raw const CONNECTIONS;
     // SAFETY: The BSP serializes this read with connection changes.

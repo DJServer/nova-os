@@ -7,12 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Result, qemu, release, serial_value};
+use crate::{Result, qemu, release, serial_value, verify_reclaimed};
 
 const PROMPT: &str = "nova> ";
 
-pub fn test(disk: &Path) -> Result<()> {
+pub fn test(disk: &Path, faulty: &Path) -> Result<()> {
     test_run(disk)?;
+    test_fault(faulty)?;
     let mut guest = Guest::start(disk, "halt")?;
     guest.prompt(1)?;
     guest.send(b"halt\r")?;
@@ -48,16 +49,8 @@ fn test_run(disk: &Path) -> Result<()> {
     ];
     for (index, &(input, expected)) in commands.iter().enumerate() {
         let prompts = index + 1;
-        guest.send(input)?;
-        let trace = guest.prompt(prompts + 1)?;
-        let response = trace
-            .split(PROMPT)
-            .nth(prompts)
-            .ok_or("missing console response")?;
-        if !response.contains(expected)
-            || trace.matches(PROMPT).count() != prompts + 1
-            || task_demo_started(&trace)
-        {
+        let response = guest.command(input, prompts)?;
+        if !response.contains(expected) || task_demo_started(&response) {
             return Err(format!(
                 "unexpected response for console command {}. See {}",
                 index + 1,
@@ -66,15 +59,64 @@ fn test_run(disk: &Path) -> Result<()> {
             .into());
         }
     }
-    guest.send(b"run\r")?;
-    let trace = guest.exit(57)?;
-    let (_, demo) = trace
-        .split_once("nova> run\r\nStarting task demo.\r\n")
-        .ok_or("missing console-to-demo handoff")?;
-    if !task_demo_started(demo) {
-        return Err("console run did not start the task demo".into());
+    let root = release::bootstrap_root(&boot)?;
+    let mut prompts = commands.len() + 1;
+    for reused in [0, 24] {
+        let demo = guest.command(b"run\r", prompts)?;
+        prompts += 1;
+        verify_return(&demo, reused, "Task demo completed.")?;
+        release::verify_demo(&demo, root)?;
+        let response = guest.command(b"memory\n", prompts)?;
+        prompts += 1;
+        if !response.contains(&memory) {
+            return Err("console lost the boot memory summary after run".into());
+        }
     }
-    release::verify_demo(&trace)?;
+    guest.send(b"halt\r")?;
+    let trace = guest.exit(59)?;
+    if trace.matches("Paging: private CR3 ").count() != 1
+        || trace.matches("NovaOS boot console.").count() != 1
+        || !trace.ends_with("Halting NovaOS.\r\n")
+    {
+        return Err("expected two demo runs and halt in the same boot".into());
+    }
+    Ok(())
+}
+
+fn test_fault(disk: &Path) -> Result<()> {
+    let mut guest = Guest::start(disk, "recover")?;
+    let root = release::bootstrap_root(&guest.prompt(1)?)?;
+    for (index, reused) in [0, 24].into_iter().enumerate() {
+        let demo = guest.command(b"run\r", index + 1)?;
+        verify_return(&demo, reused, "Task demo finished with errors.")?;
+        if demo
+            .matches("User FAULT: CPL=3 vector=14 error=0x5 ")
+            .count()
+            != 2
+            || demo.contains("PANIC:")
+        {
+            return Err("expected both faulting clients to retire before console return".into());
+        }
+        for id in 1..=4 {
+            verify_reclaimed(&demo, id, root, None)?;
+        }
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
+fn verify_return(demo: &str, reused: usize, status: &str) -> Result<()> {
+    if !demo.starts_with("run\r\nStarting task demo.\r\n")
+        || !demo
+            .lines()
+            .any(|line| line == format!("Demo frames: {reused} reused"))
+        || !demo.ends_with(&format!("{status}\r\n"))
+    {
+        return Err(
+            format!("expected console return after demo with {reused} recycled frames").into(),
+        );
+    }
     Ok(())
 }
 
@@ -126,6 +168,23 @@ impl Guest {
             .ok_or("missing serial input")?
             .write_all(bytes)?;
         Ok(())
+    }
+
+    fn command(&mut self, bytes: &[u8], prompts: usize) -> Result<String> {
+        self.send(bytes)?;
+        let trace = self.prompt(prompts + 1)?;
+        if trace.matches(PROMPT).count() != prompts + 1 {
+            return Err(format!(
+                "unexpected extra console prompt. See {}",
+                self.log.display()
+            )
+            .into());
+        }
+        Ok(trace
+            .split(PROMPT)
+            .nth(prompts)
+            .ok_or("missing console response")?
+            .to_owned())
     }
 
     fn prompt(&mut self, count: usize) -> Result<String> {

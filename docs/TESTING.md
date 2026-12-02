@@ -1,6 +1,6 @@
 # Testing NovaOS
 
-Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior and ELF parsing on the host, then boot twenty-four times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
+Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior and ELF parsing on the host, then boot twenty-five times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
@@ -26,12 +26,13 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Blocking IPC service fault, 128 MiB | A user fault wakes the client with Closed. The replacement reuses the service root, rejects stale handles and wakes the client with reply 100 to request 99. | 53 |
 | Blocking IPC cancellation, 128 MiB | When the client exits, the service's rights are revoked and its pending wait is removed without resuming the service. | 53 |
 | Two service pairs, 128 MiB | Four distinct roots and private stacks and data. The first service faults and returns after restart with reply 100. The second finishes its in-flight request 59 with reply 118 on generation 1. Cross-pair handles are denied. | 55 |
-| Console run, 128 MiB | Drive COM1 over stdin, inspect boot information, edit input and reject invalid or long lines. Explicit `run` launches four tasks and delivers both replies. | 57 |
+| Console run, 128 MiB | Drive COM1 over stdin, edit input and reject invalid or long lines. Two `run` commands deliver both replies and return to the prompt in one boot. The second run reuses 24 frames. End with `halt`. | 59 |
+| Console recovery, 128 MiB | Inject two user-mode page faults per run. Both runs retire all four tasks and return to the prompt. The second run reuses 24 frames. End with `halt`. | 59 |
 | Console halt, 128 MiB | Explicit `halt` stops at the prompt before any task starts. | 59 |
 
 The user-mode probes also require each retired task to return six frames under the bootstrap root. The kernel allocates those exact frames again and reads all words before applying the normal first-map clear, then returns them to the pool. The permission probes must also reclaim the unstarted service.
 
-The test guest writes the values `0x10` through `0x1d` to the isa-debug-exit device. QEMU reports twice the value plus one. Each run has a 60-second deadline. The supervisor kills and reaps overdue guests and rejects unexpected exits or serial results. Inspect `target/genesis/*.serial` after failures. For the ordinary image, the QEMU monitor's `info registers` reports the final CR3, task register, kernel stack address, CPL 0, HLT and cleared IF.
+The test guest uses isa-debug-exit values from `0x10` through `0x1d`, with `0x1c` unused. QEMU reports twice the value plus one. Each run has a 60-second deadline. The supervisor kills and reaps overdue guests and rejects unexpected exits or serial results. Inspect `target/genesis/*.serial` after failures. For the ordinary image, the QEMU monitor's `info registers` reports the final CR3, task register, kernel stack address, CPL 0, HLT and cleared IF.
 
 The scheduler, blocking IPC and two-pair tests use QEMU's instruction-driven virtual clock so the number of guest instructions between timer deadlines does not depend on host speed. The scheduler test requires at least five alternating IRQ0 switches and verifies the roots and interrupted user RIPs. The IPC tests verify the order of waits, wakes, cancellation and revocation. See the [QEMU invocation reference](https://www.qemu.org/docs/master/system/invocation.html).
 
