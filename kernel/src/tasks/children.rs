@@ -1,9 +1,12 @@
 use core::{fmt::Write, mem};
 
-use nova_abi::user::{
-    EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE, STACK_TOP,
-    TASK_BUSY, TASK_EXITED, TASK_FAULTED, TASK_INVALID_OPERATION, TASK_NO_MEMORY, TASK_NOT_FOUND,
-    TASK_OK, TASK_SPAWN, TASK_WAIT, WORKER_SERVICE_MODE,
+use nova_abi::{
+    ipc::{DENIED, OK, Reply, SEND},
+    user::{
+        EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE, STACK_TOP,
+        TASK_BUSY, TASK_DENIED, TASK_EXITED, TASK_FAULTED, TASK_GRANT_IPC, TASK_INVALID_OPERATION,
+        TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_SPAWN, TASK_WAIT, WORKER_SERVICE_MODE,
+    },
 };
 use nova_hal::{Serial, x86};
 
@@ -11,6 +14,9 @@ use super::{
     Program, TASK_OWNED_FRAMES, enter_bootstrap_root, reclaim, report_task, switch_user_frame,
     with_runtime, with_runtime_mut,
 };
+
+mod channel;
+use channel::Grant;
 
 pub(super) const PARENT_SLOT: usize = 0;
 const CHILD_CAPACITY: usize = 2;
@@ -20,11 +26,13 @@ const _: () = assert!(FIRST_CHILD_SLOT + CHILD_CAPACITY <= super::TASK_COUNT);
 pub(super) struct Children {
     next_id: u64,
     states: [State; CHILD_CAPACITY],
+    grants: [Option<Grant>; CHILD_CAPACITY],
     waiter: Option<Waiter>,
 }
 
 enum State {
     Empty,
+    Pending { id: u64, context: x86::UserContext },
     Running { id: u64 },
     Finished { id: u64, outcome: u64 },
 }
@@ -33,7 +41,9 @@ impl State {
     fn id(&self) -> Option<u64> {
         match self {
             Self::Empty => None,
-            Self::Running { id } | Self::Finished { id, .. } => Some(*id),
+            Self::Pending { id, .. } | Self::Running { id } | Self::Finished { id, .. } => {
+                Some(*id)
+            }
         }
     }
 }
@@ -48,6 +58,7 @@ impl Children {
         Self {
             next_id: 2,
             states: [const { State::Empty }; CHILD_CAPACITY],
+            grants: [const { None }; CHILD_CAPACITY],
             waiter: None,
         }
     }
@@ -59,6 +70,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
     let (selection, argument) = context.arguments();
     let reply = match context.operation() {
         TASK_SPAWN => spawn(&mut serial, caller_root, selection, argument),
+        TASK_GRANT_IPC => grant_ipc(&mut serial, selection),
         TASK_WAIT => match wait(&mut serial, context, selection) {
             Ok(Wait::Ready(outcome)) => Ok(outcome),
             Ok(Wait::Switch(root, next)) => {
@@ -105,7 +117,7 @@ fn spawn(
     })?;
     let slot = FIRST_CHILD_SLOT + child;
     enter_bootstrap_root();
-    let result = with_runtime_mut(|runtime| -> Result<usize, u64> {
+    let result = with_runtime_mut(|runtime| -> Result<(usize, Option<Grant>), u64> {
         let programs = &mut runtime.programs;
         let recycled = programs.allocator.recycled_frames();
         let frames = programs.allocator.allocate_batch().ok_or(TASK_NO_MEMORY)?;
@@ -120,19 +132,25 @@ fn spawn(
             .expect("cannot map owned child frames");
         assert!(runtime.tasks[slot].is_none() && runtime.runnable[slot].is_none());
         let context = x86::UserContext::initial(task.entry, STACK_TOP, id, 0);
-        runtime.runnable[slot] = Some(match mode {
+        let context = match mode {
             Some(mode) => context.with_startup_argument(mode, argument),
             None => context,
-        });
+        };
         runtime.tasks[slot] = Some(task);
-        runtime.children.states[child] = State::Running { id };
+        runtime.children.states[child] = if executable == EXECUTABLE_WORKER {
+            State::Pending { id, context }
+        } else {
+            runtime.runnable[slot] = Some(context);
+            State::Running { id }
+        };
         runtime.children.next_id += 1;
         runtime.expected_returned_frames += TASK_OWNED_FRAMES - reused;
-        Ok(reused)
+        Ok((reused, runtime.children.grants[child].take()))
     });
     // SAFETY: The caller remains live. Both roots map its supervisor trap stack.
     unsafe { x86::switch_root(caller_root) };
-    let reused = result?;
+    let (reused, old_grant) = result?;
+    report_revocation(serial, old_grant);
     writeln!(
         serial,
         "Task spawn: id={id} executable={executable} reused={reused}"
@@ -140,6 +158,112 @@ fn spawn(
     .unwrap();
     report_task(serial, slot);
     Ok(id)
+}
+
+fn grant_ipc(serial: &mut Serial, id: u64) -> Result<u64, u64> {
+    let base = with_runtime_mut(|runtime| -> Result<u64, u64> {
+        if runtime.program != Program::Init {
+            return Err(TASK_DENIED);
+        }
+        let child = runtime
+            .children
+            .states
+            .iter()
+            .position(|state| state.id() == Some(id))
+            .ok_or(TASK_NOT_FOUND)?;
+        if runtime.children.grants[child].is_some() {
+            return Err(TASK_BUSY);
+        }
+        let State::Pending { context, .. } = &mut runtime.children.states[child] else {
+            return Err(TASK_DENIED);
+        };
+        let grant = Grant::new(id).ok_or(TASK_BUSY)?;
+        let base = grant.base;
+        context.set_value(base);
+        runtime.children.grants[child] = Some(grant);
+        Ok(base)
+    })?;
+    writeln!(serial, "IPC granted: id={id} base=0x{base:x}").unwrap();
+    Ok(base)
+}
+
+pub(super) fn ipc(task: usize, context: &mut x86::UserContext) {
+    let (handle, value) = context.arguments();
+    let operation = context.operation();
+    let parent = task == PARENT_SLOT;
+    let (reply, revoked, report) = with_runtime_mut(|runtime| {
+        let Some((child, grant)) = runtime
+            .children
+            .grants
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(child, grant)| Some((child, grant.as_mut()?)))
+            .find(|(_, grant)| grant.contains(handle))
+        else {
+            return (Reply::status(DENIED), None, parent);
+        };
+        if !parent && task != FIRST_CHILD_SLOT + child {
+            return (Reply::status(DENIED), None, true);
+        }
+        let reply = grant.call(parent, operation, handle, value);
+        if parent
+            && operation == SEND
+            && reply.status == OK
+            && let State::Pending { id, context } = runtime.children.states[child]
+        {
+            let slot = FIRST_CHILD_SLOT + child;
+            assert!(runtime.runnable[slot].is_none());
+            runtime.runnable[slot] = Some(context);
+            runtime.children.states[child] = State::Running { id };
+        }
+        let revoked = if grant.drained(parent, handle, reply) {
+            runtime.children.grants[child].take()
+        } else {
+            None
+        };
+        (reply, revoked, true)
+    });
+    context.set_ipc_reply(reply);
+    if !report {
+        return;
+    }
+    // SAFETY: The sole CPU owns the initialized UART with interrupts masked.
+    let mut serial = unsafe { Serial::use_initialized() };
+    writeln!(
+        serial,
+        "Child IPC: slot={} op={operation} handle=0x{handle:x} status={} value=0x{:x}",
+        task + 1,
+        reply.status,
+        reply.value
+    )
+    .unwrap();
+    report_revocation(&mut serial, revoked);
+}
+
+pub(super) fn finish_channel(serial: &mut Serial, slot: usize, clean: bool) {
+    let revoked = with_runtime_mut(|runtime| {
+        let grant = &mut runtime.children.grants[slot - FIRST_CHILD_SLOT];
+        if clean {
+            if let Some(grant) = grant {
+                grant.finish();
+            }
+            None
+        } else {
+            grant.take()
+        }
+    });
+    report_revocation(serial, revoked);
+}
+
+fn report_revocation(serial: &mut Serial, grant: Option<Grant>) {
+    if let Some(grant) = grant {
+        writeln!(
+            serial,
+            "IPC revoked: id={} base=0x{:x}",
+            grant.id, grant.base
+        )
+        .unwrap();
+    }
 }
 
 enum Wait {
@@ -173,6 +297,7 @@ fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait
                     .expect("child must be runnable while the parent is executing");
                 Ok(Wait::Switch(root, next))
             }
+            State::Pending { .. } => Err(TASK_BUSY),
             State::Empty => unreachable!(),
         }
     })?;
@@ -211,11 +336,15 @@ pub(super) fn complete(serial: &mut Serial, slot: usize, clean: bool) {
 
 pub(super) fn cancel_all(serial: &mut Serial) {
     for child in 0..CHILD_CAPACITY {
-        let state = with_runtime_mut(|runtime| {
+        let (state, grant) = with_runtime_mut(|runtime| {
             assert!(runtime.children.waiter.is_none());
-            mem::replace(&mut runtime.children.states[child], State::Empty)
+            (
+                mem::replace(&mut runtime.children.states[child], State::Empty),
+                runtime.children.grants[child].take(),
+            )
         });
-        if let State::Running { id } = state {
+        report_revocation(serial, grant);
+        if let State::Pending { id, .. } | State::Running { id } = state {
             reclaim(serial, FIRST_CHILD_SLOT + child);
             writeln!(serial, "Task cancel: id={id}").unwrap();
         }

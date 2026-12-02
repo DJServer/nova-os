@@ -9,12 +9,12 @@ use std::{
 
 use nova_abi::{
     ipc::{RECEIVE, RECEIVE_WAIT},
-    user::{HELLO_EXIT_MARKER, TEXT_BASE},
+    user::{CHILD_IPC_BASE, CHILD_IPC_STRIDE, HELLO_EXIT_MARKER, TEXT_BASE},
 };
 
 use crate::{
-    Result, qemu, release, serial_value, verify_reclaimed, verify_task_launch,
-    verify_task_launch_at,
+    Result, expect_ordered_lines, qemu, release, serial_value, verify_reclaimed,
+    verify_task_launch, verify_task_launch_at,
 };
 
 const PROMPT: &str = "nova> ";
@@ -246,7 +246,7 @@ fn verify_init(trace: &str, kernel_root: u64) -> Result<()> {
         || !first.contains("Task spawn: id=3 executable=3 reused=6\n")
         || !first.contains("User FAULT: task=3 vector=6 ")
         || !restarted.contains("Task spawn: id=4 executable=3 reused=6\n")
-        || !restarted.contains("Worker result: 42\r\n")
+        || !shutdown.contains("Worker result: 42\r\n")
         || !shutdown.contains("Task yield: init scheduled id=2\n")
         || !shutdown.contains("Task cancel: id=2\n")
         || !init.disjoint(&health)
@@ -261,6 +261,74 @@ fn verify_init(trace: &str, kernel_root: u64) -> Result<()> {
     verify_reclaimed(restarted, 3, kernel_root, Some(replacement.root))?;
     verify_reclaimed(shutdown, 2, kernel_root, Some(health.root))?;
     verify_reclaimed(shutdown, 1, kernel_root, Some(init.root))?;
+    let old = CHILD_IPC_BASE + 3 * CHILD_IPC_STRIDE;
+    let replacement = CHILD_IPC_BASE + 4 * CHILD_IPC_STRIDE;
+    expect_ordered_lines(
+        first,
+        &[
+            &format!("IPC granted: id=3 base=0x{old:x}"),
+            &format!(
+                "Child IPC: slot=1 op=2 handle=0x{:x} status=1 value=0x0",
+                old + 2
+            ),
+            &format!(
+                "Child IPC: slot=2 op=2 handle=0x{:x} status=1 value=0x0",
+                old + 2
+            ),
+            &format!(
+                "Child IPC: slot=3 op=2 handle=0x{:x} status=0 value=0xffffffffffffffff",
+                old + 2
+            ),
+            &format!(
+                "Child IPC: slot=3 op=1 handle=0x{:x} status=0 value=0x0",
+                old + 3
+            ),
+            &format!("IPC revoked: id=3 base=0x{old:x}"),
+        ],
+    )?;
+    expect_ordered_lines(
+        restarted,
+        &[
+            &format!("IPC granted: id=4 base=0x{replacement:x}"),
+            &format!("Child IPC: slot=1 op=1 handle=0x{old:x} status=1 value=0x0"),
+            &format!(
+                "Child IPC: slot=1 op=2 handle=0x{:x} status=1 value=0x0",
+                old + 1
+            ),
+            &format!(
+                "Child IPC: slot=1 op=2 handle=0x{:x} status=3 value=0x0",
+                replacement + 1
+            ),
+            &format!(
+                "Child IPC: slot=1 op=1 handle=0x{:x} status=1 value=0x0",
+                replacement + 1
+            ),
+            &format!("Child IPC: slot=3 op=2 handle=0x{replacement:x} status=1 value=0x0"),
+            &format!(
+                "Child IPC: slot=3 op=2 handle=0x{:x} status=0 value=0x29",
+                replacement + 2
+            ),
+            &format!(
+                "Child IPC: slot=3 op=1 handle=0x{:x} status=0 value=0x0",
+                replacement + 3
+            ),
+        ],
+    )?;
+    expect_ordered_lines(
+        shutdown,
+        &[
+            &format!(
+                "Child IPC: slot=1 op=2 handle=0x{:x} status=0 value=0x2a",
+                replacement + 1
+            ),
+            &format!("IPC revoked: id=4 base=0x{replacement:x}"),
+            &format!(
+                "Child IPC: slot=1 op=2 handle=0x{:x} status=1 value=0x0",
+                replacement + 1
+            ),
+            "Worker result: 42",
+        ],
+    )?;
     Ok(())
 }
 

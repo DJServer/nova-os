@@ -24,6 +24,7 @@
 | 020 Interactive increment service | Pass a console-supplied number to a user client. Start only the increment pair, deliver the request and reply over capability-checked IPC, and verify decimal output, fault recovery and frame reuse. |
 | 021 User task launch | Let a permitted user task start a validated boot ELF, get its task ID, wait for exit or fault, and start a replacement while reusing the retired frames. |
 | 022 User service supervisor | Run `init` in user mode, supervise two services, restart the faulted worker under a new ID and keep the health service running. |
+| 023 IPC endpoint grants | Let `init` grant request and reply rights to a child worker, revoke the grant and discard pending data on fault, and verify that the replacement receives fresh handles. |
 | Following milestones | Extend the service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. General executable loading and transferable capabilities remain open.

@@ -273,6 +273,16 @@ pub fn has_service_access() -> bool {
     with_runtime(|runtime| runtime.program.uses_services())
 }
 
+#[cfg(feature = "serial-console")]
+pub fn route_child_ipc(task: usize, context: &mut x86::UserContext) -> bool {
+    if with_runtime(|runtime| runtime.program == Program::Init) {
+        children::ipc(task, context);
+        true
+    } else {
+        false
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
@@ -283,7 +293,9 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
         #[cfg(feature = "serial-console")]
         Program::Increment(_) => index == 0,
         #[cfg(feature = "serial-console")]
-        Program::Launcher | Program::Init => index != children::PARENT_SLOT,
+        Program::Launcher => index != children::PARENT_SLOT,
+        #[cfg(feature = "serial-console")]
+        Program::Init => true,
     });
     if !allowed {
         context.set_status(DENIED);
@@ -700,6 +712,10 @@ pub fn terminal_trap(
     }
     if program.uses_services() {
         ipc::revoke(index, serial);
+    }
+    #[cfg(feature = "serial-console")]
+    if managed_child {
+        children::finish_channel(serial, index, clean);
     }
     reclaim(serial, index);
     if program.uses_services() && !is_client(index) {

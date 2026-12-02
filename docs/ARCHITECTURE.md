@@ -39,3 +39,5 @@ The console can launch a single increment pair using the demo ELF and a numeric 
 The console can start a user launcher with permission to spawn and wait for a child task. The kernel creates the child's address space on request, and the scheduler runs it under its own root. Child retirement scrubs its six private frames and publishes exit or fault to the parent. See [ADR 0022](adr/0022-user-task-launch.md).
 
 `init` uses the same task-control gate to manage two independent services at once. It decides when to restart a failed worker and uses the new child ID to wait for the replacement. The kernel gives each service its own address space and keeps the other service runnable. See [ADR 0023](adr/0023-user-service-supervisor.md).
+
+Each supervised worker receives an explicit directional mailbox grant from `init`. The kernel checks both the caller and the endpoint on each IPC operation. It revokes the grant on fault before freeing the worker's task frames. See [ADR 0024](adr/0024-child-ipc-grants.md).

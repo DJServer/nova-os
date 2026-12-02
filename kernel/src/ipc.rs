@@ -156,6 +156,10 @@ pub fn revoke(task: usize, serial: &mut Serial) {
 extern "C" fn nova_ipc_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
     let (task, _) = tasks::current_task((context as *mut x86::UserContext).addr() as u64);
+    #[cfg(feature = "serial-console")]
+    if tasks::route_child_ipc(task, context) {
+        return;
+    }
     let operation = context.operation();
     let (handle, value) = context.arguments();
     let states = &raw mut CONNECTIONS;

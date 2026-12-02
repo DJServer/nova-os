@@ -13,3 +13,9 @@ The interactive increment command starts only the increment pair, with a fresh c
 After a service stops, its client can request one replacement. This resets that pair's mailboxes, advances its generation from 1 to 2 and establishes the replacement's rights. Generation 2 adds 0x100 to that pair's original handles. Old handles are denied even when the replacement uses the same physical paging root. The other pair keeps its mailboxes and generation.
 
 The interface passes values in registers and uses fixed kernel storage on the bootstrap CPU. See [the register protocol](ABI.md) and [ADR 0010](../adr/0010-capability-mailbox.md).
+
+## Supervised worker grants
+
+`init` grants a pending worker a request and reply mailbox. Only `init` may send a request or read a reply. Only the selected worker may read the request or send the reply. The kernel checks both caller identity and endpoint direction. A third task and a caller with an expired handle receive Denied before a mailbox changes. Each mailbox holds at most one word. Managed receive-wait consumes a queued word or reports closure immediately, and returns Would block on an empty open mailbox.
+
+The first successful request makes the worker runnable. `init` can then wait for the child to exit and read its final reply. Clean exit closes the worker's rights and preserves one reply for `init` to drain. A successful drain or a read of an empty closed reply revokes the grant. Fault revokes both sides immediately and discards queued words. If the parent exits or replaces the worker without draining the result, the kernel discards the old grant. Replacement allocates empty mailboxes and a new handle range even when it reuses the same task slot and frames.

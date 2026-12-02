@@ -12,6 +12,14 @@
     jne .Luser_failure
 .endm
 
+.macro IPC_CHILD operation, base, offset, status
+    lea rdi, [\base + \offset]
+    mov eax, \operation
+    int {user_ipc}
+    cmp rax, \status
+    jne .Luser_failure
+.endm
+
 .macro SPIN iterations, marker
     mov ecx, \iterations
     xor r10d, r10d
@@ -231,33 +239,56 @@ _start:
 .Lworker_prefix: .asciz "Worker result: "
 .Lhealth_online: .asciz "Health service online.\n"
 .Lhealth_service:
+    mov r15, rsi
     TASK_CONTROL {task_spawn}, {worker_executable}, {task_denied}
     lea rbx, [rip + .Lhealth_online]
     call .Lwrite_string
 .Lhealth_yield:
+    IPC_CHILD {receive}, r15, 0, {denied}
     TASK_CONTROL {task_yield}, 0, {task_ok}
     jmp .Lhealth_yield
 .Lworker_service:
-    mov r13, rsi
+    mov r15, rdx
+    IPC_CHILD {receive}, r15, {child_request_send}, {denied}
+    IPC_CHILD {receive}, r15, {child_request_receive}, {ok}
+    mov r13, rdx
     add r13, 1
-    jc .Luser_failure
-    lea rbx, [rip + .Lworker_prefix]
-    mov r14d, {supervised_exit_marker}
-    jmp .Lprint_result
+    // Leave a reply pending on the overflow path so retirement exercises discard.
+    setc r14b
+    mov rsi, r13
+    IPC_CHILD {send}, r15, {child_reply_send}, {ok}
+    test r14b, r14b
+    jnz .Luser_failure
+    mov eax, {supervised_exit_marker}
+    jmp .Luser_exit
 .Linit:
     TASK_CONTROL {task_spawn}, {hello_executable}, {task_not_found}
-    xor esi, esi
+    movabs rsi, {first_worker_receive}
     TASK_CONTROL {task_spawn}, {health_executable}, {task_ok}
     mov r12, rdx
+    TASK_CONTROL {task_grant_ipc}, r12, {task_denied}
     TASK_CONTROL {task_yield}, 0, {task_ok}
     cmp rdx, r12
     jne .Luser_failure
 
     // A request outside the worker's range exercises the supervisor's restart policy.
-    mov rsi, -1
+    xor esi, esi
     TASK_CONTROL {task_spawn}, {worker_executable}, {task_ok}
     mov r13, rdx
     TASK_CONTROL {task_spawn}, {worker_executable}, {task_busy}
+    TASK_CONTROL {task_wait}, r13, {task_busy}
+    TASK_CONTROL {task_grant_ipc}, r13, {task_ok}
+    mov r15, rdx
+    TASK_CONTROL {task_grant_ipc}, r13, {task_busy}
+    IPC_CHILD {receive}, r15, {child_request_receive}, {denied}
+    TASK_CONTROL {task_yield}, 0, {task_ok}
+    cmp rdx, r12
+    jne .Luser_failure
+    TASK_CONTROL {task_yield}, 0, {task_ok}
+    cmp rdx, r12
+    jne .Luser_failure
+    mov rsi, -1
+    IPC_CHILD {send}, r15, {child_request_send}, {ok}
     TASK_CONTROL {task_wait}, r13, {task_ok}
     cmp rdx, {task_faulted}
     jne .Luser_failure
@@ -265,20 +296,37 @@ _start:
     cmp rdx, r12
     jne .Luser_failure
 
-    mov esi, 41
+    xor esi, esi
     TASK_CONTROL {task_spawn}, {worker_executable}, {task_ok}
     cmp rdx, r13
     jbe .Luser_failure
     mov r14, rdx
+    TASK_CONTROL {task_grant_ipc}, r14, {task_ok}
+    mov rbx, rdx
+    cmp rbx, r15
+    je .Luser_failure
     TASK_CONTROL {task_wait}, r13, {task_not_found}
+    mov esi, 99
+    IPC_CHILD {send}, r15, {child_request_send}, {denied}
+    IPC_CHILD {receive}, r15, {child_reply_receive}, {denied}
+    IPC_CHILD {receive}, rbx, {child_reply_receive}, {empty}
+    IPC_CHILD {send}, rbx, {child_reply_receive}, {denied}
+    mov esi, 41
+    IPC_CHILD {send}, rbx, {child_request_send}, {ok}
     TASK_CONTROL {task_wait}, r14, {task_ok}
     cmp rdx, {task_exited}
     jne .Luser_failure
+    IPC_CHILD {receive}, rbx, {child_reply_receive}, {ok}
+    cmp rdx, 42
+    jne .Luser_failure
+    mov r13, rdx
+    IPC_CHILD {receive}, rbx, {child_reply_receive}, {denied}
     TASK_CONTROL {task_yield}, 0, {task_ok}
     cmp rdx, r12
     jne .Luser_failure
-    mov eax, 0x4e4f5641
-    jmp .Luser_exit
+    lea rbx, [rip + .Lworker_prefix]
+    mov r14d, 0x4e4f5641
+    jmp .Lprint_result
 .Llauncher:
     TASK_CONTROL 255, 0, {task_invalid_operation}
     TASK_CONTROL {task_spawn}, 0, {task_not_found}
