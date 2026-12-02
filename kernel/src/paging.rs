@@ -247,7 +247,7 @@ impl KernelPageTables {
     }
 
     pub fn load_user(
-        self,
+        &self,
         window: &mut FrameWindow,
         allocator: &mut FrameAllocator<'_>,
         elf: UserElf<'static>,

@@ -6,6 +6,6 @@ The kernel ELF requests Limine base revision 3 and revision 0 of the memory map,
 
 The loader supplies virtual pointers for responses, the descriptor pointer array and individual descriptors. The adapter checks nullness, alignment and address arithmetic before access. A trusted loader supplies initialized mapped objects of the claimed extent. The adapter copies the descriptors into a kernel-owned buffer and derives the physical kernel range from the executable address response and page-aligned linker bounds. It copies the HHDM offset for page-table construction before switching CR3. Loader-owned pages remain reserved for this milestone.
 
-The module response must describe exactly one nonempty file of at most 16 KiB. The boot adapter copies the module into kernel-owned storage before switching roots. The kernel validates the file bytes after the switch.
+The ordinary image requests one module, `user.elf`. The console configuration requests `user.elf` followed by `hello.elf`. The boot adapter verifies the expected file count and bounds each nonempty module to 16 KiB before copying into kernel-owned storage. The kernel validates the ELF bytes after the root switch. A rejected hello image marks that program unavailable while the console and demo can still start. See the [Limine configuration reference](https://raw.githubusercontent.com/limine-bootloader/limine/v9.2.3/CONFIG.md).
 
 The normal runner uses q35, TCG, one vCPU and 128 MiB RAM with separate flash code and a fresh copy of the variable store. The disk has no BIOS bootstrap.

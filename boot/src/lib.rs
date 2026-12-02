@@ -50,12 +50,19 @@ unsafe extern "C" {
     static __nova_kernel_end: u8;
 }
 
-/// Copy the single configured file while Limine's mappings are still active.
+/// Copy a configured file while Limine's mappings are still active.
 ///
 /// # Safety
 /// Limine must supply immutable, initialized objects and module bytes for the
 /// claimed extent. The destination must belong to the kernel and be disjoint.
-pub unsafe fn copy_user_module(storage: &mut [u8]) -> Result<&[u8], &'static str> {
+pub unsafe fn copy_user_module(
+    storage: &mut [u8],
+    index: usize,
+    count: usize,
+) -> Result<&[u8], &'static str> {
+    if !(1..=2).contains(&count) || index >= count {
+        return Err("unsupported boot module selection");
+    }
     // SAFETY: Limine finished writing the retained request slot before entry.
     let response = unsafe { (&raw const nova_module_response).read_volatile() };
     if !valid(response, 1) {
@@ -63,11 +70,11 @@ pub unsafe fn copy_user_module(storage: &mut [u8]) -> Result<&[u8], &'static str
     }
     // SAFETY: The trusted loader initialized the checked response prefix.
     let response = unsafe { &*response };
-    if response.count != 1 || !valid(response.files, 1) {
-        return Err("expected one Limine module");
+    if response.count != count as u64 || !valid(response.files, count) {
+        return Err("unexpected Limine module table");
     }
-    // SAFETY: The loader supplies the one pointer checked above.
-    let file = unsafe { response.files.read() };
+    // SAFETY: The loader supplies the checked table and index is within count.
+    let file = unsafe { response.files.add(index).read() };
     if !valid(file, 1) {
         return Err("invalid Limine module descriptor");
     }

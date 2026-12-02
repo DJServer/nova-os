@@ -16,6 +16,12 @@ bench = false
 [dependencies]
 nova-abi = { path = "../abi" }
 
+[[bin]]
+name = "nova-hello"
+path = "src/hello.rs"
+test = false
+bench = false
+
 [features]
 user-kernel-read-probe = []
 service-fault-probe = []

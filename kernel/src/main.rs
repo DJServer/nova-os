@@ -61,12 +61,22 @@ static mut BOOT_REGIONS: [Region; MAX_MEMORY_ENTRIES] = [Region {
 
 // The BSP writes this before switching roots. The private root maps its BSS.
 static mut USER_MODULE: [u8; MAX_FILE_SIZE] = [0; MAX_FILE_SIZE];
+#[cfg(feature = "serial-console")]
+static mut HELLO_MODULE: [u8; MAX_FILE_SIZE] = [0; MAX_FILE_SIZE];
+
+const MODULE_COUNT: usize = if cfg!(feature = "serial-console") {
+    2
+} else {
+    1
+};
 
 struct PrivateState {
     allocator: FrameAllocator<'static>,
     regions: &'static [Region],
     tables: KernelPageTables,
     module: &'static [u8],
+    #[cfg(feature = "serial-console")]
+    hello: Option<&'static [u8]>,
 }
 
 // _start initializes this on the BSP. private_entry moves it out after the switch.
@@ -96,8 +106,20 @@ pub unsafe extern "C" fn _start() -> ! {
     let module_storage = &raw mut USER_MODULE;
     // SAFETY: This is the BSP's only write to disjoint kernel-owned storage.
     // The trusted Limine module bytes still have their loader mapping here.
-    let module =
-        unsafe { nova_boot::copy_user_module(&mut *module_storage) }.expect("invalid boot module");
+    let module = unsafe { nova_boot::copy_user_module(&mut *module_storage, 0, MODULE_COUNT) }
+        .expect("invalid boot module");
+    #[cfg(feature = "serial-console")]
+    let hello = {
+        let storage = &raw mut HELLO_MODULE;
+        // SAFETY: This buffer is disjoint from the first module and copied before changing roots.
+        match unsafe { nova_boot::copy_user_module(&mut *storage, 1, MODULE_COUNT) } {
+            Ok(bytes) => Some(bytes),
+            Err(reason) => {
+                writeln!(serial, "Hello module rejected: {reason}").unwrap();
+                None
+            }
+        }
+    };
     let mut allocator = FrameAllocator::new(boot.regions, boot.kernel.clone())
         .expect("invalid physical memory map");
     let map = allocator.summary();
@@ -132,6 +154,8 @@ pub unsafe extern "C" fn _start() -> ! {
             regions: boot.regions,
             tables,
             module,
+            #[cfg(feature = "serial-console")]
+            hello,
         })
     };
     let stack_top = kernel_stack_bottom() + STACK_SIZE;
@@ -164,6 +188,8 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         regions,
         tables,
         module,
+        #[cfg(feature = "serial-console")]
+        hello,
     } = unsafe { state.cast::<PrivateState>().read() };
     let loader_alias = tables.loader_alias;
     let table_frames = tables.used_frames;
@@ -264,9 +290,26 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         let template = tables
             .load_user(&mut window, &mut allocator, elf)
             .expect("cannot load user ELF");
-        let demo = tasks::Demo::new(root, allocator, window, template);
         #[cfg(feature = "serial-console")]
-        console::enter(&mut serial, demo);
+        let hello = hello.and_then(|bytes| match UserElf::parse(bytes) {
+            Ok(elf) => {
+                writeln!(serial, "Hello ELF: entry=0x{:x}", elf.entry).unwrap();
+                Some(
+                    tables
+                        .load_user(&mut window, &mut allocator, elf)
+                        .expect("cannot load hello ELF"),
+                )
+            }
+            Err(reason) => {
+                writeln!(serial, "Hello ELF rejected: {reason}").unwrap();
+                None
+            }
+        });
+        #[cfg(not(feature = "serial-console"))]
+        let hello = None;
+        let programs = tasks::Programs::new(root, allocator, window, template, hello);
+        #[cfg(feature = "serial-console")]
+        console::enter(&mut serial, programs);
         #[cfg(not(feature = "serial-console"))]
         {
             let count = if cfg!(any(not(feature = "smoke"), feature = "multi-service-probe")) {
@@ -276,7 +319,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
             };
             // SAFETY: This is the first launch on the BSP. The kernel root,
             // TSS and empty scratch window are active, with interrupts masked.
-            unsafe { tasks::start(&mut serial, demo, count) };
+            unsafe { tasks::start(&mut serial, programs, tasks::Program::Demo, count) };
         }
     }
     if cfg!(feature = "smoke") {

@@ -129,6 +129,10 @@ _start:
     je .Lservice_b
     jmp .Luser_failure
 .Lclient_a:
+    mov edi, 'X'
+    int {console_write}
+    cmp eax, {denied}
+    jne .Luser_failure
     IPC {receive_wait}, {reply_receive_handle} + {service_stride}, {denied}
     IPC {send}, {send_handle}, {ok}, {request}
     START_BACKGROUND

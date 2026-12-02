@@ -8,33 +8,38 @@ use nova_hal::{Serial, x86};
 
 use crate::{
     STACK_SIZE, kernel_stack_bottom,
-    tasks::{self, Demo},
+    tasks::{self, Program, Programs},
 };
 
 const LINE_LIMIT: usize = 64;
 
-struct ReturnedDemo {
-    demo: Demo,
+struct ReturnedProgram {
+    programs: Programs,
+    program: Program,
     clean: bool,
 }
 
 // Only the BSP uses this handoff. The trampoline abandons the old trap stack.
-static mut RETURNED_DEMO: MaybeUninit<ReturnedDemo> = MaybeUninit::uninit();
+static mut RETURNED_PROGRAM: MaybeUninit<ReturnedProgram> = MaybeUninit::uninit();
 
-pub fn enter(serial: &mut Serial, demo: Demo) -> ! {
+pub fn enter(serial: &mut Serial, programs: Programs) -> ! {
     serial
         .write_str("\r\nNovaOS boot console. Type help for commands.\r\n")
         .expect("serial console output failed");
-    read_and_start(serial, demo)
+    read_and_start(serial, programs)
 }
 
-pub fn resume(demo: Demo, clean: bool) -> ! {
-    let root = demo.kernel_root;
-    let state = (&raw mut RETURNED_DEMO).cast::<ReturnedDemo>();
+pub fn resume(programs: Programs, program: Program, clean: bool) -> ! {
+    let root = programs.kernel_root;
+    let state = (&raw mut RETURNED_PROGRAM).cast::<ReturnedProgram>();
     // SAFETY: All tasks are retired, the BSP owns this slot, and the new stack
     // entry reads it once. The bootstrap root maps the slot, stacks and code.
     unsafe {
-        state.write(ReturnedDemo { demo, clean });
+        state.write(ReturnedProgram {
+            programs,
+            program,
+            clean,
+        });
         x86::enter_address_space(
             root,
             kernel_stack_bottom() + STACK_SIZE,
@@ -46,27 +51,41 @@ pub fn resume(demo: Demo, clean: bool) -> ! {
 
 extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
     // SAFETY: Only the stack trampoline enters here, with the one live handoff.
-    let ReturnedDemo { demo, clean } = unsafe { state.cast::<ReturnedDemo>().read() };
-    assert_eq!(root, demo.kernel_root);
+    let ReturnedProgram {
+        programs,
+        program,
+        clean,
+    } = unsafe { state.cast::<ReturnedProgram>().read() };
+    assert_eq!(root, programs.kernel_root);
     // SAFETY: This is the BSP with interrupts masked and no live tasks.
     let mut serial = unsafe { Serial::init() };
-    let status = if clean {
-        "Task demo completed."
-    } else {
-        "Task demo finished with errors."
+    let status = match (program, clean) {
+        (Program::Demo, true) => "Task demo completed.",
+        (Program::Demo, false) => "Task demo finished with errors.",
+        (Program::Hello, true) => "Program hello completed.",
+        (Program::Hello, false) => "Program hello finished with errors.",
     };
     write!(serial, "\r\n{status}\r\n").expect("serial console output failed");
-    read_and_start(&mut serial, demo)
+    read_and_start(&mut serial, programs)
 }
 
-fn read_and_start(serial: &mut Serial, demo: Demo) -> ! {
-    read_commands(serial, demo.memory()).expect("serial console output failed");
+fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
+    let program = read_commands(serial, programs.memory(), programs.has_hello())
+        .expect("serial console output failed");
+    let count = match program {
+        Program::Demo => tasks::TASK_COUNT,
+        Program::Hello => 1,
+    };
     // SAFETY: The console only runs under the bootstrap root, with the TSS
     // installed and interrupts masked. Previous tasks have all been retired.
-    unsafe { tasks::start(serial, demo, tasks::TASK_COUNT) }
+    unsafe { tasks::start(serial, programs, program, count) }
 }
 
-fn read_commands(serial: &mut Serial, map: &Summary) -> fmt::Result {
+fn read_commands(
+    serial: &mut Serial,
+    map: &Summary,
+    has_hello: bool,
+) -> Result<Program, fmt::Error> {
     let mut buffer = [0; LINE_LIMIT];
     let mut skip_lf = false;
     loop {
@@ -80,7 +99,7 @@ fn read_commands(serial: &mut Serial, map: &Summary) -> fmt::Result {
             "help" => serial.write_str(
                 "help     List commands\r\nversion  Show the NovaOS version\r\n\
                  memory   Show usable physical memory\r\nrun      Start the task demo\r\n\
-                 halt     Stop the guest CPU\r\n",
+                 run hello  Start the standalone hello program\r\nhalt     Stop the guest CPU\r\n",
             )?,
             "version" => write!(
                 serial,
@@ -92,7 +111,15 @@ fn read_commands(serial: &mut Serial, map: &Summary) -> fmt::Result {
                 "Usable physical memory: {} bytes in {} map entries\r\n",
                 map.usable_bytes, map.entries
             )?,
-            "run" => return serial.write_str("Starting task demo.\r\n"),
+            "run" => {
+                serial.write_str("Starting task demo.\r\n")?;
+                return Ok(Program::Demo);
+            }
+            "run hello" if has_hello => {
+                serial.write_str("Starting hello.\r\n")?;
+                return Ok(Program::Hello);
+            }
+            "run hello" => serial.write_str("Program hello is unavailable.\r\n")?,
             "halt" => {
                 serial.write_str("Halting NovaOS.\r\n")?;
                 if cfg!(feature = "serial-console-probe") {

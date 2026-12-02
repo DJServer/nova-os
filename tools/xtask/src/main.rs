@@ -100,6 +100,7 @@ fn image(feature: Option<&str>) -> Result<PathBuf> {
         Some("serial-console-fault-probe") => {
             (Some("serial-console-probe"), Some("user-kernel-read-probe"))
         }
+        Some("serial-console-invalid-hello-probe") => (Some("serial-console-probe"), None),
         Some("invalid-user-elf-probe") => (Some("smoke"), None),
         _ => (feature, None),
     };
@@ -113,6 +114,15 @@ fn image(feature: Option<&str>) -> Result<PathBuf> {
         artifact("nova-user", user_feature)
     };
     let name = feature.unwrap_or("novaos");
+    let console = matches!(
+        kernel_feature,
+        Some("serial-console" | "serial-console-probe")
+    );
+    let boot_config = if console {
+        "boot/limine-console.conf"
+    } else {
+        "boot/limine.conf"
+    };
     let img = Path::new(OUTPUT).join("staging.img");
     fs::File::create(&img)?.set_len(16 * 1024 * 1024)?;
     mtool("mformat", &img, &["-N", "0x4e4f5641", "-v", "NOVAOS", "::"])?;
@@ -121,7 +131,7 @@ fn image(feature: Option<&str>) -> Result<PathBuf> {
         (EFI, "::/EFI/BOOT/BOOTX64.EFI"),
         ("boot/vendor/limine/LICENSE", "::/LIMINE.LIC"),
         ("LICENSE", "::/NOVAOS.LIC"),
-        ("boot/limine.conf", "::/limine.conf"),
+        (boot_config, "::/limine.conf"),
     ] {
         mtool("mcopy", &img, &[src, dst])?;
     }
@@ -133,6 +143,23 @@ fn image(feature: Option<&str>) -> Result<PathBuf> {
             "mcopy",
             &img,
             &[src.to_str().ok_or("invalid ELF path")?, dst],
+        )?;
+    }
+    if console {
+        let hello = if feature == Some("serial-console-invalid-hello-probe") {
+            let path = Path::new(OUTPUT).join("invalid-hello.elf");
+            fs::write(&path, b"not an ELF")?;
+            path
+        } else {
+            artifact("nova-hello", user_feature)
+        };
+        mtool(
+            "mcopy",
+            &img,
+            &[
+                hello.to_str().ok_or("invalid hello ELF path")?,
+                "::/hello.elf",
+            ],
         )?;
     }
     let dest = Path::new(OUTPUT).join(format!("{name}.img"));
@@ -336,6 +363,10 @@ impl TaskLaunch {
 }
 
 fn verify_task_launch(log: &str, id: u8) -> Result<TaskLaunch> {
+    verify_task_launch_at(log, id, DEMO_ENTRY)
+}
+
+fn verify_task_launch_at(log: &str, id: u8, expected_entry: u64) -> Result<TaskLaunch> {
     let setup = serial_value(log, &format!("Task {id}: CR3="))?;
     let (root, rest) = setup
         .split_once(" frame=")
@@ -345,7 +376,7 @@ fn verify_task_launch(log: &str, id: u8) -> Result<TaskLaunch> {
     let (entry, stack) = rest.split_once(" stack=").ok_or("missing user stack")?;
     let (root, frame, data) = (hex(root)?, hex(frame)?, hex(data)?);
     let (entry, stack) = (hex(entry)?, hex(stack)?);
-    if entry != DEMO_ENTRY
+    if entry != expected_entry
         || stack != user::STACK_TOP
         || root == frame
         || frame == data
@@ -1165,6 +1196,7 @@ fn main() -> Result<()> {
                 console::test(
                     &image(Some("serial-console-probe"))?,
                     &image(Some("serial-console-fault-probe"))?,
+                    &image(Some("serial-console-invalid-hello-probe"))?,
                 )
             }
             _ => Err("expected build, image, run, console, check, test or release".into()),

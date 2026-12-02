@@ -10,6 +10,8 @@ The experimental mailbox gate uses interrupt vector 0x81. RAX selects send (1), 
 
 Vector 0x82 takes the operation in RAX and returns a status in RAX. Its target is the caller's paired service. Operation 0 dispatches the ready service and returns success to the client after the service stops. Operation 1 prepares a replacement after the first service stops and returns the new connection generation in RDX on success. Operation 2 makes the ready service runnable and returns success immediately. Each service generation can be started once. These operations require the client and a valid service state. Only successful operation 1 changes RDX. The gate restores the remaining general-purpose registers, user flags and stack.
 
+Vector 0x83 writes one character from RDI and returns a status in RAX. The standalone hello task has this permission. It accepts printable ASCII and LF, which the kernel writes as CRLF. Status values are 0 for success, 1 for denied, 2 for an invalid value and 3 for an output error. Other registers, user flags and the stack are preserved.
+
 | Status | Value |
 | --- | --- |
 | Success | 0 |

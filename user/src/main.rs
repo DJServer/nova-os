@@ -27,6 +27,7 @@ core::arch::global_asm!(
     service_fault = const cfg!(feature = "service-fault-probe") as u8,
     service_restart = const cfg!(feature = "service-restart-probe") as u8,
     user_exit = const user::EXIT_VECTOR,
+    console_write = const user::CONSOLE_WRITE_VECTOR,
     user_ipc = const user::IPC_VECTOR,
     run_service = const user::RUN_SERVICE_VECTOR,
     dispatch = const user::DISPATCH,

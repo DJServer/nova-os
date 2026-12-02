@@ -82,6 +82,11 @@ nova_user_ipc_stub:
 .global nova_run_service_stub
 nova_run_service_stub:
     CALL_WITH_USER_CONTEXT nova_run_service_handler
+    jmp .Lrestore_user_context
+
+.global nova_console_write_stub
+nova_console_write_stub:
+    CALL_WITH_USER_CONTEXT nova_console_write_handler
 .Lrestore_user_context:
     pop r15
     pop r14

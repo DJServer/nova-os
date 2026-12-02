@@ -161,7 +161,11 @@ extern "C" fn nova_ipc_handler(context: &mut x86::UserContext) {
     // SAFETY: The interrupt gate serializes the sole CPU's connection accesses.
     let states = unsafe { &mut *states };
     let state = &mut states[tasks::service_group(task)];
-    let binding = state.binding(task, handle);
+    let binding = if tasks::has_service_access() {
+        state.binding(task, handle)
+    } else {
+        None
+    };
     let mut reply = binding.map_or(Reply::status(DENIED), |binding| {
         state.mailboxes[binding.mailbox].call(
             binding.capability,

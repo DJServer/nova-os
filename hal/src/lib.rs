@@ -40,6 +40,14 @@ impl Serial {
         }
     }
 
+    /// # Safety
+    /// The BSP must exclusively own the configured COM1 with interrupts masked.
+    pub unsafe fn use_initialized() -> Self {
+        Self {
+            receive_error: false,
+        }
+    }
+
     fn line_status(&mut self) -> u8 {
         let status = input(COM1 + 5);
         // Reading line status can clear error bits. Preserve errors seen during output.

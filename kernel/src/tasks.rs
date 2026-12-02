@@ -2,7 +2,10 @@ use core::{fmt::Write, mem};
 use nova_abi::{
     FrameAllocator, PhysicalFrame, RECYCLED_FRAME_CAPACITY,
     ipc::{CLOSED, DENIED, OK, Reply},
-    user::{DISPATCH, RESTART, STACK_TOP, START_ASYNC},
+    user::{
+        CONSOLE_INVALID_BYTE, CONSOLE_IO_ERROR, DISPATCH, HELLO_EXIT_MARKER, RESTART, STACK_TOP,
+        START_ASYNC,
+    },
 };
 use nova_hal::{Serial, x86};
 
@@ -31,25 +34,34 @@ fn is_client(task: usize) -> bool {
     task.is_multiple_of(2)
 }
 
-pub struct Demo {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Program {
+    Demo,
+    Hello,
+}
+
+pub struct Programs {
     pub kernel_root: u64,
     allocator: FrameAllocator<'static>,
     window: FrameWindow,
     template: TaskTemplate,
+    hello: Option<TaskTemplate>,
 }
 
-impl Demo {
+impl Programs {
     pub fn new(
         kernel_root: u64,
         allocator: FrameAllocator<'static>,
         window: FrameWindow,
         template: TaskTemplate,
+        hello: Option<TaskTemplate>,
     ) -> Self {
         Self {
             kernel_root,
             allocator,
             window,
             template,
+            hello,
         }
     }
 
@@ -57,10 +69,18 @@ impl Demo {
     pub fn memory(&self) -> &nova_abi::Summary {
         self.allocator.summary()
     }
+
+    #[cfg(feature = "serial-console")]
+    pub fn has_hello(&self) -> bool {
+        self.hello.is_some()
+    }
 }
 
 struct Runtime {
-    demo: Demo,
+    programs: Programs,
+    program: Program,
+    #[cfg(feature = "serial-console")]
+    expected_returned_frames: usize,
     tasks: [Option<TaskAddressSpace>; TASK_COUNT],
     runnable: [Option<x86::UserContext>; TASK_COUNT],
     waiting_ipc: [Option<IpcWait>; TASK_COUNT],
@@ -105,25 +125,42 @@ impl Runtime {
 /// # Safety
 /// Call on the BSP with no live tasks, the bootstrap root active, the TSS
 /// installed and interrupts masked.
-pub unsafe fn start(serial: &mut Serial, mut demo: Demo, count: usize) -> ! {
+pub unsafe fn start(
+    serial: &mut Serial,
+    mut programs: Programs,
+    program: Program,
+    count: usize,
+) -> ! {
     let slot = &raw mut RUNTIME;
     // SAFETY: The BSP has exclusive use of the slot before allocating tasks.
     assert!(unsafe { (&*slot).is_none() });
     let mut spaces = [const { None }; TASK_COUNT];
     #[cfg(feature = "serial-console")]
-    let recycled = demo.allocator.recycled_frames();
+    let recycled = programs.allocator.recycled_frames();
+    let template = match program {
+        Program::Demo => &programs.template,
+        Program::Hello => {
+            assert_eq!(count, 1);
+            programs.hello.as_ref().expect("missing hello ELF template")
+        }
+    };
     for space in &mut spaces[..count] {
         *space = Some(
-            demo.template
-                .allocate(&mut demo.allocator, &mut demo.window)
+            template
+                .allocate(&mut programs.allocator, &mut programs.window)
                 .expect("cannot create task"),
         );
     }
     #[cfg(feature = "serial-console")]
     writeln!(
         serial,
-        "Demo frames: {} reused",
-        recycled - demo.allocator.recycled_frames()
+        "{} frames: {} reused",
+        if program == Program::Demo {
+            "Demo"
+        } else {
+            "Program"
+        },
+        recycled - programs.allocator.recycled_frames()
     )
     .unwrap();
     // SAFETY: No task or old saved frame is live. Bootstrap execution serializes IPC reset.
@@ -140,7 +177,10 @@ pub unsafe fn start(serial: &mut Serial, mut demo: Demo, count: usize) -> ! {
     // SAFETY: The runtime slot is empty and tasks cannot execute before publication.
     unsafe {
         slot.write(Some(Runtime {
-            demo,
+            programs,
+            program,
+            #[cfg(feature = "serial-console")]
+            expected_returned_frames: recycled.max(count * TASK_OWNED_FRAMES),
             tasks: spaces,
             runnable,
             waiting_ipc: [const { None }; TASK_COUNT],
@@ -174,6 +214,34 @@ fn with_runtime_mut<T>(access: impl FnOnce(&mut Runtime) -> T) -> T {
     let slot = &raw mut RUNTIME;
     // SAFETY: The BSP runs these non-reentrant accesses with interrupts masked.
     access(unsafe { (&mut *slot).as_mut() }.expect("missing task runtime"))
+}
+
+pub fn has_service_access() -> bool {
+    with_runtime(|runtime| runtime.program == Program::Demo)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
+    assert!(context.is_user());
+    current_task((context as *mut x86::UserContext).addr() as u64);
+    if with_runtime(|runtime| runtime.program != Program::Hello) {
+        context.set_status(DENIED);
+        return;
+    }
+    let byte = context.first_argument();
+    if byte != u64::from(b'\n') && !(0x20..=0x7e).contains(&byte) {
+        context.set_status(CONSOLE_INVALID_BYTE);
+        return;
+    }
+    // SAFETY: The ring-zero interrupt gate masks interrupts on the sole CPU.
+    // COM1 was configured at boot. Leave its FIFOs intact during byte writes.
+    let mut serial = unsafe { Serial::use_initialized() };
+    let result = if byte == u64::from(b'\n') {
+        serial.write_str("\r\n")
+    } else {
+        serial.write_char(char::from(byte as u8))
+    };
+    context.set_status(if result.is_ok() { OK } else { CONSOLE_IO_ERROR });
 }
 
 fn task_context(entry: u64, index: usize) -> x86::UserContext {
@@ -294,7 +362,12 @@ extern "C" fn nova_run_service_handler(context: &mut x86::UserContext) {
     });
     // SAFETY: The caller came through an interrupt gate on the sole active CPU.
     let mut serial = unsafe { Serial::init() };
-    if is_client(index) && context.operation() == RESTART && finished && ipc::generation(index) == 1
+    let service_access = has_service_access();
+    if service_access
+        && is_client(index)
+        && context.operation() == RESTART
+        && finished
+        && ipc::generation(index) == 1
     {
         let generation = restart_service(&mut serial, root, service);
         with_runtime_mut(|runtime| runtime.services[group] = ServiceState::Ready);
@@ -302,7 +375,11 @@ extern "C" fn nova_run_service_handler(context: &mut x86::UserContext) {
         context.set_value(generation);
         return;
     }
-    if !is_client(index) || !ready || !matches!(context.operation(), DISPATCH | START_ASYNC) {
+    if !service_access
+        || !is_client(index)
+        || !ready
+        || !matches!(context.operation(), DISPATCH | START_ASYNC)
+    {
         context.set_status(DENIED);
         writeln!(serial, "Service dispatch: denied task={}", index + 1).unwrap();
         return;
@@ -359,7 +436,7 @@ fn resume_client(serial: &mut Serial, service: usize, clean: bool) -> ! {
 }
 
 fn enter_bootstrap_root() -> u64 {
-    let kernel_root = with_runtime(|runtime| runtime.demo.kernel_root);
+    let kernel_root = with_runtime(|runtime| runtime.programs.kernel_root);
     // SAFETY: The bootstrap root preserves all live supervisor mappings and
     // PGE/PCID are disabled. Loading it invalidates the retired translations.
     unsafe { x86::switch_root(kernel_root) };
@@ -381,15 +458,15 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
             .expect("missing retired service frames");
         let frames = expected.map(|address| {
             runtime
-                .demo
+                .programs
                 .allocator
                 .take_recycled(address)
                 .expect("missing recycled service frame")
         });
         let task = runtime
-            .demo
+            .programs
             .template
-            .rebuild(&mut runtime.demo.window, frames)
+            .rebuild(&mut runtime.programs.window, frames)
             .expect("rebuild service");
         let addresses = (task.root(), task.stack_frame());
         runtime.tasks[service] = Some(task);
@@ -432,7 +509,7 @@ fn reclaim(serial: &mut Serial, index: usize) {
     let scrubbed = frames.map(|frame| {
         let mut mapped = WindowFrame::new(frame);
         runtime
-            .demo
+            .programs
             .window
             .with_frame(&mut mapped, |_| ())
             .expect("scrub retired frame");
@@ -441,7 +518,7 @@ fn reclaim(serial: &mut Serial, index: usize) {
     for frame in scrubbed {
         // SAFETY: The active root has changed, the owner is removed, and the
         // frame belongs only to the retired task. The scratch guard unmapped it.
-        unsafe { runtime.demo.allocator.release(frame) }.expect("retired frame pool full");
+        unsafe { runtime.programs.allocator.release(frame) }.expect("retired frame pool full");
     }
     let id = index + 1;
     writeln!(
@@ -458,7 +535,7 @@ fn reclaim(serial: &mut Serial, index: usize) {
 fn verify_recycled(runtime: &mut Runtime, addresses: [u64; TASK_OWNED_FRAMES]) {
     let frames: [PhysicalFrame; TASK_OWNED_FRAMES] = core::array::from_fn(|index| {
         let frame = runtime
-            .demo
+            .programs
             .allocator
             .allocate()
             .expect("missing recycled frame");
@@ -467,7 +544,7 @@ fn verify_recycled(runtime: &mut Runtime, addresses: [u64; TASK_OWNED_FRAMES]) {
         // Inspect it without the first-map zeroing step to verify the scrub.
         let mut mapped = unsafe { WindowFrame::from_initialized(frame) };
         runtime
-            .demo
+            .programs
             .window
             .with_frame(&mut mapped, |page| {
                 for word in 0..FRAME_WORDS {
@@ -479,7 +556,7 @@ fn verify_recycled(runtime: &mut Runtime, addresses: [u64; TASK_OWNED_FRAMES]) {
     });
     for frame in frames.into_iter().rev() {
         // SAFETY: This came from the same allocator and its temporary map is gone.
-        unsafe { runtime.demo.allocator.release(frame) }.expect("recycled pool full");
+        unsafe { runtime.programs.allocator.release(frame) }.expect("recycled pool full");
     }
 }
 
@@ -494,7 +571,12 @@ pub fn terminal_trap(
 ) -> ! {
     let (index, root) = current_task(frame_rsp);
     let id = index + 1;
-    let clean = vector == x86::USER_EXIT_VECTOR && marker == EXIT_MARKERS[index];
+    let program = with_runtime(|runtime| runtime.program);
+    let expected_marker = match program {
+        Program::Demo => EXIT_MARKERS[index],
+        Program::Hello => HELLO_EXIT_MARKER,
+    };
+    let clean = vector == x86::USER_EXIT_VECTOR && marker == expected_marker;
     if clean {
         writeln!(
             serial,
@@ -514,14 +596,17 @@ pub fn terminal_trap(
     }
 
     let service = peer(index);
-    let cancel_service =
-        is_client(index) && with_runtime(|runtime| runtime.tasks[service].is_some());
+    let cancel_service = program == Program::Demo
+        && is_client(index)
+        && with_runtime(|runtime| runtime.tasks[service].is_some());
     if cancel_service {
         ipc::revoke(service, serial);
     }
-    ipc::revoke(index, serial);
+    if program == Program::Demo {
+        ipc::revoke(index, serial);
+    }
     reclaim(serial, index);
-    if !is_client(index) {
+    if program == Program::Demo && !is_client(index) {
         resume_client(serial, index, clean);
     }
     if cancel_service {
@@ -543,12 +628,12 @@ pub fn terminal_trap(
         // SAFETY: Final retirement cleared every task and IRQs remain masked.
         let runtime = unsafe { (&mut *slot).take() }.expect("missing retired demo");
         assert_eq!(
-            runtime.demo.allocator.recycled_frames(),
-            TASK_COUNT * TASK_OWNED_FRAMES
+            runtime.programs.allocator.recycled_frames(),
+            runtime.expected_returned_frames
         );
         // SAFETY: The active root is the bootstrap root and no user task remains.
         unsafe { x86::mask_timer() };
-        crate::console::resume(runtime.demo, clients_clean);
+        crate::console::resume(runtime.programs, program, clients_clean);
     }
     #[cfg(not(feature = "serial-console"))]
     finish_terminal(clean, address.is_some(), clients_clean)

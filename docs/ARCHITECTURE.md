@@ -31,3 +31,5 @@ A blocking receive keeps the task frame out of the run queue until the matching 
 The increment and doubling services each have a client, independent mailboxes and a separate generation. The bootstrap scheduler runs both pairs. Retirement and restart affect the service's own connection. See [ADR 0017](adr/0017-service-isolation.md).
 
 The optional boot console uses a bounded command line over COM1 while the bootstrap CPU owns the UART. It can inspect boot information or start the task demo. Final retirement returns the demo resources to a fresh console stack entry. See [ADR 0018](adr/0018-boot-console.md) and [ADR 0019](adr/0019-repeatable-console.md).
+
+The console image includes `hello.elf` as a second boot module. The kernel prepares a separate executable text frame for it and launches one task on demand. Its only service interface is console output through the byte-write gate. See [ADR 0020](adr/0020-standalone-program.md).
