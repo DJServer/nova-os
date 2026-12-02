@@ -3,11 +3,12 @@ use core::{
     mem::{offset_of, size_of},
 };
 
+mod timer;
+pub use timer::{TIMER_HZ, acknowledge_timer, start_timer};
+
 core::arch::global_asm!(
     include_str!("x86.S"),
     tss_selector = const TSS_SELECTOR,
-    user_code = const USER_CODE,
-    user_data = const USER_DATA,
     user_exit = const USER_EXIT_VECTOR,
     context_words = const size_of::<UserContext>() / size_of::<u64>(),
 );
@@ -118,7 +119,9 @@ static mut IDT: [Gate; IDT_ENTRIES] = [Gate::EMPTY; IDT_ENTRIES];
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct UserContext {
-    registers: [u64; 12],
+    high_registers: [u64; 8],
+    rdi: u64,
+    rsi_rbp_rbx: [u64; 3],
     rdx: u64,
     rcx: u64,
     rax: u64,
@@ -133,9 +136,26 @@ const _: () = {
     assert!(size_of::<UserContext>() == 160);
     assert!(offset_of!(UserContext, rip) == 120);
     assert!(offset_of!(UserContext, rdx) == 96);
+    assert!(offset_of!(UserContext, rdi) == 64);
 };
 
 impl UserContext {
+    pub fn initial(entry: u64, stack: u64, task_id: u64, generation: u64) -> Self {
+        Self {
+            high_registers: [0; 8],
+            rdi: task_id,
+            rsi_rbp_rbx: [0; 3],
+            rdx: generation,
+            rcx: 0,
+            rax: 0,
+            rip: entry,
+            cs: u64::from(USER_CODE),
+            rflags: 0x202, // Reserved bit 1 and IF. IOPL remains zero.
+            rsp: stack,
+            ss: u64::from(USER_DATA),
+        }
+    }
+
     pub fn is_user(&self) -> bool {
         self.cs & 3 == 3
     }
@@ -146,6 +166,10 @@ impl UserContext {
 
     pub fn operation(&self) -> u64 {
         self.rax
+    }
+
+    pub fn instruction_pointer(&self) -> u64 {
+        self.rip
     }
 
     pub fn set_value(&mut self, value: u64) {
@@ -167,7 +191,8 @@ unsafe extern "C" {
     fn nova_user_exit_stub();
     fn nova_user_ipc_stub();
     fn nova_run_service_stub();
-    fn nova_enter_user(root: u64, entry: u64, stack_top: u64, task_id: u64, generation: u64) -> !;
+    fn nova_timer_stub();
+    fn nova_spurious_pic_stub();
     fn nova_resume_user(root: u64, context: *const UserContext) -> !;
 }
 
@@ -210,8 +235,16 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack
                 .write(Gate::for_handler(*stub as usize as u64, ist, 0))
         };
     }
-    // SAFETY: The BSP owns the unused IDT slots reserved for user calls.
+    // SAFETY: The BSP owns the unused IDT slots reserved for timer, spurious IRQ and user calls.
     unsafe {
+        idt.add(timer::IRQ0_VECTOR as usize)
+            .write(Gate::for_handler(nova_timer_stub as *const () as u64, 0, 0));
+        idt.add(timer::SPURIOUS_VECTOR as usize)
+            .write(Gate::for_handler(
+                nova_spurious_pic_stub as *const () as u64,
+                0,
+                0,
+            ));
         idt.add(USER_EXIT_VECTOR as usize).write(Gate::for_handler(
             nova_user_exit_stub as *const () as u64,
             0,
@@ -242,26 +275,29 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack
 }
 
 /// # Safety
-/// Enter only from ring zero with the user segments and RSP0 installed.
-/// The root must preserve the active kernel code, stack and descriptor mappings.
-/// Its entry and user stack must be mapped at ring three. This abandons the caller.
-pub unsafe fn enter_user(
-    root: u64,
-    entry: u64,
-    stack_top: u64,
-    task_id: u64,
-    generation: u64,
-) -> ! {
-    // SAFETY: The caller supplies a complete root with the kernel and user mappings.
-    unsafe { nova_enter_user(root, entry, stack_top, task_id, generation) }
+/// Run in ring zero with interrupts masked, user segments and RSP0 installed.
+/// Supply a valid initial or captured ring-three context and its task root.
+/// The root must preserve the current kernel stack and context storage.
+pub unsafe fn resume_user(root: u64, context: &UserContext) -> ! {
+    // SAFETY: The caller supplies a complete context and preserves live kernel mappings.
+    unsafe { nova_resume_user(root, context) }
 }
 
 /// # Safety
-/// Supply a context saved from ring three under this root. The root must
-/// preserve the current kernel stack and the context source across the switch.
-pub unsafe fn resume_user(root: u64, context: &UserContext) -> ! {
-    // SAFETY: The caller supplies the complete frame captured at user entry.
-    unsafe { nova_resume_user(root, context) }
+/// Call in ring zero with interrupts masked. Kernel code and its toolchain
+/// must avoid floating-point and SIMD instructions once this is enabled.
+pub unsafe fn require_integer_context() {
+    // SAFETY: Set only CR0.MP and CR0.TS to trap user extended-state instructions
+    // with #NM until the kernel supports preserving that state.
+    unsafe {
+        asm!(
+            "mov {status}, cr0",
+            "or {status}, 0xa",
+            "mov cr0, {status}",
+            status = out(reg) _,
+            options(nostack),
+        )
+    }
 }
 
 /// # Safety

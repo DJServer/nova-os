@@ -78,10 +78,15 @@ fn mtool(name: &str, img: &Path, args: &[&str]) -> Result<()> {
 
 fn image(feature: Option<&str>) -> Result<PathBuf> {
     let (kernel_feature, user_feature) = match feature {
-        Some("user-kernel-read-probe" | "user-text-write-probe" | "user-data-execute-probe") => {
-            (Some("user-probe"), feature)
+        Some(
+            "user-kernel-read-probe"
+            | "user-text-write-probe"
+            | "user-data-execute-probe"
+            | "user-fpu-probe",
+        ) => (Some("user-probe"), feature),
+        Some("service-fault-probe" | "service-restart-probe" | "scheduler-probe") => {
+            (feature, feature)
         }
-        Some("service-fault-probe" | "service-restart-probe") => (feature, feature),
         Some("invalid-user-elf-probe") => (Some("smoke"), None),
         _ => (feature, None),
     };
@@ -201,9 +206,11 @@ enum Probe {
     UserKernelRead,
     UserTextWrite,
     UserDataExecute,
+    UserFpu,
     InvalidUserElf,
     ServiceFault,
     ServiceRestart,
+    Scheduler,
 }
 
 fn serial_value<'a>(log: &'a str, prefix: &str) -> Result<&'a str> {
@@ -367,8 +374,23 @@ fn verify_reclaimed(log: &str, id: u8, kernel_root: u64, retired_root: Option<u6
 fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
     let client = verify_task_launch(log, 1)?;
     let first_root = client.root;
-    if first_root == kernel_root {
-        return Err("first task reused the kernel root".into());
+    if first_root == kernel_root || serial_value(log, "Scheduler: ")? != "PIT IRQ0 at 100 Hz" {
+        return Err("invalid user task startup or timer configuration".into());
+    }
+    if mode == Probe::Scheduler {
+        return verify_timer_schedule(log, kernel_root, first_root);
+    }
+    if mode == Probe::UserFpu {
+        let rip = hex(serial_value(log, "User FAULT: task=1 vector=7 rip=")?)?;
+        if !(user::TEXT_BASE..user::TEXT_BASE + FRAME_SIZE).contains(&rip)
+            || log.contains("Task 2:")
+            || log.contains("IPC: ")
+        {
+            return Err("the task did not trap before using floating-point state".into());
+        }
+        verify_reclaimed(log, 1, kernel_root, Some(first_root))?;
+        verify_reclaimed(log, 2, kernel_root, None)?;
+        return Ok(());
     }
     if mode == Probe::ServiceRestart {
         return verify_service_restart(log, kernel_root, client);
@@ -481,6 +503,77 @@ fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
     Ok(())
 }
 
+fn verify_timer_schedule(log: &str, kernel_root: u64, client_root: u64) -> Result<()> {
+    let (before_queue, scheduling) = log
+        .split_once("\nService async: queued task=2\n")
+        .ok_or("missing asynchronous service launch")?;
+    let (rounds, terminal) = scheduling
+        .split_once("\nTask 2 exit: ")
+        .ok_or("service never finished under the scheduler")?;
+    let (service_exit, tail) = terminal
+        .split_once('\n')
+        .ok_or("missing terminal scheduler transcript")?;
+    let first = serial_value(rounds, "Timer switch: from=1 to=2 ")?;
+    let (_, next) = first.split_once(" next=").ok_or("missing service root")?;
+    let (next, _) = next.split_once(" rip=").ok_or("missing timer RIP")?;
+    let service_root = hex(next)?;
+    if service_root == kernel_root
+        || service_root == client_root
+        || !service_root.is_multiple_of(FRAME_SIZE)
+    {
+        return Err("timer selected an invalid task root".into());
+    }
+
+    let expected = [
+        format!("from=1 to=2 root=0x{client_root:x} next=0x{service_root:x}"),
+        format!("from=2 to=1 root=0x{service_root:x} next=0x{client_root:x}"),
+    ];
+    let mut switches = 0;
+    for line in rounds
+        .lines()
+        .filter_map(|line| line.strip_prefix("Timer switch: "))
+    {
+        let (route, rip) = line.split_once(" rip=").ok_or("missing preemption RIP")?;
+        if route != expected[switches % 2]
+            || !(user::TEXT_BASE..user::TEXT_BASE + FRAME_SIZE).contains(&hex(rip)?)
+        {
+            return Err("timer did not alternate the two user contexts".into());
+        }
+        switches += 1;
+    }
+    if switches < 5
+        || switches % 2 != 1
+        || before_queue.contains("Timer switch: ")
+        || tail.contains("Timer switch: ")
+        || log.contains("Task 1 suspend:")
+        || service_exit.trim_end()
+            != format!("CPL=3 CR3=0x{service_root:x} marker=0x4e4f5642 rsp0=verified")
+        || serial_value(tail, "Task 1 resume: ")? != format!("CR3=0x{client_root:x} service=exited")
+        || serial_value(tail, "Task 1 exit: ")?
+            != format!("CPL=3 CR3=0x{client_root:x} marker=0x4e4f5641 rsp0=verified")
+    {
+        return Err("unexpected timer scheduling or exit order".into());
+    }
+    verify_reclaimed(terminal, 2, kernel_root, Some(service_root))?;
+    verify_reclaimed(terminal, 1, kernel_root, Some(client_root))?;
+    verify_ipc(before_queue, &["task=1 op=1 status=0 value=0x0"])?;
+    verify_ipc(
+        rounds,
+        &[
+            "task=2 op=2 status=0 value=0x29",
+            "task=2 op=1 status=0 value=0x0",
+        ],
+    )?;
+    verify_ipc(
+        tail,
+        &[
+            "task=1 op=2 status=0 value=0x2a",
+            "task=1 op=2 status=4 value=0x0",
+        ],
+    )?;
+    Ok(())
+}
+
 fn verify_service_restart(log: &str, kernel_root: u64, client: TaskLaunch) -> Result<()> {
     let client_root = client.root;
     let (first, restart) = log
@@ -577,7 +670,11 @@ fn verify_ipc(log: &str, expected: &[&str]) -> Result<()> {
 fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     let log = img.with_extension(format!("{ram}.serial"));
     fs::File::create(&log)?;
-    let mut vm = qemu(img, ram)?
+    let mut command = qemu(img, ram)?;
+    if mode == Probe::Scheduler {
+        command.args(["-icount", "shift=5,align=off,sleep=off"]);
+    }
+    let mut vm = command
         .args([
             "-device",
             "isa-debug-exit,iobase=0xf4,iosize=0x04",
@@ -610,6 +707,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
         Probe::ServiceFault => 45,
         Probe::ServiceRestart => 47,
         Probe::InvalidUserElf => 49,
+        Probe::Scheduler => 51,
         _ => 37,
     };
     if status.code() != Some(expected_exit) {
@@ -723,8 +821,10 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
         | Probe::UserKernelRead
         | Probe::UserTextWrite
         | Probe::UserDataExecute
+        | Probe::UserFpu
         | Probe::ServiceFault
-        | Probe::ServiceRestart => verify_user(after_switch, private_root, mode)?,
+        | Probe::ServiceRestart
+        | Probe::Scheduler => verify_user(after_switch, private_root, mode)?,
         Probe::InvalidUserElf => {
             if serial_value(after_switch, "User ELF rejected: ")? != "unsupported ELF header"
                 || after_switch
@@ -774,6 +874,7 @@ fn main() -> Result<()> {
                     Some("user-probe"),
                     Some("service-fault-probe"),
                     Some("service-restart-probe"),
+                    Some("scheduler-probe"),
                 ] {
                     freestanding("clippy", "nova-kernel", feature)?;
                 }
@@ -782,8 +883,10 @@ fn main() -> Result<()> {
                     Some("user-kernel-read-probe"),
                     Some("user-text-write-probe"),
                     Some("user-data-execute-probe"),
+                    Some("user-fpu-probe"),
                     Some("service-fault-probe"),
                     Some("service-restart-probe"),
+                    Some("scheduler-probe"),
                 ] {
                     freestanding("clippy", "nova-user", feature)?;
                 }
@@ -814,6 +917,8 @@ fn main() -> Result<()> {
                     ("user-text-write-probe", Probe::UserTextWrite),
                     ("user-data-execute-probe", Probe::UserDataExecute),
                     ("invalid-user-elf-probe", Probe::InvalidUserElf),
+                    ("user-fpu-probe", Probe::UserFpu),
+                    ("scheduler-probe", Probe::Scheduler),
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }

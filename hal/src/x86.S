@@ -36,31 +36,6 @@ nova_probe_double_fault:
     mov al, byte ptr [rsp - 8]
     ud2
 
-.global nova_enter_user
-nova_enter_user:
-    mov cr3, rdi
-    push {user_data}
-    push rdx
-    push 2
-    push {user_code}
-    push rsi
-    mov rdi, rcx
-    mov rdx, r8
-    xor eax, eax
-    xor ebx, ebx
-    xor ecx, ecx
-    xor esi, esi
-    xor ebp, ebp
-    xor r8d, r8d
-    xor r9d, r9d
-    xor r10d, r10d
-    xor r11d, r11d
-    xor r12d, r12d
-    xor r13d, r13d
-    xor r14d, r14d
-    xor r15d, r15d
-    iretq
-
 .global nova_user_exit_stub
 nova_user_exit_stub:
     push 0
@@ -94,8 +69,7 @@ nova_user_ipc_stub:
     pop rcx
     iretq
 
-.global nova_run_service_stub
-nova_run_service_stub:
+.macro CALL_WITH_USER_CONTEXT handler
     // The 15 saved registers and five hardware slots align the Rust call.
     push rax
     push rcx
@@ -114,7 +88,22 @@ nova_run_service_stub:
     push r15
     cld
     mov rdi, rsp
-    call nova_run_service_handler
+    call \handler
+.endm
+
+.global nova_timer_stub
+nova_timer_stub:
+    CALL_WITH_USER_CONTEXT nova_timer_handler
+    jmp .Lrestore_user_context
+
+.global nova_spurious_pic_stub
+nova_spurious_pic_stub:
+    // This is the master PIC's spurious IRQ7. Its in-service bit is already clear.
+    iretq
+
+.global nova_run_service_stub
+nova_run_service_stub:
+    CALL_WITH_USER_CONTEXT nova_run_service_handler
 .Lrestore_user_context:
     pop r15
     pop r14

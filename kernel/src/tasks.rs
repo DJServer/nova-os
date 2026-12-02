@@ -2,7 +2,7 @@ use core::{fmt::Write, mem};
 use nova_abi::{
     FrameAllocator, PhysicalFrame, RECYCLED_FRAME_CAPACITY,
     ipc::{DENIED, OK},
-    user::{DISPATCH, RESTART, STACK_TOP},
+    user::{DISPATCH, RESTART, STACK_TOP, START_ASYNC},
 };
 use nova_hal::{Serial, x86};
 
@@ -17,6 +17,7 @@ use crate::{
 const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642];
 
 const _: () = assert!(RECYCLED_FRAME_CAPACITY >= TASK_COUNT * TASK_OWNED_FRAMES);
+const _: () = assert!(TASK_COUNT == 2);
 
 struct Runtime {
     kernel_root: u64,
@@ -24,6 +25,8 @@ struct Runtime {
     window: FrameWindow,
     template: TaskTemplate,
     tasks: [Option<TaskAddressSpace>; TASK_COUNT],
+    runnable: [Option<x86::UserContext>; TASK_COUNT],
+    service: ServiceState,
     retired_service: Option<[u64; TASK_OWNED_FRAMES]>,
 }
 
@@ -32,12 +35,10 @@ static mut RUNTIME: Option<Runtime> = None;
 
 enum ServiceState {
     Ready,
-    Running(x86::UserContext),
+    BlockingClient(x86::UserContext),
+    RunningAsync,
     Finished,
 }
-
-// The BSP serializes dispatch and completion with interrupts masked.
-static mut SERVICE: ServiceState = ServiceState::Ready;
 
 /// # Safety
 /// Call once on the BSP with the bootstrap root active, TSS installed and interrupts masked.
@@ -60,9 +61,18 @@ pub unsafe fn start(
             window,
             template,
             tasks: spaces.map(Some),
+            runnable: [None; TASK_COUNT],
+            service: ServiceState::Ready,
             retired_service: None,
         }))
     };
+    // SAFETY: The IRQ gates are installed and the BSP keeps IF clear in ring zero.
+    // The freestanding kernel target uses integer instructions only.
+    unsafe {
+        x86::require_integer_context();
+        x86::start_timer();
+    }
+    writeln!(serial, "Scheduler: PIT IRQ0 at {} Hz", x86::TIMER_HZ).unwrap();
     launch(serial, 0)
 }
 
@@ -70,6 +80,16 @@ fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
     let slot = &raw const RUNTIME;
     // SAFETY: The sole BSP serializes the short read with resource retirement.
     access(unsafe { (&*slot).as_ref() }.expect("missing task runtime"))
+}
+
+fn with_runtime_mut<T>(access: impl FnOnce(&mut Runtime) -> T) -> T {
+    let slot = &raw mut RUNTIME;
+    // SAFETY: The BSP runs these non-reentrant accesses with interrupts masked.
+    access(unsafe { (&mut *slot).as_mut() }.expect("missing task runtime"))
+}
+
+fn task_context(entry: u64, index: usize) -> x86::UserContext {
+    x86::UserContext::initial(entry, STACK_TOP, (index + 1) as u64, ipc::generation())
 }
 
 fn launch(serial: &mut Serial, index: usize) -> ! {
@@ -92,52 +112,97 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
     .unwrap();
     // SAFETY: The task root preserves the kernel, stack and TSS, with a private
     // user stack and the validated ELF entry. Arguments identify the task and connection.
-    unsafe { x86::enter_user(root, entry, STACK_TOP, id as u64, ipc::generation()) }
+    unsafe { x86::resume_user(root, &task_context(entry, index)) }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
+    assert!(context.is_user());
+    let (current, root) = current_task((context as *mut x86::UserContext).addr() as u64);
+    // SAFETY: This ring-zero interrupt gate masks interrupts and handles IRQ0.
+    unsafe { x86::acknowledge_timer() };
+
+    let peer = 1 - current;
+    let Some((next_root, next)) = with_runtime_mut(|runtime| {
+        let next = runtime.runnable[peer].take()?;
+        assert!(runtime.runnable[current].is_none());
+        runtime.runnable[current] = Some(*context);
+        let task = runtime.tasks[peer].as_ref().expect("missing runnable task");
+        Some((task.root(), next))
+    }) else {
+        return;
+    };
+    if cfg!(feature = "scheduler-probe") {
+        // SAFETY: The timer gate is executing on the sole CPU with interrupts masked.
+        let mut serial = unsafe { Serial::init() };
+        writeln!(
+            serial,
+            "Timer switch: from={} to={} root=0x{root:x} next=0x{next_root:x} rip=0x{:x}",
+            current + 1,
+            peer + 1,
+            context.instruction_pointer()
+        )
+        .unwrap();
+    }
+    *context = next;
+    // SAFETY: The replacement frame belongs to next_root, which maps the live RSP0 stack.
+    unsafe { x86::switch_root(next_root) };
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn nova_run_service_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
     let (index, root) = current_task((context as *mut x86::UserContext).addr() as u64);
-    let state = &raw mut SERVICE;
-    // SAFETY: The interrupt gate serializes service state on the sole active CPU.
-    let (ready, finished) = match unsafe { &*state } {
-        ServiceState::Ready => (true, false),
-        ServiceState::Running(_) => (false, false),
-        ServiceState::Finished => (false, true),
-    };
+    let (ready, finished) = with_runtime(|runtime| {
+        (
+            matches!(runtime.service, ServiceState::Ready),
+            matches!(runtime.service, ServiceState::Finished),
+        )
+    });
     // SAFETY: The caller came through an interrupt gate on the sole active CPU.
     let mut serial = unsafe { Serial::init() };
     if index == 0 && context.operation() == RESTART && finished && ipc::generation() == 1 {
         let generation = restart_service(&mut serial, root);
-        // SAFETY: The BSP is transitioning from Finished to a new ready generation.
-        unsafe { state.write(ServiceState::Ready) };
+        with_runtime_mut(|runtime| runtime.service = ServiceState::Ready);
         context.set_status(OK);
         context.set_value(generation);
         return;
     }
-    if index != 0 || context.operation() != DISPATCH || !ready {
+    if index != 0 || !ready || !matches!(context.operation(), DISPATCH | START_ASYNC) {
         context.set_status(DENIED);
         writeln!(serial, "Service dispatch: denied task={}", index + 1).unwrap();
         return;
     }
 
+    let operation = context.operation();
     context.set_status(OK);
-    // SAFETY: Only this dispatch can leave Ready. The trap frame is on the kernel stack.
-    unsafe { state.write(ServiceState::Running(*context)) };
+    if operation == START_ASYNC {
+        with_runtime_mut(|runtime| {
+            let task = runtime.tasks[1].as_ref().expect("missing ready service");
+            assert!(runtime.runnable[1].is_none());
+            runtime.runnable[1] = Some(task_context(task.entry, 1));
+            runtime.service = ServiceState::RunningAsync;
+        });
+        writeln!(serial, "Service async: queued task=2").unwrap();
+        return;
+    }
+    with_runtime_mut(|runtime| runtime.service = ServiceState::BlockingClient(*context));
     writeln!(serial, "Task 1 suspend: CR3=0x{root:x}").unwrap();
     launch(&mut serial, 1)
 }
 
 fn resume_client(serial: &mut Serial, clean: bool) -> ! {
-    let state = &raw mut SERVICE;
-    // SAFETY: Only the terminal handler of the active service can finish the dispatch.
-    let ServiceState::Running(context) =
-        (unsafe { mem::replace(&mut *state, ServiceState::Finished) })
-    else {
-        panic!("missing suspended client");
-    };
-    let root = with_runtime(|runtime| runtime.tasks[0].as_ref().expect("missing client").root());
+    let (root, context) = with_runtime_mut(|runtime| {
+        let context = match mem::replace(&mut runtime.service, ServiceState::Finished) {
+            ServiceState::BlockingClient(context) => context,
+            ServiceState::RunningAsync => {
+                runtime.runnable[0].take().expect("missing runnable client")
+            }
+            _ => panic!("missing active service"),
+        };
+        let root = runtime.tasks[0].as_ref().expect("missing client").root();
+        (root, context)
+    });
     let outcome = if clean { "exited" } else { "faulted" };
     writeln!(serial, "Task 1 resume: CR3=0x{root:x} service={outcome}").unwrap();
     // SAFETY: This frame was captured from the client under this root. Both
@@ -201,6 +266,7 @@ fn reclaim(serial: &mut Serial, index: usize) {
     // SAFETY: This is the only mutable borrow in this serialized retire path.
     let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
     let task = runtime.tasks[index].take().expect("task already retired");
+    runtime.runnable[index] = None;
     let retired = task.root();
     assert_ne!(retired, active);
     let frames = task.into_frames();
@@ -300,6 +366,7 @@ pub fn terminal_trap(
     }
     if cfg!(feature = "smoke") {
         let code = match (clean, address.is_some()) {
+            (true, _) if cfg!(feature = "scheduler-probe") => 0x19,
             (true, _) if cfg!(feature = "service-restart-probe") => 0x17,
             (true, _) if cfg!(feature = "service-fault-probe") => 0x16,
             (true, _) => 0x14,

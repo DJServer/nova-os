@@ -14,6 +14,7 @@
 | 010 Task frame reclamation | Retire each task under the bootstrap root, scrub its private frames, and verify that the frame allocator can issue them again. |
 | 011 Service restart | Rebuild the service once on its five reclaimed frames. Reject the previous generation's IPC handles and verify a new reply after a service fault. |
 | 012 User ELF loading | Boot a separately linked user executable from a Limine module, enforce text and data permissions, and reject a malformed executable before creating a task. |
+| 013 Timer scheduling | Preempt two runnable user tasks from PIT interrupts and verify that their address spaces and integer contexts survive repeated switches and service exit. |
 | Following milestones | Extend the service and capability lifecycle as real clients require. |
 
-SMP work requires per-CPU ownership and interrupt-safe primitives. Scheduler policy, message formats and capability representation remain open until there are concrete clients and workloads.
+SMP work requires per-CPU ownership and interrupt-safe primitives. Scheduling beyond the two demo tasks, blocking IPC and capability representation remain open.

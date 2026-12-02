@@ -12,6 +12,33 @@
     jne .Luser_failure
 .endm
 
+.macro SPIN iterations, marker
+    mov ecx, \iterations
+    xor r10d, r10d
+    mov r11d, \marker
+    mov r12d, \marker
+    push \marker
+    std
+.Lspin\@:
+    inc r10d
+    dec ecx
+    jne .Lspin\@
+    pushfq
+    pop rax
+    cld
+    test eax, 0x400
+    jz .Luser_failure
+    pop rax
+    cmp eax, \marker
+    jne .Luser_failure
+    cmp r10d, \iterations
+    jne .Luser_failure
+    cmp r11d, \marker
+    jne .Luser_failure
+    cmp r12d, \marker
+    jne .Luser_failure
+.endm
+
 .fill 16, 1, 0xcc
 .global _start
 _start:
@@ -29,6 +56,44 @@ _start:
 .elseif {data_execute}
     call .Lreturn_byte
     ud2
+.elseif {fpu}
+    fninit
+    ud2
+.elseif {scheduler}
+    cmp edi, 1
+    jne .Lscheduler_service
+    IPC {send}, {send_handle}, {ok}, {request}
+    mov eax, {start_async}
+    int {run_service}
+    cmp rax, {ok}
+    jne .Luser_failure
+    mov eax, {start_async}
+    int {run_service}
+    cmp rax, {denied}
+    jne .Luser_failure
+    SPIN 2000000, 0x13572468
+    cmp byte ptr [rip + .Ltask_byte], 1
+    jne .Luser_failure
+    IPC {receive}, {reply_receive_handle}, {ok}
+    cmp rdx, {expected_reply}
+    jne .Luser_failure
+    IPC {receive}, {reply_receive_handle}, {closed}
+    mov eax, 0x4e4f5641
+    jmp .Luser_exit
+.Lscheduler_service:
+    mov eax, {start_async}
+    int {run_service}
+    cmp rax, {denied}
+    jne .Luser_failure
+    IPC {receive}, {receive_handle}, {ok}
+    mov r13, rdx
+    SPIN 850000, 0x24681357
+    cmp byte ptr [rip + .Ltask_byte], 2
+    jne .Luser_failure
+    lea rsi, [r13 + 1]
+    IPC_REGISTER {send}, {reply_send_handle}, {ok}
+    mov eax, 0x4e4f5642
+    jmp .Luser_exit
 .else
     cmp dword ptr [rsp - 4], 0
     jne .Luser_failure

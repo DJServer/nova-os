@@ -1,6 +1,6 @@
 # NovaOS
 
-NovaOS is an independent x86_64 operating system written in Rust. It boots through UEFI and switches to kernel-owned page tables and a kernel stack. A separate user ELF supplies the demonstration client and increment service. They run in separate address spaces and communicate through capability-checked mailboxes. The kernel reports boot state and CPU exceptions over COM1.
+NovaOS is an independent x86_64 operating system written in Rust. It boots through UEFI and switches to kernel-owned page tables and a kernel stack. A separate user ELF supplies the demonstration client and increment service. They run in separate address spaces and communicate through capability-checked mailboxes. The kernel can schedule both from a hardware timer when the client starts the service asynchronously. Boot state and CPU exceptions are reported over COM1.
 
 ## Build and run
 
@@ -12,7 +12,7 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask image` | Bootable 16 MiB FAT disk at `target/genesis/novaos.img` containing `kernel.elf` and `user.elf` |
 | `cargo xtask run` | Build and boot the ordinary image, with COM1 on the terminal. Press Ctrl-A then X to quit QEMU. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
-| `cargo xtask test` | Host unit and integration tests plus sixteen headless UEFI boots |
+| `cargo xtask test` | Host unit and integration tests plus eighteen headless UEFI boots |
 
 For a custom firmware location, set both `OVMF_CODE` and `OVMF_VARS`. The runner copies the variable store before boot and uses a snapshot overlay for the disk. Once the Rust toolchain is available, these commands work offline. The UEFI loader and its license ship under `boot/vendor/limine`.
 

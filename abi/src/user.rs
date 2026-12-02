@@ -10,6 +10,7 @@ pub const IPC_VECTOR: u64 = 0x81;
 pub const RUN_SERVICE_VECTOR: u64 = 0x82;
 pub const DISPATCH: u64 = 0;
 pub const RESTART: u64 = 1;
+pub const START_ASYNC: u64 = 2;
 
 pub const SEND_HANDLE: u64 = 0x10;
 pub const RECEIVE_HANDLE: u64 = 0x20;

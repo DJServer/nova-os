@@ -23,3 +23,5 @@ The returning IPC gate identifies the caller from its hardware root and accesses
 Terminal paths switch to the bootstrap root, remove the task and scrub and recycle its six private frames. The service's frames are reusable before the kernel restores the client. See [ADR 0012](adr/0012-task-frame-reclamation.md).
 
 The client can request one restart after the service stops. The kernel rebuilds the service address space using its reclaimed frames and establishes a new generation of capabilities and mailboxes. See [ADR 0013](adr/0013-service-restart.md).
+
+The q35 PIT supplies timer interrupts while a user task runs. An asynchronous service launch lets the timer alternate the client and service contexts. Kernel paths keep interrupts masked, including page ownership changes and IPC. See [ADR 0015](adr/0015-timer-scheduling.md).

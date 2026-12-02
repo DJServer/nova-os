@@ -4,7 +4,7 @@ use core::{arch::asm, fmt};
 pub mod x86;
 
 fn output(port: u16, value: u8) {
-    // SAFETY: Called in ring zero on the Genesis PC with a COM1 or debug-exit port.
+    // SAFETY: The HAL calls this at ring zero with a port defined by the target PC.
     unsafe {
         asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
     }

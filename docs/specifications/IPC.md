@@ -4,7 +4,7 @@ The bootstrap demonstration uses one request mailbox from the client to the serv
 
 A send to a full mailbox returns full and preserves the pending word. A receive with a live sender and no pending word returns empty. Sender exit lets the receiver drain a pending word. Receiver exit discards a pending word. Reads after draining and sends to a closed mailbox return closed.
 
-The client sends an unsigned 64-bit integer and dispatches the service. The service consumes the request and replies with the integer incremented modulo 2^64. It then exits. If it faults before replying, the kernel closes its side of both mailboxes and resumes the client, which reads closed from the reply mailbox.
+The client sends an unsigned 64-bit integer and can dispatch the service synchronously or make it runnable for the next timer interrupt. The service consumes the request and replies with the integer incremented modulo 2^64. It then exits. If it faults before replying, the kernel closes its side of both mailboxes and resumes the client, which reads closed from the reply mailbox. With asynchronous launch, a receive before the service replies can also return empty.
 
 After the first service stops, the client can request one replacement. This resets both mailboxes and increments their generation from 1 to 2. Generation 2 adds 0x100 to each original handle. Old handles are denied even when the replacement uses the same physical paging root.
 
