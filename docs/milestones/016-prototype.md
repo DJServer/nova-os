@@ -23,7 +23,7 @@ COM1 reports a reply of 42 for request 41 and a reply of 118 for request 59. All
 
 ## Acceptance from source
 
-Run `cargo xtask check`, `cargo xtask test` and `cargo xtask release`. The test suite includes 22 headless boots and checks that the first service can fault and restart while the second pair completes its original request. The release command checks both packaged ELF files and runs the ordinary disk. It requires both replies, all four retirements and a monitor reading of CPL 0, HLT 1 and IF clear under the bootstrap root.
+Run `cargo xtask check`, `cargo xtask test` and `cargo xtask release`. The first-phase suite included 22 headless boots and checked that the first service could fault and restart while the second pair completed its original request. The release command checks both packaged ELF files and runs the ordinary disk. It requires both replies, all four retirements and a monitor reading of CPL 0, HLT 1 and IF clear under the bootstrap root.
 
 Use the pinned Rust toolchain, GNU mtools, QEMU, an EDK II firmware pair and Python 3. The release command writes the ZIP, its checksum and the acceptance logs under `target/genesis/`. The ZIP stores sorted members with fixed metadata. CI compares it against a fresh source archive on the same runner. Build inputs and host tool versions define the reproducibility comparison.
 

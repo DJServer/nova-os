@@ -29,3 +29,5 @@ The q35 PIT supplies timer interrupts while a user task runs. An asynchronous se
 A blocking receive keeps the task frame out of the run queue until the matching mailbox delivers a word or its sender closes. Task retirement removes the task's endpoint rights and discards its saved frame before reclaiming memory. See [ADR 0016](adr/0016-blocking-ipc.md).
 
 The increment and doubling services each have a client, independent mailboxes and a separate generation. The bootstrap scheduler runs both pairs. Retirement and restart affect the service's own connection. See [ADR 0017](adr/0017-service-isolation.md).
+
+The optional boot console uses a bounded command line over COM1 while the bootstrap CPU owns the UART. It can inspect boot information or hand control to the existing task demo. See [ADR 0018](adr/0018-boot-console.md).

@@ -18,6 +18,7 @@
 | 014 Blocking IPC | Wait for mailbox delivery or closure without polling. Revoke task capabilities at retirement and verify cancellation and stale handles across service restart. |
 | 015 Service isolation | Run two clients and two services. Verify that the doubling service completes an in-flight request while the increment service faults and restarts on its own frames. |
 | 016 First prototype acceptance | Boot the production disk, validate both service replies and final CPU state, and compare the release ZIP against a clean source archive in CI. See the [prototype acceptance guide](milestones/016-prototype.md). |
+| 017 Interactive boot console | Read commands over COM1 and inspect boot information before choosing to start the demo or halt. Verify both choices and invalid input in QEMU. |
 | Following milestones | Extend the service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic task creation and transferable capabilities remain open.

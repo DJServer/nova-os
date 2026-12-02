@@ -11,3 +11,5 @@ The ELF parser checks file bounds, segment sizes, fixed virtual ranges, permissi
 The timer and all kernel gates run with interrupts masked. The timer only exchanges contexts already held in supervisor memory. Retirement removes a saved context before returning its frames to the allocator. CR0.TS traps access to floating-point and SIMD register state while the scheduler supports integer contexts.
 
 A receive must resolve to a live, receive-capable binding before blocking. Wakeup completes only the wait for that mailbox. Revocation disables the terminating task's bindings before closing endpoints, and the retirement path drops any remaining wait frame before the paging root can be recycled.
+
+The boot console trusts the QEMU terminal operator. It has a fixed command set and a 64-byte input buffer. It discards the whole line after receive errors, excess input or unsupported control bytes before commands can execute.

@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod console;
 mod release;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -1070,6 +1071,9 @@ fn main() -> Result<()> {
             }
             "image" => image(None).map(|_| ()),
             "run" => checked(qemu(&image(None)?, 128)?.args(["-serial", "mon:stdio"])),
+            "console" => {
+                checked(qemu(&image(Some("serial-console"))?, 128)?.args(["-serial", "mon:stdio"]))
+            }
             "release" => release::build(),
             "check" => {
                 checked(cargo().args(["fmt", "--all", "--", "--check"]))?;
@@ -1097,6 +1101,8 @@ fn main() -> Result<()> {
                     Some("scheduler-probe"),
                     Some("ipc-wait-probe"),
                     Some("multi-service-probe"),
+                    Some("serial-console"),
+                    Some("serial-console-probe"),
                 ] {
                     freestanding("clippy", "nova-kernel", feature)?;
                 }
@@ -1153,10 +1159,10 @@ fn main() -> Result<()> {
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }
-                Ok(())
+                console::test(&image(Some("serial-console-probe"))?)
             }
-            _ => Err("expected build, image, run, check, test or release".into()),
+            _ => Err("expected build, image, run, console, check, test or release".into()),
         },
-        _ => Err("usage: cargo xtask <build|image|run|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run|console|check|test|release>".into()),
     }
 }

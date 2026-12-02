@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "serial-console")]
+mod console;
 mod ipc;
 mod paging;
 mod tasks;
@@ -30,7 +32,8 @@ const FRAME_PROBE: bool = cfg!(all(
         feature = "fault-double-probe",
         feature = "user-probe",
         feature = "service-fault-probe",
-        feature = "service-restart-probe"
+        feature = "service-restart-probe",
+        feature = "serial-console"
     ))
 ));
 
@@ -251,16 +254,23 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     if cfg!(feature = "panic-probe") {
         panic!("Genesis panic probe");
     }
+    #[cfg(feature = "serial-console")]
+    console::run(&mut serial, allocator.summary()).expect("serial console output failed");
     if cfg!(any(
         not(feature = "smoke"),
         feature = "user-probe",
         feature = "service-fault-probe",
-        feature = "service-restart-probe"
+        feature = "service-restart-probe",
+        feature = "serial-console"
     )) {
         let template = tables
             .load_user(&mut window, &mut allocator, elf)
             .expect("cannot load user ELF");
-        let count = if cfg!(any(not(feature = "smoke"), feature = "multi-service-probe")) {
+        let count = if cfg!(any(
+            not(feature = "smoke"),
+            feature = "multi-service-probe",
+            feature = "serial-console"
+        )) {
             tasks::TASK_COUNT
         } else {
             2

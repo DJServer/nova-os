@@ -496,6 +496,13 @@ pub fn terminal_trap(
     }
     if cfg!(feature = "smoke") {
         let code = match (clean, address.is_some()) {
+            _ if cfg!(feature = "serial-console-probe") => {
+                if clients_clean {
+                    0x1c
+                } else {
+                    0x12
+                }
+            }
             _ if cfg!(feature = "multi-service-probe") => {
                 if clients_clean {
                     0x1b

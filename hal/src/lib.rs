@@ -3,46 +3,79 @@ use core::{arch::asm, fmt};
 
 pub mod x86;
 
+const COM1: u16 = 0x3f8;
+const DATA_READY: u8 = 1;
+const RECEIVE_ERRORS: u8 = 0x1e;
+const TRANSMIT_READY: u8 = 0x20;
+
 fn output(port: u16, value: u8) {
     // SAFETY: The HAL calls this at ring zero with a port defined by the target PC.
     unsafe {
         asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
     }
 }
-fn line_status() -> u8 {
+fn input(port: u16) -> u8 {
     let value;
-    // SAFETY: COM1 line status is a readable byte port on the target machine.
+    // SAFETY: The HAL calls this at ring zero with a readable port on the target PC.
     unsafe {
-        asm!("in al, dx", in("dx") 0x3fdu16, out("al") value, options(nomem, nostack, preserves_flags))
+        asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags))
     }
     value
 }
 
+pub struct SerialReceiveError;
+
 pub struct Serial {
-    _private: (),
+    receive_error: bool,
 }
 impl Serial {
     /// # Safety
     /// Caller exclusively controls COM1 on the bootstrap CPU with interrupts disabled.
     pub unsafe fn init() -> Self {
         for (offset, value) in [(1, 0), (3, 0x80), (0, 1), (1, 0), (3, 3), (2, 0xc7), (4, 3)] {
-            output(0x3f8 + offset, value);
+            output(COM1 + offset, value);
         }
-        Self { _private: () }
+        Self {
+            receive_error: false,
+        }
+    }
+
+    fn line_status(&mut self) -> u8 {
+        let status = input(COM1 + 5);
+        // Reading line status can clear error bits. Preserve errors seen during output.
+        self.receive_error |= status & RECEIVE_ERRORS != 0;
+        status
+    }
+
+    /// Poll COM1 until a byte or receive error arrives.
+    pub fn read_byte(&mut self) -> Result<u8, SerialReceiveError> {
+        loop {
+            let ready = self.line_status() & DATA_READY != 0;
+            if core::mem::take(&mut self.receive_error) {
+                if ready {
+                    input(COM1);
+                }
+                return Err(SerialReceiveError);
+            }
+            if ready {
+                return Ok(input(COM1));
+            }
+            core::hint::spin_loop();
+        }
     }
 }
 impl fmt::Write for Serial {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for byte in s.bytes() {
             let mut budget = 100_000;
-            while line_status() & 0x20 == 0 {
+            while self.line_status() & TRANSMIT_READY == 0 {
                 if budget == 0 {
                     return Err(fmt::Error);
                 }
                 budget -= 1;
                 core::hint::spin_loop();
             }
-            output(0x3f8, byte);
+            output(COM1, byte);
         }
         Ok(())
     }

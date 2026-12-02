@@ -67,26 +67,44 @@ fn verify_ordinary_boot(disk: &Path) -> Result<()> {
     }
     let serial = result?;
     let monitor = fs::read_to_string(monitor_log)?;
-    let kernel_root = hex(serial_value(&serial, "Paging: private CR3 ")?
+    let kernel_root = verify_demo(&serial)?;
+    let flags = u64::from_str_radix(monitor_register(&monitor, "RFL")?, 16)?;
+    let root = u64::from_str_radix(monitor_register(&monitor, "CR3")?, 16)?;
+    if monitor_register(&monitor, "CPL")? != "0"
+        || monitor_register(&monitor, "HLT")? != "1"
+        || flags & (1 << 9) != 0
+        || root != kernel_root
+    {
+        return Err("ordinary guest did not halt under its bootstrap root with IF clear".into());
+    }
+    println!("Acceptance: four tasks retired, replies 42 and 118, CPL=0 HLT=1 IF=0");
+    Ok(())
+}
+
+pub(super) fn verify_demo(serial: &str) -> Result<u64> {
+    if serial.contains("FAULT:") || serial.contains("PANIC:") {
+        return Err("task demo reported a fault or panic".into());
+    }
+    let kernel_root = hex(serial_value(serial, "Paging: private CR3 ")?
         .strip_suffix(" active")
         .ok_or("inactive bootstrap root")?)?;
     let tasks = [
-        verify_task_launch(&serial, 1)?,
-        verify_task_launch(&serial, 2)?,
-        verify_task_launch(&serial, 3)?,
-        verify_task_launch(&serial, 4)?,
+        verify_task_launch(serial, 1)?,
+        verify_task_launch(serial, 2)?,
+        verify_task_launch(serial, 3)?,
+        verify_task_launch(serial, 4)?,
     ];
     for (index, task) in tasks.iter().enumerate() {
         let id = index + 1;
         let marker = 0x4e4f5641 + index;
         if task.root == kernel_root
             || tasks[..index].iter().any(|earlier| !task.disjoint(earlier))
-            || serial_value(&serial, &format!("Task {id} exit: "))?
+            || serial_value(serial, &format!("Task {id} exit: "))?
                 != format!(
                     "CPL=3 CR3=0x{:x} marker=0x{marker:x} rsp0=verified",
                     task.root
                 )
-            || serial_value(&serial, &format!("Task {id} reclaim: "))?
+            || serial_value(serial, &format!("Task {id} reclaim: "))?
                 != format!(
                     "retired=0x{:x} active=0x{kernel_root:x} frames=6",
                     task.root
@@ -99,20 +117,10 @@ fn verify_ordinary_boot(disk: &Path) -> Result<()> {
         let direct = format!("IPC: task={client} op=3 status=0 value=0x{value:x}");
         let wake = format!("IPC wake: task={client} mailbox={mailbox} status=0 value=0x{value:x}");
         if !serial.lines().any(|line| line == direct || line == wake) {
-            return Err(format!("missing release reply {value} for client {client}").into());
+            return Err(format!("missing demo reply {value} for client {client}").into());
         }
     }
-    let flags = u64::from_str_radix(monitor_register(&monitor, "RFL")?, 16)?;
-    let root = u64::from_str_radix(monitor_register(&monitor, "CR3")?, 16)?;
-    if monitor_register(&monitor, "CPL")? != "0"
-        || monitor_register(&monitor, "HLT")? != "1"
-        || flags & (1 << 9) != 0
-        || root != kernel_root
-    {
-        return Err("ordinary guest did not halt under its bootstrap root with IF clear".into());
-    }
-    println!("Acceptance: four tasks retired, replies 42 and 118, CPL=0 HLT=1 IF=0");
-    Ok(())
+    Ok(kernel_root)
 }
 
 fn finish_boot(guest: &mut Child, serial: &Path) -> Result<String> {
