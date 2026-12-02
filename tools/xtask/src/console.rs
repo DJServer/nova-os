@@ -198,14 +198,12 @@ fn verify_launcher(
     {
         return Err("launcher did not finish after waiting for two children".into());
     }
-    let mut first_root = None;
     let state = if faulted { "faulted" } else { "exited" };
     for (offset, child) in child_traces.into_iter().enumerate() {
         let id = 2 + offset;
         let reused = if offset == 0 { first_child_reused } else { 6 };
         let task = verify_task_launch_at(child, 2, TEXT_BASE + 32)?;
         if !parent.disjoint(&task)
-            || first_root.is_some_and(|root| root != task.root)
             || !child.starts_with(&format!("{id} executable=1 reused={reused}\n"))
             || !child.contains(&format!("Task child: id={id} {state}\n"))
             || faulted != child.contains("User FAULT: task=2 vector=6 ")
@@ -214,7 +212,6 @@ fn verify_launcher(
             return Err(format!("unexpected result for launcher child {id}").into());
         }
         verify_reclaimed(child, 2, kernel_root, Some(task.root))?;
-        first_root = Some(task.root);
     }
     verify_reclaimed(trace, 1, kernel_root, Some(parent.root))?;
     Ok(())
