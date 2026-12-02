@@ -68,6 +68,8 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         (Program::Increment(_), false) => "Increment finished with errors.",
         (Program::Launcher, true) => "Launcher completed.",
         (Program::Launcher, false) => "Launcher finished with errors.",
+        (Program::Init, true) => "Init completed.",
+        (Program::Init, false) => "Init finished with errors.",
     };
     write!(serial, "\r\n{status}\r\n").expect("serial console output failed");
     read_and_start(&mut serial, programs)
@@ -78,9 +80,8 @@ fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
         .expect("serial console output failed");
     let count = match program {
         Program::Demo => tasks::TASK_COUNT,
-        Program::Hello => 1,
+        Program::Hello | Program::Launcher | Program::Init => 1,
         Program::Increment(_) => 2,
-        Program::Launcher => 1,
     };
     // SAFETY: The console only runs under the bootstrap root, with the TSS
     // installed and interrupts masked. Previous tasks have all been retired.
@@ -107,6 +108,7 @@ fn read_commands(
                  memory   Show usable physical memory\r\nrun      Start the task demo\r\n\
                  run hello  Start the standalone hello program\r\n\
                  run launcher  Start hello through the user launcher\r\n\
+                 run init  Start the user service supervisor\r\n\
                  increment <number>  Ask the increment service\r\n\
                  halt     Stop the guest CPU\r\n",
             )?,
@@ -134,6 +136,10 @@ fn read_commands(
                 return Ok(Program::Launcher);
             }
             "run launcher" => serial.write_str("Launcher child hello is unavailable.\r\n")?,
+            "run init" => {
+                serial.write_str("Starting init.\r\n")?;
+                return Ok(Program::Init);
+            }
             command if command == "increment" || command.starts_with("increment ") => {
                 let argument = command["increment".len()..].trim_matches(' ');
                 if let Ok(value) = argument.parse::<u64>() {

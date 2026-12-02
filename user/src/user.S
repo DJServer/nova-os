@@ -127,6 +127,10 @@ _start:
     mov eax, 0x4e4f5642
     jmp .Luser_exit
 .elseif {multi_service}
+    cmp rcx, {health_mode}
+    je .Lhealth_service
+    cmp rcx, {worker_mode}
+    je .Lworker_service
     cmp edi, 1
     je .Lclient_a
     cmp edi, 2
@@ -141,6 +145,8 @@ _start:
     je .Lincrement
     cmp rcx, {launcher_mode}
     je .Llauncher
+    cmp rcx, {init_mode}
+    je .Linit
     mov edi, 'X'
     int {console_write}
     cmp eax, {denied}
@@ -184,16 +190,9 @@ _start:
     IPC {receive}, {reply_receive_handle}, {closed}
 
     lea rbx, [rip + .Lresult_prefix]
-.Lprint_prefix:
-    movzx edi, byte ptr [rbx]
-    test edi, edi
-    jz .Lformat_result
-    int {console_write}
-    test eax, eax
-    jne .Luser_failure
-    inc rbx
-    jmp .Lprint_prefix
-.Lformat_result:
+    mov r14d, 0x4e4f5641
+.Lprint_result:
+    call .Lwrite_string
     // Store digits least significant first, then pop them up to the LF.
     mov rax, r13
     mov ecx, 10
@@ -212,9 +211,71 @@ _start:
     jne .Luser_failure
     cmp edi, 10
     jne .Lprint_digit
+    mov eax, r14d
+    jmp .Luser_exit
+.Lwrite_string:
+    movzx edi, byte ptr [rbx]
+    test edi, edi
+    jz .Lstring_done
+    int {console_write}
+    test eax, eax
+    jne .Luser_failure
+    inc rbx
+    jmp .Lwrite_string
+.Lstring_done:
+    ret
+.Lresult_prefix: .asciz "Result: "
+.Lworker_prefix: .asciz "Worker result: "
+.Lhealth_online: .asciz "Health service online.\n"
+.Lhealth_service:
+    TASK_CONTROL {task_spawn}, {worker_executable}, {task_denied}
+    lea rbx, [rip + .Lhealth_online]
+    call .Lwrite_string
+.Lhealth_yield:
+    TASK_CONTROL {task_yield}, 0, {task_ok}
+    jmp .Lhealth_yield
+.Lworker_service:
+    mov r13, rsi
+    add r13, 1
+    jc .Luser_failure
+    lea rbx, [rip + .Lworker_prefix]
+    mov r14d, {supervised_exit_marker}
+    jmp .Lprint_result
+.Linit:
+    TASK_CONTROL {task_spawn}, {hello_executable}, {task_not_found}
+    xor esi, esi
+    TASK_CONTROL {task_spawn}, {health_executable}, {task_ok}
+    mov r12, rdx
+    TASK_CONTROL {task_yield}, 0, {task_ok}
+    cmp rdx, r12
+    jne .Luser_failure
+
+    // A request outside the worker's range exercises the supervisor's restart policy.
+    mov rsi, -1
+    TASK_CONTROL {task_spawn}, {worker_executable}, {task_ok}
+    mov r13, rdx
+    TASK_CONTROL {task_spawn}, {worker_executable}, {task_busy}
+    TASK_CONTROL {task_wait}, r13, {task_ok}
+    cmp rdx, {task_faulted}
+    jne .Luser_failure
+    TASK_CONTROL {task_yield}, 0, {task_ok}
+    cmp rdx, r12
+    jne .Luser_failure
+
+    mov esi, 41
+    TASK_CONTROL {task_spawn}, {worker_executable}, {task_ok}
+    cmp rdx, r13
+    jbe .Luser_failure
+    mov r14, rdx
+    TASK_CONTROL {task_wait}, r13, {task_not_found}
+    TASK_CONTROL {task_wait}, r14, {task_ok}
+    cmp rdx, {task_exited}
+    jne .Luser_failure
+    TASK_CONTROL {task_yield}, 0, {task_ok}
+    cmp rdx, r12
+    jne .Luser_failure
     mov eax, 0x4e4f5641
     jmp .Luser_exit
-.Lresult_prefix: .asciz "Result: "
 .Llauncher:
     TASK_CONTROL 255, 0, {task_invalid_operation}
     TASK_CONTROL {task_spawn}, 0, {task_not_found}

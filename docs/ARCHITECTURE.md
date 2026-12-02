@@ -37,3 +37,5 @@ The console image includes `hello.elf` as a second boot module. The kernel prepa
 The console can launch a single increment pair using the demo ELF and a numeric startup argument. Only the selected connection is active. The client reads the service reply and displays it through the byte-write gate. See [ADR 0021](adr/0021-interactive-increment.md).
 
 The console can start a user launcher with permission to spawn and wait for a child task. The kernel creates the child's address space on request, and the scheduler runs it under its own root. Child retirement scrubs its six private frames and publishes exit or fault to the parent. See [ADR 0022](adr/0022-user-task-launch.md).
+
+`init` uses the same task-control gate to manage two independent services at once. It decides when to restart a failed worker and uses the new child ID to wait for the replacement. The kernel gives each service its own address space and keeps the other service runnable. See [ADR 0023](adr/0023-user-service-supervisor.md).

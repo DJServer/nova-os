@@ -157,7 +157,7 @@ extern "C" fn nova_ipc_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
     let (task, _) = tasks::current_task((context as *mut x86::UserContext).addr() as u64);
     let operation = context.operation();
-    let (handle, value) = context.ipc_arguments();
+    let (handle, value) = context.arguments();
     let states = &raw mut CONNECTIONS;
     // SAFETY: The interrupt gate serializes the sole CPU's connection accesses.
     let states = unsafe { &mut *states };

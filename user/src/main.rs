@@ -31,13 +31,23 @@ core::arch::global_asm!(
     task_control = const user::TASK_CONTROL_VECTOR,
     increment_mode = const user::INCREMENT_MODE,
     launcher_mode = const user::LAUNCHER_MODE,
+    init_mode = const user::INIT_MODE,
+    health_mode = const user::HEALTH_SERVICE_MODE,
+    worker_mode = const user::WORKER_SERVICE_MODE,
     task_spawn = const user::TASK_SPAWN,
     task_wait = const user::TASK_WAIT,
+    task_yield = const user::TASK_YIELD,
     hello_executable = const user::EXECUTABLE_HELLO,
+    health_executable = const user::EXECUTABLE_HEALTH,
+    worker_executable = const user::EXECUTABLE_WORKER,
     task_ok = const user::TASK_OK,
+    task_denied = const user::TASK_DENIED,
     task_not_found = const user::TASK_NOT_FOUND,
     task_busy = const user::TASK_BUSY,
     task_invalid_operation = const user::TASK_INVALID_OPERATION,
+    task_exited = const user::TASK_EXITED,
+    task_faulted = const user::TASK_FAULTED,
+    supervised_exit_marker = const user::HELLO_EXIT_MARKER,
     child_outcome = const if cfg!(feature = "launch-fault-probe") {
         user::TASK_FAULTED
     } else {

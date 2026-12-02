@@ -112,6 +112,8 @@ fn test_run(disk: &Path) -> Result<()> {
         6,
         false,
     )?;
+    prompts += 1;
+    verify_init(&guest.command(b"run init\r", prompts)?, root)?;
     guest.send(b"halt\r")?;
     let trace = guest.exit(59)?;
     if trace.matches("Paging: private CR3 ").count() != 1
@@ -217,6 +219,51 @@ fn verify_launcher(
     Ok(())
 }
 
+fn verify_init(trace: &str, kernel_root: u64) -> Result<()> {
+    let (first, restarted) = trace
+        .split_once("Task child: id=3 faulted\n")
+        .ok_or("init did not observe the worker fault")?;
+    let (restarted, shutdown) = restarted
+        .split_once("Task child: id=4 exited\n")
+        .ok_or("init did not complete its worker restart")?;
+    let (_, restarted) = restarted
+        .split_once("Task yield: init scheduled id=2\n")
+        .ok_or("the health service did not run while the worker was down")?;
+    let init = verify_task_launch(trace, 1)?;
+    let health = verify_task_launch(first, 2)?;
+    let worker = verify_task_launch(first, 3)?;
+    let replacement = verify_task_launch(restarted, 3)?;
+    if !trace.starts_with("run init\r\nStarting init.\r\n")
+        || serial_value(trace, "Init frames: ")? != "6 reused"
+        || !trace.ends_with("Init completed.\r\n")
+        || trace.matches("Task 2: CR3=").count() != 1
+        || trace.matches("Task spawn: id=").count() != 3
+        || trace.matches("User FAULT:").count() != 1
+        || !trace.contains("Health service online.\r\n")
+        || trace.contains("PANIC:")
+        || !first.contains("Task spawn: id=2 executable=2 reused=6\n")
+        || !first.contains("Task yield: init scheduled id=2\n")
+        || !first.contains("Task spawn: id=3 executable=3 reused=6\n")
+        || !first.contains("User FAULT: task=3 vector=6 ")
+        || !restarted.contains("Task spawn: id=4 executable=3 reused=6\n")
+        || !restarted.contains("Worker result: 42\r\n")
+        || !shutdown.contains("Task yield: init scheduled id=2\n")
+        || !shutdown.contains("Task cancel: id=2\n")
+        || !init.disjoint(&health)
+        || !init.disjoint(&worker)
+        || !init.disjoint(&replacement)
+        || !health.disjoint(&worker)
+        || !health.disjoint(&replacement)
+    {
+        return Err("init did not supervise the services independently".into());
+    }
+    verify_reclaimed(first, 3, kernel_root, Some(worker.root))?;
+    verify_reclaimed(restarted, 3, kernel_root, Some(replacement.root))?;
+    verify_reclaimed(shutdown, 2, kernel_root, Some(health.root))?;
+    verify_reclaimed(shutdown, 1, kernel_root, Some(init.root))?;
+    Ok(())
+}
+
 fn test_invalid_hello(disk: &Path) -> Result<()> {
     let mut guest = Guest::start(disk, "reject")?;
     let boot = guest.prompt(1)?;
@@ -233,7 +280,9 @@ fn test_invalid_hello(disk: &Path) -> Result<()> {
     }
     let demo = guest.command(b"run\r", 3)?;
     verify_return(&demo, 0, "Task demo completed.")?;
-    release::verify_demo(&demo, release::bootstrap_root(&boot)?)?;
+    let root = release::bootstrap_root(&boot)?;
+    release::verify_demo(&demo, root)?;
+    verify_init(&guest.command(b"run init\r", 4)?, root)?;
     guest.send(b"halt\r")?;
     guest.exit(59)?;
     Ok(())

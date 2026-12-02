@@ -178,7 +178,7 @@ impl UserContext {
         self.rax
     }
 
-    pub fn ipc_arguments(&self) -> (u64, u64) {
+    pub fn arguments(&self) -> (u64, u64) {
         (self.rdi, self.rsi)
     }
 
