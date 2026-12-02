@@ -22,6 +22,18 @@ path = "src/hello.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "nova-shell"
+path = "src/shell.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "nova-app"
+path = "src/app.rs"
+test = false
+bench = false
+
 [features]
 user-kernel-read-probe = []
 service-fault-probe = []
@@ -36,3 +48,4 @@ ipc-wait-fault-probe = []
 ipc-wait-cancel-probe = []
 multi-service-probe = []
 launch-fault-probe = []
+shell-app-fault-probe = []

@@ -5,6 +5,8 @@
 mod console;
 mod ipc;
 mod paging;
+#[cfg(feature = "serial-console")]
+mod ram_programs;
 mod tasks;
 
 use core::{fmt::Write, mem::MaybeUninit, panic::PanicInfo};
@@ -63,9 +65,12 @@ static mut BOOT_REGIONS: [Region; MAX_MEMORY_ENTRIES] = [Region {
 static mut USER_MODULE: [u8; MAX_FILE_SIZE] = [0; MAX_FILE_SIZE];
 #[cfg(feature = "serial-console")]
 static mut HELLO_MODULE: [u8; MAX_FILE_SIZE] = [0; MAX_FILE_SIZE];
+#[cfg(feature = "serial-console")]
+static mut RAMFS_MODULE: [u8; nova_abi::ramfs::MAX_IMAGE_SIZE] =
+    [0; nova_abi::ramfs::MAX_IMAGE_SIZE];
 
 const MODULE_COUNT: usize = if cfg!(feature = "serial-console") {
-    2
+    3
 } else {
     1
 };
@@ -77,6 +82,8 @@ struct PrivateState {
     module: &'static [u8],
     #[cfg(feature = "serial-console")]
     hello: Option<&'static [u8]>,
+    #[cfg(feature = "serial-console")]
+    ramfs: Option<&'static [u8]>,
 }
 
 // _start initializes this on the BSP. private_entry moves it out after the switch.
@@ -120,6 +127,19 @@ pub unsafe extern "C" fn _start() -> ! {
             }
         }
     };
+    #[cfg(feature = "serial-console")]
+    let ramfs = {
+        let storage = &raw mut RAMFS_MODULE;
+        // SAFETY: This kernel buffer is disjoint from both ELF module buffers.
+        // The BSP reads the trusted loader mapping before changing roots.
+        match unsafe { nova_boot::copy_user_module(&mut *storage, 2, MODULE_COUNT) } {
+            Ok(bytes) => Some(bytes),
+            Err(reason) => {
+                writeln!(serial, "RAM filesystem module rejected: {reason}").unwrap();
+                None
+            }
+        }
+    };
     let mut allocator = FrameAllocator::new(boot.regions, boot.kernel.clone())
         .expect("invalid physical memory map");
     let map = allocator.summary();
@@ -156,6 +176,8 @@ pub unsafe extern "C" fn _start() -> ! {
             module,
             #[cfg(feature = "serial-console")]
             hello,
+            #[cfg(feature = "serial-console")]
+            ramfs,
         })
     };
     let stack_top = kernel_stack_bottom() + STACK_SIZE;
@@ -190,6 +212,8 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         module,
         #[cfg(feature = "serial-console")]
         hello,
+        #[cfg(feature = "serial-console")]
+        ramfs,
     } = unsafe { state.cast::<PrivateState>().read() };
     let loader_alias = tables.loader_alias;
     let table_frames = tables.used_frames;
@@ -307,7 +331,25 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         });
         #[cfg(not(feature = "serial-console"))]
         let hello = None;
-        let programs = tasks::Programs::new(root, allocator, window, template, hello);
+        #[cfg(feature = "serial-console")]
+        let ramfs = ramfs.and_then(|bytes| {
+            ram_programs::RamPrograms::load(
+                bytes,
+                &tables,
+                &mut allocator,
+                &mut window,
+                &mut serial,
+            )
+        });
+        let programs = tasks::Programs::new(
+            root,
+            allocator,
+            window,
+            template,
+            hello,
+            #[cfg(feature = "serial-console")]
+            ramfs,
+        );
         #[cfg(feature = "serial-console")]
         console::enter(&mut serial, programs);
         #[cfg(not(feature = "serial-console"))]

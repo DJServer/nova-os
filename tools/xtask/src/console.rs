@@ -18,11 +18,13 @@ use crate::{
 };
 
 const PROMPT: &str = "nova> ";
+const SHELL_PROMPT: &str = "nova$ ";
 
 pub fn test(disk: &Path, faulty: &Path, invalid_hello: &Path, faulting_child: &Path) -> Result<()> {
     test_run(disk)?;
     test_fault(faulty)?;
     test_invalid_hello(invalid_hello)?;
+    test_shell(disk)?;
     let mut guest = Guest::start(faulting_child, "child-fault")?;
     let root = release::bootstrap_root(&guest.prompt(1)?)?;
     verify_launcher(&guest.command(b"run launcher\r", 1)?, root, 0, 0, true)?;
@@ -391,6 +393,64 @@ fn test_fault(disk: &Path) -> Result<()> {
     Ok(())
 }
 
+fn test_shell(disk: &Path) -> Result<()> {
+    let mut guest = Guest::start(disk, "shell")?;
+    let root = release::bootstrap_root(&guest.prompt(1)?)?;
+    guest.send(b"run shell\r\n")?;
+    let starting = guest.prompt_text(SHELL_PROMPT, 1)?;
+    let shell = verify_task_launch_at(&starting, 1, TEXT_BASE)?;
+    if !starting.contains("NovaOS user shell.") {
+        return Err("shell missed its user-mode startup".into());
+    }
+    let commands: &[(&[u8], &str)] = &[
+        (b"help\r", "run <name>  Run an ELF file"),
+        ("ж\r".as_bytes(), "Invalid or too long command."),
+        (b"lsx\x7f\r", "hello.elf\r\nfault.elf\r\nbroken.elf\r\n"),
+        (b"run absent.elf\r", "File not found."),
+        (b"run broken.elf\r", "Invalid executable."),
+    ];
+    for (index, (input, expected)) in commands.iter().enumerate() {
+        let trace = guest.command_at_prompt(SHELL_PROMPT, input, index + 1)?;
+        if !trace.contains(expected) || trace.contains("Task spawn:") {
+            return Err(format!(
+                "unexpected shell response for {}",
+                String::from_utf8_lossy(input)
+            )
+            .into());
+        }
+    }
+    let fault = guest.command_at_prompt(SHELL_PROMPT, b"run fault.elf\r", commands.len() + 1)?;
+    let faulty = verify_task_launch_at(&fault, 2, TEXT_BASE)?;
+    if !shell.disjoint(&faulty)
+        || !fault.contains("User FAULT: task=2 vector=6 ")
+        || !fault.contains("Task child: id=2 faulted\n")
+        || !fault.ends_with("Program faulted.\r\n")
+    {
+        return Err("faulting executable did not return to the shell".into());
+    }
+    verify_reclaimed(&fault, 2, root, Some(faulty.root))?;
+    let good = guest.command_at_prompt(SHELL_PROMPT, b"run hello.elf\r", commands.len() + 2)?;
+    let app = verify_task_launch_at(&good, 2, TEXT_BASE)?;
+    if !shell.disjoint(&app)
+        || !good.contains("Task spawn: id=3 executable=1 reused=6\n")
+        || !good.contains("Hello from a RAM filesystem program!\r\n")
+        || !good.contains("Task child: id=3 exited\n")
+        || !good.ends_with("Program exited.\r\n")
+    {
+        return Err("shell failed to run a valid executable after a fault".into());
+    }
+    verify_reclaimed(&good, 2, root, Some(app.root))?;
+    guest.send(b"exit\r")?;
+    let closed = guest.prompt(2)?;
+    verify_reclaimed(&closed, 1, root, Some(shell.root))?;
+    if !closed.contains("Shell closed.\r\nnova> ") {
+        return Err("shell exit did not restore the boot console".into());
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
 fn verify_return(demo: &str, reused: usize, status: &str) -> Result<()> {
     if !demo.starts_with("run\r\nStarting task demo.\r\n")
         || !demo
@@ -456,9 +516,13 @@ impl Guest {
     }
 
     fn command(&mut self, bytes: &[u8], prompts: usize) -> Result<String> {
+        self.command_at_prompt(PROMPT, bytes, prompts)
+    }
+
+    fn command_at_prompt(&mut self, marker: &str, bytes: &[u8], prompts: usize) -> Result<String> {
         self.send(bytes)?;
-        let trace = self.prompt(prompts + 1)?;
-        if trace.matches(PROMPT).count() != prompts + 1 {
+        let trace = self.prompt_text(marker, prompts + 1)?;
+        if trace.matches(marker).count() != prompts + 1 {
             return Err(format!(
                 "unexpected extra console prompt. See {}",
                 self.log.display()
@@ -466,16 +530,20 @@ impl Guest {
             .into());
         }
         Ok(trace
-            .split(PROMPT)
+            .split(marker)
             .nth(prompts)
             .ok_or("missing console response")?
             .to_owned())
     }
 
     fn prompt(&mut self, count: usize) -> Result<String> {
+        self.prompt_text(PROMPT, count)
+    }
+
+    fn prompt_text(&mut self, marker: &str, count: usize) -> Result<String> {
         loop {
             let trace = self.trace()?;
-            if trace.matches(PROMPT).count() >= count {
+            if trace.matches(marker).count() >= count {
                 return Ok(trace);
             }
             if self.child.try_wait()?.is_some() || Instant::now() >= self.deadline {

@@ -18,7 +18,9 @@ For wait, RDI selects the parent's child ID. RDX returns exited (0) or faulted (
 
 For grant IPC, `init` passes the pending worker's child ID in RDI. The gate returns the new handle base in RDX. The four endpoint handles for vector 0x81 are base + 0 for parent request send, base + 1 for parent reply receive, base + 2 for worker request receive and base + 3 for worker reply send.
 
-RAX returns 0 for success, 1 for denied, 2 for an unknown executable or child, 3 for a busy task or unavailable slot or ID, 4 for insufficient frames and 5 for an unknown operation. RDX is zero on error. The gate preserves the other registers, flags and stack.
+RAX returns 0 for success, 1 for denied, 2 for an unknown executable or child, 3 for a busy task or unavailable slot or ID, 4 for insufficient frames, 5 for an unknown operation, 6 for an invalid executable and 7 for a console receive error. RDX is zero on error. The gate preserves the other registers, flags and stack.
+
+The user shell has two further task-control operations. Operation 4 receives one COM1 byte into RDX while no child is live. Operation 5 takes a catalog index in RDI and a byte offset in RSI. It returns an ASCII name byte or zero at the end of the name. Catalog entries start at index 1 and the shell passes that index to spawn. The shell can echo Backspace through vector 0x83. A shell child can write printable ASCII and LF through vector 0x83 and exit through vector 0x80 with status in RAX. Zero reports normal exit. A nonzero status reports failure, and an exception reports a fault. The shell's wait receives 0 for normal exit, 1 for fault and 2 for a reported failure.
 
 | Status | Value |
 | --- | --- |

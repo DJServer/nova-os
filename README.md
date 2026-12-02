@@ -8,14 +8,17 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 
 | Command | Result |
 | --- | --- |
-| `cargo xtask build` | Separate `nova-kernel`, `nova-user` and `nova-hello` ELFs under `target/x86_64-unknown-none/release/` |
+| `cargo xtask build` | Kernel, demo, hello, shell and example app ELFs under `target/x86_64-unknown-none/release/` |
 | `cargo xtask image` | Bootable 16 MiB FAT disk at `target/genesis/novaos.img` containing `kernel.elf` and `user.elf` |
 | `cargo xtask run` | Build and boot the ordinary image, with COM1 on the terminal. Press Ctrl-A then X to quit QEMU. |
-| `cargo xtask console` | Boot to the interactive `nova>` prompt. Type `run init` to see a worker restart and use a fresh IPC channel, `run launcher` to start and wait for `hello` or `help` for all commands. |
+| `cargo xtask console [ELF ...]` | Boot to `nova>`. Enter `run shell` to list and run programs in user mode. |
+| `cargo xtask console-image [ELF ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
-| `cargo xtask test` | Host unit and integration tests plus twenty-seven headless UEFI boots |
+| `cargo xtask test` | Host unit and integration tests plus twenty-eight headless UEFI boots |
 | `cargo xtask release` | Checked production boot and deterministic ZIP with SHA-256 manifests. Uses Python 3. |
 
 For a custom firmware location, set both `OVMF_CODE` and `OVMF_VARS`. The runner copies the variable store before boot and uses a snapshot overlay for the disk. Once the Rust toolchain is available, these commands work offline. The UEFI loader and its license ship under `boot/vendor/limine`.
+
+At `nova>`, enter `run shell`. At `nova$`, enter `ls`, `run hello.elf` or `exit`. To supply an independently built application, run `cargo xtask console /path/to/myapp.elf` and then enter `run myapp.elf` in the shell. The runner packs the file into the read-only RAM filesystem without linking it into the kernel. The image accepts two extra ELFs with distinct names of at most 24 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. Applications use the [NovaOS ELF layout and register ABI](docs/specifications/ABI.md).
 
 Start with the [architecture](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md), [Genesis acceptance record](docs/milestones/001-genesis.md) and [first prototype acceptance guide](docs/milestones/016-prototype.md). NovaOS source is licensed under [Apache 2.0](LICENSE). The bundled loader has its [own license](boot/vendor/limine/LICENSE).

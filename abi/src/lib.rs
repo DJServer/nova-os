@@ -4,6 +4,7 @@ use core::{ops::Range, slice};
 
 pub mod elf;
 pub mod ipc;
+pub mod ramfs;
 pub mod user;
 
 pub const FRAME_SIZE: u64 = 4096;

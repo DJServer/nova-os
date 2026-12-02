@@ -60,7 +60,7 @@ pub unsafe fn copy_user_module(
     index: usize,
     count: usize,
 ) -> Result<&[u8], &'static str> {
-    if !(1..=2).contains(&count) || index >= count {
+    if !(1..=3).contains(&count) || index >= count {
         return Err("unsupported boot module selection");
     }
     // SAFETY: Limine finished writing the retained request slot before entry.

@@ -4,8 +4,9 @@ use nova_abi::{
     ipc::{DENIED, OK, Reply, SEND},
     user::{
         EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE, STACK_TOP,
-        TASK_BUSY, TASK_DENIED, TASK_EXITED, TASK_FAULTED, TASK_GRANT_IPC, TASK_INVALID_OPERATION,
-        TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_SPAWN, TASK_WAIT, WORKER_SERVICE_MODE,
+        TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED, TASK_EXITED, TASK_FAILED, TASK_FAULTED,
+        TASK_FILE_NAME, TASK_GRANT_IPC, TASK_INVALID_OPERATION, TASK_NO_MEMORY, TASK_NOT_FOUND,
+        TASK_OK, TASK_READ_CONSOLE, TASK_SPAWN, TASK_WAIT, WORKER_SERVICE_MODE,
     },
 };
 use nova_hal::{Serial, x86};
@@ -71,6 +72,8 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
     let reply = match context.operation() {
         TASK_SPAWN => spawn(&mut serial, caller_root, selection, argument),
         TASK_GRANT_IPC => grant_ipc(&mut serial, selection),
+        TASK_READ_CONSOLE => read_console(&mut serial),
+        TASK_FILE_NAME => file_name(selection, argument),
         TASK_WAIT => match wait(&mut serial, context, selection) {
             Ok(Wait::Ready(outcome)) => Ok(outcome),
             Ok(Wait::Switch(root, next)) => {
@@ -92,17 +95,59 @@ fn set_reply(context: &mut x86::UserContext, status: u64, value: u64) {
     context.set_value(value);
 }
 
+fn read_console(serial: &mut Serial) -> Result<u64, u64> {
+    let allowed = with_runtime(|runtime| {
+        runtime.program == Program::Shell
+            && runtime.tasks[FIRST_CHILD_SLOT..]
+                .iter()
+                .all(Option::is_none)
+    });
+    if !allowed {
+        return Err(TASK_DENIED);
+    }
+    // There is no other live task to schedule while the shell waits on COM1.
+    serial
+        .read_byte()
+        .map(u64::from)
+        .map_err(|_| TASK_CONSOLE_ERROR)
+}
+
+fn file_name(index: u64, offset: u64) -> Result<u64, u64> {
+    with_runtime(|runtime| {
+        if runtime.program != Program::Shell {
+            return Err(TASK_DENIED);
+        }
+        let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
+        let name = runtime
+            .programs
+            .ramfs
+            .and_then(|ramfs| ramfs.executable_name(index))
+            .ok_or(TASK_NOT_FOUND)?;
+        let byte = usize::try_from(offset)
+            .ok()
+            .and_then(|i| name.as_bytes().get(i));
+        Ok(u64::from(byte.copied().unwrap_or(0)))
+    })
+}
+
 fn spawn(
     serial: &mut Serial,
     caller_root: u64,
     executable: u64,
     argument: u64,
 ) -> Result<u64, u64> {
-    let (id, child, mode) = with_runtime(|runtime| {
-        let (limit, mode) = match (runtime.program, executable) {
-            (Program::Launcher, EXECUTABLE_HELLO) if runtime.programs.hello.is_some() => (1, None),
-            (Program::Init, EXECUTABLE_HEALTH) => (CHILD_CAPACITY, Some(HEALTH_SERVICE_MODE)),
-            (Program::Init, EXECUTABLE_WORKER) => (CHILD_CAPACITY, Some(WORKER_SERVICE_MODE)),
+    let (id, child, mode, file) = with_runtime(|runtime| {
+        let (limit, mode, file) = match (runtime.program, executable) {
+            (Program::Launcher, EXECUTABLE_HELLO) if runtime.programs.hello.is_some() => {
+                (1, None, None)
+            }
+            (Program::Init, EXECUTABLE_HEALTH) => (CHILD_CAPACITY, Some(HEALTH_SERVICE_MODE), None),
+            (Program::Init, EXECUTABLE_WORKER) => (CHILD_CAPACITY, Some(WORKER_SERVICE_MODE), None),
+            (Program::Shell, index) => {
+                let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
+                let fs = runtime.programs.ramfs.expect("shell has a RAM filesystem");
+                (1, None, Some(fs.executable(index)?))
+            }
             _ => return Err(TASK_NOT_FOUND),
         };
         let id = runtime.children.next_id;
@@ -113,7 +158,7 @@ fn spawn(
             .iter()
             .position(|state| matches!(state, State::Empty))
             .ok_or(TASK_BUSY)?;
-        Ok((id, child, mode))
+        Ok((id, child, mode, file))
     })?;
     let slot = FIRST_CHILD_SLOT + child;
     enter_bootstrap_root();
@@ -122,7 +167,9 @@ fn spawn(
         let recycled = programs.allocator.recycled_frames();
         let frames = programs.allocator.allocate_batch().ok_or(TASK_NO_MEMORY)?;
         let reused = recycled - programs.allocator.recycled_frames();
-        let template = if mode.is_some() {
+        let template = if let Some(file) = file {
+            file
+        } else if mode.is_some() {
             &programs.template
         } else {
             programs.hello.as_ref().expect("validated child ELF")
@@ -137,12 +184,13 @@ fn spawn(
             None => context,
         };
         runtime.tasks[slot] = Some(task);
-        runtime.children.states[child] = if executable == EXECUTABLE_WORKER {
-            State::Pending { id, context }
-        } else {
-            runtime.runnable[slot] = Some(context);
-            State::Running { id }
-        };
+        runtime.children.states[child] =
+            if runtime.program == Program::Init && executable == EXECUTABLE_WORKER {
+                State::Pending { id, context }
+            } else {
+                runtime.runnable[slot] = Some(context);
+                State::Running { id }
+            };
         runtime.children.next_id += 1;
         runtime.expected_returned_frames += TASK_OWNED_FRAMES - reused;
         Ok((reused, runtime.children.grants[child].take()))
@@ -309,8 +357,7 @@ fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait
     Ok(result)
 }
 
-pub(super) fn complete(serial: &mut Serial, slot: usize, clean: bool) {
-    let outcome = if clean { TASK_EXITED } else { TASK_FAULTED };
+pub(super) fn complete(serial: &mut Serial, slot: usize, outcome: u64) {
     let child = slot - FIRST_CHILD_SLOT;
     let id = with_runtime_mut(|runtime| {
         let state = &mut runtime.children.states[child];
@@ -330,7 +377,12 @@ pub(super) fn complete(serial: &mut Serial, slot: usize, clean: bool) {
         }
         id
     });
-    let state = if clean { "exited" } else { "faulted" };
+    let state = match outcome {
+        TASK_EXITED => "exited",
+        TASK_FAILED => "failed",
+        TASK_FAULTED => "faulted",
+        _ => unreachable!(),
+    };
     writeln!(serial, "Task child: id={id} {state}").unwrap();
 }
 

@@ -11,6 +11,7 @@ use std::{
 };
 
 mod console;
+mod ramfs;
 mod release;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -80,6 +81,10 @@ fn mtool(name: &str, img: &Path, args: &[&str]) -> Result<()> {
 }
 
 fn image(feature: Option<&str>) -> Result<PathBuf> {
+    image_with_apps(feature, &[])
+}
+
+fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<PathBuf> {
     let (kernel_feature, user_feature) = match feature {
         Some(
             "user-kernel-read-probe"
@@ -162,6 +167,19 @@ fn image(feature: Option<&str>) -> Result<PathBuf> {
             &[
                 hello.to_str().ok_or("invalid hello ELF path")?,
                 "::/hello.elf",
+            ],
+        )?;
+        let ramfs = ramfs::image(
+            user_feature,
+            applications,
+            feature == Some("serial-console-probe"),
+        )?;
+        mtool(
+            "mcopy",
+            &img,
+            &[
+                ramfs.to_str().ok_or("invalid RAM filesystem path")?,
+                "::/ramfs.bin",
             ],
         )?;
     }
@@ -1096,6 +1114,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
 }
 
 fn main() -> Result<()> {
+    let invoked_from = env::current_dir()?;
     env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
     fs::create_dir_all(OUTPUT)?;
     let lock = fs::File::create(Path::new(OUTPUT).join("xtask.lock"))?;
@@ -1108,9 +1127,8 @@ fn main() -> Result<()> {
             }
             "image" => image(None).map(|_| ()),
             "run" => checked(qemu(&image(None)?, 128)?.args(["-serial", "mon:stdio"])),
-            "console" => {
-                checked(qemu(&image(Some("serial-console"))?, 128)?.args(["-serial", "mon:stdio"]))
-            }
+            "console" => run_console(&[]),
+            "console-image" => image(Some("serial-console")).map(|_| ()),
             "release" => release::build(),
             "check" => {
                 checked(cargo().args(["fmt", "--all", "--", "--check"]))?;
@@ -1158,6 +1176,7 @@ fn main() -> Result<()> {
                     Some("ipc-wait-cancel-probe"),
                     Some("multi-service-probe"),
                     Some("launch-fault-probe"),
+                    Some("shell-app-fault-probe"),
                 ] {
                     freestanding("clippy", "nova-user", feature)?;
                 }
@@ -1204,8 +1223,22 @@ fn main() -> Result<()> {
                     &image(Some("serial-console-launch-fault-probe"))?,
                 )
             }
-            _ => Err("expected build, image, run, console, check, test or release".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test or release".into()),
         },
-        _ => Err("usage: cargo xtask <build|image|run|console|check|test|release>".into()),
+        [task, apps @ ..] if matches!(task.as_str(), "console" | "console-image") => {
+            let apps: Vec<_> = apps.iter().map(|path| invoked_from.join(path)).collect();
+            if task == "console" {
+                run_console(&apps)
+            } else {
+                image_with_apps(Some("serial-console"), &apps).map(|_| ())
+            }
+        }
+        _ => Err("usage: cargo xtask <build|image|run|console [ELF ...]|console-image [ELF ...]|check|test|release>".into()),
     }
+}
+
+fn run_console(apps: &[PathBuf]) -> Result<()> {
+    checked(
+        qemu(&image_with_apps(Some("serial-console"), apps)?, 128)?.args(["-serial", "mon:stdio"]),
+    )
 }

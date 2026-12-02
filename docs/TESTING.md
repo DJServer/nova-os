@@ -1,6 +1,6 @@
 # Testing NovaOS
 
-Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior and ELF parsing on the host, then boot twenty-seven times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
+Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF and RAM filesystem parsing on the host, then boot twenty-eight times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
@@ -31,6 +31,7 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Console halt, 128 MiB | Explicit `halt` stops at the prompt before any task starts. | 59 |
 | Console rejects hello, 128 MiB | A malformed second module is unavailable to the direct command and launcher. The demo and `init` use their validated ELF and return to the same prompt. End with `halt`. | 59 |
 | Launcher child fault, 128 MiB | Both children take vector 6 in user mode. The launcher verifies two fault results and exits normally. The console returns and `halt` stops the guest. | 59 |
+| User shell, 128 MiB | List the RAM filesystem, recover from invalid terminal input, reject absent and malformed ELFs, run a faulting program and then a valid program on the returned private frames. The valid app also checks denial of shell-only input and catalog access. Exit to the boot console and halt. | 59 |
 
 The user-mode probes also require each retired task to return six frames under the bootstrap root. The kernel allocates those exact frames again and reads all words before applying the normal first-map clear, then returns them to the pool. The permission probes must also reclaim the unstarted service.
 

@@ -47,6 +47,8 @@ pub enum Program {
     Launcher,
     #[cfg(feature = "serial-console")]
     Init,
+    #[cfg(feature = "serial-console")]
+    Shell,
 }
 
 impl Program {
@@ -57,7 +59,7 @@ impl Program {
             #[cfg(feature = "serial-console")]
             Self::Increment(_) => true,
             #[cfg(feature = "serial-console")]
-            Self::Launcher | Self::Init => false,
+            Self::Launcher | Self::Init | Self::Shell => false,
         }
     }
 
@@ -69,12 +71,13 @@ impl Program {
             Self::Increment(_) => "Increment",
             Self::Launcher => "Launcher",
             Self::Init => "Init",
+            Self::Shell => "Shell",
         }
     }
 
     #[cfg(feature = "serial-console")]
     fn manages_children(self) -> bool {
-        matches!(self, Self::Launcher | Self::Init)
+        matches!(self, Self::Launcher | Self::Init | Self::Shell)
     }
 }
 
@@ -84,6 +87,8 @@ pub struct Programs {
     window: FrameWindow,
     template: TaskTemplate,
     hello: Option<TaskTemplate>,
+    #[cfg(feature = "serial-console")]
+    ramfs: Option<&'static crate::ram_programs::RamPrograms>,
 }
 
 impl Programs {
@@ -93,6 +98,7 @@ impl Programs {
         window: FrameWindow,
         template: TaskTemplate,
         hello: Option<TaskTemplate>,
+        #[cfg(feature = "serial-console")] ramfs: Option<&'static crate::ram_programs::RamPrograms>,
     ) -> Self {
         Self {
             kernel_root,
@@ -100,6 +106,8 @@ impl Programs {
             window,
             template,
             hello,
+            #[cfg(feature = "serial-console")]
+            ramfs,
         }
     }
 
@@ -111,6 +119,13 @@ impl Programs {
     #[cfg(feature = "serial-console")]
     pub fn has_hello(&self) -> bool {
         self.hello.is_some()
+    }
+
+    #[cfg(feature = "serial-console")]
+    pub fn has_shell(&self) -> bool {
+        self.ramfs
+            .and_then(crate::ram_programs::RamPrograms::shell)
+            .is_some()
     }
 }
 
@@ -188,6 +203,14 @@ pub unsafe fn start(
         Program::Launcher | Program::Init => {
             assert_eq!(count, 1);
             &programs.template
+        }
+        #[cfg(feature = "serial-console")]
+        Program::Shell => {
+            assert_eq!(count, 1);
+            programs
+                .ramfs
+                .and_then(crate::ram_programs::RamPrograms::shell)
+                .expect("missing shell ELF")
         }
         Program::Hello => {
             assert_eq!(count, 1);
@@ -287,7 +310,8 @@ pub fn route_child_ipc(task: usize, context: &mut x86::UserContext) -> bool {
 extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
     let (index, _) = current_task((context as *mut x86::UserContext).addr() as u64);
-    let allowed = with_runtime(|runtime| match runtime.program {
+    let program = with_runtime(|runtime| runtime.program);
+    let allowed = match program {
         Program::Demo => false,
         Program::Hello => index == 0,
         #[cfg(feature = "serial-console")]
@@ -295,14 +319,18 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
         #[cfg(feature = "serial-console")]
         Program::Launcher => index != children::PARENT_SLOT,
         #[cfg(feature = "serial-console")]
-        Program::Init => true,
-    });
+        Program::Init | Program::Shell => true,
+    };
     if !allowed {
         context.set_status(DENIED);
         return;
     }
     let byte = context.first_argument();
-    if byte != u64::from(b'\n') && !(0x20..=0x7e).contains(&byte) {
+    #[cfg(feature = "serial-console")]
+    let shell_edit = program == Program::Shell && index == children::PARENT_SLOT && byte == 8;
+    #[cfg(not(feature = "serial-console"))]
+    let shell_edit = false;
+    if !shell_edit && byte != u64::from(b'\n') && !(0x20..=0x7e).contains(&byte) {
         context.set_status(CONSOLE_INVALID_BYTE);
         return;
     }
@@ -679,13 +707,24 @@ pub fn terminal_trap(
     let managed_child = program.manages_children() && index != children::PARENT_SLOT;
     #[cfg(not(feature = "serial-console"))]
     let managed_child = false;
+    #[cfg(feature = "serial-console")]
+    let shell = program == Program::Shell;
+    #[cfg(not(feature = "serial-console"))]
+    let shell = false;
     let expected_marker = if program == Program::Hello || managed_child {
         HELLO_EXIT_MARKER
     } else {
         EXIT_MARKERS[index]
     };
-    let clean = vector == x86::USER_EXIT_VECTOR && marker == expected_marker;
-    if clean {
+    let exited = vector == x86::USER_EXIT_VECTOR;
+    let clean = exited && marker == if shell { 0 } else { expected_marker };
+    if shell && exited {
+        writeln!(
+            serial,
+            "Task {id} exit: CPL=3 CR3=0x{root:x} status={marker} rsp0=verified"
+        )
+        .unwrap();
+    } else if clean {
         writeln!(
             serial,
             "Task {id} exit: CPL=3 CR3=0x{root:x} marker=0x{marker:x} rsp0=verified"
@@ -727,7 +766,15 @@ pub fn terminal_trap(
     #[cfg(feature = "serial-console")]
     if program.manages_children() {
         if managed_child {
-            children::complete(serial, index, clean);
+            use nova_abi::user::{TASK_EXITED, TASK_FAILED, TASK_FAULTED};
+            let outcome = if clean {
+                TASK_EXITED
+            } else if shell && exited {
+                TASK_FAILED
+            } else {
+                TASK_FAULTED
+            };
+            children::complete(serial, index, outcome);
         } else {
             children::cancel_all(serial);
         }
