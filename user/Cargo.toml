@@ -61,3 +61,9 @@ name = "nova-echo"
 path = "src/echo.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "nova-cat"
+path = "src/cat.rs"
+test = false
+bench = false

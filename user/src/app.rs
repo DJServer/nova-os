@@ -4,6 +4,8 @@
 use nova_abi::user;
 
 #[cfg(feature = "shell-app-fault-probe")]
+mod file_demo;
+#[cfg(feature = "shell-app-fault-probe")]
 mod heap_demo;
 
 core::arch::global_asm!(
@@ -256,6 +258,16 @@ fn runtime_demo(args: nova_user::process::Args<'_>) -> u64 {
 
     match args.arguments() {
         ["heap"] => heap_demo::nova_heap_demo(),
+        ["file", name] => file_demo::show(name),
+        ["small-file", name] => {
+            use nova_user::files::{self, ReadError};
+            let mut output = [0xa5; 1];
+            if files::read(name, &mut output) != Err(ReadError::BufferTooSmall) || output != [0xa5]
+            {
+                return 97;
+            }
+            u64::from(console::write("Short buffer rejected.\n").is_err())
+        }
         [left, right] => {
             let Some(program) = args.program_name() else {
                 return 99;

@@ -164,22 +164,25 @@ impl TaskAddressSpace {
             return Ok(());
         }
 
+        self.with_stack(window, |page| {
+            page.read_bytes(offset, bytes)
+                .map_err(|_| user::TASK_BAD_ARGUMENT)
+        })
+    }
+
+    #[cfg(feature = "serial-console")]
+    pub fn with_stack<T>(
+        &mut self,
+        window: &mut FrameWindow,
+        operation: impl FnOnce(&mut MappedFrame<'_>) -> Result<T, u64>,
+    ) -> Result<T, u64> {
         let slot = &mut self.frames[self.stack];
         let frame = slot.take().expect("live task must own a stack");
         // SAFETY: The stack was zeroed at creation and belongs to the suspended caller.
         let mut stack = unsafe { WindowFrame::from_initialized(frame) };
-        let result = window.with_frame(&mut stack, |page| {
-            for (index, byte) in bytes.iter_mut().enumerate() {
-                let offset = offset + index;
-                let word = page.read_word(offset / size_of::<u64>())?.to_le_bytes();
-                *byte = word[offset % size_of::<u64>()];
-            }
-            Ok::<(), &'static str>(())
-        });
+        let result = window.with_frame(&mut stack, operation);
         *slot = Some(stack.into_physical());
-        result
-            .and_then(|copied| copied)
-            .map_err(|_| user::TASK_BAD_ARGUMENT)
+        result.map_err(|_| user::TASK_BAD_ARGUMENT)?
     }
 
     pub fn into_frames(self) -> TaskFrames {
@@ -711,6 +714,38 @@ pub struct MappedFrame<'a> {
 }
 
 impl MappedFrame<'_> {
+    #[cfg(feature = "serial-console")]
+    fn byte_range(offset: usize, length: usize) -> Result<*mut u8, &'static str> {
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > PAGE_BYTES)
+        {
+            return Err("range is outside the scratch page");
+        }
+        let start = ptr::with_exposed_provenance_mut::<u8>(FRAME_WINDOW_ADDRESS as usize);
+        Ok(start.wrapping_add(offset))
+    }
+
+    #[cfg(feature = "serial-console")]
+    pub fn read_bytes(&self, offset: usize, bytes: &mut [u8]) -> Result<(), &'static str> {
+        let source = Self::byte_range(offset, bytes.len())?;
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            // SAFETY: The initialized scratch mapping covers the checked byte range.
+            *byte = unsafe { source.add(index).read_volatile() };
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "serial-console")]
+    pub fn write_bytes(&mut self, offset: usize, bytes: &[u8]) -> Result<(), &'static str> {
+        let target = Self::byte_range(offset, bytes.len())?;
+        for (index, &byte) in bytes.iter().enumerate() {
+            // SAFETY: The exclusive writable scratch mapping covers the checked byte range.
+            unsafe { target.add(index).write_volatile(byte) };
+        }
+        Ok(())
+    }
+
     fn word(index: usize) -> Result<*mut u64, &'static str> {
         if index >= FRAME_WORDS {
             return Err("word is outside the scratch page");

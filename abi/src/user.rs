@@ -31,6 +31,7 @@ pub const TASK_WAIT_DETAIL: u64 = 7;
 pub const TASK_HEAP_GROW: u64 = 8;
 pub const TASK_HEAP_SHRINK: u64 = 9;
 pub const TASK_SPAWN_ARGS: u64 = 10;
+pub const TASK_READ_FILE: u64 = 11;
 pub const EXECUTABLE_HELLO: u64 = 1;
 pub const EXECUTABLE_HEALTH: u64 = 2;
 pub const EXECUTABLE_WORKER: u64 = 3;
@@ -51,6 +52,7 @@ pub const TASK_FILE_MISSING: u64 = 13;
 pub const TASK_DIRECTORY_FULL: u64 = 14;
 pub const TASK_INVALID_FILE_NAME: u64 = 15;
 pub const TASK_FILE_TOO_LONG: u64 = 16;
+pub const TASK_BUFFER_TOO_SMALL: u64 = 17;
 pub const STORAGE_BEGIN: u64 = 0;
 pub const STORAGE_APPEND: u64 = 1;
 pub const STORAGE_COMMIT: u64 = 2;
@@ -85,3 +87,8 @@ pub const REPLY_SEND_HANDLE: u64 = 0x30;
 pub const REPLY_RECEIVE_HANDLE: u64 = 0x40;
 pub const GENERATION_STRIDE: u64 = 0x100;
 pub const SERVICE_HANDLE_STRIDE: u64 = 0x1000;
+
+pub fn stack_offset(address: u64, length: usize) -> Option<usize> {
+    let end = address.checked_add(u64::try_from(length).ok()?)?;
+    (address >= STACK_BASE && end <= STACK_TOP).then(|| (address - STACK_BASE) as usize)
+}

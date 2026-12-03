@@ -1,7 +1,7 @@
 use crate::{
     FRAME_SIZE,
     ramfs::{MAX_NAME, valid_name},
-    user::{STACK_BASE, STACK_TOP},
+    user::{STACK_BASE, STACK_TOP, stack_offset},
 };
 
 pub const MAX_ARGUMENT_BYTES: usize = 64;
@@ -82,8 +82,7 @@ pub fn source_offset(address: u64, length: usize) -> Option<usize> {
     if length == 0 {
         return Some(0);
     }
-    let end = address.checked_add(length as u64)?;
-    (address >= STACK_BASE && end <= STACK_TOP).then(|| (address - STACK_BASE) as usize)
+    stack_offset(address, length)
 }
 
 /// Argument strings borrowed from a validated initial stack block.

@@ -21,3 +21,6 @@ A new directory sector starts with `NOVA-FS2`, followed by the little-endian gen
 The reader also accepts `NOVA-FS1` from Milestone 026. Its fixed 90-byte entries use one-byte lengths, a 24-byte name area and a 64-byte printable ASCII text area. A read leaves the sector untouched. The next mutation publishes a packed snapshot to the alternate sector, and readers that support version 2 can select it.
 
 The kernel selects the highest valid directory generation across both versions. Two blank sectors mean an empty directory, including on disks created for Milestone 025. A write replaces a file or adds a new entry. The `append <name> <text>` command adds an LF and one line to an existing file. Removals compact the entry order. All mutations write and flush the alternate sector. The shell's command length limits the text accepted in one write or append.
+
+
+The shell can launch applications that read saved named files through task-control operation 11. The kernel returns a copy of the latest valid file into the child’s stack packet. This operation leaves the shell transfer state and disk unchanged. The existing shell storage gate owns directory mutations.

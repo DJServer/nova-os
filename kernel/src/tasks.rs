@@ -356,15 +356,28 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
     let (index, root) = current_task((context as *mut x86::UserContext).addr() as u64);
     let operation = context.operation();
-    if matches!(
-        operation,
-        nova_abi::user::TASK_HEAP_GROW | nova_abi::user::TASK_HEAP_SHRINK
-    ) {
-        let result = change_user_heap(index, root, operation, context.first_argument());
+    let result = match operation {
+        nova_abi::user::TASK_HEAP_GROW | nova_abi::user::TASK_HEAP_SHRINK => Some(
+            change_user_heap(index, root, operation, context.first_argument()),
+        ),
+        #[cfg(feature = "serial-console")]
+        nova_abi::user::TASK_READ_FILE => {
+            let (packet, name_length) = context.arguments();
+            Some(children::read_file(
+                index,
+                root,
+                packet,
+                name_length,
+                context.value(),
+            ))
+        }
+        _ => None,
+    };
+    if let Some(result) = result {
         match result {
-            Ok(base) => {
+            Ok(value) => {
                 context.set_status(nova_abi::user::TASK_OK);
-                context.set_value(base);
+                context.set_value(value);
             }
             Err(status) => {
                 context.set_status(status);

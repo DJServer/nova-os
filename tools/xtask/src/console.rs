@@ -522,6 +522,16 @@ fn test_shell(disk: &Path) -> Result<()> {
         return Err("Rust allocator probe did not succeed".into());
     }
     verify_reclaimed_frames(&allocated, 2, root, Some(task.root), 12)?;
+    let no_disk = guest.command_at_prompt(
+        SHELL_PROMPT,
+        b"run fault.elf file alpha.txt\r",
+        commands.len() + 13,
+    )?;
+    if !no_disk.contains("Data disk unavailable.\r\n")
+        || !no_disk.ends_with("Program returned an error. Status 0x0000000000000001\r\n")
+    {
+        return Err("a user program did not report the missing disk".into());
+    }
     guest.send(b"exit\r")?;
     let closed = guest.prompt(2)?;
     verify_reclaimed(&closed, 1, root, Some(shell.root))?;
@@ -609,6 +619,37 @@ fn test_storage(disk: &Path) -> Result<()> {
         || !hello.ends_with("Program exited.\r\n")
     {
         return Err("a shell child did not remain isolated from the attached disk".into());
+    }
+    let child_reads: &[(&[u8], &str, &str)] = &[
+        (
+            b"run fault.elf file alpha.txt\r",
+            "latest  file text\r\nsecond line is longer than before\r\nthird line persists across boots\r\n",
+            "Program exited.\r\n",
+        ),
+        (
+            b"run fault.elf file obsolete.txt\r",
+            "Saved file not found.\r\n",
+            "Program returned an error. Status 0x0000000000000001\r\n",
+        ),
+        (
+            b"run fault.elf small-file beta.txt\r",
+            "Short buffer rejected.\r\n",
+            "Program exited.\r\n",
+        ),
+    ];
+    for (index, (command, output, outcome)) in child_reads.iter().enumerate() {
+        let trace = reader.command_at_prompt(SHELL_PROMPT, command, reads.len() + 2 + index)?;
+        if !trace.contains(output) || !trace.ends_with(outcome) {
+            return Err(format!("unexpected user file read response: {trace:?}").into());
+        }
+    }
+    let shell_read = reader.command_at_prompt(
+        SHELL_PROMPT,
+        b"cat beta.txt\r",
+        reads.len() + 2 + child_reads.len(),
+    )?;
+    if shell_read != "cat beta.txt\r\nsecond file\r\n" {
+        return Err("user file reads changed the shell storage state".into());
     }
     reader.send(b"exit\r")?;
     reader.prompt(2)?;

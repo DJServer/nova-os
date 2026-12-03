@@ -3,12 +3,15 @@ use core::{fmt::Write, mem};
 use nova_abi::{
     args::{InitialStack, MAX_ARGUMENT_BYTES},
     ipc::{DENIED, OK, Reply, SEND},
+    ramfs::{MAX_NAME, valid_name},
+    storage::files::MAX_FILE_TEXT,
     user::{
         EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE, STACK_TOP,
-        TASK_BAD_ARGUMENT, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED, TASK_EXITED, TASK_FAILED,
-        TASK_FAULTED, TASK_FILE_NAME, TASK_GRANT_IPC, TASK_INVALID_OPERATION, TASK_NO_MEMORY,
-        TASK_NOT_FOUND, TASK_OK, TASK_READ_CONSOLE, TASK_SPAWN, TASK_SPAWN_ARGS, TASK_STORAGE,
-        TASK_WAIT, TASK_WAIT_DETAIL, WORKER_SERVICE_MODE,
+        TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED,
+        TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME, TASK_GRANT_IPC,
+        TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK,
+        TASK_READ_CONSOLE, TASK_SPAWN, TASK_SPAWN_ARGS, TASK_STORAGE, TASK_WAIT, TASK_WAIT_DETAIL,
+        WORKER_SERVICE_MODE, stack_offset,
     },
 };
 use nova_hal::{Serial, x86};
@@ -161,6 +164,56 @@ fn storage(operation: u64, argument: u64) -> Result<u64, u64> {
         // The active shell is alone, and no other path owns the controller.
         unsafe { runtime.storage.call(operation, argument) }
     })
+}
+
+pub(super) fn read_file(
+    index: usize,
+    caller_root: u64,
+    packet: u64,
+    name_length: u64,
+    capacity: u64,
+) -> Result<u64, u64> {
+    if index < FIRST_CHILD_SLOT || !with_runtime(|runtime| runtime.program == Program::Shell) {
+        return Err(TASK_DENIED);
+    }
+    if !(1..=MAX_NAME as u64).contains(&name_length) {
+        return Err(TASK_INVALID_FILE_NAME);
+    }
+    if capacity > MAX_FILE_TEXT as u64 {
+        return Err(TASK_BAD_ARGUMENT);
+    }
+    let name_length = name_length as usize;
+    let capacity = capacity as usize;
+    let offset = stack_offset(packet, name_length + capacity).ok_or(TASK_BAD_ARGUMENT)?;
+
+    enter_bootstrap_root();
+    let result = with_runtime_mut(|runtime| {
+        let task = runtime.tasks[index]
+            .as_mut()
+            .expect("file reader must be live");
+        task.with_stack(&mut runtime.programs.window, |page| {
+            let mut name = [0; MAX_NAME];
+            let name = &mut name[..name_length];
+            page.read_bytes(offset, name)
+                .map_err(|_| TASK_BAD_ARGUMENT)?;
+            let name = core::str::from_utf8(name)
+                .ok()
+                .filter(|name| valid_name(name))
+                .ok_or(TASK_INVALID_FILE_NAME)?;
+            // SAFETY: This is the only CPU; the shell is suspended and IF is clear.
+            let directory = unsafe { crate::storage::read_directory()? };
+            let text = directory.find(name).ok_or(TASK_FILE_MISSING)?.text();
+            if text.len() > capacity {
+                return Err(TASK_BUFFER_TOO_SMALL);
+            }
+            page.write_bytes(offset + name_length, text)
+                .map_err(|_| TASK_BAD_ARGUMENT)?;
+            Ok(text.len() as u64)
+        })
+    });
+    // SAFETY: Both roots map the kernel stack and the caller remains live.
+    unsafe { x86::switch_root(caller_root) };
+    result
 }
 
 fn file_name(index: u64, offset: u64) -> Result<u64, u64> {

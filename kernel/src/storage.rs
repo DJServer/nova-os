@@ -96,11 +96,7 @@ impl Storage {
             FILES_LIST => {
                 self.transfer = Transfer::Idle;
                 // SAFETY: The caller granted this operation exclusive disk access.
-                let (_, sectors) = unsafe { open_pair(DIRECTORY_SECTORS)? };
-                let directory = latest_directory(&sectors)
-                    .map_err(|_| TASK_DISK_INVALID)?
-                    .map(|(_, _, directory)| directory)
-                    .unwrap_or_default();
+                let directory = unsafe { read_directory()? };
                 let count = directory.count();
                 self.directory = directory;
                 self.transfer = Transfer::Listing;
@@ -219,6 +215,16 @@ impl Storage {
         disk.write(sector, &data).map_err(disk_error)?;
         Ok(0)
     }
+}
+
+/// # Safety
+/// The BSP must have exclusive use of the initialized data controller.
+pub unsafe fn read_directory() -> Result<Directory, u64> {
+    // SAFETY: The caller owns the controller with interrupts masked.
+    let (_, sectors) = unsafe { open_pair(DIRECTORY_SECTORS)? };
+    latest_directory(&sectors)
+        .map_err(|_| TASK_DISK_INVALID)
+        .map(|entry| entry.map(|(_, _, directory)| directory).unwrap_or_default())
 }
 
 fn next_slot(sectors: [u32; 2], prior: Option<(usize, u64)>) -> Result<(u32, u64), u64> {

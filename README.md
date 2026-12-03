@@ -29,4 +29,6 @@ Run `cargo xtask console --disk target/nova-data.img` to use a persistent note. 
 
 The same data disk also stores up to four named text files. In the shell, use `write plans.txt Hello from NovaOS`, `append plans.txt This is a second line`, `files`, `cat plans.txt` and `rm plans.txt`. Writing to an existing name replaces its contents. Each append adds a line and the directory's packed capacity is shared by all files. File names use the same ASCII rules as the RAM filesystem. The files and the note have separate records and persist when the same disk is attached again.
 
+The included Rust cat application reads saved files through the user API. After `cargo xtask build`, copy `target/x86_64-unknown-none/release/nova-cat` to `target/cat.elf` and boot with `cargo xtask console --disk target/nova-data.img target/cat.elf`. In the shell, run `run cat.elf plans.txt` to read a previously saved file.
+
 Start with the [architecture](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md), [Genesis acceptance record](docs/milestones/001-genesis.md) and [first prototype acceptance guide](docs/milestones/016-prototype.md). NovaOS source is licensed under [Apache 2.0](LICENSE). The bundled loader has its [own license](boot/vendor/limine/LICENSE).
