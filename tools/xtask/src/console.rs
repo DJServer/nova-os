@@ -553,6 +553,10 @@ fn test_storage(disk: &Path) -> Result<()> {
     writer.prompt(1)?;
     writer.send(b"run shell\r")?;
     writer.prompt_text(SHELL_PROMPT, 1)?;
+    let empty = writer.command_at_prompt(SHELL_PROMPT, b"run fault.elf list-files\r", 1)?;
+    if !empty.contains("No saved files.\r\n") || !empty.ends_with("Program exited.\r\n") {
+        return Err("an application did not see the empty directory".into());
+    }
     let commands: &[(&[u8], &str)] = &[
         (b"load\r", "No saved note.\r\n"),
         (b"save\r", "Usage: save <text>\r\n"),
@@ -581,7 +585,7 @@ fn test_storage(disk: &Path) -> Result<()> {
         (b"files\r", "alpha.txt\r\nbeta.txt\r\n"),
     ];
     for (index, (input, expected)) in commands.iter().enumerate() {
-        let trace = writer.command_at_prompt(SHELL_PROMPT, input, index + 1)?;
+        let trace = writer.command_at_prompt(SHELL_PROMPT, input, index + 2)?;
         if !trace.ends_with(expected) {
             return Err(format!("unexpected data disk write response: {trace:?}").into());
         }
@@ -620,7 +624,7 @@ fn test_storage(disk: &Path) -> Result<()> {
         ),
     ];
     for (index, (command, output, outcome)) in child_writes.iter().enumerate() {
-        let trace = writer.command_at_prompt(SHELL_PROMPT, command, commands.len() + 1 + index)?;
+        let trace = writer.command_at_prompt(SHELL_PROMPT, command, commands.len() + 2 + index)?;
         if !trace.contains(output) || !trace.ends_with(outcome) {
             return Err(format!("unexpected application file write response: {trace:?}").into());
         }
@@ -667,6 +671,11 @@ fn test_storage(disk: &Path) -> Result<()> {
         return Err("a shell child did not remain isolated from the attached disk".into());
     }
     let child_reads: &[(&[u8], &str, &str)] = &[
+        (
+            b"run fault.elf list-files\r",
+            "alpha.txt 84 bytes\r\nbeta.txt 11 bytes\r\ngamma.txt 41 bytes\r\n",
+            "Program exited.\r\n",
+        ),
         (
             b"run fault.elf file alpha.txt\r",
             "latest  file text\r\nsecond line is longer than before\r\nthird line persists across boots\r\n",

@@ -73,3 +73,9 @@ name = "nova-write"
 path = "src/write.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "nova-ls"
+path = "src/ls.rs"
+test = false
+bench = false

@@ -10,9 +10,12 @@ fn main() {
         "nova-echo",
         "nova-cat",
         "nova-write",
+        "nova-ls",
     ] {
-        let layout = if matches!(bin, "nova-heap" | "nova-echo" | "nova-cat" | "nova-write")
-            || (bin == "nova-app" && cfg!(feature = "shell-app-fault-probe"))
+        let layout = if matches!(
+            bin,
+            "nova-heap" | "nova-echo" | "nova-cat" | "nova-write" | "nova-ls"
+        ) || (bin == "nova-app" && cfg!(feature = "shell-app-fault-probe"))
         {
             "link-general.ld"
         } else {

@@ -34,6 +34,7 @@ pub const TASK_SPAWN_ARGS: u64 = 10;
 pub const TASK_READ_FILE: u64 = 11;
 pub const TASK_SPAWN_FILE_WRITER: u64 = 12;
 pub const TASK_WRITE_FILE: u64 = 13;
+pub const TASK_LIST_FILES: u64 = 14;
 pub const EXECUTABLE_HELLO: u64 = 1;
 pub const EXECUTABLE_HEALTH: u64 = 2;
 pub const EXECUTABLE_WORKER: u64 = 3;

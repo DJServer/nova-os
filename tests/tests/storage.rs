@@ -134,3 +134,51 @@ fn rejects_overflow_without_changing_the_file() {
     assert_eq!(directory.find("a").unwrap().text().len(), MAX_FILE_TEXT - 8);
     assert_eq!(directory.find("b").unwrap().text(), b"keep");
 }
+
+#[test]
+fn snapshots_names_and_exact_byte_lengths_without_file_bodies() {
+    use nova_abi::storage::listing::{Entry, Listing, MAX_LIST_BYTES};
+
+    let mut directory = Directory::new();
+    let empty = Listing::from_directory(&directory);
+    assert!(empty.entries().next().is_none());
+    assert!(Listing::decode([0; MAX_LIST_BYTES], 0).is_some());
+
+    directory.write("a.txt", b"abc\ndef").unwrap();
+    directory.write("b", b"second").unwrap();
+    let snapshot = Listing::from_directory(&directory);
+    directory.remove("a.txt").unwrap();
+
+    let mut packet = [0; MAX_LIST_BYTES];
+    let length = snapshot.as_bytes().len();
+    packet[..length].copy_from_slice(snapshot.as_bytes());
+    let received = Listing::decode(packet, length).unwrap();
+    assert_eq!(
+        received.entries().collect::<Vec<_>>(),
+        [
+            Entry {
+                name: "a.txt",
+                size: 7
+            },
+            Entry { name: "b", size: 6 }
+        ],
+    );
+    assert!(Listing::decode(packet, length - 1).is_none());
+    assert!(Listing::decode(packet, MAX_LIST_BYTES + 1).is_none());
+    packet[1] = 0;
+    packet[2] = 0;
+    assert!(Listing::decode(packet, length).is_none());
+}
+
+#[test]
+fn rejects_a_listing_with_more_than_four_records() {
+    use nova_abi::storage::listing::{Listing, MAX_LIST_BYTES};
+
+    let mut packet = [0; MAX_LIST_BYTES];
+    let record = [1, 1, 0, b'a'];
+    for index in 0..=MAX_FILES {
+        let start = index * record.len();
+        packet[start..start + record.len()].copy_from_slice(&record);
+    }
+    assert!(Listing::decode(packet, (MAX_FILES + 1) * record.len()).is_none());
+}

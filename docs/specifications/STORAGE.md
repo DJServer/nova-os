@@ -24,3 +24,6 @@ The kernel selects the highest valid directory generation across both versions. 
 
 
 The shell can launch applications that read saved named files through task-control operation 11. The kernel returns a copy of the latest valid file into the child’s stack packet. This operation leaves the shell transfer state and disk unchanged. The shell can grant a child write access at launch with `run-write`. The child may create or replace a saved file through the same alternate-sector and flush rules. Removal and note operations remain shell commands.
+
+
+An application can request a compact listing of the same snapshot. It includes the name and byte length of each saved file in directory order. File contents and boot ELF entries use their own interfaces.

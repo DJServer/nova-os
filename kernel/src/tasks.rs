@@ -372,6 +372,13 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
                 context.value(),
             ))
         }
+        #[cfg(feature = "serial-console")]
+        nova_abi::user::TASK_LIST_FILES => Some(children::list_files(
+            index,
+            root,
+            context.first_argument(),
+            context.value(),
+        )),
         _ => None,
     };
     if let Some(result) = result {

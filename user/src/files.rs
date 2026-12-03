@@ -1,15 +1,16 @@
 use core::arch::asm;
 use nova_abi::{
     ramfs::{MAX_NAME, valid_name},
+    storage::listing::MAX_LIST_BYTES,
     user::{
         TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_CONTROL_VECTOR, TASK_DENIED,
         TASK_DIRECTORY_FULL, TASK_DISK_INVALID, TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE,
-        TASK_FILE_MISSING, TASK_FILE_TOO_LONG, TASK_INVALID_FILE_NAME, TASK_OK, TASK_READ_FILE,
-        TASK_WRITE_FILE,
+        TASK_FILE_MISSING, TASK_FILE_TOO_LONG, TASK_INVALID_FILE_NAME, TASK_LIST_FILES, TASK_OK,
+        TASK_READ_FILE, TASK_WRITE_FILE,
     },
 };
 
-pub use nova_abi::storage::files::MAX_FILE_TEXT;
+pub use nova_abi::storage::{files::MAX_FILE_TEXT, listing::Listing};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileError {
@@ -54,6 +55,13 @@ pub fn write(name: &str, text: &str) -> Result<(), FileError> {
     transfer(TASK_WRITE_FILE, &mut packet, length, text.len()).map(|_| ())
 }
 
+/// Read a single snapshot of the saved-file directory.
+pub fn list() -> Result<Listing, FileError> {
+    let mut bytes = [0; MAX_LIST_BYTES];
+    let length = transfer(TASK_LIST_FILES, &mut bytes, 0, MAX_LIST_BYTES)?;
+    Listing::decode(bytes, length).ok_or(FileError::InvalidRequest)
+}
+
 fn packet(name: &str) -> Result<[u8; MAX_NAME + MAX_FILE_TEXT], FileError> {
     if !valid_name(name) {
         return Err(FileError::InvalidName);
@@ -65,13 +73,13 @@ fn packet(name: &str) -> Result<[u8; MAX_NAME + MAX_FILE_TEXT], FileError> {
 
 fn transfer(
     operation: u64,
-    packet: &mut [u8; MAX_NAME + MAX_FILE_TEXT],
+    packet: &mut [u8],
     name_length: usize,
     text_length: usize,
 ) -> Result<usize, FileError> {
     let status: u64;
     let received: usize;
-    // SAFETY: Both callers supply a local stack packet, bound both lengths,
+    // SAFETY: Callers supply a local stack packet, bound both lengths,
     // and retain exclusive access while the gate copies its bytes.
     unsafe {
         asm!(

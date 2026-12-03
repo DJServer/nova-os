@@ -7,6 +7,8 @@ use nova_abi::user;
 mod file_demo;
 #[cfg(feature = "shell-app-fault-probe")]
 mod heap_demo;
+#[cfg(feature = "shell-app-fault-probe")]
+mod list_demo;
 
 core::arch::global_asm!(
     r#"
@@ -259,6 +261,7 @@ fn runtime_demo(args: nova_user::process::Args<'_>) -> u64 {
     match args.arguments() {
         ["heap"] => heap_demo::nova_heap_demo(),
         ["file", name] => file_demo::show(name),
+        ["list-files"] => list_demo::show(),
         ["write-file", name] => write_probe(name, "First child value"),
         ["rewrite-file", name] => write_probe(name, "Replaced by child\nStill here after reboot"),
         ["bad-write", name] => {

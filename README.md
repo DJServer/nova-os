@@ -33,4 +33,6 @@ The included Rust cat application reads saved files through the user API. After 
 
 The Rust write example can create or replace named files when launched with write access. After `cargo xtask build`, copy `target/x86_64-unknown-none/release/nova-write` to `target/write.elf` and include that file in `cargo xtask console --disk target/nova-data.img target/write.elf`. In the shell, enter `run-write write.elf plans.txt next step`. This launch grants the application write access to the saved-file directory until it exits.
 
+The Rust directory example shows saved names and their sizes in bytes. After `cargo xtask build`, copy `target/x86_64-unknown-none/release/nova-ls` to `target/ls.elf` and boot with `cargo xtask console --disk target/nova-data.img target/ls.elf`. In the shell, enter `run ls.elf`.
+
 Start with the [architecture](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md), [Genesis acceptance record](docs/milestones/001-genesis.md) and [first prototype acceptance guide](docs/milestones/016-prototype.md). NovaOS source is licensed under [Apache 2.0](LICENSE). The bundled loader has its [own license](boot/vendor/limine/LICENSE).

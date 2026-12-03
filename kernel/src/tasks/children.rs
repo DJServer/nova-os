@@ -4,7 +4,10 @@ use nova_abi::{
     args::{InitialStack, MAX_ARGUMENT_BYTES},
     ipc::{DENIED, OK, Reply, SEND},
     ramfs::{MAX_NAME, valid_name},
-    storage::files::MAX_FILE_TEXT,
+    storage::{
+        files::MAX_FILE_TEXT,
+        listing::{Listing, MAX_LIST_BYTES},
+    },
     user::{
         EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE, STACK_TOP,
         TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED,
@@ -176,18 +179,8 @@ pub(super) fn transfer_file(
     name_length: u64,
     capacity: u64,
 ) -> Result<u64, u64> {
-    let child = index.checked_sub(FIRST_CHILD_SLOT).ok_or(TASK_DENIED)?;
     let writing = operation == TASK_WRITE_FILE;
-    let allowed = with_runtime(|runtime| {
-        runtime.program == Program::Shell
-            && matches!(
-                runtime.children.states.get(child),
-                Some(State::Running { write_files, .. }) if !writing || *write_files
-            )
-    });
-    if !allowed {
-        return Err(TASK_DENIED);
-    }
+    check_file_access(index, writing)?;
     if !(1..=MAX_NAME as u64).contains(&name_length) {
         return Err(TASK_INVALID_FILE_NAME);
     }
@@ -198,39 +191,86 @@ pub(super) fn transfer_file(
     let capacity = capacity as usize;
     let offset = stack_offset(packet, name_length + capacity).ok_or(TASK_BAD_ARGUMENT)?;
 
+    with_file_stack(index, caller_root, |page| {
+        let mut name = [0; MAX_NAME];
+        let name = &mut name[..name_length];
+        page.read_bytes(offset, name)
+            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        let name = core::str::from_utf8(name)
+            .ok()
+            .filter(|name| valid_name(name))
+            .ok_or(TASK_INVALID_FILE_NAME)?;
+        if writing {
+            let mut buffer = [0; MAX_FILE_TEXT];
+            let text = &mut buffer[..capacity];
+            page.read_bytes(offset + name_length, text)
+                .map_err(|_| TASK_BAD_ARGUMENT)?;
+            // SAFETY: This is the only CPU, the shell is suspended, and IF is clear.
+            unsafe { crate::storage::write_saved_file(name, text)? };
+            return Ok(0);
+        }
+        // SAFETY: This is the only CPU, the shell is suspended, and IF is clear.
+        let directory = unsafe { crate::storage::read_directory()? };
+        let text = directory.find(name).ok_or(TASK_FILE_MISSING)?.text();
+        if text.len() > capacity {
+            return Err(TASK_BUFFER_TOO_SMALL);
+        }
+        page.write_bytes(offset + name_length, text)
+            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        Ok(text.len() as u64)
+    })
+}
+
+pub(super) fn list_files(
+    index: usize,
+    caller_root: u64,
+    packet: u64,
+    capacity: u64,
+) -> Result<u64, u64> {
+    check_file_access(index, false)?;
+    if capacity > MAX_LIST_BYTES as u64 {
+        return Err(TASK_BAD_ARGUMENT);
+    }
+    let capacity = capacity as usize;
+    let offset = stack_offset(packet, capacity).ok_or(TASK_BAD_ARGUMENT)?;
+    with_file_stack(index, caller_root, |page| {
+        // SAFETY: This is the only CPU, the shell is suspended, and IF is clear.
+        let directory = unsafe { crate::storage::read_directory()? };
+        let listing = Listing::from_directory(&directory);
+        let bytes = listing.as_bytes();
+        if bytes.len() > capacity {
+            return Err(TASK_BUFFER_TOO_SMALL);
+        }
+        page.write_bytes(offset, bytes)
+            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        Ok(bytes.len() as u64)
+    })
+}
+
+fn check_file_access(index: usize, writing: bool) -> Result<(), u64> {
+    let child = index.checked_sub(FIRST_CHILD_SLOT).ok_or(TASK_DENIED)?;
+    with_runtime(|runtime| {
+        (runtime.program == Program::Shell
+            && matches!(
+                runtime.children.states.get(child),
+                Some(State::Running { write_files, .. }) if !writing || *write_files
+            ))
+        .then_some(())
+        .ok_or(TASK_DENIED)
+    })
+}
+
+fn with_file_stack(
+    index: usize,
+    caller_root: u64,
+    operation: impl FnOnce(&mut crate::paging::MappedFrame<'_>) -> Result<u64, u64>,
+) -> Result<u64, u64> {
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
         let task = runtime.tasks[index]
             .as_mut()
             .expect("file caller must be live");
-        task.with_stack(&mut runtime.programs.window, |page| {
-            let mut name = [0; MAX_NAME];
-            let name = &mut name[..name_length];
-            page.read_bytes(offset, name)
-                .map_err(|_| TASK_BAD_ARGUMENT)?;
-            let name = core::str::from_utf8(name)
-                .ok()
-                .filter(|name| valid_name(name))
-                .ok_or(TASK_INVALID_FILE_NAME)?;
-            if writing {
-                let mut buffer = [0; MAX_FILE_TEXT];
-                let text = &mut buffer[..capacity];
-                page.read_bytes(offset + name_length, text)
-                    .map_err(|_| TASK_BAD_ARGUMENT)?;
-                // SAFETY: This is the only CPU, the shell is suspended, and IF is clear.
-                unsafe { crate::storage::write_saved_file(name, text)? };
-                return Ok(0);
-            }
-            // SAFETY: This is the only CPU, the shell is suspended, and IF is clear.
-            let directory = unsafe { crate::storage::read_directory()? };
-            let text = directory.find(name).ok_or(TASK_FILE_MISSING)?.text();
-            if text.len() > capacity {
-                return Err(TASK_BUFFER_TOO_SMALL);
-            }
-            page.write_bytes(offset + name_length, text)
-                .map_err(|_| TASK_BAD_ARGUMENT)?;
-            Ok(text.len() as u64)
-        })
+        task.with_stack(&mut runtime.programs.window, operation)
     });
     // SAFETY: Both roots map the kernel stack and the caller remains live.
     unsafe { x86::switch_root(caller_root) };
