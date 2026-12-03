@@ -15,7 +15,8 @@ use nova_abi::{
         STORAGE_APPEND, STORAGE_BEGIN, STORAGE_BYTE, STORAGE_COMMIT, STORAGE_LOAD,
         TASK_BAD_ARGUMENT, TASK_DIRECTORY_FULL, TASK_DISK_EMPTY, TASK_DISK_INVALID,
         TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE, TASK_FILE_EXISTS, TASK_FILE_MISSING,
-        TASK_FILE_TOO_LONG, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
+        TASK_FILE_TOO_LONG, TASK_INVALID_FILE_NAME, TASK_INVALID_FILE_OFFSET,
+        TASK_INVALID_OPERATION,
     },
 };
 use nova_hal::ata::{DataDisk, Error};
@@ -315,6 +316,7 @@ fn file_error(error: FileError) -> u64 {
         FileError::Full => TASK_DIRECTORY_FULL,
         FileError::Missing => TASK_FILE_MISSING,
         FileError::Exists => TASK_FILE_EXISTS,
+        FileError::InvalidOffset => TASK_INVALID_FILE_OFFSET,
         FileError::InvalidName => TASK_INVALID_FILE_NAME,
         FileError::InvalidText => TASK_BAD_ARGUMENT,
         FileError::TooLong => TASK_FILE_TOO_LONG,

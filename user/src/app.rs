@@ -285,7 +285,7 @@ fn runtime_demo(args: nova_user::process::Args<'_>) -> u64 {
         ["chunk-limit", name] => {
             use nova_user::files::{self, MAX_FILE_READ_CHUNK};
             let mut output = [0xa5; MAX_FILE_READ_CHUNK + 1];
-            if files::read_at(name, 256, &mut output) != Ok(MAX_FILE_READ_CHUNK)
+            if files::read_at(name, 128, &mut output) != Ok(MAX_FILE_READ_CHUNK)
                 || !output[..MAX_FILE_READ_CHUNK]
                     .iter()
                     .all(|&byte| byte == b'Z')
@@ -295,7 +295,7 @@ fn runtime_demo(args: nova_user::process::Args<'_>) -> u64 {
             }
             u64::from(console::write("Read capped at one chunk.\n").is_err())
         }
-        ["rename" | "remove", ..] => fs_demo::run(args.arguments()),
+        ["rename" | "remove" | "patch", ..] => fs_demo::run(args.arguments()),
         ["write-file", name] => write_probe(name, "First child value"),
         ["large-file", name] => {
             const LARGE_TEXT: &str = match core::str::from_utf8(&[b'Z'; 1200]) {

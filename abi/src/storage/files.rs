@@ -13,6 +13,7 @@ pub const DIRECTORY_SLOT_SECTORS: usize = 4;
 pub const DIRECTORY_SECTORS: [[u32; DIRECTORY_SLOT_SECTORS]; 2] = [[5, 6, 7, 8], [9, 10, 11, 12]];
 pub const MAX_FILE_TEXT: usize = 1536;
 pub const MAX_FILE_READ_CHUNK: usize = 256;
+pub const MAX_FILE_WRITE_CHUNK: usize = 256;
 pub type DirectorySnapshot = [Sector; DIRECTORY_SLOT_SECTORS];
 
 const LEGACY_FIXED_MAGIC: &[u8; 8] = b"NOVA-FS1";
@@ -36,6 +37,7 @@ pub enum FileError {
     Full,
     Missing,
     Exists,
+    InvalidOffset,
 }
 
 pub struct File<'a> {
@@ -132,6 +134,28 @@ impl Directory {
             self.count += 1;
             Ok(())
         }
+    }
+
+    pub fn write_at(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<(), FileError> {
+        validate_text(data)?;
+        let range = self.range(name).ok_or(FileError::Missing)?;
+        let text = split_entry(&self.bytes[range.clone()])
+            .expect("validated entry")
+            .0
+            .text();
+        if offset > text.len() as u64 {
+            return Err(FileError::InvalidOffset);
+        }
+        let start = offset as usize;
+        let end = start + data.len();
+        if end > MAX_FILE_TEXT {
+            return Err(FileError::TooLong);
+        }
+
+        let mut updated = [0; MAX_FILE_TEXT];
+        updated[..text.len()].copy_from_slice(text);
+        updated[start..end].copy_from_slice(data);
+        self.replace(range, name, &updated[..text.len().max(end)])
     }
 
     pub fn append(&mut self, name: &str, line: &[u8]) -> Result<(), FileError> {

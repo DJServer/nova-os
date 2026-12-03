@@ -364,6 +364,7 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
         nova_abi::user::TASK_READ_FILE
         | nova_abi::user::TASK_READ_FILE_AT
         | nova_abi::user::TASK_WRITE_FILE
+        | nova_abi::user::TASK_WRITE_FILE_AT
         | nova_abi::user::TASK_REMOVE_FILE
         | nova_abi::user::TASK_RENAME_FILE => {
             let (packet, name_length) = context.arguments();

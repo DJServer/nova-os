@@ -5,17 +5,18 @@ use nova_abi::{
     ipc::{DENIED, OK, Reply, SEND},
     ramfs::{MAX_NAME, valid_name},
     storage::{
-        files::{MAX_FILE_READ_CHUNK, MAX_FILE_TEXT},
+        files::{MAX_FILE_READ_CHUNK, MAX_FILE_TEXT, MAX_FILE_WRITE_CHUNK},
         listing::{Listing, MAX_LIST_BYTES},
     },
     user::{
         EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE, STACK_TOP,
         TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED,
-        TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME, TASK_GRANT_IPC,
-        TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK,
-        TASK_READ_CONSOLE, TASK_READ_FILE, TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE,
-        TASK_SPAWN, TASK_SPAWN_ARGS, TASK_SPAWN_FILE_WRITER, TASK_STORAGE, TASK_WAIT,
-        TASK_WAIT_DETAIL, TASK_WRITE_FILE, WORKER_SERVICE_MODE, stack_offset,
+        TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME,
+        TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
+        TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_READ_CONSOLE, TASK_READ_FILE,
+        TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_SPAWN, TASK_SPAWN_ARGS,
+        TASK_SPAWN_FILE_WRITER, TASK_STORAGE, TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE,
+        TASK_WRITE_FILE_AT, WORKER_SERVICE_MODE, stack_offset,
     },
 };
 use nova_hal::{Serial, x86};
@@ -194,6 +195,9 @@ pub(super) fn transfer_file(
         TASK_READ_FILE_AT if capacity > MAX_FILE_READ_CHUNK as u64 => {
             return Err(TASK_BAD_ARGUMENT);
         }
+        TASK_WRITE_FILE_AT if capacity > MAX_FILE_WRITE_CHUNK as u64 => {
+            return Err(TASK_FILE_TOO_LONG);
+        }
         _ if capacity > MAX_FILE_TEXT as u64 => return Err(TASK_BAD_ARGUMENT),
         _ => {}
     }
@@ -221,6 +225,7 @@ pub(super) fn transfer_file(
             unsafe {
                 crate::storage::update_saved_directory(|directory| match operation {
                     TASK_WRITE_FILE => directory.write(name, data),
+                    TASK_WRITE_FILE_AT => directory.write_at(name, file_offset, data),
                     TASK_REMOVE_FILE => directory.remove(name),
                     TASK_RENAME_FILE => {
                         directory.rename(name, replacement.expect("validated rename"))

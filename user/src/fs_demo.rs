@@ -8,8 +8,17 @@ pub fn run(arguments: &[&str]) -> u64 {
     let (result, success) = match arguments {
         ["rename", name, replacement] => (files::rename(name, replacement), "Renamed.\n"),
         ["remove", name] => (files::remove(name), "Removed.\n"),
+        ["patch", name, offset, text] => {
+            let Ok(offset) = offset.parse::<u64>() else {
+                let _ = console::write("Invalid byte offset.\n");
+                return 2;
+            };
+            (files::write_at(name, offset, text), "Patched.\n")
+        }
         _ => {
-            let _ = console::write("Usage: fs.elf rename <old> <new> | remove <name>\n");
+            let _ = console::write(
+                "Usage: fs.elf rename <old> <new> | remove <name> | patch <name> <offset> <word>\n",
+            );
             return 2;
         }
     };
@@ -23,6 +32,9 @@ pub fn run(arguments: &[&str]) -> u64 {
         }
         FileError::AlreadyExists => {
             let _ = console::write("Destination already exists.\n");
+        }
+        FileError::InvalidOffset => {
+            let _ = console::write("Offset is past the end of the file.\n");
         }
         FileError::NotFound => {
             let _ = console::write("Saved file not found.\n");

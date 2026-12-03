@@ -672,6 +672,26 @@ fn test_storage(disk: &Path) -> Result<()> {
             "Written by child.\r\n",
             "Program exited.\r\n",
         ),
+        (
+            b"run fault.elf patch wide.txt 0 DENIED\r",
+            "File write access denied.\r\n",
+            denied,
+        ),
+        (
+            b"run-write fault.elf patch wide.txt 511 EDGE\r",
+            "Patched.\r\n",
+            "Program exited.\r\n",
+        ),
+        (
+            b"run-write fault.elf patch wide.txt 1200 OK\r",
+            "Patched.\r\n",
+            "Program exited.\r\n",
+        ),
+        (
+            b"run-write fault.elf patch wide.txt 1203 BAD\r",
+            "Offset is past the end of the file.\r\n",
+            denied,
+        ),
     ];
     for (index, (command, output, outcome)) in child_writes.iter().enumerate() {
         let trace = writer.command_at_prompt(SHELL_PROMPT, command, commands.len() + 2 + index)?;
@@ -729,7 +749,7 @@ fn test_storage(disk: &Path) -> Result<()> {
     {
         return Err("a shell child did not remain isolated from the attached disk".into());
     }
-    let wide_text = format!("{}\r\n", "Z".repeat(1200));
+    let wide_text = format!("{}EDGE{}OK\r\n", "Z".repeat(511), "Z".repeat(685));
     let child_reads: &[(&[u8], &str, &str)] = &[
         (
             b"run fault.elf file wide.txt\r",
@@ -738,7 +758,7 @@ fn test_storage(disk: &Path) -> Result<()> {
         ),
         (
             b"run fault.elf list-files\r",
-            "alpha.txt 84 bytes\r\nbeta.txt 11 bytes\r\ngamma.txt 41 bytes\r\nmoved.txt 9 bytes\r\nwide.txt 1200 bytes\r\n",
+            "alpha.txt 84 bytes\r\nbeta.txt 11 bytes\r\ngamma.txt 41 bytes\r\nmoved.txt 9 bytes\r\nwide.txt 1202 bytes\r\n",
             "Program exited.\r\n",
         ),
         (

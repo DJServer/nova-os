@@ -274,3 +274,52 @@ fn reads_ranges_across_a_sector_boundary_with_exact_eof() {
     assert_eq!(file.read_at(u64::MAX, 3), b"");
     assert_eq!(file.read_at(0, 0), b"");
 }
+
+#[test]
+fn writes_a_range_without_replacing_the_rest_of_the_file() {
+    let mut directory = Directory::new();
+    let original = [b'a'; 520];
+    directory.write("range.txt", &original).unwrap();
+    directory.write("other", b"untouched").unwrap();
+
+    directory.write_at("range.txt", 511, b"XYZ").unwrap();
+    directory.write_at("range.txt", 520, b"!\n").unwrap();
+    let file = directory.find("range.txt").unwrap();
+    assert_eq!(&file.text()[..511], &original[..511]);
+    assert_eq!(&file.text()[511..514], b"XYZ");
+    assert_eq!(&file.text()[514..520], &original[514..]);
+    assert_eq!(&file.text()[520..], b"!\n");
+    assert_eq!(directory.file(1).unwrap().text(), b"untouched");
+}
+
+#[test]
+fn invalid_range_writes_do_not_change_the_directory() {
+    let mut directory = Directory::new();
+    let first = [b'a'; MAX_FILE_TEXT];
+    let second = [b'b'; 483];
+    directory.write("a", &first).unwrap();
+    directory.write("b", &second).unwrap();
+    assert_eq!(
+        directory.write_at("missing", 0, b"x"),
+        Err(FileError::Missing)
+    );
+    assert_eq!(
+        directory.write_at("a", u64::MAX, b"x"),
+        Err(FileError::InvalidOffset)
+    );
+    assert_eq!(directory.write_at("a", 0, b""), Err(FileError::InvalidText));
+    assert_eq!(
+        directory.write_at("a", 0, b"\t"),
+        Err(FileError::InvalidText)
+    );
+    assert_eq!(
+        directory.write_at("a", MAX_FILE_TEXT as u64, b"x"),
+        Err(FileError::TooLong)
+    );
+    assert_eq!(
+        directory.write_at("b", second.len() as u64, b"x"),
+        Err(FileError::Full)
+    );
+    assert_eq!(directory.find("a").unwrap().text(), first);
+    assert_eq!(directory.find("b").unwrap().text(), second);
+}

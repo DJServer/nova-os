@@ -6,19 +6,20 @@ use nova_abi::{
         TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_CONTROL_VECTOR, TASK_DENIED,
         TASK_DIRECTORY_FULL, TASK_DISK_INVALID, TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE,
         TASK_FILE_EXISTS, TASK_FILE_MISSING, TASK_FILE_TOO_LONG, TASK_INVALID_FILE_NAME,
-        TASK_LIST_FILES, TASK_OK, TASK_READ_FILE, TASK_READ_FILE_AT, TASK_REMOVE_FILE,
-        TASK_RENAME_FILE, TASK_WRITE_FILE,
+        TASK_INVALID_FILE_OFFSET, TASK_LIST_FILES, TASK_OK, TASK_READ_FILE, TASK_READ_FILE_AT,
+        TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_WRITE_FILE, TASK_WRITE_FILE_AT,
     },
 };
 
 pub use nova_abi::storage::{
-    files::{MAX_FILE_READ_CHUNK, MAX_FILE_TEXT},
+    files::{MAX_FILE_READ_CHUNK, MAX_FILE_TEXT, MAX_FILE_WRITE_CHUNK},
     listing::Listing,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileError {
     InvalidName,
+    InvalidOffset,
     NotFound,
     AlreadyExists,
     BufferTooSmall,
@@ -77,6 +78,18 @@ pub fn write(name: &str, text: &str) -> Result<(), FileError> {
     let length = put_name(&mut packet, name)?;
     packet[length..length + text.len()].copy_from_slice(text.as_bytes());
     transfer(TASK_WRITE_FILE, &mut packet, length, text.len(), 0).map(|_| ())
+}
+
+/// Overwrite a chunk in an existing saved file, or extend it from its current
+/// end. This process needs a file write grant.
+pub fn write_at(name: &str, offset: u64, text: &str) -> Result<(), FileError> {
+    if text.len() > MAX_FILE_WRITE_CHUNK {
+        return Err(FileError::TooLong);
+    }
+    let mut packet = [0; MAX_NAME + MAX_FILE_WRITE_CHUNK];
+    let length = put_name(&mut packet, name)?;
+    packet[length..length + text.len()].copy_from_slice(text.as_bytes());
+    transfer(TASK_WRITE_FILE_AT, &mut packet, length, text.len(), offset).map(|_| ())
 }
 
 /// Remove a saved file. This process needs a file write grant.
@@ -139,6 +152,7 @@ fn transfer(
         TASK_OK => Ok(received),
         TASK_BAD_ARGUMENT => Err(FileError::InvalidRequest),
         TASK_INVALID_FILE_NAME => Err(FileError::InvalidName),
+        TASK_INVALID_FILE_OFFSET => Err(FileError::InvalidOffset),
         TASK_FILE_MISSING => Err(FileError::NotFound),
         TASK_FILE_EXISTS => Err(FileError::AlreadyExists),
         TASK_BUFFER_TOO_SMALL => Err(FileError::BufferTooSmall),
