@@ -84,7 +84,9 @@ fn full_pool_returns_the_unconsumed_frame() {
         length: count as u64 * FRAME_SIZE,
         kind: USABLE,
     }];
-    let mut allocator = FrameAllocator::new(&regions, 0x10_0000..0x10_1000).unwrap();
+    let kernel_start = regions[0].base + regions[0].length;
+    let mut allocator =
+        FrameAllocator::new(&regions, kernel_start..kernel_start + FRAME_SIZE).unwrap();
     let mut frames = (0..count)
         .map(|_| allocator.allocate().unwrap())
         .collect::<Vec<_>>();

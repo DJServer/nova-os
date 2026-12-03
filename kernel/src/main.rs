@@ -14,7 +14,7 @@ mod tasks;
 use core::{fmt::Write, mem::MaybeUninit, panic::PanicInfo};
 use nova_abi::{
     FRAME_SIZE, FrameAllocator, Region,
-    elf::{MAX_FILE_SIZE, UserElf},
+    elf::{MAX_FILE_SIZE, Permission, UserElf},
 };
 use nova_boot::MAX_MEMORY_ENTRIES;
 use nova_hal::{Serial, x86};
@@ -246,9 +246,18 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         serial,
         "User ELF: entry=0x{:x} text={} data={} bss={}",
         elf.entry,
-        elf.text.len(),
-        elf.data.len(),
-        elf.bss_bytes
+        elf.segments()
+            .filter(|s| s.permission == Permission::Execute)
+            .map(|s| s.bytes.len())
+            .sum::<usize>(),
+        elf.segments()
+            .filter(|s| s.permission == Permission::Write)
+            .map(|s| s.bytes.len())
+            .sum::<usize>(),
+        elf.segments()
+            .filter(|s| s.permission == Permission::Write)
+            .map(|s| s.memory_bytes - s.bytes.len())
+            .sum::<usize>()
     )
     .unwrap();
     if FRAME_PROBE {

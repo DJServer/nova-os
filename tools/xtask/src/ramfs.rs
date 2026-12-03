@@ -60,7 +60,7 @@ fn append(bytes: &mut Vec<u8>, name: &str, data: &[u8]) -> Result<()> {
         return Err(format!("invalid RAM filesystem name or file size: {name}").into());
     }
     bytes.push(name.len() as u8);
-    bytes.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
     bytes.extend_from_slice(name.as_bytes());
     bytes.extend_from_slice(data);
     Ok(())

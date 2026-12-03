@@ -1,5 +1,9 @@
 use core::{marker::PhantomData, mem::size_of, ops::Range, ptr};
-use nova_abi::{FRAME_SIZE, FrameAllocator, PhysicalFrame, elf::UserElf, user};
+use nova_abi::{
+    FRAME_SIZE, FrameAllocator, PhysicalFrame,
+    elf::{MAX_LOAD_PAGES, MAX_SEGMENTS, Permission, USER_END, UserElf},
+    user,
+};
 use nova_hal::x86;
 
 const PRESENT: u64 = 1;
@@ -10,23 +14,15 @@ const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const WINDOW_TABLE_ADDRESS: u64 = 0xffff_ff00_0000_0000;
 pub const FRAME_WINDOW_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + FRAME_SIZE;
 pub const FRAME_WORDS: usize = FRAME_SIZE as usize / size_of::<u64>();
-const TASK_TABLE_FRAMES: usize = 4;
 const PAGE_BYTES: usize = FRAME_SIZE as usize;
-const BASE_TASK_FRAMES: usize = TASK_TABLE_FRAMES + 2;
-pub const MAX_TASK_FRAMES: usize = BASE_TASK_FRAMES + user::MAX_SEGMENT_PAGES - 1;
+const LEAF_SPAN: u64 = 1 << 21;
+const DIRECTORY_SPAN: u64 = 1 << 30;
+const MAX_DIRECTORIES: usize = (USER_END / DIRECTORY_SPAN) as usize;
+// A segment is shorter than one leaf span and can touch at most two leaves.
+const MAX_LEAVES: usize = 2 * MAX_SEGMENTS + 1;
+const _: () = assert!(MAX_LOAD_PAGES as u64 * FRAME_SIZE < LEAF_SPAN);
+pub const MAX_TASK_FRAMES: usize = 2 + MAX_DIRECTORIES + MAX_LEAVES + MAX_LOAD_PAGES + 1;
 pub type TaskFrames = [Option<PhysicalFrame>; MAX_TASK_FRAMES];
-const _: () = {
-    assert!(user::TEXT_BASE >> 21 == user::STACK_BASE >> 21);
-    assert!(user::EXTENDED_TEXT_BASE >= user::STACK_TOP);
-    assert!(
-        user::EXTENDED_TEXT_BASE + FRAME_SIZE * user::MAX_SEGMENT_PAGES as u64
-            <= user::EXTENDED_DATA_BASE
-    );
-    assert!(
-        (user::EXTENDED_DATA_BASE + FRAME_SIZE * user::MAX_SEGMENT_PAGES as u64 - 1) >> 21
-            == user::TEXT_BASE >> 21
-    );
-};
 
 unsafe extern "C" {
     static __nova_kernel_start: u8;
@@ -52,52 +48,83 @@ pub struct KernelPageTables {
 }
 
 pub struct TaskAddressSpace {
-    tables: [PhysicalFrame; TASK_TABLE_FRAMES],
-    data: PhysicalFrame,
-    stack: PhysicalFrame,
-    extra_data: [Option<PhysicalFrame>; user::MAX_SEGMENT_PAGES - 1],
+    frames: TaskFrames,
+    stack: usize,
+    data: Option<usize>,
     pub entry: u64,
 }
 
 impl TaskAddressSpace {
     pub fn root(&self) -> u64 {
-        self.tables[0].start()
+        frame_address(&self.frames, 0)
     }
 
     pub fn stack_frame(&self) -> u64 {
-        self.stack.start()
+        frame_address(&self.frames, self.stack)
     }
 
     pub fn data_frame(&self) -> u64 {
-        self.data.start()
+        self.data
+            .map_or(0, |index| frame_address(&self.frames, index))
     }
 
     pub fn into_frames(self) -> TaskFrames {
-        let mut primary = self.tables.into_iter().chain([self.data, self.stack]);
-        let mut extra = self.extra_data.into_iter();
-        core::array::from_fn(|_| primary.next().or_else(|| extra.next().flatten()))
+        self.frames
+    }
+}
+
+struct UserTables {
+    directories: [u64; MAX_DIRECTORIES],
+    directory_count: usize,
+    leaves: [u64; MAX_LEAVES],
+    leaf_count: usize,
+}
+
+impl UserTables {
+    fn for_elf(elf: &UserElf<'_>) -> Self {
+        let mut tables = Self {
+            directories: [0; MAX_DIRECTORIES],
+            directory_count: 0,
+            leaves: [0; MAX_LEAVES],
+            leaf_count: 0,
+        };
+        tables.add(user::STACK_BASE);
+        for segment in elf.segments() {
+            tables.add(segment.base);
+            tables.add(segment.page_end() - FRAME_SIZE);
+        }
+        tables
+    }
+
+    fn add(&mut self, address: u64) {
+        let directory = address & !(DIRECTORY_SPAN - 1);
+        if !self.directories[..self.directory_count].contains(&directory) {
+            self.directories[self.directory_count] = directory;
+            self.directory_count += 1;
+        }
+        let leaf = address & !(LEAF_SPAN - 1);
+        if !self.leaves[..self.leaf_count].contains(&leaf) {
+            self.leaves[self.leaf_count] = leaf;
+            self.leaf_count += 1;
+        }
+    }
+
+    fn data_start(&self) -> usize {
+        2 + self.directory_count + self.leaf_count
     }
 }
 
 pub struct TaskTemplate {
     upper: [u64; 256],
-    code: [Option<PhysicalFrame>; user::MAX_SEGMENT_PAGES],
-    text_base: u64,
-    data_base: u64,
-    data: &'static [u8],
-    data_pages: usize,
-    entry: u64,
+    shared: [Option<PhysicalFrame>; MAX_LOAD_PAGES],
+    elf: UserElf<'static>,
+    tables: UserTables,
+    writable_pages: usize,
 }
 
 impl TaskTemplate {
     pub fn owned_frames(&self) -> usize {
-        BASE_TASK_FRAMES + self.data_pages - 1
-    }
-
-    pub fn reserve(&self, allocator: &mut FrameAllocator<'_>) -> Option<TaskFrames> {
-        let mut frames = [const { None }; MAX_TASK_FRAMES];
-        allocator.allocate_into(&mut frames[..self.owned_frames()])?;
-        Some(frames)
+        self.tables.data_start() + self.writable_pages + 1
     }
 
     pub fn allocate(
@@ -105,68 +132,132 @@ impl TaskTemplate {
         allocator: &mut FrameAllocator<'_>,
         window: &mut FrameWindow,
     ) -> Result<TaskAddressSpace, &'static str> {
-        let frames = self
-            .reserve(allocator)
+        let mut frames = [const { None }; MAX_TASK_FRAMES];
+        allocator
+            .allocate_into(&mut frames[..self.owned_frames()])
             .ok_or("out of address-space frames")?;
-        self.rebuild(window, frames)
+        self.rebuild(window, allocator, frames)
     }
 
     pub fn rebuild(
         &self,
         window: &mut FrameWindow,
-        frames: TaskFrames,
+        allocator: &mut FrameAllocator<'_>,
+        mut frames: TaskFrames,
     ) -> Result<TaskAddressSpace, &'static str> {
-        let [
-            root,
-            pdpt,
-            directory,
-            leaf,
-            data,
+        let data_start = self.tables.data_start();
+        let stack = data_start + self.writable_pages;
+        if let Err(error) = self.initialize(window, &mut frames, stack) {
+            release_unpublished(allocator, frames);
+            return Err(error);
+        }
+        Ok(TaskAddressSpace {
+            frames,
             stack,
-            mut extra_data @ ..,
-        ] = frames;
-        let [root, pdpt, directory, leaf, data, stack] = [root, pdpt, directory, leaf, data, stack]
-            .map(|frame| frame.expect("reserved task frame"));
+            data: (self.writable_pages != 0).then_some(data_start),
+            entry: self.elf.entry,
+        })
+    }
+
+    fn initialize(
+        &self,
+        window: &mut FrameWindow,
+        frames: &mut TaskFrames,
+        stack: usize,
+    ) -> Result<(), &'static str> {
+        let mut writable = self.tables.data_start();
+        for segment in self
+            .elf
+            .segments()
+            .filter(|s| s.permission == Permission::Write)
+        {
+            for page in 0..segment.pages() {
+                initialize_bytes(
+                    window,
+                    &mut frames[writable],
+                    page_bytes(segment.bytes, page),
+                )?;
+                writable += 1;
+            }
+        }
+        initialize_bytes(window, &mut frames[stack], &[])?;
+
         let branch = PRESENT | WRITE | USER;
         let mut words = [0; FRAME_WORDS];
         words[256..].copy_from_slice(&self.upper);
-        words[table_index(user::TEXT_BASE, 39)] = pdpt.start() | branch;
-        let root = initialize_table(window, root, &words)?;
+        words[0] = frame_address(frames, 1) | branch;
+        initialize_table(window, &mut frames[0], &words)?;
+
+        let directories = &self.tables.directories[..self.tables.directory_count];
+        let leaves = &self.tables.leaves[..self.tables.leaf_count];
+        let leaf_start = 2 + directories.len();
         words.fill(0);
-        words[table_index(user::TEXT_BASE, 30)] = directory.start() | branch;
-        let pdpt = initialize_table(window, pdpt, &words)?;
-        words.fill(0);
-        words[table_index(user::TEXT_BASE, 21)] = leaf.start() | branch;
-        let directory = initialize_table(window, directory, &words)?;
-        words.fill(0);
-        let text_index = table_index(self.text_base, 12);
-        for (index, frame) in self.code.iter().flatten().enumerate() {
-            words[text_index + index] = frame.start() | PRESENT | USER;
+        for (index, &directory) in directories.iter().enumerate() {
+            words[table_index(directory, 30)] = frame_address(frames, 2 + index) | branch;
         }
-        let data_index = table_index(self.data_base, 12);
-        let data_flags = branch | NO_EXECUTE;
-        words[data_index] = data.start() | data_flags;
-        for (index, slot) in extra_data[..self.data_pages - 1].iter_mut().enumerate() {
-            let page = index + 1;
-            let frame = slot.take().expect("reserved data frame");
-            words[data_index + page] = frame.start() | data_flags;
-            *slot = Some(initialize_bytes(
-                window,
-                frame,
-                page_bytes(self.data, page),
-            )?);
+        initialize_table(window, &mut frames[1], &words)?;
+
+        for (index, &directory) in directories.iter().enumerate() {
+            words.fill(0);
+            for (leaf_index, &leaf) in leaves.iter().enumerate() {
+                if leaf & !(DIRECTORY_SPAN - 1) == directory {
+                    words[table_index(leaf, 21)] =
+                        frame_address(frames, leaf_start + leaf_index) | branch;
+                }
+            }
+            initialize_table(window, &mut frames[2 + index], &words)?;
         }
-        words[table_index(user::STACK_BASE, 12)] = stack.start() | data_flags;
-        let leaf = initialize_table(window, leaf, &words)?;
-        let data = initialize_bytes(window, data, page_bytes(self.data, 0))?;
-        let stack = initialize_bytes(window, stack, &[])?;
-        Ok(TaskAddressSpace {
-            tables: [root, pdpt, directory, leaf],
-            data,
-            stack,
-            extra_data,
-            entry: self.entry,
-        })
+
+        for (index, &leaf) in leaves.iter().enumerate() {
+            words.fill(0);
+            let mut writable = self.tables.data_start();
+            let mut shared = 0;
+            for segment in self.elf.segments() {
+                let (backing, offset, flags) = match segment.permission {
+                    Permission::Write => {
+                        let offset = writable;
+                        writable += segment.pages();
+                        (&frames[..], offset, PRESENT | USER | WRITE | NO_EXECUTE)
+                    }
+                    Permission::Execute | Permission::ReadOnly => {
+                        let offset = shared;
+                        shared += segment.pages();
+                        let nx = if segment.permission == Permission::ReadOnly {
+                            NO_EXECUTE
+                        } else {
+                            0
+                        };
+                        (&self.shared[..], offset, PRESENT | USER | nx)
+                    }
+                };
+                let first = segment.base.max(leaf);
+                let end = segment.page_end().min(leaf + LEAF_SPAN);
+                for address in (first..end).step_by(PAGE_BYTES) {
+                    let page = ((address - segment.base) / FRAME_SIZE) as usize;
+                    words[table_index(address, 12)] = frame_address(backing, offset + page) | flags;
+                }
+            }
+            if user::STACK_BASE & !(LEAF_SPAN - 1) == leaf {
+                words[table_index(user::STACK_BASE, 12)] =
+                    frame_address(frames, stack) | PRESENT | USER | WRITE | NO_EXECUTE;
+            }
+            initialize_table(window, &mut frames[leaf_start + index], &words)?;
+        }
+        Ok(())
+    }
+}
+
+fn frame_address(frames: &[Option<PhysicalFrame>], index: usize) -> u64 {
+    frames[index].as_ref().expect("reserved frame").start()
+}
+
+fn release_unpublished(
+    allocator: &mut FrameAllocator<'_>,
+    frames: impl IntoIterator<Item = Option<PhysicalFrame>>,
+) {
+    for frame in frames.into_iter().flatten() {
+        // SAFETY: The task root was never active or published and all scratch guards have dropped.
+        unsafe { allocator.release(frame) }.expect("rollback frames exceed recycled pool");
     }
 }
 
@@ -180,36 +271,43 @@ fn allocate_frame(allocator: &mut FrameAllocator<'_>) -> Result<PhysicalFrame, &
     allocator.allocate().ok_or("out of address-space frames")
 }
 
+fn initialize_slot(
+    window: &mut FrameWindow,
+    slot: &mut Option<PhysicalFrame>,
+    initialize: impl FnOnce(&mut MappedFrame<'_>) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut frame = WindowFrame::new(slot.take().expect("reserved frame"));
+    let result = window.with_frame(&mut frame, initialize);
+    *slot = Some(frame.into_physical());
+    result?
+}
+
 fn initialize_table(
     window: &mut FrameWindow,
-    frame: PhysicalFrame,
+    slot: &mut Option<PhysicalFrame>,
     words: &[u64; FRAME_WORDS],
-) -> Result<PhysicalFrame, &'static str> {
-    let mut mapped = WindowFrame::new(frame);
-    window.with_frame(&mut mapped, |page| {
+) -> Result<(), &'static str> {
+    initialize_slot(window, slot, |page| {
         for (index, &word) in words.iter().enumerate().filter(|(_, word)| **word != 0) {
             page.write_word(index, word)?;
         }
         Ok(())
-    })??;
-    Ok(mapped.into_physical())
+    })
 }
 
 fn initialize_bytes(
     window: &mut FrameWindow,
-    frame: PhysicalFrame,
+    slot: &mut Option<PhysicalFrame>,
     bytes: &[u8],
-) -> Result<PhysicalFrame, &'static str> {
-    let mut mapped = WindowFrame::new(frame);
-    window.with_frame(&mut mapped, |page| {
+) -> Result<(), &'static str> {
+    initialize_slot(window, slot, |page| {
         for (index, chunk) in bytes.chunks(size_of::<u64>()).enumerate() {
             let mut word = [0; size_of::<u64>()];
             word[..chunk.len()].copy_from_slice(chunk);
             page.write_word(index, u64::from_le_bytes(word))?;
         }
         Ok(())
-    })??;
-    Ok(mapped.into_physical())
+    })
 }
 
 impl KernelPageTables {
@@ -306,23 +404,36 @@ impl KernelPageTables {
         allocator: &mut FrameAllocator<'_>,
         elf: UserElf<'static>,
     ) -> Result<TaskTemplate, &'static str> {
-        let mut code = [const { None }; user::MAX_SEGMENT_PAGES];
-        let text_pages = elf.text_memory_bytes.div_ceil(PAGE_BYTES);
+        let tables = UserTables::for_elf(&elf);
+        let writable_pages = elf
+            .segments()
+            .filter(|s| s.permission == Permission::Write)
+            .map(|segment| segment.pages())
+            .sum::<usize>();
+        let shared_pages =
+            elf.segments().map(|segment| segment.pages()).sum::<usize>() - writable_pages;
+        let mut shared = [const { None }; MAX_LOAD_PAGES];
         allocator
-            .allocate_into(&mut code[..text_pages])
-            .ok_or("out of user text frames")?;
-        for (page, slot) in code[..text_pages].iter_mut().enumerate() {
-            let frame = slot.take().expect("reserved text frame");
-            *slot = Some(initialize_bytes(window, frame, page_bytes(elf.text, page))?);
+            .allocate_into(&mut shared[..shared_pages])
+            .ok_or("out of shared ELF frames")?;
+        let mut index = 0;
+        for segment in elf.segments().filter(|s| s.permission != Permission::Write) {
+            for page in 0..segment.pages() {
+                if let Err(error) =
+                    initialize_bytes(window, &mut shared[index], page_bytes(segment.bytes, page))
+                {
+                    release_unpublished(allocator, shared);
+                    return Err(error);
+                }
+                index += 1;
+            }
         }
         Ok(TaskTemplate {
             upper: self.upper,
-            code,
-            text_base: elf.text_base,
-            data_base: elf.data_base,
-            data: elf.data,
-            data_pages: (elf.data.len() + elf.bss_bytes).div_ceil(PAGE_BYTES),
-            entry: elf.entry,
+            shared,
+            elf,
+            tables,
+            writable_pages,
         })
     }
 }

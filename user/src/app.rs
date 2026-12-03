@@ -45,8 +45,10 @@ core::arch::global_asm!(
         ud2
     .Lmessage: .asciz "Hello from a RAM filesystem program!\n"
     .if {fault}
-        .org 4096
+        .org 65536
     .Lextended:
+        cmp byte ptr [rip + .Lreadonly], 0x3c
+        jne .Lbad_mapping
         cmp byte ptr [rip + .Lsecond_page], 0xa5
         jne .Lbad_mapping
         cmp byte ptr [rip + .Lzero_page], 0
@@ -58,8 +60,15 @@ core::arch::global_asm!(
         je .Lwrite_text
         cmp rdi, 5
         je .Lexecute_data
+        cmp rdi, 6
+        je .Lwrite_readonly
+        xor eax, eax
+        cmp rdi, 3
+        jne .Lfinish
         movabs rax, 0xfedcba9876543210
+    .Lfinish:
         int {exit}
+        ud2
     .Lbad_mapping:
         mov eax, 99
         int {exit}
@@ -71,6 +80,9 @@ core::arch::global_asm!(
     .Lexecute_data:
         lea rax, [rip + .Lsecond_page]
         jmp rax
+    .Lwrite_readonly:
+        mov byte ptr [rip + .Lreadonly], 0x90
+        jmp .Lbad_mapping
     .endif
     .section .data.user,"aw"
     .Linitialized: .byte 0x5a
@@ -80,6 +92,8 @@ core::arch::global_asm!(
         .section .bss.user,"aw",@nobits
         .zero 4095
     .Lzero_page: .zero 1
+        .section .rodata.probe,"a"
+    .Lreadonly: .byte 0x3c
     .endif
     "#,
     fault = const cfg!(feature = "shell-app-fault-probe") as u8,

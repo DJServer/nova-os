@@ -4,21 +4,47 @@ use crate::{FRAME_SIZE, user};
 
 const HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
-const PROGRAM_HEADER_COUNT: usize = 2;
-pub const MAX_FILE_SIZE: usize = 48 * 1024;
+pub const MAX_SEGMENTS: usize = 8;
+pub const MAX_LOAD_PAGES: usize = 64;
+pub const MAX_FILE_SIZE: usize = 320 * 1024;
+const MIN_LOAD_ADDRESS: u64 = 0x1_0000;
+pub const USER_END: u64 = 1 << 32;
 
-/// The supported static x86_64 user image, with bounded RX text and RW data segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    ReadOnly,
+    Execute,
+    Write,
+}
+
+#[derive(Clone, Copy)]
+pub struct Segment<'a> {
+    pub base: u64,
+    pub bytes: &'a [u8],
+    pub memory_bytes: usize,
+    pub permission: Permission,
+}
+
+impl Segment<'_> {
+    pub fn pages(&self) -> usize {
+        self.memory_bytes.div_ceil(FRAME_SIZE as usize)
+    }
+
+    pub fn page_end(&self) -> u64 {
+        self.base + self.pages() as u64 * FRAME_SIZE
+    }
+}
+
 pub struct UserElf<'a> {
     pub entry: u64,
-    pub text_base: u64,
-    pub data_base: u64,
-    pub text: &'a [u8],
-    pub data: &'a [u8],
-    pub bss_bytes: usize,
-    pub text_memory_bytes: usize,
+    segments: [Option<Segment<'a>>; MAX_SEGMENTS],
 }
 
 impl<'a> UserElf<'a> {
+    pub fn segments(&self) -> impl Iterator<Item = Segment<'a>> + '_ {
+        self.segments.iter().copied().flatten()
+    }
+
     pub fn parse(bytes: &'a [u8]) -> Result<Self, &'static str> {
         if !(HEADER_SIZE..=MAX_FILE_SIZE).contains(&bytes.len())
             || !bytes.starts_with(b"\x7fELF\x02\x01\x01")
@@ -27,77 +53,111 @@ impl<'a> UserElf<'a> {
             || u32::from_le_bytes(field(bytes, 20)) != 1
             || usize::from(u16::from_le_bytes(field(bytes, 52))) != HEADER_SIZE
             || usize::from(u16::from_le_bytes(field(bytes, 54))) != PROGRAM_HEADER_SIZE
-            || usize::from(u16::from_le_bytes(field(bytes, 56))) != PROGRAM_HEADER_COUNT
         {
             return Err("unsupported ELF header");
         }
         let entry = u64::from_le_bytes(field(bytes, 24));
+        let count = usize::from(u16::from_le_bytes(field(bytes, 56)));
+        if !(1..=MAX_SEGMENTS).contains(&count) {
+            return Err("unsupported ELF program header count");
+        }
         let offset = usize::try_from(u64::from_le_bytes(field(bytes, 32)))
             .map_err(|_| "invalid ELF program header table")?;
         let table_end = offset
-            .checked_add(PROGRAM_HEADER_SIZE * PROGRAM_HEADER_COUNT)
+            .checked_add(PROGRAM_HEADER_SIZE * count)
             .filter(|&end| offset >= HEADER_SIZE && end <= bytes.len())
             .ok_or("invalid ELF program header table")?;
-        let (text_header, data_header) = bytes[offset..table_end].split_at(PROGRAM_HEADER_SIZE);
-        let text_base = u64::from_le_bytes(field(text_header, 16));
-        let (data_base, capacity) = match text_base {
-            user::TEXT_BASE => (user::DATA_BASE, FRAME_SIZE),
-            user::EXTENDED_TEXT_BASE => (
-                user::EXTENDED_DATA_BASE,
-                FRAME_SIZE * user::MAX_SEGMENT_PAGES as u64,
-            ),
-            _ => return Err("unsupported ELF address layout"),
-        };
-        let (text, text_memory_bytes) =
-            segment(text_header, text_base, 5, capacity, table_end, bytes.len())?;
-        let (data, data_memory_bytes) =
-            segment(data_header, data_base, 6, capacity, table_end, bytes.len())?;
-        if text.end > data.start {
-            return Err("overlapping or unordered ELF file ranges");
+
+        let mut segments: [Option<Segment<'a>>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+        let mut extents = [const { 0..0 }; MAX_SEGMENTS];
+        let mut pages = 0;
+        for (index, header) in bytes[offset..table_end]
+            .as_chunks::<PROGRAM_HEADER_SIZE>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let (segment, extent) = segment(header, bytes, table_end)?;
+            if segments[..index].iter().flatten().any(|prior| {
+                overlaps(
+                    segment.base..segment.page_end(),
+                    prior.base..prior.page_end(),
+                )
+            }) || (!extent.is_empty()
+                && extents[..index].iter().any(|prior| {
+                    !prior.is_empty() && overlaps(extent.start..extent.end, prior.start..prior.end)
+                }))
+            {
+                return Err("overlapping ELF segments");
+            }
+            pages += segment.pages();
+            if pages > MAX_LOAD_PAGES {
+                return Err("ELF exceeds the load page budget");
+            }
+            segments[index] = Some(segment);
+            extents[index] = extent;
         }
-        if !(text_base..text_base + text.len() as u64).contains(&entry) {
-            return Err("ELF entry lies outside file-backed text");
+
+        let elf = Self { entry, segments };
+        if !elf.segments().any(|segment| {
+            segment.permission == Permission::Execute
+                && (segment.base..segment.base + segment.bytes.len() as u64).contains(&entry)
+        }) {
+            return Err("ELF entry lies outside file-backed executable pages");
         }
-        Ok(Self {
-            entry,
-            text_base,
-            data_base,
-            text_memory_bytes,
-            bss_bytes: data_memory_bytes - data.len(),
-            text: &bytes[text],
-            data: &bytes[data],
-        })
+        Ok(elf)
     }
 }
 
-fn segment(
+fn segment<'a>(
     header: &[u8],
-    base: u64,
-    permissions: u32,
-    capacity: u64,
+    bytes: &'a [u8],
     table_end: usize,
-    file_size: usize,
-) -> Result<(Range<usize>, usize), &'static str> {
+) -> Result<(Segment<'a>, Range<usize>), &'static str> {
+    let permission = match u32::from_le_bytes(field(header, 4)) {
+        4 => Permission::ReadOnly,
+        5 => Permission::Execute,
+        6 => Permission::Write,
+        _ => return Err("unsupported ELF segment permissions"),
+    };
+    let offset = u64::from_le_bytes(field(header, 8));
+    let base = u64::from_le_bytes(field(header, 16));
     let size = u64::from_le_bytes(field(header, 32));
-    let memory_size = u64::from_le_bytes(field(header, 40));
+    let memory = u64::from_le_bytes(field(header, 40));
+    let align = u64::from_le_bytes(field(header, 48));
     if u32::from_le_bytes(field(header, 0)) != 1
-        || u32::from_le_bytes(field(header, 4)) != permissions
-        || u64::from_le_bytes(field(header, 16)) != base
-        || u64::from_le_bytes(field(header, 48)) != FRAME_SIZE
-        || !(1..=capacity).contains(&memory_size)
-        || size > memory_size
+        || !(MIN_LOAD_ADDRESS..USER_END).contains(&base)
+        || !base.is_multiple_of(FRAME_SIZE)
+        || !offset.is_multiple_of(FRAME_SIZE)
+        || (align > 1 && (!align.is_power_of_two() || base % align != offset % align))
+        || !(1..=MAX_LOAD_PAGES as u64 * FRAME_SIZE).contains(&memory)
+        || size > memory
     {
         return Err("unsupported ELF load segment");
     }
-    let offset = usize::try_from(u64::from_le_bytes(field(header, 8)))
-        .map_err(|_| "ELF segment lies outside the file")?;
-    let end = offset
+
+    let end = base + memory.div_ceil(FRAME_SIZE) * FRAME_SIZE;
+    if end > USER_END || overlaps(base..end, user::STACK_GUARD..user::STACK_TOP) {
+        return Err("ELF load segment overlaps reserved virtual memory");
+    }
+    let start = usize::try_from(offset).map_err(|_| "ELF segment lies outside the file")?;
+    let end = start
         .checked_add(size as usize)
-        .filter(|&end| {
-            offset >= table_end && end <= file_size && offset.is_multiple_of(FRAME_SIZE as usize)
-        })
-        .ok_or("ELF segment lies outside the file or is misaligned")?;
-    Ok((offset..end, memory_size as usize))
+        .filter(|&end| (size == 0 || start >= table_end) && end <= bytes.len())
+        .ok_or("ELF segment lies outside the file")?;
+    Ok((
+        Segment {
+            base,
+            bytes: &bytes[start..end],
+            memory_bytes: memory as usize,
+            permission,
+        },
+        start..end,
+    ))
+}
+
+fn overlaps<T: Ord>(left: Range<T>, right: Range<T>) -> bool {
+    left.start < right.end && right.start < left.end
 }
 
 fn field<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {

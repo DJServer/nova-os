@@ -605,7 +605,11 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
         let task = runtime
             .programs
             .template
-            .rebuild(&mut runtime.programs.window, frames)
+            .rebuild(
+                &mut runtime.programs.window,
+                &mut runtime.programs.allocator,
+                frames,
+            )
             .expect("rebuild service");
         let addresses = (
             task.root(),

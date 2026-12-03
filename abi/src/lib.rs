@@ -9,7 +9,7 @@ pub mod storage;
 pub mod user;
 
 pub const FRAME_SIZE: u64 = 4096;
-pub const RECYCLED_FRAME_CAPACITY: usize = 36;
+pub const RECYCLED_FRAME_CAPACITY: usize = 352;
 pub const USABLE: u64 = 0;
 pub const BOOTLOADER_RECLAIMABLE: u64 = 5;
 

@@ -1,4 +1,8 @@
-use nova_abi::{FRAME_SIZE, elf::UserElf, user};
+use nova_abi::{
+    FRAME_SIZE,
+    elf::{MAX_LOAD_PAGES, Permission, USER_END, UserElf},
+    user,
+};
 
 const TEXT_HEADER: usize = 64;
 const DATA_HEADER: usize = TEXT_HEADER + 56;
@@ -54,9 +58,12 @@ fn reads_the_file_entry_and_zero_fill_extent() {
     let bytes = elf();
     let parsed = UserElf::parse(&bytes).unwrap();
     assert_eq!(parsed.entry, user::TEXT_BASE + 1);
-    assert_eq!(parsed.text, [0xcc, 0xc3]);
-    assert_eq!(parsed.data, [13, 37]);
-    assert_eq!(parsed.bss_bytes, 2);
+    let mut segments = parsed.segments();
+    let text = segments.next().unwrap();
+    let data = segments.next().unwrap();
+    assert_eq!(text.bytes, [0xcc, 0xc3]);
+    assert_eq!(data.bytes, [13, 37]);
+    assert_eq!(data.memory_bytes - data.bytes.len(), 2);
 }
 
 #[test]
@@ -72,7 +79,7 @@ fn bounds_checks_headers_and_file_extents() {
         (DATA_HEADER + 8, (DATA_OFFSET + 1) as u64),
         (DATA_HEADER + 8, TEXT_OFFSET as u64),
         (DATA_HEADER + 32, 5),
-        (DATA_HEADER + 40, FRAME_SIZE + 1),
+        (DATA_HEADER + 40, 0),
     ] {
         let mut bytes = bytes.clone();
         write(&mut bytes, offset, &value.to_le_bytes());
@@ -104,38 +111,49 @@ fn rejects_wrong_machine_permissions_mappings_and_entry() {
 }
 
 #[test]
-fn extended_layout_has_bounded_segments_and_a_file_backed_entry() {
-    let capacity = FRAME_SIZE * user::MAX_SEGMENT_PAGES as u64;
+fn loads_sparse_segments_with_independent_permissions_under_one_page_budget() {
+    const RODATA_HEADER: usize = DATA_HEADER + 56;
     let mut bytes = elf();
-    let data_offset = TEXT_OFFSET as u64 + capacity;
-    bytes.resize((data_offset + FRAME_SIZE + 1) as usize, 0);
-    let entry = user::EXTENDED_TEXT_BASE + capacity - 1;
+    let text_base = 0x5ff000;
+    let data_base = 0x4200_0000;
+    let rodata_offset = DATA_OFFSET + 4096;
+    bytes.resize(rodata_offset + 2, 0);
+    write(&mut bytes, 56, &3_u16.to_le_bytes());
+    set_load(&mut bytes, RODATA_HEADER, 4, rodata_offset as u64, 0x800000);
+    let text_pages = 20_u64;
     for (offset, value) in [
-        (24, entry),
-        (TEXT_HEADER + 16, user::EXTENDED_TEXT_BASE),
-        (TEXT_HEADER + 32, capacity),
-        (TEXT_HEADER + 40, capacity),
-        (DATA_HEADER + 8, data_offset),
-        (DATA_HEADER + 16, user::EXTENDED_DATA_BASE),
-        (DATA_HEADER + 32, FRAME_SIZE + 1),
-        (DATA_HEADER + 40, capacity),
+        (24, text_base + 1),
+        (TEXT_HEADER + 16, text_base),
+        (TEXT_HEADER + 40, FRAME_SIZE * text_pages),
+        (DATA_HEADER + 16, data_base),
+        (
+            DATA_HEADER + 40,
+            FRAME_SIZE * (MAX_LOAD_PAGES as u64 - text_pages - 1),
+        ),
     ] {
         write(&mut bytes, offset, &value.to_le_bytes());
     }
     let parsed = UserElf::parse(&bytes).unwrap();
-    assert_eq!(parsed.entry, entry);
-    assert_eq!(parsed.text_base, user::EXTENDED_TEXT_BASE);
-    assert_eq!(parsed.data_base, user::EXTENDED_DATA_BASE);
-    assert_eq!(parsed.text_memory_bytes, capacity as usize);
-    assert_eq!(parsed.bss_bytes, (capacity - FRAME_SIZE - 1) as usize);
+    let segments: Vec<_> = parsed.segments().collect();
+    assert_eq!(segments[0].base, text_base);
+    assert_eq!(segments[0].permission, Permission::Execute);
+    assert_eq!(segments[0].pages(), text_pages as usize);
+    assert_eq!(segments[1].base, data_base);
+    assert_eq!(segments[1].permission, Permission::Write);
+    assert_eq!(segments[2].permission, Permission::ReadOnly);
 
     for (offset, value) in [
-        (24, user::EXTENDED_DATA_BASE),
-        (TEXT_HEADER + 32, capacity - 1),
-        (TEXT_HEADER + 40, capacity + 1),
-        (DATA_HEADER + 8, data_offset - FRAME_SIZE),
-        (DATA_HEADER + 16, user::DATA_BASE),
-        (DATA_HEADER + 40, capacity + 1),
+        (24, text_base + 2),
+        (24, 0x800000),
+        (DATA_HEADER + 16, text_base + FRAME_SIZE),
+        (DATA_HEADER + 16, user::STACK_GUARD),
+        (DATA_HEADER + 16, USER_END - FRAME_SIZE),
+        (DATA_HEADER + 16, USER_END),
+        (DATA_HEADER + 16, data_base + 1),
+        (
+            DATA_HEADER + 40,
+            FRAME_SIZE * (MAX_LOAD_PAGES as u64 - text_pages - 1) + 1,
+        ),
     ] {
         let mut malformed = bytes.clone();
         write(&mut malformed, offset, &value.to_le_bytes());
@@ -144,4 +162,17 @@ fn extended_layout_has_bounded_segments_and_a_file_backed_entry() {
             "field {offset} = {value}"
         );
     }
+}
+
+#[test]
+fn keeps_the_previous_extended_addresses_valid() {
+    let mut bytes = elf();
+    for (offset, value) in [
+        (24, user::EXTENDED_TEXT_BASE),
+        (TEXT_HEADER + 16, user::EXTENDED_TEXT_BASE),
+        (DATA_HEADER + 16, user::EXTENDED_DATA_BASE),
+    ] {
+        write(&mut bytes, offset, &value.to_le_bytes());
+    }
+    assert!(UserElf::parse(&bytes).is_ok());
 }

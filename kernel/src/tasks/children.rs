@@ -209,13 +209,10 @@ fn spawn(
             programs.hello.as_ref().expect("validated child ELF")
         };
         let owned = template.owned_frames();
-        let frames = template
-            .reserve(&mut programs.allocator)
-            .ok_or(TASK_NO_MEMORY)?;
-        let reused = recycled - programs.allocator.recycled_frames();
         let task = template
-            .rebuild(&mut programs.window, frames)
-            .expect("cannot map owned child frames");
+            .allocate(&mut programs.allocator, &mut programs.window)
+            .map_err(|_| TASK_NO_MEMORY)?;
+        let reused = recycled - programs.allocator.recycled_frames();
         assert!(runtime.tasks[slot].is_none() && runtime.runnable[slot].is_none());
         let context = x86::UserContext::initial(task.entry, STACK_TOP, id, 0);
         let context = match mode {
