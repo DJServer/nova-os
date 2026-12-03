@@ -9,6 +9,11 @@ core::arch::global_asm!(
     .global _start
     _start:
     .if {fault}
+        # First launch raises #UD. The next reports a status with high bits set.
+        cmp rdi, 2
+        je .Lfailed
+        movabs rax, 0xfedcba9876543210
+        int {exit}
         ud2
     .endif
         cmp byte ptr [rip + .Linitialized], 0x5a

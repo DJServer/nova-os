@@ -33,7 +33,7 @@ core::arch::global_asm!(
     file_too_long = const user::TASK_FILE_TOO_LONG,
     bad_argument = const user::TASK_BAD_ARGUMENT,
     spawn = const user::TASK_SPAWN,
-    wait = const user::TASK_WAIT,
+    wait = const user::TASK_WAIT_DETAIL,
     exited = const user::TASK_EXITED,
     failed = const user::TASK_FAILED,
     faulted = const user::TASK_FAULTED,

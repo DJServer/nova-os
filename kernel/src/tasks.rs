@@ -778,7 +778,8 @@ pub fn terminal_trap(
             } else {
                 TASK_FAULTED
             };
-            children::complete(serial, index, outcome);
+            let detail = if exited { marker } else { vector };
+            children::complete(serial, index, children::Completion { outcome, detail });
         } else {
             children::cancel_all(serial);
         }

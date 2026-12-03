@@ -426,17 +426,26 @@ fn test_shell(disk: &Path) -> Result<()> {
     if !shell.disjoint(&faulty)
         || !fault.contains("User FAULT: task=2 vector=6 ")
         || !fault.contains("Task child: id=2 faulted\n")
-        || !fault.ends_with("Program faulted.\r\n")
+        || !fault.ends_with("Program faulted. Vector 0x0000000000000006\r\n")
     {
         return Err("faulting executable did not return to the shell".into());
     }
     verify_reclaimed(&fault, 2, root, Some(faulty.root))?;
-    let good = guest.command_at_prompt(SHELL_PROMPT, b"run hello.elf\r", commands.len() + 2)?;
+    let failure = guest.command_at_prompt(SHELL_PROMPT, b"run fault.elf\r", commands.len() + 2)?;
+    let failed = verify_task_launch_at(&failure, 2, TEXT_BASE)?;
+    if !shell.disjoint(&failed)
+        || !failure.contains("Task child: id=3 failed\n")
+        || !failure.ends_with("Program returned an error. Status 0xfedcba9876543210\r\n")
+    {
+        return Err("shell lost the child's full exit status".into());
+    }
+    verify_reclaimed(&failure, 2, root, Some(failed.root))?;
+    let good = guest.command_at_prompt(SHELL_PROMPT, b"run hello.elf\r", commands.len() + 3)?;
     let app = verify_task_launch_at(&good, 2, TEXT_BASE)?;
     if !shell.disjoint(&app)
-        || !good.contains("Task spawn: id=3 executable=1 reused=6\n")
+        || !good.contains("Task spawn: id=4 executable=1 reused=6\n")
         || !good.contains("Hello from a RAM filesystem program!\r\n")
-        || !good.contains("Task child: id=3 exited\n")
+        || !good.contains("Task child: id=4 exited\n")
         || !good.ends_with("Program exited.\r\n")
     {
         return Err("shell failed to run a valid executable after a fault".into());

@@ -417,9 +417,23 @@ _start:
     jmp .Lmessage
 .Lchild_failed:
     lea rbx, [rip + .Lchild_failed_text]
-    jmp .Lmessage
+    jmp .Lchild_detail
 .Lchild_faulted:
     lea rbx, [rip + .Lchild_faulted_text]
+.Lchild_detail:
+    call .Lprint
+    lea rbx, [rip + .Lhex_digits]
+    mov r12d, 16
+.Lchild_digit:
+    rol rsi, 4
+    mov eax, esi
+    and eax, 0xf
+    movzx edi, byte ptr [rbx + rax]
+    call .Lwrite_byte
+    dec r12d
+    jnz .Lchild_digit
+    call .Lnewline
+    jmp .Lprompt
 .Lmessage:
     call .Lprint
     jmp .Lprompt
@@ -485,8 +499,9 @@ _start:
 .Linvalid_elf_text: .asciz "Invalid executable.\n"
 .Lstart_failed_text: .asciz "Could not start program.\n"
 .Lchild_exited_text: .asciz "Program exited.\n"
-.Lchild_failed_text: .asciz "Program returned an error.\n"
-.Lchild_faulted_text: .asciz "Program faulted.\n"
+.Lchild_failed_text: .asciz "Program returned an error. Status 0x"
+.Lchild_faulted_text: .asciz "Program faulted. Vector 0x"
+.Lhex_digits: .ascii "0123456789abcdef"
 .Lerase: .byte 8, ' ', 8, 0
 
 .section .data.user,"aw"

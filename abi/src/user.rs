@@ -22,6 +22,7 @@ pub const TASK_GRANT_IPC: u64 = 3;
 pub const TASK_READ_CONSOLE: u64 = 4;
 pub const TASK_FILE_NAME: u64 = 5;
 pub const TASK_STORAGE: u64 = 6;
+pub const TASK_WAIT_DETAIL: u64 = 7;
 pub const EXECUTABLE_HELLO: u64 = 1;
 pub const EXECUTABLE_HEALTH: u64 = 2;
 pub const EXECUTABLE_WORKER: u64 = 3;

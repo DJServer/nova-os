@@ -191,6 +191,10 @@ impl UserContext {
         self.set_value(reply.value);
     }
 
+    pub fn set_auxiliary_value(&mut self, value: u64) {
+        self.rsi = value;
+    }
+
     pub fn instruction_pointer(&self) -> u64 {
         self.rip
     }

@@ -29,6 +29,7 @@
 | 025 Virtual data disk | Add polled ATA sector I/O and a persistent shell note. Verify that a fresh guest reads the latest note from the same disk. |
 | 026 Persistent named files | Store a bounded directory of text files on the existing data disk. Verify listing, replacement, deletion and recovery while preserving the earlier note format. |
 | 027 Multiline files | Append lines across separate shell commands, persist longer files in packed directory snapshots and recover across legacy and packed versions. |
+| 028 Child completion details | Carry the full exit status or CPU exception vector from a shell child to its parent and preserve the original wait ABI. Verify fault recovery, a nonzero 64-bit status and successful reuse of the private frames. |
 | Following milestones | Extend the file format, storage service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. General ELF loading and transferable capabilities remain open.

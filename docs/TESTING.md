@@ -31,7 +31,7 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Console halt, 128 MiB | Explicit `halt` stops at the prompt before any task starts. | 59 |
 | Console rejects hello, 128 MiB | A malformed second module is unavailable to the direct command and launcher. The demo and `init` use their validated ELF and return to the same prompt. End with `halt`. | 59 |
 | Launcher child fault, 128 MiB | Both children take vector 6 in user mode. The launcher verifies two fault results and exits normally. The console returns and `halt` stops the guest. | 59 |
-| User shell, 128 MiB | List the RAM filesystem, recover from invalid terminal input, reject absent and malformed ELFs, run a faulting program and then a valid program on the returned private frames. Loading a note reports that the disk is unavailable. Exit to the boot console and halt. | 59 |
+| User shell, 128 MiB | List the RAM filesystem, recover from invalid terminal input, reject absent and malformed ELFs, report exception vector 6 and the full status 0xfedcba9876543210 from consecutive children, then run a valid program on the returned private frames. Loading a note reports that the disk is unavailable. Exit to the boot console and halt. | 59 |
 | Storage write, 128 MiB | Attach a fresh data disk. Save two notes. Create, overwrite, append lines to, list and remove named files, and reject invalid or missing names. Exit the shell and halt the first guest. | 59 |
 | Storage read, 128 MiB | Attach the same data disk to a new QEMU process with fresh firmware variables. Read the latest note and the file whose three lines exceed the old 64-byte limit. Confirm the deleted entry stays absent and verify that a shell child is denied storage access. Exit the shell and halt. | 59 |
 

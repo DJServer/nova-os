@@ -6,7 +6,8 @@ use nova_abi::{
         EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE, STACK_TOP,
         TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED, TASK_EXITED, TASK_FAILED, TASK_FAULTED,
         TASK_FILE_NAME, TASK_GRANT_IPC, TASK_INVALID_OPERATION, TASK_NO_MEMORY, TASK_NOT_FOUND,
-        TASK_OK, TASK_READ_CONSOLE, TASK_SPAWN, TASK_STORAGE, TASK_WAIT, WORKER_SERVICE_MODE,
+        TASK_OK, TASK_READ_CONSOLE, TASK_SPAWN, TASK_STORAGE, TASK_WAIT, TASK_WAIT_DETAIL,
+        WORKER_SERVICE_MODE,
     },
 };
 use nova_hal::{Serial, x86};
@@ -35,7 +36,7 @@ enum State {
     Empty,
     Pending { id: u64, context: x86::UserContext },
     Running { id: u64 },
-    Finished { id: u64, outcome: u64 },
+    Finished { id: u64, completion: Completion },
 }
 
 impl State {
@@ -49,8 +50,24 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Completion {
+    pub(super) outcome: u64,
+    pub(super) detail: u64,
+}
+
+impl Completion {
+    fn reply(self, context: &mut x86::UserContext, detailed: bool) {
+        set_reply(context, TASK_OK, self.outcome);
+        if detailed {
+            context.set_auxiliary_value(self.detail);
+        }
+    }
+}
+
 struct Waiter {
     child: usize,
+    detailed: bool,
     context: x86::UserContext,
 }
 
@@ -75,8 +92,11 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
         TASK_READ_CONSOLE => read_console(&mut serial),
         TASK_FILE_NAME => file_name(selection, argument),
         TASK_STORAGE => storage(selection, argument),
-        TASK_WAIT => match wait(&mut serial, context, selection) {
-            Ok(Wait::Ready(outcome)) => Ok(outcome),
+        TASK_WAIT | TASK_WAIT_DETAIL => match wait(&mut serial, context, selection) {
+            Ok(Wait::Ready(completion)) => {
+                completion.reply(context, context.operation() == TASK_WAIT_DETAIL);
+                return;
+            }
             Ok(Wait::Switch(root, next)) => {
                 switch_user_frame(context, root, next);
                 return;
@@ -331,12 +351,16 @@ fn report_revocation(serial: &mut Serial, grant: Option<Grant>) {
 }
 
 enum Wait {
-    Ready(u64),
+    Ready(Completion),
     Switch(u64, x86::UserContext),
 }
 
 fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait, u64> {
+    let detailed = context.operation() == TASK_WAIT_DETAIL;
     let result = with_runtime_mut(|runtime| -> Result<Wait, u64> {
+        if detailed && runtime.program != Program::Shell {
+            return Err(TASK_DENIED);
+        }
         let child = runtime
             .children
             .states
@@ -344,9 +368,9 @@ fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait
             .position(|state| state.id() == Some(id))
             .ok_or(TASK_NOT_FOUND)?;
         match runtime.children.states[child] {
-            State::Finished { outcome, .. } => {
+            State::Finished { completion, .. } => {
                 runtime.children.states[child] = State::Empty;
-                Ok(Wait::Ready(outcome))
+                Ok(Wait::Ready(completion))
             }
             State::Running { .. } => {
                 assert!(
@@ -354,6 +378,7 @@ fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait
                 );
                 runtime.children.waiter = Some(Waiter {
                     child,
+                    detailed,
                     context: *context,
                 });
                 let (root, next) = runtime
@@ -373,27 +398,31 @@ fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait
     Ok(result)
 }
 
-pub(super) fn complete(serial: &mut Serial, slot: usize, outcome: u64) {
+pub(super) fn complete(serial: &mut Serial, slot: usize, completion: Completion) {
     let child = slot - FIRST_CHILD_SLOT;
     let id = with_runtime_mut(|runtime| {
         let state = &mut runtime.children.states[child];
         let State::Running { id } = mem::replace(state, State::Empty) else {
             panic!("missing active child");
         };
-        if let Some(Waiter { mut context, .. }) = runtime
+        if let Some(Waiter {
+            mut context,
+            detailed,
+            ..
+        }) = runtime
             .children
             .waiter
             .take_if(|waiter| waiter.child == child)
         {
             assert!(runtime.runnable[PARENT_SLOT].is_none());
-            set_reply(&mut context, TASK_OK, outcome);
+            completion.reply(&mut context, detailed);
             runtime.runnable[PARENT_SLOT] = Some(context);
         } else {
-            *state = State::Finished { id, outcome };
+            *state = State::Finished { id, completion };
         }
         id
     });
-    let state = match outcome {
+    let state = match completion.outcome {
         TASK_EXITED => "exited",
         TASK_FAILED => "failed",
         TASK_FAULTED => "faulted",
