@@ -26,7 +26,7 @@ impl From<BlockError> for Error {
 }
 
 pub struct Volume<D> {
-    disk: D,
+    pub(super) disk: D,
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +165,6 @@ fn payload_sector(slot: usize, index: usize) -> u32 {
     CATALOG_SECTORS[slot] + 1 + index as u32
 }
 
-fn next_generation(generation: u64) -> Result<u64, Error> {
+pub(super) fn next_generation(generation: u64) -> Result<u64, Error> {
     generation.checked_add(1).ok_or(Error::Invalid)
 }

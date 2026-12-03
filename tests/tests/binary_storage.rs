@@ -1,0 +1,112 @@
+use nova_abi::storage::{
+    DISK_BYTES, SECTOR_BYTES, Sector,
+    binary::{MAX_BINARY_BYTES, MAX_BINARY_FILES},
+    block::{BlockDevice, Error as BlockError},
+    files::FileError,
+    header,
+    volume::{Error, Volume},
+};
+
+struct Disk {
+    sectors: Vec<Sector>,
+    writes_left: Option<usize>,
+}
+
+impl Disk {
+    fn new() -> Self {
+        let mut sectors = vec![[0; SECTOR_BYTES]; DISK_BYTES as usize / SECTOR_BYTES];
+        sectors[0] = header();
+        Self {
+            sectors,
+            writes_left: None,
+        }
+    }
+}
+
+impl BlockDevice for &mut Disk {
+    fn read(&mut self, sector: u32) -> Result<Sector, BlockError> {
+        self.sectors
+            .get(sector as usize)
+            .copied()
+            .ok_or(BlockError::Device)
+    }
+
+    fn write(&mut self, sector: u32, data: &Sector) -> Result<(), BlockError> {
+        if let Some(left) = &mut self.writes_left {
+            *left = left.checked_sub(1).ok_or(BlockError::Device)?;
+        }
+        *self
+            .sectors
+            .get_mut(sector as usize)
+            .ok_or(BlockError::Device)? = *data;
+        Ok(())
+    }
+}
+
+#[test]
+fn stores_full_binary_files_and_reads_unaligned_ranges() {
+    let mut disk = Disk::new();
+    let mut volume = Volume::open(&mut disk).unwrap();
+    let payload: Vec<u8> = (0..MAX_BINARY_BYTES).map(|offset| offset as u8).collect();
+    for index in 0..MAX_BINARY_FILES {
+        let name = format!("{index}.npkg");
+        volume.store_binary(&name, &payload).unwrap();
+    }
+    assert_eq!(
+        volume.store_binary("extra.npkg", b"x"),
+        Err(Error::File(FileError::Full))
+    );
+    assert_eq!(
+        volume.store_binary("0.npkg", &vec![0; MAX_BINARY_BYTES + 1]),
+        Err(Error::File(FileError::TooLong))
+    );
+    let mut file = volume.open_binary("3.npkg").unwrap();
+    assert_eq!(file.info().bytes, MAX_BINARY_BYTES);
+    let mut range = [0xa5; 20];
+    assert_eq!(file.read_at(510, &mut range).unwrap(), 20);
+    assert_eq!(range, payload[510..530]);
+    range.fill(0xa5);
+    assert_eq!(
+        file.read_at((MAX_BINARY_BYTES - 3) as u64, &mut range)
+            .unwrap(),
+        3
+    );
+    assert_eq!(range[..3], payload[MAX_BINARY_BYTES - 3..]);
+    assert_eq!(range[3..], [0xa5; 17]);
+    assert_eq!(file.read_at(u64::MAX, &mut range).unwrap(), 0);
+}
+
+#[test]
+fn interrupted_publication_and_damaged_payload_keep_the_previous_binary() {
+    let mut disk = Disk::new();
+    let mut volume = Volume::open(&mut disk).unwrap();
+    volume.write_note(b"old note").unwrap();
+    volume
+        .update_directory(|directory| directory.write("plan.txt", b"old file"))
+        .unwrap();
+    let original = volume.store_binary("echo.npkg", b"older version").unwrap();
+    let sectors_before = disk.sectors[..39].to_vec();
+
+    // A 700-byte replacement uses an invalidation, two payload writes and a final header.
+    for writes_left in 0..4 {
+        disk.writes_left = Some(writes_left);
+        let mut volume = Volume::open(&mut disk).unwrap();
+        assert_eq!(
+            volume.store_binary("echo.npkg", &[0xfe; 700]),
+            Err(Error::Block(BlockError::Device))
+        );
+        assert_eq!(volume.open_binary("echo.npkg").unwrap().info(), original);
+    }
+    disk.writes_left = None;
+    let mut volume = Volume::open(&mut disk).unwrap();
+    volume.store_binary("echo.npkg", &[0xfe; 700]).unwrap();
+
+    // Slot zero's alternate payload starts after the first maximum-sized extent.
+    disk.sectors[47 + MAX_BINARY_BYTES.div_ceil(SECTOR_BYTES)][0] ^= 1;
+    let mut volume = Volume::open(&mut disk).unwrap();
+    let mut file = volume.open_binary("echo.npkg").unwrap();
+    let mut bytes = [0; 13];
+    assert_eq!(file.read_at(0, &mut bytes).unwrap(), 13);
+    assert_eq!(&bytes, b"older version");
+    assert_eq!(&disk.sectors[..39], sectors_before);
+}

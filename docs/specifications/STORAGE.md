@@ -1,6 +1,8 @@
 # Persistent data disk
 
-The optional 1 MiB raw image is a separate writable drive on the QEMU ISA IDE controller at I/O bases `0x170` and `0x376`. The boot image keeps its snapshot overlay. The data image writes through to its backing file when the guest requests a cache flush. The HAL selects the ATA master and polls single-sector LBA28 transfers with bounded waits. [QEMU invocation reference](https://www.qemu.org/docs/master/system/qemu-manpage.html)
+The optional raw image is a separate writable drive on the QEMU ISA IDE controller at I/O bases `0x170` and `0x376`. The boot image keeps its snapshot overlay. The data image writes through to its backing file when the guest requests a cache flush. The HAL selects the ATA master and polls single-sector LBA28 transfers with bounded waits. [QEMU invocation reference](https://www.qemu.org/docs/master/system/qemu-manpage.html)
+
+New images are 4 MiB. The host accepts legacy 1 MiB images and extends them on the first binary import. Note and file sectors keep their existing positions.
 
 The volume uses a 512-byte block device. A write succeeds after the device acknowledges its cache flush. The kernel grants one caller exclusive controller access for the duration of the operation and propagates read and write failures through the existing storage status codes.
 
@@ -12,6 +14,8 @@ The volume uses a 512-byte block device. A write succeeds after the device ackno
 | 5–8 and 9–12 | Legacy 2048-byte directory snapshots (NOVA-FS3) |
 | 13 and 26 | Alternating NOVA-FS4 catalogs |
 | 14–25 and 27–38 | File data for the corresponding NOVA-FS4 catalog |
+| 39–46 | Two binary headers for each of four named slots |
+| 47–5174 | Eight independent 641-sector binary payload banks |
 
 Each record starts with the eight-byte ASCII signature `NOVA-REC`. Bytes 8 through 15 hold the little-endian generation, byte 16 holds the payload length, and bytes starting at 17 hold up to 64 printable ASCII bytes. The writer zeroes unused bytes. The final four bytes hold the little-endian FNV-1a 32-bit checksum of bytes 0 through 507.
 
@@ -35,3 +39,14 @@ The shell can launch applications that read saved named files through task-contr
 
 
 An application can read saved text in chunks of up to 256 bytes by passing the starting byte offset on each call. Each read selects a validated snapshot. An offset at or beyond the file length returns zero bytes. A granted writer can overwrite 1–256 bytes at a time and extend an existing file without leaving a gap. Bytes outside the written range retain their values. Each range write commits one alternate snapshot. An application can request a compact listing of the same snapshot. It includes the name and byte length of each saved file in directory order. File contents and boot ELF entries use their own interfaces.
+
+
+## Named binaries
+
+The binary area holds up to four named files of 1–327722 bytes each. Names follow the same rules as text file names. Each slot has two independent payload banks. These slots currently support adding and replacing files.
+
+A header starts with `NOVA-BIN`, followed by a little-endian nonzero generation at bytes 8–15, a little-endian file length at bytes 16–19, the little-endian FNV-1a checksum of the payload at bytes 20–23 and a name length at byte 24. Name bytes start at byte 25. The final four bytes seal the header with the existing FNV-1a checksum. Payload starts at a sector boundary. The last sector is padded with zeros, which are excluded from its payload checksum.
+
+The host invalidates and flushes the alternate header, writes and flushes the alternate payload and publishes its header last. The reader checks the payload before returning its bytes. If the newest copy fails checksum validation, the previous valid copy is used. A device I/O error is reported separately.
+
+Use `cargo xtask binary-put DISK NAME INPUT` while the disk is offline. The console launcher and importer use a sibling `.nova.lock` file to serialize access from NovaOS tools. The boot console command `binary NAME` verifies the data and summarizes its length and checksum. Loading executables from persistent storage is a later milestone.

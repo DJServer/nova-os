@@ -193,6 +193,7 @@ fn read_commands(
                  run init  Start the user service supervisor\r\n\
                  run shell  Open the user shell\r\n\
                  increment <number>  Ask the increment service\r\n\
+                 binary <name>  Verify a saved binary\r\n\
                  halt     Stop the guest CPU\r\n",
             )?,
             "version" => write!(
@@ -235,6 +236,29 @@ fn read_commands(
                     return Ok(Program::Increment(value));
                 }
                 terminal.write_str("Usage: increment <unsigned 64-bit decimal integer>\r\n")?;
+            }
+            "binary" => terminal.write_str("Usage: binary <name>\r\n")?,
+            command if command.starts_with("binary ") => {
+                let name = command["binary ".len()..].trim_matches(' ');
+                // SAFETY: No user tasks are live and the BSP owns the
+                // data controller with interrupts masked at the boot prompt.
+                match unsafe { crate::storage::verify_binary(name) } {
+                    Ok(info) => write!(
+                        terminal,
+                        "Binary {name}: {} bytes, checksum {:08x}\r\n",
+                        info.bytes, info.checksum
+                    )?,
+                    Err(nova_abi::user::TASK_DISK_UNAVAILABLE) => {
+                        terminal.write_str("Data disk unavailable.\r\n")?
+                    }
+                    Err(nova_abi::user::TASK_FILE_MISSING) => {
+                        terminal.write_str("Saved binary not found.\r\n")?
+                    }
+                    Err(nova_abi::user::TASK_INVALID_FILE_NAME) => {
+                        terminal.write_str("Invalid file name.\r\n")?
+                    }
+                    Err(_) => terminal.write_str("Could not verify saved binary.\r\n")?,
+                }
             }
             "halt" => {
                 terminal.write_str("Halting NovaOS.\r\n")?;

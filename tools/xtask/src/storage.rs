@@ -1,13 +1,22 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
 };
 
-use nova_abi::storage::{DISK_BYTES, SECTOR_BYTES, header};
+use nova_abi::{
+    ramfs::valid_name,
+    storage::{
+        DISK_BYTES, LEGACY_DISK_BYTES, SECTOR_BYTES, Sector,
+        binary::{BinaryInfo, MAX_BINARY_BYTES},
+        block::{BlockDevice, Error as BlockError},
+        header,
+        volume::Volume,
+    },
+};
 
-use crate::{OUTPUT, Result};
+use crate::{OUTPUT, Result, read_regular};
 
 pub fn prepare(path: &Path) -> Result<PathBuf> {
     let path = match path.canonicalize() {
@@ -51,7 +60,7 @@ pub fn prepare(path: &Path) -> Result<PathBuf> {
 
 fn validate(path: &Path) -> Result<()> {
     let metadata = fs::metadata(path)?;
-    if !metadata.is_file() || metadata.len() != DISK_BYTES {
+    if !metadata.is_file() || !matches!(metadata.len(), LEGACY_DISK_BYTES | DISK_BYTES) {
         return Err(format!("expected a NovaOS data disk at {}", path.display()).into());
     }
     let mut disk_header = [0; SECTOR_BYTES];
@@ -60,6 +69,72 @@ fn validate(path: &Path) -> Result<()> {
         return Err(format!("unrecognized NovaOS data disk at {}", path.display()).into());
     }
     Ok(())
+}
+
+pub fn lock_disk(path: &Path) -> Result<File> {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".nova.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    file.try_lock()
+        .map_err(|error| format!("data disk {} is in use: {error}", path.display()))?;
+    Ok(file)
+}
+
+struct DiskFile(File);
+
+impl BlockDevice for DiskFile {
+    fn read(&mut self, sector: u32) -> std::result::Result<Sector, BlockError> {
+        let mut bytes = [0; SECTOR_BYTES];
+        self.0
+            .seek(SeekFrom::Start(u64::from(sector) * SECTOR_BYTES as u64))
+            .and_then(|_| self.0.read_exact(&mut bytes))
+            .map_err(|_| BlockError::Device)?;
+        Ok(bytes)
+    }
+
+    fn write(&mut self, sector: u32, data: &Sector) -> std::result::Result<(), BlockError> {
+        self.0
+            .seek(SeekFrom::Start(u64::from(sector) * SECTOR_BYTES as u64))
+            .and_then(|_| self.0.write_all(data))
+            .and_then(|()| self.0.sync_data())
+            .map_err(|_| BlockError::Device)
+    }
+}
+
+pub fn put_binary(path: &Path, name: &str, input: &Path) -> Result<()> {
+    let bytes = read_regular(input, MAX_BINARY_BYTES)?;
+    let info = store_binary(path, name, &bytes)?;
+    println!(
+        "Stored {name}: {} bytes, checksum {:08x}",
+        info.bytes, info.checksum
+    );
+    Ok(())
+}
+
+pub fn store_binary(path: &Path, name: &str, bytes: &[u8]) -> Result<BinaryInfo> {
+    if !valid_name(name) || !(1..=MAX_BINARY_BYTES).contains(&bytes.len()) {
+        return Err("invalid binary name or size".into());
+    }
+    let path = prepare(path)?;
+    let _disk_lock = lock_disk(&path)?;
+    let file = OpenOptions::new().read(true).write(true).open(&path)?;
+    file.try_lock()
+        .map_err(|error| format!("cannot lock {}: {error}", path.display()))?;
+    validate(&path)?;
+    if file.metadata()?.len() == LEGACY_DISK_BYTES {
+        file.set_len(DISK_BYTES)?;
+        file.sync_all()?;
+    }
+    let mut volume = Volume::open(DiskFile(file))
+        .map_err(|error| format!("invalid binary volume {}: {error:?}", path.display()))?;
+    volume
+        .store_binary(name, bytes)
+        .map_err(|error| format!("binary write on {}: {error:?}", path.display()).into())
 }
 
 pub fn attach(command: &mut Command, path: &Path) -> Result<()> {

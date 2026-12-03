@@ -11,7 +11,8 @@ use nova_abi::{
     ipc::{RECEIVE, RECEIVE_WAIT},
     scrollback::MAX_VISIBLE_ROWS,
     storage::{
-        CATALOG_SECTORS, SECTOR_BYTES, Sector,
+        CATALOG_SECTORS, LEGACY_DISK_BYTES, SECTOR_BYTES, Sector,
+        binary::MAX_BINARY_BYTES,
         files::{LEGACY_DIRECTORY_SECTORS, MAX_FILE_WRITE_CHUNK, MAX_SAVED_FILE_TEXT},
     },
     user::{CHILD_IPC_BASE, CHILD_IPC_STRIDE, HELLO_EXIT_MARKER, TEXT_BASE},
@@ -998,6 +999,65 @@ fn verify_scrollback(
             return Err(format!("{action} did not restore the live console").into());
         }
     }
+    Ok(())
+}
+
+pub fn test_binary_storage(disk: &Path) -> Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let path = disk.with_extension(format!("binary-{}-{nonce}.img", std::process::id()));
+    let backing = storage::prepare(&path)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&backing)?
+        .set_len(LEGACY_DISK_BYTES)?;
+    write_test_sector(
+        &backing,
+        1,
+        &nova_abi::storage::encode(1, b"legacy note").map_err(|_| "invalid test note")?,
+    )?;
+
+    let bytes: Vec<_> = (0..MAX_BINARY_BYTES).map(|index| index as u8).collect();
+    let old = storage::store_binary(&backing, "echo.npkg", &bytes)?;
+    let latest = storage::store_binary(&backing, "echo.npkg", &[0x81; 701])?;
+    let verify = |guest: &mut Guest, info: nova_abi::storage::binary::BinaryInfo| -> Result<()> {
+        guest.prompt(1)?;
+        let trace = guest.command(b"binary echo.npkg\r", 1)?;
+        if !trace.contains(&format!(
+            "Binary echo.npkg: {} bytes, checksum {:08x}\r\n",
+            info.bytes, info.checksum
+        )) {
+            return Err(format!("unexpected binary verification: {trace:?}").into());
+        }
+        Ok(())
+    };
+
+    let _launcher_lock = storage::lock_disk(&backing)?;
+    if storage::store_binary(&backing, "echo.npkg", b"unexpected").is_ok() {
+        return Err("importer did not respect the console disk lock".into());
+    }
+    let mut guest = Guest::start_with_storage(disk, "binary-latest", Some(&backing))?;
+    verify(&mut guest, latest)?;
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+
+    // Corrupt the latest payload while keeping its catalog intact.
+    let alternate = 47 + MAX_BINARY_BYTES.div_ceil(SECTOR_BYTES) as u32;
+    write_test_sector(&backing, alternate + 1, &[0; SECTOR_BYTES])?;
+    let mut guest = Guest::start_with_storage(disk, "binary-recovery", Some(&backing))?;
+    verify(&mut guest, old)?;
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    let note = guest.command_at_prompt(SHELL_PROMPT, b"load\r", 1)?;
+    if !note.contains("legacy note\r\n") {
+        return Err("binary import did not preserve the legacy note".into());
+    }
+    guest.send(b"exit\r")?;
+    guest.prompt(3)?;
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    fs::remove_file(backing)?;
     Ok(())
 }
 

@@ -4,6 +4,7 @@ use nova_abi::{
     ramfs::{MAX_NAME, valid_name},
     storage::{
         MAX_TEXT,
+        binary::BinaryInfo,
         block::Error as BlockError,
         files::{FileError, MAX_SAVED_FILE_TEXT, SavedDirectory},
         printable,
@@ -226,6 +227,17 @@ pub unsafe fn update_saved_directory(
     // SAFETY: The caller owns the controller with interrupts masked.
     unsafe { open_volume()? }
         .update_directory(update)
+        .map_err(volume_error)
+}
+
+/// # Safety
+/// The BSP must own the data controller with interrupts masked.
+pub unsafe fn verify_binary(name: &str) -> Result<BinaryInfo, u64> {
+    // SAFETY: The caller has exclusive controller access for the verification.
+    let mut volume = unsafe { open_volume()? };
+    volume
+        .open_binary(name)
+        .map(|file| file.info())
         .map_err(volume_error)
 }
 

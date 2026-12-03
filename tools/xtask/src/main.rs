@@ -1257,6 +1257,7 @@ fn main() -> Result<()> {
                     &image(Some("serial-console-launch-fault-probe"))?,
                 )?;
                 console::test_keyboard(&console_image)?;
+                console::test_binary_storage(&console_image)?;
                 let writer_feature = Some("shell-app-fault-probe");
                 let writer = Path::new(OUTPUT).join("storage-writer.elf");
                 let reader = Path::new(OUTPUT).join("storage-reader.npkg");
@@ -1272,6 +1273,11 @@ fn main() -> Result<()> {
             }
             _ => Err("expected build, image, run, console, console-image, check, test, release, package or package-info".into()),
         },
+        [task, disk, name, input] if task == "binary-put" => storage::put_binary(
+            &invoked_from.join(disk),
+            name,
+            &invoked_from.join(input),
+        ),
         [task, name, version, input, output] if task == "package" => package::build(
             &invoked_from.join(input),
             &invoked_from.join(output),
@@ -1299,7 +1305,7 @@ fn main() -> Result<()> {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg|package-info PATH|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg|package-info PATH|binary-put DISK NAME INPUT|check|test|release>".into()),
     }
 }
 
@@ -1309,6 +1315,7 @@ fn run_image(display: &str) -> Result<()> {
 
 fn run_console(apps: &[PathBuf], data_disk: Option<&Path>, display: &str) -> Result<()> {
     let backing = data_disk.map(storage::prepare).transpose()?;
+    let _disk_lock = backing.as_deref().map(storage::lock_disk).transpose()?;
     let mut command = qemu_with_display(
         &image_with_apps(Some("serial-console"), apps)?,
         128,

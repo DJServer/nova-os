@@ -1,3 +1,4 @@
+pub mod binary;
 pub mod block;
 mod catalog;
 pub mod files;
@@ -7,7 +8,8 @@ pub mod volume;
 pub use catalog::CATALOG_SECTORS;
 
 pub const SECTOR_BYTES: usize = 512;
-pub const DISK_BYTES: u64 = 1024 * 1024;
+pub const LEGACY_DISK_BYTES: u64 = 1024 * 1024;
+pub const DISK_BYTES: u64 = 4 * LEGACY_DISK_BYTES;
 pub const MAX_TEXT: usize = 64;
 pub const RECORD_SECTORS: [u32; 2] = [1, 2];
 
@@ -116,7 +118,11 @@ fn record_generation(sector: &Sector, magic: &[u8; 8]) -> Option<u64> {
 }
 
 fn checksum(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0x811c9dc5, |hash, &byte| {
+    checksum_extend(0x811c9dc5, bytes)
+}
+
+fn checksum_extend(seed: u32, bytes: &[u8]) -> u32 {
+    bytes.iter().fold(seed, |hash, &byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
     })
 }

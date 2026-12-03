@@ -53,4 +53,4 @@ cargo xtask package-info target/echo.npkg
 cargo xtask console --display target/echo.npkg
 ```
 
-In the guest, enter `run shell` and then `run echo.elf alpha beta`. The console runner places the validated executable in the boot filesystem. Persistent installation from within the guest is planned. See the [native package format](docs/specifications/PACKAGES.md) and [package management plan](docs/ROADMAP.md#package-management-plan).
+In the guest, enter `run shell` and then `run echo.elf alpha beta`. The console runner places the validated executable in the boot filesystem. Persistent installation from within the guest is planned. To stage the package on a data disk, use `cargo xtask binary-put target/nova-data.img echo.npkg target/echo.npkg`. Boot with `cargo xtask console --disk target/nova-data.img` and enter `binary echo.npkg` at `nova>` to verify the saved bytes. See the [native package format](docs/specifications/PACKAGES.md) and [package management plan](docs/ROADMAP.md#package-management-plan).
