@@ -4,6 +4,7 @@ use nova_abi::storage::{
     block::{BlockDevice, Error as BlockError},
     files::FileError,
     header,
+    installed::{REGISTRY_SECTORS, Registration},
     volume::{Error, Volume},
 };
 
@@ -109,4 +110,71 @@ fn interrupted_publication_and_damaged_payload_keep_the_previous_binary() {
     assert_eq!(file.read_at(0, &mut bytes).unwrap(), 13);
     assert_eq!(&bytes, b"older version");
     assert_eq!(&disk.sectors[..39], sectors_before);
+}
+
+#[test]
+fn registry_and_source_remain_consistent_when_publication_is_interrupted() {
+    let mut disk = Disk::new();
+    let mut volume = Volume::open(&mut disk).unwrap();
+    let info = volume
+        .store_binary("inbox.npkg", b"staged package")
+        .unwrap();
+    let entry = Registration::new("echo", "inbox.npkg", "2.4.6".parse().unwrap(), info).unwrap();
+
+    // A damaged first registry write can recover the previous empty state.
+    disk.sectors[REGISTRY_SECTORS[0] as usize][0] = 1;
+    let mut volume = Volume::open(&mut disk).unwrap();
+    assert!(
+        volume
+            .installed_packages()
+            .unwrap()
+            .entries()
+            .next()
+            .is_none()
+    );
+    volume
+        .update_packages(|registry| registry.install(entry))
+        .unwrap();
+    assert_eq!(
+        volume.update_packages(|registry| registry.install(entry)),
+        Err(Error::File(FileError::Exists))
+    );
+    assert_eq!(
+        volume.store_binary("inbox.npkg", b"replacement"),
+        Err(Error::BinaryInUse)
+    );
+
+    disk.writes_left = Some(0);
+    let mut volume = Volume::open(&mut disk).unwrap();
+    assert_eq!(
+        volume.update_packages(|registry| registry.remove("echo")),
+        Err(Error::Block(BlockError::Device))
+    );
+    assert_eq!(
+        volume
+            .installed_packages()
+            .unwrap()
+            .find("echo")
+            .unwrap()
+            .binary,
+        info
+    );
+    disk.writes_left = None;
+    let mut volume = Volume::open(&mut disk).unwrap();
+    volume
+        .update_packages(|registry| registry.remove("echo"))
+        .unwrap();
+    assert!(volume.installed_packages().unwrap().find("echo").is_none());
+
+    // Damage the removal record and verify the preceding installation returns.
+    disk.sectors[REGISTRY_SECTORS[1] as usize][0] ^= 1;
+    let mut volume = Volume::open(&mut disk).unwrap();
+    let registry = volume.installed_packages().unwrap();
+    let reloaded = registry.find("echo").unwrap();
+    assert_eq!(reloaded.version.to_string(), "2.4.6");
+    assert_eq!(reloaded.source(), "inbox.npkg");
+    assert_eq!(
+        volume.open_binary(reloaded.source()).unwrap().info(),
+        reloaded.binary
+    );
 }

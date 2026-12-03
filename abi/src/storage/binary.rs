@@ -17,6 +17,7 @@ pub const MAX_BINARY_BYTES: usize = MAX_PACKAGE_SIZE;
 const HEADER_START: u32 = 39;
 const DATA_START: u32 = HEADER_START + 2 * MAX_BINARY_FILES as u32;
 const BANK_SECTORS: u32 = MAX_BINARY_BYTES.div_ceil(SECTOR_BYTES) as u32;
+pub(super) const END_SECTOR: u32 = DATA_START + 2 * MAX_BINARY_FILES as u32 * BANK_SECTORS;
 const MAGIC: &[u8; 8] = b"NOVA-BIN";
 const NAME_OFFSET: usize = 25;
 const _: () = assert!(NAME_OFFSET + MAX_NAME < CHECKSUM_OFFSET);
@@ -131,6 +132,13 @@ impl<D: BlockDevice> Volume<D> {
     pub fn store_binary(&mut self, name: &str, bytes: &[u8]) -> Result<BinaryInfo, Error> {
         if !(1..=MAX_BINARY_BYTES).contains(&bytes.len()) {
             return Err(Error::File(FileError::TooLong));
+        }
+        if self
+            .installed_packages()?
+            .entries()
+            .any(|entry| entry.source() == name)
+        {
+            return Err(Error::BinaryInUse);
         }
         let info = BinaryInfo {
             bytes: bytes.len(),

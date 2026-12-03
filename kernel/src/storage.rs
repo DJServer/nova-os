@@ -1,4 +1,7 @@
-use core::mem;
+use core::{
+    fmt::{self, Write},
+    mem,
+};
 
 use nova_abi::{
     elf::UserElf,
@@ -9,13 +12,14 @@ use nova_abi::{
         binary::{BinaryInfo, MAX_BINARY_BYTES},
         block::Error as BlockError,
         files::{FileError, MAX_SAVED_FILE_TEXT, SavedDirectory},
+        installed::{MAX_LIST_BYTES, Registration},
         printable,
         volume::{Error, Volume},
     },
     user::{
         FILES_APPEND, FILES_BEGIN, FILES_LIST, FILES_NAME, FILES_READ, FILES_REMOVE, FILES_WRITE,
         STORAGE_APPEND, STORAGE_BEGIN, STORAGE_BYTE, STORAGE_COMMIT, STORAGE_LOAD,
-        TASK_BAD_ARGUMENT, TASK_DIRECTORY_FULL, TASK_DISK_EMPTY, TASK_DISK_INVALID,
+        TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DIRECTORY_FULL, TASK_DISK_EMPTY, TASK_DISK_INVALID,
         TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE, TASK_FILE_EXISTS, TASK_FILE_MISSING,
         TASK_FILE_TOO_LONG, TASK_INVALID_EXECUTABLE, TASK_INVALID_FILE_NAME,
         TASK_INVALID_FILE_OFFSET, TASK_INVALID_OPERATION,
@@ -252,31 +256,42 @@ static mut DISK_EXECUTABLE: [u8; MAX_BINARY_BYTES] = [0; MAX_BINARY_BYTES];
 /// other disk launch can use the scratch buffer during the callback.
 pub unsafe fn with_binary_executable<T>(
     name: &str,
+    installed: bool,
     launch: impl FnOnce(UserElf<'_>) -> Result<T, u64>,
 ) -> Result<T, u64> {
-    let packaged = if name.ends_with(".npkg") {
+    // SAFETY: The caller owns the controller for the whole transfer.
+    let mut volume = unsafe { open_volume()? };
+    let registry = if installed {
+        Some(volume.installed_packages().map_err(volume_error)?)
+    } else {
+        None
+    };
+    let entry = match &registry {
+        Some(registry) => Some(registry.find(name).ok_or(TASK_FILE_MISSING)?),
+        None => None,
+    };
+    let filename = entry.map_or(name, Registration::source);
+    let packaged = if filename.ends_with(".npkg") {
         true
-    } else if name.ends_with(".elf") {
+    } else if filename.ends_with(".elf") {
         false
     } else {
         return Err(TASK_INVALID_EXECUTABLE);
     };
-    // SAFETY: The caller owns the controller for the whole transfer.
-    let mut volume = unsafe { open_volume()? };
-    let mut file = volume.open_binary(name).map_err(volume_error)?;
     let scratch = &raw mut DISK_EXECUTABLE;
-    // SAFETY: The caller holds sole access to the mapped scratch buffer. The
-    // verified binary format bounds the length to the capacity of the buffer.
-    let bytes = unsafe { &mut *scratch }
-        .get_mut(..file.info().bytes)
-        .ok_or(TASK_DISK_INVALID)?;
-    if file.read_at(0, bytes).map_err(|_| TASK_DISK_IO_ERROR)? != bytes.len() {
-        return Err(TASK_DISK_IO_ERROR);
-    }
+    // SAFETY: The caller owns the scratch for this synchronous launch.
+    let scratch = unsafe { &mut *scratch };
+    let (bytes, info) = read_binary(&mut volume, filename, scratch)?;
     let executable = if packaged {
-        Package::parse(bytes)
-            .map_err(|_| TASK_INVALID_EXECUTABLE)?
-            .executable()
+        let package = Package::parse(bytes).map_err(|_| TASK_INVALID_EXECUTABLE)?;
+        if entry.is_some_and(|entry| {
+            entry.binary != info
+                || entry.name() != package.name()
+                || entry.version != package.version()
+        }) {
+            return Err(TASK_INVALID_EXECUTABLE);
+        }
+        package.executable()
     } else {
         bytes
     };
@@ -285,6 +300,80 @@ pub unsafe fn with_binary_executable<T>(
         return Err(TASK_INVALID_EXECUTABLE);
     }
     launch(elf)
+}
+
+fn read_binary<'a>(
+    volume: &mut Volume<DataDisk>,
+    name: &str,
+    scratch: &'a mut [u8; MAX_BINARY_BYTES],
+) -> Result<(&'a [u8], BinaryInfo), u64> {
+    let mut file = volume.open_binary(name).map_err(volume_error)?;
+    let info = file.info();
+    let bytes = scratch.get_mut(..info.bytes).ok_or(TASK_DISK_INVALID)?;
+    if file.read_at(0, bytes).map_err(|_| TASK_DISK_IO_ERROR)? != bytes.len() {
+        return Err(TASK_DISK_IO_ERROR);
+    }
+    Ok((bytes, info))
+}
+
+/// # Safety
+/// The BSP must own the controller and disk scratch with interrupts masked.
+pub unsafe fn install_package(source: &str) -> Result<(), u64> {
+    if !source.ends_with(".npkg") {
+        return Err(TASK_INVALID_EXECUTABLE);
+    }
+    let scratch = &raw mut DISK_EXECUTABLE;
+    // SAFETY: The caller owns the controller and scratch for this operation.
+    let (mut volume, scratch) = unsafe { (open_volume()?, &mut *scratch) };
+    let (bytes, info) = read_binary(&mut volume, source, scratch)?;
+    let package = Package::parse(bytes).map_err(|_| TASK_INVALID_EXECUTABLE)?;
+    let registration =
+        Registration::new(package.name(), source, package.version(), info).map_err(file_error)?;
+    volume
+        .update_packages(|registry| registry.install(registration))
+        .map_err(volume_error)
+}
+
+/// # Safety
+/// The BSP must own the controller with interrupts masked.
+pub unsafe fn remove_package(name: &str) -> Result<(), u64> {
+    // SAFETY: The caller owns the controller for this operation.
+    unsafe { open_volume()? }
+        .update_packages(|registry| registry.remove(name))
+        .map_err(volume_error)
+}
+
+struct PackageListing<'a> {
+    bytes: &'a mut [u8; MAX_LIST_BYTES],
+    length: usize,
+}
+
+impl Write for PackageListing<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.length + text.len();
+        let output = self.bytes.get_mut(self.length..end).ok_or(fmt::Error)?;
+        output.copy_from_slice(text.as_bytes());
+        self.length = end;
+        Ok(())
+    }
+}
+
+/// # Safety
+/// The BSP must own the controller with interrupts masked.
+pub unsafe fn list_packages(output: &mut [u8; MAX_LIST_BYTES]) -> Result<usize, u64> {
+    // SAFETY: The caller owns the controller while the registry is read.
+    let registry = unsafe { open_volume()? }
+        .installed_packages()
+        .map_err(volume_error)?;
+    let mut listing = PackageListing {
+        bytes: output,
+        length: 0,
+    };
+    for entry in registry.entries() {
+        writeln!(listing, "{} {}", entry.name(), entry.version).map_err(|_| TASK_DISK_INVALID)?;
+    }
+    listing.bytes[listing.length] = 0;
+    Ok(listing.length)
 }
 
 unsafe fn open_volume() -> Result<Volume<DataDisk>, u64> {
@@ -312,6 +401,7 @@ fn volume_error(error: Error) -> u64 {
         Error::Invalid => TASK_DISK_INVALID,
         Error::Empty => TASK_DISK_EMPTY,
         Error::InvalidNote => TASK_BAD_ARGUMENT,
+        Error::BinaryInUse => TASK_BUSY,
         Error::File(error) => file_error(error),
     }
 }

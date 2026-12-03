@@ -1140,6 +1140,88 @@ pub fn test_disk_launch(disk: &Path, echo: &Path, fault: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn test_package_install(disk: &Path, echo: &Path) -> Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let path = disk.with_extension(format!("packages-{}-{nonce}.img", std::process::id()));
+    let backing = storage::prepare(&path)?;
+    let package = crate::package::encode(echo, "echo", "1.2.3".parse()?)?;
+    storage::store_binary(&backing, "inbox.npkg", &package)?;
+    storage::store_binary(&backing, "broken.npkg", b"invalid package")?;
+
+    type CommandCheck = (&'static [u8], &'static str);
+    let commands: &[(&str, &[CommandCheck])] = &[
+        (
+            "package-install",
+            &[
+                (b"pkg list\r", "No installed packages.\r\n"),
+                (b"pkg install broken.npkg\r", "Invalid executable.\r\n"),
+                (b"pkg install inbox.npkg\r", "Package installed.\r\n"),
+                (
+                    b"pkg install inbox.npkg\r",
+                    "Package already installed.\r\n",
+                ),
+                (b"pkg list\r", "echo 1.2.3\r\n"),
+            ],
+        ),
+        (
+            "package-reboot",
+            &[
+                (b"pkg list\r", "echo 1.2.3\r\n"),
+                (
+                    b"pkg run echo persisted package\r",
+                    "persisted package\r\nProgram exited.\r\n",
+                ),
+                (b"pkg remove echo\r", "Package removed.\r\n"),
+                (b"pkg remove echo\r", "Package not found.\r\n"),
+                (b"pkg list\r", "No installed packages.\r\n"),
+            ],
+        ),
+        (
+            "package-removed",
+            &[
+                (b"pkg list\r", "No installed packages.\r\n"),
+                (b"pkg run echo\r", "Package not found.\r\n"),
+                (
+                    b"run-disk inbox.npkg source retained\r",
+                    "source retained\r\nProgram exited.\r\n",
+                ),
+            ],
+        ),
+    ];
+    for (case, commands) in commands {
+        let mut guest = open_storage_shell(disk, case, &backing)?;
+        for (index, (command, expected)) in commands.iter().enumerate() {
+            let trace = guest.command_at_prompt(SHELL_PROMPT, command, index + 1)?;
+            let trace = without_child_wait(&trace, 2);
+            if let Some(output) = expected.strip_suffix("Program exited.\r\n") {
+                if !trace.contains(&format!("\n{output}"))
+                    || !trace.ends_with("Program exited.\r\n")
+                {
+                    return Err(format!("{case} package launch: {trace:?}").into());
+                }
+            } else if !trace.ends_with(expected) || trace.contains("Task spawn:") {
+                return Err(format!("{case} package response: {trace:?}").into());
+            }
+        }
+        halt_storage_shell(guest)?;
+        if *case == "package-install" {
+            match storage::store_binary(&backing, "inbox.npkg", b"would replace source") {
+                Err(error) if error.to_string().contains("in use by an installed package") => {}
+                result => {
+                    return Err(
+                        format!("installed package source was not protected: {result:?}").into(),
+                    );
+                }
+            }
+        }
+    }
+    storage::store_binary(&backing, "inbox.npkg", &package)?;
+    fs::remove_file(backing)?;
+    Ok(())
+}
+
 pub fn test_storage_acceptance(disk: &Path) -> Result<()> {
     const PATCH_OFFSET: usize = 1535;
     const PATCH: &str = "NEW";

@@ -6,17 +6,19 @@ use nova_abi::{
     ramfs::{MAX_NAME, valid_name},
     storage::{
         files::{MAX_FILE_READ_CHUNK, MAX_FILE_TEXT, MAX_FILE_WRITE_CHUNK},
+        installed::MAX_LIST_BYTES as PACKAGE_LIST_BYTES,
         listing::{Listing, MAX_LIST_BYTES},
     },
     user::{
-        EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE, STACK_TOP,
-        TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED,
-        TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME,
-        TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
-        TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_READ_CONSOLE, TASK_READ_FILE,
+        EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE,
+        PACKAGE_INSTALL, PACKAGE_LIST, PACKAGE_REMOVE, STACK_TOP, TASK_BAD_ARGUMENT,
+        TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED, TASK_EXITED,
+        TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME, TASK_FILE_TOO_LONG,
+        TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION, TASK_NO_MEMORY,
+        TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE, TASK_READ_CONSOLE, TASK_READ_FILE,
         TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_SPAWN, TASK_SPAWN_ARGS,
-        TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_STORAGE, TASK_WAIT, TASK_WAIT_DETAIL,
-        TASK_WRITE_FILE, TASK_WRITE_FILE_AT, WORKER_SERVICE_MODE, stack_offset,
+        TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE, TASK_STORAGE, TASK_WAIT,
+        TASK_WAIT_DETAIL, TASK_WRITE_FILE, TASK_WRITE_FILE_AT, WORKER_SERVICE_MODE, stack_offset,
     },
 };
 use nova_hal::{Serial, x86};
@@ -113,7 +115,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
                 write_files: operation == TASK_SPAWN_FILE_WRITER,
             },
         ),
-        TASK_SPAWN_DISK => spawn(
+        TASK_SPAWN_DISK | TASK_SPAWN_PACKAGE => spawn(
             &mut serial,
             caller_root,
             0,
@@ -121,8 +123,10 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
                 address: selection,
                 name_length: argument,
                 argument_length: context.value(),
+                installed: operation == TASK_SPAWN_PACKAGE,
             },
         ),
+        TASK_PACKAGE => package_control(caller_root, selection, argument, context.value()),
         TASK_GRANT_IPC => grant_ipc(&mut serial, selection),
         TASK_READ_CONSOLE => read_console(&mut serial),
         TASK_FILE_NAME => file_name(selection, argument),
@@ -325,6 +329,60 @@ fn with_file_stack(
     result
 }
 
+fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) -> Result<u64, u64> {
+    let allowed = with_runtime(|runtime| {
+        runtime.program == Program::Shell
+            && runtime.tasks[FIRST_CHILD_SLOT..]
+                .iter()
+                .all(Option::is_none)
+    });
+    if !allowed {
+        return Err(TASK_DENIED);
+    }
+    let size = usize::try_from(size).map_err(|_| TASK_BAD_ARGUMENT)?;
+    let offset = stack_offset(address, size).ok_or(TASK_BAD_ARGUMENT)?;
+    enter_bootstrap_root();
+    let result = with_runtime_mut(|runtime| {
+        let window = &mut runtime.programs.window;
+        let shell = runtime.tasks[PARENT_SLOT]
+            .as_mut()
+            .expect("package caller must be live");
+        match operation {
+            PACKAGE_LIST if size == PACKAGE_LIST_BYTES => {
+                let mut listing = [0; PACKAGE_LIST_BYTES];
+                // SAFETY: The shell is alone on the BSP and the gate masks interrupts.
+                let length = unsafe { crate::storage::list_packages(&mut listing)? };
+                shell.with_stack(window, |page| {
+                    page.write_bytes(offset, &listing[..=length])
+                        .map_err(|_| TASK_BAD_ARGUMENT)
+                })?;
+                Ok(length as u64)
+            }
+            PACKAGE_INSTALL | PACKAGE_REMOVE if (1..=MAX_NAME).contains(&size) => {
+                let mut bytes = [0; MAX_NAME];
+                let name = &mut bytes[..size];
+                shell.with_stack(window, |page| {
+                    page.read_bytes(offset, name).map_err(|_| TASK_BAD_ARGUMENT)
+                })?;
+                let name = validated_file_name(name)?;
+                // SAFETY: The shell is alone on the BSP and the gate masks interrupts.
+                unsafe {
+                    if operation == PACKAGE_INSTALL {
+                        crate::storage::install_package(name)?;
+                    } else {
+                        crate::storage::remove_package(name)?;
+                    }
+                }
+                Ok(0)
+            }
+            _ => Err(TASK_BAD_ARGUMENT),
+        }
+    });
+    // SAFETY: The live shell and bootstrap roots map the same trap stack.
+    unsafe { x86::switch_root(caller_root) };
+    result
+}
+
 fn file_name(index: u64, offset: u64) -> Result<u64, u64> {
     with_runtime(|runtime| {
         if runtime.program != Program::Shell {
@@ -355,6 +413,7 @@ enum SpawnPayload {
         address: u64,
         name_length: u64,
         argument_length: u64,
+        installed: bool,
     },
 }
 
@@ -406,6 +465,7 @@ fn spawn(
                 address,
                 name_length,
                 argument_length,
+                installed,
             } = payload
             {
                 let name_length = usize::try_from(name_length)
@@ -433,7 +493,7 @@ fn spawn(
                 // SAFETY: The shell is the sole task and is suspended while
                 // this BSP gate owns the controller and scratch storage.
                 let task = unsafe {
-                    crate::storage::with_binary_executable(name, |elf| {
+                    crate::storage::with_binary_executable(name, installed, |elf| {
                         programs
                             .template
                             .allocate_disk(

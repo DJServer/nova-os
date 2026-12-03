@@ -1272,6 +1272,7 @@ fn main() -> Result<()> {
                     &artifact("nova-echo", None),
                     &artifact("nova-app", writer_feature),
                 )?;
+                console::test_package_install(&console_image, &artifact("nova-echo", None))?;
                 let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)

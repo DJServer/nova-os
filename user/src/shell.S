@@ -117,6 +117,9 @@ _start:
     lea rdi, [rip + .Lrun_disk]
     call .Lsame
     je .Lrun_disk_file
+    lea rdi, [rip + .Lpkg]
+    call .Lsame
+    je .Lpackage_command
     lea rdi, [rip + .Lrun_write]
     call .Lsame
     je .Lrun_file_with_write
@@ -177,6 +180,8 @@ _start:
     je .Lskip_run_spaces
 .Lfind_executable:
     cmp ebp, {spawn_disk}
+    je .Lexecute_disk
+    cmp ebp, {spawn_package}
     je .Lexecute_disk
     mov r8d, 1
 .Lsearch_next:
@@ -242,13 +247,17 @@ _start:
     mov rsi, r13
     mov rcx, rdx
     rep movsb
-    mov eax, {spawn_disk}
+    mov eax, ebp
     mov rdi, rsp
     mov rsi, r8
     int {control}
     add rsp, {disk_packet_bytes}
     cmp eax, {file_missing}
-    je .Lnot_found
+    jne .Ldisk_spawn_status
+    cmp ebp, {spawn_package}
+    je .Lpackage_missing
+    jmp .Lnot_found
+.Ldisk_spawn_status:
     cmp eax, {invalid_file_name}
     je .Linvalid_disk_name
     cmp eax, {disk_unavailable}
@@ -274,6 +283,110 @@ _start:
     cmp rdx, {faulted}
     je .Lchild_faulted
     jmp .Lfatal
+
+// Split the package subcommand at its first space.
+.Lpackage_command:
+    cmp r10, r11
+    je .Lpackage_usage
+    mov rsi, r10
+.Lpackage_word:
+    cmp r10, r11
+    je .Lpackage_dispatch
+    cmp byte ptr [r10], ' '
+    je .Lpackage_split
+    inc r10
+    jmp .Lpackage_word
+.Lpackage_split:
+    mov byte ptr [r10], 0
+.Lpackage_skip_space:
+    inc r10
+    cmp byte ptr [r10], ' '
+    je .Lpackage_skip_space
+.Lpackage_dispatch:
+    lea rdi, [rip + .Lpkg_list]
+    call .Lsame
+    je .Lpackage_list
+    lea rdi, [rip + .Lpkg_install]
+    call .Lsame
+    je .Lpackage_install
+    lea rdi, [rip + .Lpkg_remove]
+    call .Lsame
+    je .Lpackage_remove
+    lea rdi, [rip + .Lrun]
+    call .Lsame
+    jne .Lpackage_usage
+    mov ebp, {spawn_package}
+    jmp .Lrun_common
+.Lpackage_list:
+    cmp r10, r11
+    jne .Lpackage_usage
+    sub rsp, {package_list_bytes}
+    mov eax, {package}
+    mov edi, {package_list}
+    mov rsi, rsp
+    mov edx, {package_list_bytes}
+    int {control}
+    test eax, eax
+    jnz .Lpackage_list_done
+    test rdx, rdx
+    jz .Lpackage_list_done
+    mov rbx, rsp
+    call .Lprint
+    add rsp, {package_list_bytes}
+    jmp .Lprompt
+.Lpackage_list_done:
+    add rsp, {package_list_bytes}
+    test eax, eax
+    jnz .Lstorage_failure
+    lea rbx, [rip + .Lpackage_empty_text]
+    jmp .Lmessage
+.Lpackage_install:
+    mov ebp, {package_install}
+    jmp .Lpackage_mutation
+.Lpackage_remove:
+    mov ebp, {package_remove}
+.Lpackage_mutation:
+    mov rdx, r11
+    sub rdx, r10
+    jz .Lpackage_usage
+    cmp rdx, {name_limit}
+    ja .Linvalid_disk_name
+    sub rsp, {name_limit}
+    mov rdi, rsp
+    mov rsi, r10
+    mov rcx, rdx
+    cld
+    rep movsb
+    mov eax, {package}
+    mov edi, ebp
+    mov rsi, rsp
+    int {control}
+    add rsp, {name_limit}
+    cmp eax, {invalid_executable}
+    je .Linvalid_elf
+    cmp eax, {file_exists}
+    je .Lpackage_exists
+    cmp eax, {file_missing}
+    jne .Lpackage_mutation_status
+    cmp ebp, {package_remove}
+    je .Lpackage_missing
+.Lpackage_mutation_status:
+    test eax, eax
+    jnz .Lstorage_failure
+    lea rbx, [rip + .Lpackage_installed_text]
+    cmp ebp, {package_install}
+    je .Lmessage
+    lea rbx, [rip + .Lpackage_removed_text]
+    jmp .Lmessage
+.Lpackage_usage:
+    lea rbx, [rip + .Lpackage_usage_text]
+    jmp .Lmessage
+.Lpackage_missing:
+    lea rbx, [rip + .Lpackage_missing_text]
+    jmp .Lmessage
+.Lpackage_exists:
+    lea rbx, [rip + .Lpackage_exists_text]
+    jmp .Lmessage
 
 .Lsave:
     cmp r10, r11
@@ -488,6 +601,8 @@ _start:
     lea rbx, [rip + .Lusage_text]
     cmp ebp, {spawn_args}
     je .Lmessage
+    cmp ebp, {spawn_package}
+    je .Lpackage_usage
     lea rbx, [rip + .Lrun_disk_usage_text]
     cmp ebp, {spawn_disk}
     je .Lmessage
@@ -577,6 +692,16 @@ _start:
 .Lrun: .asciz "run"
 .Lrun_write: .asciz "run-write"
 .Lrun_disk: .asciz "run-disk"
+.Lpkg: .asciz "pkg"
+.Lpkg_list: .asciz "list"
+.Lpkg_install: .asciz "install"
+.Lpkg_remove: .asciz "remove"
+.Lpackage_usage_text: .asciz "Usage: pkg list | install <file> | run <name> [args] | remove <name>\n"
+.Lpackage_empty_text: .asciz "No installed packages.\n"
+.Lpackage_installed_text: .asciz "Package installed.\n"
+.Lpackage_removed_text: .asciz "Package removed.\n"
+.Lpackage_missing_text: .asciz "Package not found.\n"
+.Lpackage_exists_text: .asciz "Package already installed.\n"
 .Lsave_command: .asciz "save"
 .Lload_command: .asciz "load"
 .Lfiles_command: .asciz "files"
@@ -586,7 +711,7 @@ _start:
 .Lrm_command: .asciz "rm"
 .Lbanner: .asciz "NovaOS user shell. Type help for commands.\n"
 .Lprompt_text: .asciz "nova$ "
-.Lhelp_text: .asciz "ls          List executables\nrun <name> [args]  Run an ELF file\nrun-disk <name> [args]  Run a disk ELF or package\nrun-write <name> [args]  Run with file write access\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\nappend <name> <text> Add a line to a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
+.Lhelp_text: .asciz "ls          List executables\nrun <name> [args]  Run an ELF file\nrun-disk <name> [args]  Run a disk ELF or package\npkg         Manage local packages\nrun-write <name> [args]  Run with file write access\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\nappend <name> <text> Add a line to a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
 .Lusage_text: .asciz "Usage: run <name> [args]\n"
 .Lrun_write_usage_text: .asciz "Usage: run-write <name> [args]\n"
 .Lrun_disk_usage_text: .asciz "Usage: run-disk <name> [args]\n"

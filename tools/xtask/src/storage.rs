@@ -12,7 +12,7 @@ use nova_abi::{
         binary::{BinaryInfo, MAX_BINARY_BYTES},
         block::{BlockDevice, Error as BlockError},
         header,
-        volume::Volume,
+        volume::{Error, Volume},
     },
 };
 
@@ -134,7 +134,10 @@ pub fn store_binary(path: &Path, name: &str, bytes: &[u8]) -> Result<BinaryInfo>
         .map_err(|error| format!("invalid binary volume {}: {error:?}", path.display()))?;
     volume
         .store_binary(name, bytes)
-        .map_err(|error| format!("binary write on {}: {error:?}", path.display()).into())
+        .map_err(|error| match error {
+            Error::BinaryInUse => format!("{name} is in use by an installed package").into(),
+            _ => format!("binary write on {}: {error:?}", path.display()).into(),
+        })
 }
 
 pub fn attach(command: &mut Command, path: &Path) -> Result<()> {

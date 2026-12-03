@@ -16,6 +16,7 @@ The volume uses a 512-byte block device. A write succeeds after the device ackno
 | 14–25 and 27–38 | File data for the corresponding NOVA-FS4 catalog |
 | 39–46 | Two binary headers for each of four named slots |
 | 47–5174 | Eight independent 641-sector binary payload banks |
+| 5175–5176 | Alternating installed-package registry snapshots |
 
 Each record starts with the eight-byte ASCII signature `NOVA-REC`. Bytes 8 through 15 hold the little-endian generation, byte 16 holds the payload length, and bytes starting at 17 hold up to 64 printable ASCII bytes. The writer zeroes unused bytes. The final four bytes hold the little-endian FNV-1a 32-bit checksum of bytes 0 through 507.
 
@@ -50,3 +51,10 @@ A header starts with `NOVA-BIN`, followed by a little-endian nonzero generation 
 The host invalidates and flushes the alternate header, writes and flushes the alternate payload and publishes its header last. The reader checks the payload before returning its bytes. If the newest copy fails checksum validation, the previous valid copy is used. A device I/O error is reported separately.
 
 Use `cargo xtask binary-put DISK NAME INPUT` while the disk is offline. The console launcher and importer use a sibling `.nova.lock` file to serialize access from NovaOS tools. The boot console command `binary NAME` verifies the data and summarizes its length and checksum. The shell command `run-disk NAME [ARGS]` validates and launches a saved NovaOS ELF or native package.
+
+
+## Installed-package registry
+
+Each registry sector starts with `NOVA-PKG`, a little-endian generation at bytes 8–15 and a count at byte 16. Up to four fixed 60-byte entries start at byte 17. Each entry stores the two name lengths, three little-endian 16-bit version components, a little-endian 32-bit source length and checksum, then zero-padded package and source names of 20 and 24 bytes. The final four bytes contain the existing FNV-1a sector checksum.
+
+The reader selects the newest valid snapshot; a virgin second sector permits fallback to an empty registry if the initial write is damaged. Each install or removal flushes one alternate sector. The binary source remains in its independent slot, and the host importer refuses to replace it while it is registered.

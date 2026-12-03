@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nova_abi::{args, ramfs, user};
+use nova_abi::{args, ramfs, storage::installed, user};
 
 core::arch::global_asm!(
     include_str!("shell.S"),
@@ -35,6 +35,13 @@ core::arch::global_asm!(
     spawn = const user::TASK_SPAWN,
     spawn_args = const user::TASK_SPAWN_ARGS,
     spawn_disk = const user::TASK_SPAWN_DISK,
+    spawn_package = const user::TASK_SPAWN_PACKAGE,
+    package = const user::TASK_PACKAGE,
+    package_list = const user::PACKAGE_LIST,
+    package_install = const user::PACKAGE_INSTALL,
+    package_remove = const user::PACKAGE_REMOVE,
+    package_list_bytes = const installed::MAX_LIST_BYTES,
+    file_exists = const user::TASK_FILE_EXISTS,
     disk_packet_bytes = const (args::MAX_ARGUMENT_BYTES + ramfs::MAX_NAME),
     spawn_writer = const user::TASK_SPAWN_FILE_WRITER,
     argument_bytes = const args::MAX_ARGUMENT_BYTES,

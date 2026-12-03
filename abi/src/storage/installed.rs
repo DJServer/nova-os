@@ -1,0 +1,204 @@
+use crate::{
+    package::{MAX_NAME, Version, valid_name},
+    ramfs::{MAX_NAME as MAX_SOURCE, valid_name as valid_source},
+};
+
+use super::{
+    DISK_BYTES, SECTOR_BYTES, Sector,
+    binary::{BinaryInfo, END_SECTOR, MAX_BINARY_BYTES, MAX_BINARY_FILES},
+    block::BlockDevice,
+    files::FileError,
+    latest_record, record_generation, record_sector, seal,
+    volume::{Error, Volume, next_generation},
+};
+
+pub const REGISTRY_SECTORS: [u32; 2] = [END_SECTOR, END_SECTOR + 1];
+pub const MAX_LIST_BYTES: usize = MAX_BINARY_FILES * (MAX_NAME + 1 + 17 + 1) + 1;
+const MAGIC: &[u8; 8] = b"NOVA-PKG";
+const RECORD_SIZE: usize = 16 + MAX_NAME + MAX_SOURCE;
+const _: () = assert!(17 + MAX_BINARY_FILES * RECORD_SIZE <= SECTOR_BYTES - 4);
+const _: () = assert!((REGISTRY_SECTORS[1] as u64 + 1) * SECTOR_BYTES as u64 <= DISK_BYTES);
+
+#[derive(Clone, Copy)]
+pub struct Registration {
+    name: [u8; MAX_NAME],
+    source: [u8; MAX_SOURCE],
+    name_len: u8,
+    source_len: u8,
+    pub version: Version,
+    pub binary: BinaryInfo,
+}
+
+impl Registration {
+    pub fn new(
+        name: &str,
+        source: &str,
+        version: Version,
+        binary: BinaryInfo,
+    ) -> Result<Self, FileError> {
+        if !valid_name(name) || !valid_source(source) || !source.ends_with(".npkg") {
+            return Err(FileError::InvalidName);
+        }
+        if !(1..=MAX_BINARY_BYTES).contains(&binary.bytes) {
+            return Err(FileError::TooLong);
+        }
+        let mut entry = Self {
+            name: [0; MAX_NAME],
+            source: [0; MAX_SOURCE],
+            name_len: name.len() as u8,
+            source_len: source.len() as u8,
+            version,
+            binary,
+        };
+        entry.name[..name.len()].copy_from_slice(name.as_bytes());
+        entry.source[..source.len()].copy_from_slice(source.as_bytes());
+        Ok(entry)
+    }
+
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..usize::from(self.name_len)]).expect("validated name")
+    }
+
+    pub fn source(&self) -> &str {
+        core::str::from_utf8(&self.source[..usize::from(self.source_len)])
+            .expect("validated source")
+    }
+
+    fn encode(self, bytes: &mut [u8; RECORD_SIZE]) {
+        bytes[0] = self.name_len;
+        bytes[1] = self.source_len;
+        bytes[2..4].copy_from_slice(&self.version.0.to_le_bytes());
+        bytes[4..6].copy_from_slice(&self.version.1.to_le_bytes());
+        bytes[6..8].copy_from_slice(&self.version.2.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(self.binary.bytes as u32).to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.binary.checksum.to_le_bytes());
+        bytes[16..16 + MAX_NAME].copy_from_slice(&self.name);
+        bytes[16 + MAX_NAME..].copy_from_slice(&self.source);
+    }
+
+    fn decode(bytes: &[u8; RECORD_SIZE]) -> Option<Self> {
+        let (name, source) = bytes[16..].split_at(MAX_NAME);
+        let text = |slice| core::str::from_utf8(slice).ok();
+        Self::new(
+            text(name.get(..usize::from(bytes[0]))?)?,
+            text(source.get(..usize::from(bytes[1]))?)?,
+            Version(
+                u16::from_le_bytes(bytes[2..4].try_into().ok()?),
+                u16::from_le_bytes(bytes[4..6].try_into().ok()?),
+                u16::from_le_bytes(bytes[6..8].try_into().ok()?),
+            ),
+            BinaryInfo {
+                bytes: usize::try_from(u32::from_le_bytes(bytes[8..12].try_into().ok()?)).ok()?,
+                checksum: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
+            },
+        )
+        .ok()
+    }
+}
+
+pub struct Registry {
+    entries: [Option<Registration>; MAX_BINARY_FILES],
+}
+
+impl Registry {
+    const fn new() -> Self {
+        Self {
+            entries: [None; MAX_BINARY_FILES],
+        }
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &Registration> {
+        self.entries.iter().flatten()
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Registration> {
+        self.entries().find(|entry| entry.name() == name)
+    }
+
+    pub fn install(&mut self, entry: Registration) -> Result<(), FileError> {
+        if self.find(entry.name()).is_some() {
+            return Err(FileError::Exists);
+        }
+        *self
+            .entries
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(FileError::Full)? = Some(entry);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<(), FileError> {
+        if !valid_name(name) {
+            return Err(FileError::InvalidName);
+        }
+        let index = self
+            .entries
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|entry| entry.name() == name))
+            .ok_or(FileError::Missing)?;
+        self.entries.copy_within(index + 1.., index);
+        self.entries[MAX_BINARY_FILES - 1] = None;
+        Ok(())
+    }
+
+    fn encode(&self, generation: u64) -> Sector {
+        let mut sector = record_sector(MAGIC, generation);
+        sector[16] = self.entries().count() as u8;
+        for (entry, bytes) in self
+            .entries()
+            .zip(sector[17..].as_chunks_mut::<RECORD_SIZE>().0)
+        {
+            entry.encode(bytes);
+        }
+        seal(sector)
+    }
+
+    fn decode(sector: &Sector) -> Option<(u64, Self)> {
+        let generation = record_generation(sector, MAGIC)?;
+        let count = usize::from(sector[16]);
+        if count > MAX_BINARY_FILES {
+            return None;
+        }
+        let mut registry = Self::new();
+        for bytes in &sector[17..].as_chunks::<RECORD_SIZE>().0[..count] {
+            registry.install(Registration::decode(bytes)?).ok()?;
+        }
+        Some((generation, registry))
+    }
+}
+
+impl<D: BlockDevice> Volume<D> {
+    pub fn installed_packages(&mut self) -> Result<Registry, Error> {
+        self.open_registry().map(|(_, registry)| registry)
+    }
+
+    pub fn update_packages(
+        &mut self,
+        change: impl FnOnce(&mut Registry) -> Result<(), FileError>,
+    ) -> Result<(), Error> {
+        let (previous, mut registry) = self.open_registry()?;
+        change(&mut registry).map_err(Error::File)?;
+        let (target, generation) = match previous {
+            Some((index, generation)) => (1 - index, next_generation(generation)?),
+            None => (0, 1),
+        };
+        self.disk
+            .write(REGISTRY_SECTORS[target], &registry.encode(generation))?;
+        Ok(())
+    }
+
+    fn open_registry(&mut self) -> Result<(Option<(usize, u64)>, Registry), Error> {
+        let sectors = [
+            self.disk.read(REGISTRY_SECTORS[0])?,
+            self.disk.read(REGISTRY_SECTORS[1])?,
+        ];
+        match latest_record(&sectors, Registry::decode) {
+            Ok(Some((index, generation, registry))) => Ok((Some((index, generation)), registry)),
+            Ok(None) => Ok((None, Registry::new())),
+            // The first write always targets slot zero. An uninitialized
+            // second slot can therefore recover the original empty registry.
+            Err(_) if sectors[1] == [0; SECTOR_BYTES] => Ok((None, Registry::new())),
+            Err(_) => Err(Error::Invalid),
+        }
+    }
+}

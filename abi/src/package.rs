@@ -43,6 +43,18 @@ impl fmt::Display for Version {
     }
 }
 
+pub fn valid_name(name: &str) -> bool {
+    let identifier = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let bytes = name.as_bytes();
+    bytes.len() <= MAX_NAME
+        && bytes.first().copied().is_some_and(identifier)
+        && bytes.last().copied().is_some_and(identifier)
+        && bytes
+            .iter()
+            .copied()
+            .all(|byte| identifier(byte) || byte == b'-')
+}
+
 #[derive(Debug)]
 pub struct Package<'a> {
     name: &'a str,
@@ -56,16 +68,7 @@ impl<'a> Package<'a> {
         version: Version,
         executable: &'a [u8],
     ) -> Result<Self, &'static str> {
-        let identifier = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-        let bytes = name.as_bytes();
-        if bytes.len() > MAX_NAME
-            || !bytes.first().copied().is_some_and(identifier)
-            || !bytes.last().copied().is_some_and(identifier)
-            || !bytes
-                .iter()
-                .copied()
-                .all(|byte| identifier(byte) || byte == b'-')
-        {
+        if !valid_name(name) {
             return Err("invalid package name");
         }
         let elf = UserElf::parse(executable)?;

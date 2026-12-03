@@ -2,6 +2,7 @@ pub mod binary;
 pub mod block;
 mod catalog;
 pub mod files;
+pub mod installed;
 pub mod listing;
 pub mod volume;
 

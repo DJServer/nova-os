@@ -53,6 +53,7 @@
 | 049 Native package format | Build and inspect versioned local NovaOS packages on the host. Run a packaged application through the boot filesystem in QEMU. |
 | 050 Persistent binary storage | Store four binaries up to the native package size, verify them from the boot console, and recover the previous data after an interrupted update. |
 | 051 Launch applications from disk | Start verified raw ELFs and native packages from the shell using private, reclaimable executable mappings. |
+| 052 Local package management | Install, list, run and remove native packages using a persistent registry. Keep their staged source pinned while installed. |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
@@ -62,7 +63,7 @@ SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF l
 
 1. Completed in 050. Add binary file storage with enough capacity for native executables, preserving access to existing data disks.
 2. Completed in 051. Load validated executables from persistent storage and expose them to the shell.
-3. Add local `pkg install`, `pkg list` and `pkg remove` with an installed-package registry. Verify installation survives reboot and interruptions preserve a consistent registry and file set.
+3. Completed in 052. Add local `pkg install`, `pkg list`, `pkg run` and `pkg remove` with an installed-package registry. Verify installation and removal across reboot and recover a consistent previous registry after an interrupted or damaged write.
 4. Add versioned updates, dependency metadata and resolution, then a signed repository and network retrieval.
 
 Native packages follow the NovaOS application ABI. Compatibility with programs built for other systems is a separate track.

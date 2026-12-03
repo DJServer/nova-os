@@ -16,6 +16,7 @@ pub enum Error {
     Invalid,
     Empty,
     InvalidNote,
+    BinaryInUse,
     File(FileError),
 }
 
