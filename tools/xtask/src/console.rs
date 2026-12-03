@@ -14,6 +14,7 @@ use nova_abi::{
         CATALOG_SECTORS, LEGACY_DISK_BYTES, SECTOR_BYTES, Sector,
         binary::MAX_BINARY_BYTES,
         files::{LEGACY_DIRECTORY_SECTORS, MAX_FILE_WRITE_CHUNK, MAX_SAVED_FILE_TEXT},
+        installed::REGISTRY_SECTORS,
     },
     user::{CHILD_IPC_BASE, CHILD_IPC_STRIDE, HELLO_EXIT_MARKER, TEXT_BASE},
 };
@@ -1140,6 +1141,36 @@ pub fn test_disk_launch(disk: &Path, echo: &Path, fault: &Path) -> Result<()> {
     Ok(())
 }
 
+type PackageCommandCheck = (&'static [u8], &'static str);
+
+fn check_package_commands(
+    disk: &Path,
+    backing: &Path,
+    case: &str,
+    commands: &[PackageCommandCheck],
+) -> Result<()> {
+    let mut guest = open_storage_shell(disk, case, backing)?;
+    for (index, (command, expected)) in commands.iter().enumerate() {
+        let trace = guest.command_at_prompt(SHELL_PROMPT, command, index + 1)?;
+        let trace = without_child_wait(&trace, 2);
+        if let Some(output) = expected.strip_suffix("Program exited.\r\n") {
+            if !trace.contains(&format!("\n{output}")) || !trace.ends_with("Program exited.\r\n") {
+                return Err(format!("{case} package launch: {trace:?}").into());
+            }
+        } else if !trace.ends_with(expected) || trace.contains("Task spawn:") {
+            return Err(format!("{case} package response: {trace:?}").into());
+        }
+    }
+    halt_storage_shell(guest)
+}
+
+fn verify_package_source_locked(disk: &Path, source: &str) -> Result<()> {
+    match storage::store_binary(disk, source, b"would replace source") {
+        Err(error) if error.to_string().contains("in use by an installed package") => Ok(()),
+        result => Err(format!("package source {source} was not protected: {result:?}").into()),
+    }
+}
+
 pub fn test_package_install(disk: &Path, echo: &Path) -> Result<()> {
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
@@ -1150,8 +1181,7 @@ pub fn test_package_install(disk: &Path, echo: &Path) -> Result<()> {
     storage::store_binary(&backing, "inbox.npkg", &package)?;
     storage::store_binary(&backing, "broken.npkg", b"invalid package")?;
 
-    type CommandCheck = (&'static [u8], &'static str);
-    let commands: &[(&str, &[CommandCheck])] = &[
+    let commands: &[(&str, &[PackageCommandCheck])] = &[
         (
             "package-install",
             &[
@@ -1191,33 +1221,87 @@ pub fn test_package_install(disk: &Path, echo: &Path) -> Result<()> {
         ),
     ];
     for (case, commands) in commands {
-        let mut guest = open_storage_shell(disk, case, &backing)?;
-        for (index, (command, expected)) in commands.iter().enumerate() {
-            let trace = guest.command_at_prompt(SHELL_PROMPT, command, index + 1)?;
-            let trace = without_child_wait(&trace, 2);
-            if let Some(output) = expected.strip_suffix("Program exited.\r\n") {
-                if !trace.contains(&format!("\n{output}"))
-                    || !trace.ends_with("Program exited.\r\n")
-                {
-                    return Err(format!("{case} package launch: {trace:?}").into());
-                }
-            } else if !trace.ends_with(expected) || trace.contains("Task spawn:") {
-                return Err(format!("{case} package response: {trace:?}").into());
-            }
-        }
-        halt_storage_shell(guest)?;
+        check_package_commands(disk, &backing, case, commands)?;
         if *case == "package-install" {
-            match storage::store_binary(&backing, "inbox.npkg", b"would replace source") {
-                Err(error) if error.to_string().contains("in use by an installed package") => {}
-                result => {
-                    return Err(
-                        format!("installed package source was not protected: {result:?}").into(),
-                    );
-                }
-            }
+            verify_package_source_locked(&backing, "inbox.npkg")?;
         }
     }
     storage::store_binary(&backing, "inbox.npkg", &package)?;
+    fs::remove_file(backing)?;
+    Ok(())
+}
+
+pub fn test_package_update(disk: &Path, echo: &Path, ls: &Path) -> Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let path = disk.with_extension(format!("updates-{}-{nonce}.img", std::process::id()));
+    let backing = storage::prepare(&path)?;
+    for (source, elf, name, version) in [
+        ("old.npkg", echo, "tool", "1.9.0"),
+        ("new.npkg", ls, "tool", "1.10.0"),
+        ("other.npkg", echo, "other", "9.0.0"),
+    ] {
+        let package = crate::package::encode(elf, name, version.parse()?)?;
+        storage::store_binary(&backing, source, &package)?;
+    }
+    storage::store_binary(&backing, "broken.npkg", b"invalid package")?;
+
+    check_package_commands(
+        disk,
+        &backing,
+        "package-update",
+        &[
+            (b"pkg update new.npkg\r", "Package not found.\r\n"),
+            (b"pkg install old.npkg\r", "Package installed.\r\n"),
+            (b"pkg update other.npkg\r", "Package not found.\r\n"),
+            (b"pkg update broken.npkg\r", "Invalid executable.\r\n"),
+            (
+                b"pkg update old.npkg\r",
+                "Package version is not newer.\r\n",
+            ),
+            (b"pkg list\r", "tool 1.9.0\r\n"),
+            (b"pkg update new.npkg\r", "Package updated.\r\n"),
+            (
+                b"pkg update old.npkg\r",
+                "Package version is not newer.\r\n",
+            ),
+            (
+                b"pkg update new.npkg\r",
+                "Package version is not newer.\r\n",
+            ),
+            (b"write marker.txt live\r", "Written.\r\n"),
+        ],
+    )?;
+    verify_package_source_locked(&backing, "new.npkg")?;
+    verify_package_source_locked(&backing, "old.npkg")?;
+    check_package_commands(
+        disk,
+        &backing,
+        "package-updated-reboot",
+        &[
+            (b"pkg list\r", "tool 1.10.0\r\n"),
+            (
+                b"pkg run tool\r",
+                "marker.txt 4 bytes\r\nProgram exited.\r\n",
+            ),
+        ],
+    )?;
+
+    // The install publishes slot zero and the update alone publishes slot one.
+    write_test_sector(&backing, REGISTRY_SECTORS[1], &[0x5a; SECTOR_BYTES])?;
+    check_package_commands(
+        disk,
+        &backing,
+        "package-update-recovery",
+        &[
+            (b"pkg list\r", "tool 1.9.0\r\n"),
+            (
+                b"pkg run tool old executable\r",
+                "old executable\r\nProgram exited.\r\n",
+            ),
+        ],
+    )?;
     fs::remove_file(backing)?;
     Ok(())
 }

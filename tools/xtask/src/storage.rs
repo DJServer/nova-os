@@ -135,7 +135,9 @@ pub fn store_binary(path: &Path, name: &str, bytes: &[u8]) -> Result<BinaryInfo>
     volume
         .store_binary(name, bytes)
         .map_err(|error| match error {
-            Error::BinaryInUse => format!("{name} is in use by an installed package").into(),
+            Error::BinaryInUse => {
+                format!("{name} is in use by an installed package or its previous version").into()
+            }
             _ => format!("binary write on {}: {error:?}", path.display()).into(),
         })
 }

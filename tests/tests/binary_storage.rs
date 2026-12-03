@@ -178,3 +178,92 @@ fn registry_and_source_remain_consistent_when_publication_is_interrupted() {
         reloaded.binary
     );
 }
+
+#[test]
+fn package_update_uses_numeric_versions_and_preserves_the_recoverable_source() {
+    let mut disk = Disk::new();
+    let mut volume = Volume::open(&mut disk).unwrap();
+    let old = volume.store_binary("old.npkg", b"old executable").unwrap();
+    let new = volume.store_binary("new.npkg", b"new executable").unwrap();
+    let old_entry = Registration::new("tool", "old.npkg", "1.9.0".parse().unwrap(), old).unwrap();
+    let new_entry = Registration::new("tool", "new.npkg", "1.10.0".parse().unwrap(), new).unwrap();
+    assert_eq!(
+        volume.update_package(new_entry),
+        Err(Error::PackageNotInstalled)
+    );
+    volume
+        .update_packages(|registry| registry.install(old_entry))
+        .unwrap();
+    assert_eq!(
+        volume.update_package(old_entry),
+        Err(Error::PackageVersionNotNewer)
+    );
+
+    disk.writes_left = Some(0);
+    let mut volume = Volume::open(&mut disk).unwrap();
+    assert_eq!(
+        volume.update_package(new_entry),
+        Err(Error::Block(BlockError::Device))
+    );
+    assert_eq!(
+        volume
+            .installed_packages()
+            .unwrap()
+            .find("tool")
+            .unwrap()
+            .binary,
+        old
+    );
+
+    disk.writes_left = None;
+    let mut volume = Volume::open(&mut disk).unwrap();
+    volume.update_package(new_entry).unwrap();
+    assert_eq!(
+        volume.update_package(old_entry),
+        Err(Error::PackageVersionNotNewer)
+    );
+    assert_eq!(
+        volume
+            .installed_packages()
+            .unwrap()
+            .find("tool")
+            .unwrap()
+            .binary,
+        new
+    );
+    assert_eq!(
+        volume.store_binary("new.npkg", b"changed"),
+        Err(Error::BinaryInUse)
+    );
+    assert_eq!(
+        volume.store_binary("old.npkg", b"changed"),
+        Err(Error::BinaryInUse)
+    );
+
+    disk.sectors[REGISTRY_SECTORS[1] as usize][0] ^= 1;
+    let mut volume = Volume::open(&mut disk).unwrap();
+    assert_eq!(
+        volume
+            .installed_packages()
+            .unwrap()
+            .find("tool")
+            .unwrap()
+            .binary,
+        old
+    );
+    assert_eq!(volume.open_binary("old.npkg").unwrap().info(), old);
+
+    volume.update_package(new_entry).unwrap();
+    // A later registry snapshot replaces the fallback reference to the old version.
+    let other_info = volume
+        .store_binary("other.npkg", b"other executable")
+        .unwrap();
+    let other =
+        Registration::new("other", "other.npkg", "1.0.0".parse().unwrap(), other_info).unwrap();
+    volume
+        .update_packages(|registry| registry.install(other))
+        .unwrap();
+    volume
+        .store_binary("old.npkg", b"released staging slot")
+        .unwrap();
+}

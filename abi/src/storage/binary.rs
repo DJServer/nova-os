@@ -133,11 +133,7 @@ impl<D: BlockDevice> Volume<D> {
         if !(1..=MAX_BINARY_BYTES).contains(&bytes.len()) {
             return Err(Error::File(FileError::TooLong));
         }
-        if self
-            .installed_packages()?
-            .entries()
-            .any(|entry| entry.source() == name)
-        {
+        if self.package_source_in_use(name)? {
             return Err(Error::BinaryInUse);
         }
         let info = BinaryInfo {

@@ -1,6 +1,6 @@
 # Testing NovaOS
 
-Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 43 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
+Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 46 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
@@ -46,6 +46,9 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Local package install, 128 MiB | Import a package under a different filename from its manifest name. Reject malformed or duplicate packages. List the installed name and version, and verify that host import cannot replace its registered source. | 59 |
 | Local package reboot, 128 MiB | Reboot and run the installed package by name with arguments. Remove the package and verify its registration is absent. | 59 |
 | Local package removal, 128 MiB | Reboot after removal and verify the registry is empty. Run directly from the staged package to show that its source remains available. | 59 |
+| Local package update, 128 MiB | Reject missing registrations, malformed packages, equal versions and downgrades. Publish a newer package and verify that neither its current nor its recoverable source can be overwritten by the host importer. | 59 |
+| Updated package reboot, 128 MiB | Reboot and list the new version. Launch it by the registered name and verify it runs different executable code from the previous version. | 59 |
+| Package update recovery, 128 MiB | Damage the newer registry sector. Reboot, list the previous version and verify the previous executable still runs. | 59 |
 | Ordinary boot without VGA, 128 MiB | Boot with QEMU `-vga none`, observe `Framebuffer: unavailable` over COM1, and verify the usual four tasks, service replies and halted CPU state. The monitor quits the emulator. | 0 |
 
 The user-mode probes also require each retired task to return all its frames under the bootstrap root. The kernel allocates those exact frames again and reads all words before applying the normal first-map clear, then returns them to the pool. The permission probes must also reclaim the unstarted service.

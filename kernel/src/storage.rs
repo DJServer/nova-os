@@ -22,7 +22,8 @@ use nova_abi::{
         TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DIRECTORY_FULL, TASK_DISK_EMPTY, TASK_DISK_INVALID,
         TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE, TASK_FILE_EXISTS, TASK_FILE_MISSING,
         TASK_FILE_TOO_LONG, TASK_INVALID_EXECUTABLE, TASK_INVALID_FILE_NAME,
-        TASK_INVALID_FILE_OFFSET, TASK_INVALID_OPERATION,
+        TASK_INVALID_FILE_OFFSET, TASK_INVALID_OPERATION, TASK_PACKAGE_NOT_INSTALLED,
+        TASK_PACKAGE_VERSION_NOT_NEWER,
     },
 };
 use nova_hal::ata::DataDisk;
@@ -318,7 +319,7 @@ fn read_binary<'a>(
 
 /// # Safety
 /// The BSP must own the controller and disk scratch with interrupts masked.
-pub unsafe fn install_package(source: &str) -> Result<(), u64> {
+pub unsafe fn register_package(source: &str, update: bool) -> Result<(), u64> {
     if !source.ends_with(".npkg") {
         return Err(TASK_INVALID_EXECUTABLE);
     }
@@ -329,9 +330,13 @@ pub unsafe fn install_package(source: &str) -> Result<(), u64> {
     let package = Package::parse(bytes).map_err(|_| TASK_INVALID_EXECUTABLE)?;
     let registration =
         Registration::new(package.name(), source, package.version(), info).map_err(file_error)?;
-    volume
-        .update_packages(|registry| registry.install(registration))
-        .map_err(volume_error)
+    if update {
+        volume.update_package(registration).map_err(volume_error)
+    } else {
+        volume
+            .update_packages(|registry| registry.install(registration))
+            .map_err(volume_error)
+    }
 }
 
 /// # Safety
@@ -402,6 +407,8 @@ fn volume_error(error: Error) -> u64 {
         Error::Empty => TASK_DISK_EMPTY,
         Error::InvalidNote => TASK_BAD_ARGUMENT,
         Error::BinaryInUse => TASK_BUSY,
+        Error::PackageNotInstalled => TASK_PACKAGE_NOT_INSTALLED,
+        Error::PackageVersionNotNewer => TASK_PACKAGE_VERSION_NOT_NEWER,
         Error::File(error) => file_error(error),
     }
 }

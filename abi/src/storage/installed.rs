@@ -127,6 +127,23 @@ impl Registry {
         Ok(())
     }
 
+    fn update(&mut self, entry: Registration) -> Result<(), Error> {
+        let current = self
+            .entries
+            .iter_mut()
+            .flatten()
+            .find(|current| current.name() == entry.name())
+            .ok_or(Error::PackageNotInstalled)?;
+        if entry.version <= current.version {
+            return Err(Error::PackageVersionNotNewer);
+        }
+        if entry.source() == current.source() {
+            return Err(Error::BinaryInUse);
+        }
+        *current = entry;
+        Ok(())
+    }
+
     pub fn remove(&mut self, name: &str) -> Result<(), FileError> {
         if !valid_name(name) {
             return Err(FileError::InvalidName);
@@ -178,6 +195,37 @@ impl<D: BlockDevice> Volume<D> {
     ) -> Result<(), Error> {
         let (previous, mut registry) = self.open_registry()?;
         change(&mut registry).map_err(Error::File)?;
+        self.commit_registry(previous, &registry)
+    }
+
+    pub fn update_package(&mut self, entry: Registration) -> Result<(), Error> {
+        let (previous, mut registry) = self.open_registry()?;
+        registry.update(entry)?;
+        self.commit_registry(previous, &registry)
+    }
+
+    pub(super) fn package_source_in_use(&mut self, source: &str) -> Result<bool, Error> {
+        let sectors = self.read_registry_sectors()?;
+        let (active, registry) = select_registry(&sectors)?;
+        if registry.entries().any(|entry| entry.source() == source) {
+            return Ok(true);
+        }
+        // A retained update can roll back to the previous executable. Packages
+        // removed from the active registry release their staged sources.
+        Ok(active
+            .and_then(|(slot, _)| Registry::decode(&sectors[1 - slot]))
+            .is_some_and(|(_, previous)| {
+                previous
+                    .entries()
+                    .any(|entry| entry.source() == source && registry.find(entry.name()).is_some())
+            }))
+    }
+
+    fn commit_registry(
+        &mut self,
+        previous: Option<(usize, u64)>,
+        registry: &Registry,
+    ) -> Result<(), Error> {
         let (target, generation) = match previous {
             Some((index, generation)) => (1 - index, next_generation(generation)?),
             None => (0, 1),
@@ -187,18 +235,25 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
-    fn open_registry(&mut self) -> Result<(Option<(usize, u64)>, Registry), Error> {
-        let sectors = [
+    fn read_registry_sectors(&mut self) -> Result<[Sector; 2], Error> {
+        Ok([
             self.disk.read(REGISTRY_SECTORS[0])?,
             self.disk.read(REGISTRY_SECTORS[1])?,
-        ];
-        match latest_record(&sectors, Registry::decode) {
-            Ok(Some((index, generation, registry))) => Ok((Some((index, generation)), registry)),
-            Ok(None) => Ok((None, Registry::new())),
-            // The first write always targets slot zero. An uninitialized
-            // second slot can therefore recover the original empty registry.
-            Err(_) if sectors[1] == [0; SECTOR_BYTES] => Ok((None, Registry::new())),
-            Err(_) => Err(Error::Invalid),
-        }
+        ])
+    }
+
+    fn open_registry(&mut self) -> Result<(Option<(usize, u64)>, Registry), Error> {
+        select_registry(&self.read_registry_sectors()?)
+    }
+}
+
+fn select_registry(sectors: &[Sector; 2]) -> Result<(Option<(usize, u64)>, Registry), Error> {
+    match latest_record(sectors, Registry::decode) {
+        Ok(Some((index, generation, registry))) => Ok((Some((index, generation)), registry)),
+        Ok(None) => Ok((None, Registry::new())),
+        // The first write always targets slot zero. An uninitialized
+        // second slot can therefore recover the original empty registry.
+        Err(_) if sectors[1] == [0; SECTOR_BYTES] => Ok((None, Registry::new())),
+        Err(_) => Err(Error::Invalid),
     }
 }

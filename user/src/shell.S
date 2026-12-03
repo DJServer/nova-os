@@ -309,6 +309,9 @@ _start:
     lea rdi, [rip + .Lpkg_install]
     call .Lsame
     je .Lpackage_install
+    lea rdi, [rip + .Lpkg_update]
+    call .Lsame
+    je .Lpackage_update
     lea rdi, [rip + .Lpkg_remove]
     call .Lsame
     je .Lpackage_remove
@@ -343,6 +346,9 @@ _start:
 .Lpackage_install:
     mov ebp, {package_install}
     jmp .Lpackage_mutation
+.Lpackage_update:
+    mov ebp, {package_update}
+    jmp .Lpackage_mutation
 .Lpackage_remove:
     mov ebp, {package_remove}
 .Lpackage_mutation:
@@ -366,6 +372,10 @@ _start:
     je .Linvalid_elf
     cmp eax, {file_exists}
     je .Lpackage_exists
+    cmp eax, {package_not_installed}
+    je .Lpackage_missing
+    cmp eax, {package_version_not_newer}
+    je .Lpackage_stale
     cmp eax, {file_missing}
     jne .Lpackage_mutation_status
     cmp ebp, {package_remove}
@@ -375,6 +385,9 @@ _start:
     jnz .Lstorage_failure
     lea rbx, [rip + .Lpackage_installed_text]
     cmp ebp, {package_install}
+    je .Lmessage
+    lea rbx, [rip + .Lpackage_updated_text]
+    cmp ebp, {package_update}
     je .Lmessage
     lea rbx, [rip + .Lpackage_removed_text]
     jmp .Lmessage
@@ -386,6 +399,9 @@ _start:
     jmp .Lmessage
 .Lpackage_exists:
     lea rbx, [rip + .Lpackage_exists_text]
+    jmp .Lmessage
+.Lpackage_stale:
+    lea rbx, [rip + .Lpackage_stale_text]
     jmp .Lmessage
 
 .Lsave:
@@ -696,9 +712,12 @@ _start:
 .Lpkg_list: .asciz "list"
 .Lpkg_install: .asciz "install"
 .Lpkg_remove: .asciz "remove"
-.Lpackage_usage_text: .asciz "Usage: pkg list | install <file> | run <name> [args] | remove <name>\n"
+.Lpkg_update: .asciz "update"
+.Lpackage_usage_text: .asciz "Usage: pkg list | install <file> | update <file> | run <name> [args] | remove <name>\n"
 .Lpackage_empty_text: .asciz "No installed packages.\n"
 .Lpackage_installed_text: .asciz "Package installed.\n"
+.Lpackage_updated_text: .asciz "Package updated.\n"
+.Lpackage_stale_text: .asciz "Package version is not newer.\n"
 .Lpackage_removed_text: .asciz "Package removed.\n"
 .Lpackage_missing_text: .asciz "Package not found.\n"
 .Lpackage_exists_text: .asciz "Package already installed.\n"

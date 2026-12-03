@@ -11,11 +11,11 @@ use nova_abi::{
     },
     user::{
         EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE,
-        PACKAGE_INSTALL, PACKAGE_LIST, PACKAGE_REMOVE, STACK_TOP, TASK_BAD_ARGUMENT,
-        TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED, TASK_EXITED,
-        TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME, TASK_FILE_TOO_LONG,
-        TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION, TASK_NO_MEMORY,
-        TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE, TASK_READ_CONSOLE, TASK_READ_FILE,
+        PACKAGE_INSTALL, PACKAGE_LIST, PACKAGE_REMOVE, PACKAGE_UPDATE, STACK_TOP,
+        TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED,
+        TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME,
+        TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
+        TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE, TASK_READ_CONSOLE, TASK_READ_FILE,
         TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_SPAWN, TASK_SPAWN_ARGS,
         TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE, TASK_STORAGE, TASK_WAIT,
         TASK_WAIT_DETAIL, TASK_WRITE_FILE, TASK_WRITE_FILE_AT, WORKER_SERVICE_MODE, stack_offset,
@@ -358,7 +358,7 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
                 })?;
                 Ok(length as u64)
             }
-            PACKAGE_INSTALL | PACKAGE_REMOVE if (1..=MAX_NAME).contains(&size) => {
+            PACKAGE_INSTALL | PACKAGE_REMOVE | PACKAGE_UPDATE if (1..=MAX_NAME).contains(&size) => {
                 let mut bytes = [0; MAX_NAME];
                 let name = &mut bytes[..size];
                 shell.with_stack(window, |page| {
@@ -367,10 +367,10 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
                 let name = validated_file_name(name)?;
                 // SAFETY: The shell is alone on the BSP and the gate masks interrupts.
                 unsafe {
-                    if operation == PACKAGE_INSTALL {
-                        crate::storage::install_package(name)?;
-                    } else {
+                    if operation == PACKAGE_REMOVE {
                         crate::storage::remove_package(name)?;
+                    } else {
+                        crate::storage::register_package(name, operation == PACKAGE_UPDATE)?;
                     }
                 }
                 Ok(0)

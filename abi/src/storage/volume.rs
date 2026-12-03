@@ -17,6 +17,8 @@ pub enum Error {
     Empty,
     InvalidNote,
     BinaryInUse,
+    PackageNotInstalled,
+    PackageVersionNotNewer,
     File(FileError),
 }
 

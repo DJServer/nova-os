@@ -11,7 +11,7 @@ const HEADER_SIZE: usize = 22;
 pub const MAX_NAME: usize = MAX_BOOT_NAME - ".elf".len();
 pub const MAX_PACKAGE_SIZE: usize = HEADER_SIZE + MAX_NAME + MAX_FILE_SIZE;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Version(pub u16, pub u16, pub u16);
 
 impl FromStr for Version {
