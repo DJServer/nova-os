@@ -22,6 +22,7 @@ pub enum FileError {
     TooLong,
     Full,
     Missing,
+    Exists,
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +144,24 @@ impl Directory {
         }
         self.files[index] = Some(file);
         Ok(())
+    }
+
+    pub fn rename(&mut self, name: &str, replacement: &str) -> Result<(), FileError> {
+        if !valid_name(name) || !valid_name(replacement) {
+            return Err(FileError::InvalidName);
+        }
+        let index = self.index_of(name).ok_or(FileError::Missing)?;
+        if name == replacement {
+            return Ok(());
+        }
+        if self.find(replacement).is_some() {
+            return Err(FileError::Exists);
+        }
+        let mut file = *self.file(index).expect("matched file");
+        file.name.fill(0);
+        file.name[..replacement.len()].copy_from_slice(replacement.as_bytes());
+        file.name_length = replacement.len() as u8;
+        self.replace(index, file)
     }
 
     pub fn remove(&mut self, name: &str) -> Result<(), FileError> {

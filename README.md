@@ -35,4 +35,6 @@ The Rust write example can create or replace named files when launched with writ
 
 The Rust directory example shows saved names and their sizes in bytes. After `cargo xtask build`, copy `target/x86_64-unknown-none/release/nova-ls` to `target/ls.elf` and boot with `cargo xtask console --disk target/nova-data.img target/ls.elf`. In the shell, enter `run ls.elf`.
 
+The Rust file-management example supports `run-write fs.elf rename old.txt new.txt` and `run-write fs.elf remove old.txt`. After `cargo xtask build`, copy `target/x86_64-unknown-none/release/nova-fs` to `target/fs.elf` and include it in the console launch with a data disk attached. Renaming to a name already in use returns an error.
+
 Start with the [architecture](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md), [Genesis acceptance record](docs/milestones/001-genesis.md) and [first prototype acceptance guide](docs/milestones/016-prototype.md). NovaOS source is licensed under [Apache 2.0](LICENSE). The bundled loader has its [own license](boot/vendor/limine/LICENSE).

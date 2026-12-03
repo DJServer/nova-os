@@ -182,3 +182,39 @@ fn rejects_a_listing_with_more_than_four_records() {
     }
     assert!(Listing::decode(packet, (MAX_FILES + 1) * record.len()).is_none());
 }
+
+#[test]
+fn rename_preserves_contents_order_and_both_entries_on_conflict() {
+    let mut directory = Directory::new();
+    directory.write("first", b"line one\nline two").unwrap();
+    directory.write("second", b"other").unwrap();
+
+    assert_eq!(directory.rename("first", "second"), Err(FileError::Exists));
+    assert_eq!(
+        directory.find("first").unwrap().text(),
+        b"line one\nline two"
+    );
+    assert_eq!(directory.find("second").unwrap().text(), b"other");
+    assert_eq!(directory.rename("missing", "new"), Err(FileError::Missing));
+    assert_eq!(
+        directory.rename("first", "../new"),
+        Err(FileError::InvalidName)
+    );
+
+    directory.rename("first", "first").unwrap();
+    directory.rename("first", "new").unwrap();
+    assert!(directory.find("first").is_none());
+    assert_eq!(directory.file(0).unwrap().name(), "new");
+    assert_eq!(directory.file(0).unwrap().text(), b"line one\nline two");
+    assert_eq!(directory.file(1).unwrap().name(), "second");
+}
+
+#[test]
+fn rename_that_exceeds_packed_space_keeps_the_original_file() {
+    let mut directory = Directory::new();
+    let text = [b'x'; MAX_FILE_TEXT];
+    directory.write("a", &text).unwrap();
+    assert_eq!(directory.rename("a", "ab"), Err(FileError::Full));
+    assert_eq!(directory.find("a").unwrap().text(), text);
+    assert!(directory.find("ab").is_none());
+}

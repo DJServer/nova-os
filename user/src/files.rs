@@ -5,8 +5,9 @@ use nova_abi::{
     user::{
         TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_CONTROL_VECTOR, TASK_DENIED,
         TASK_DIRECTORY_FULL, TASK_DISK_INVALID, TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE,
-        TASK_FILE_MISSING, TASK_FILE_TOO_LONG, TASK_INVALID_FILE_NAME, TASK_LIST_FILES, TASK_OK,
-        TASK_READ_FILE, TASK_WRITE_FILE,
+        TASK_FILE_EXISTS, TASK_FILE_MISSING, TASK_FILE_TOO_LONG, TASK_INVALID_FILE_NAME,
+        TASK_LIST_FILES, TASK_OK, TASK_READ_FILE, TASK_REMOVE_FILE, TASK_RENAME_FILE,
+        TASK_WRITE_FILE,
     },
 };
 
@@ -16,6 +17,7 @@ pub use nova_abi::storage::{files::MAX_FILE_TEXT, listing::Listing};
 pub enum FileError {
     InvalidName,
     NotFound,
+    AlreadyExists,
     BufferTooSmall,
     DiskUnavailable,
     InvalidDisk,
@@ -53,6 +55,23 @@ pub fn write(name: &str, text: &str) -> Result<(), FileError> {
     let length = name.len();
     packet[length..length + text.len()].copy_from_slice(text.as_bytes());
     transfer(TASK_WRITE_FILE, &mut packet, length, text.len()).map(|_| ())
+}
+
+/// Remove a saved file. This process needs a file write grant.
+pub fn remove(name: &str) -> Result<(), FileError> {
+    let mut packet = packet(name)?;
+    transfer(TASK_REMOVE_FILE, &mut packet, name.len(), 0).map(|_| ())
+}
+
+/// Rename a saved file to an unused name. This process needs a file write grant.
+pub fn rename(name: &str, replacement: &str) -> Result<(), FileError> {
+    if !valid_name(replacement) {
+        return Err(FileError::InvalidName);
+    }
+    let mut packet = packet(name)?;
+    let length = name.len();
+    packet[length..length + replacement.len()].copy_from_slice(replacement.as_bytes());
+    transfer(TASK_RENAME_FILE, &mut packet, length, replacement.len()).map(|_| ())
 }
 
 /// Read a single snapshot of the saved-file directory.
@@ -97,6 +116,7 @@ fn transfer(
         TASK_BAD_ARGUMENT => Err(FileError::InvalidRequest),
         TASK_INVALID_FILE_NAME => Err(FileError::InvalidName),
         TASK_FILE_MISSING => Err(FileError::NotFound),
+        TASK_FILE_EXISTS => Err(FileError::AlreadyExists),
         TASK_BUFFER_TOO_SMALL => Err(FileError::BufferTooSmall),
         TASK_DISK_UNAVAILABLE => Err(FileError::DiskUnavailable),
         TASK_DISK_INVALID => Err(FileError::InvalidDisk),

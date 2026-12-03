@@ -79,3 +79,9 @@ name = "nova-ls"
 path = "src/ls.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "nova-fs"
+path = "src/fs.rs"
+test = false
+bench = false

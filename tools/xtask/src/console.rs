@@ -622,6 +622,46 @@ fn test_storage(disk: &Path) -> Result<()> {
             "Invalid write rejected.\r\n",
             "Program exited.\r\n",
         ),
+        (
+            b"write drop.txt temporary\r",
+            "Written.\r\n",
+            "Written.\r\n",
+        ),
+        (
+            b"run fault.elf remove drop.txt\r",
+            "File write access denied.\r\n",
+            denied,
+        ),
+        (
+            b"run-write fault.elf remove drop.txt\r",
+            "Removed.\r\n",
+            "Program exited.\r\n",
+        ),
+        (
+            b"run-write fault.elf remove drop.txt\r",
+            "Saved file not found.\r\n",
+            denied,
+        ),
+        (
+            b"write move.txt keep this\r",
+            "Written.\r\n",
+            "Written.\r\n",
+        ),
+        (
+            b"run fault.elf rename move.txt moved.txt\r",
+            "File write access denied.\r\n",
+            denied,
+        ),
+        (
+            b"run-write fault.elf rename move.txt beta.txt\r",
+            "Destination already exists.\r\n",
+            denied,
+        ),
+        (
+            b"run-write fault.elf rename move.txt moved.txt\r",
+            "Renamed.\r\n",
+            "Program exited.\r\n",
+        ),
     ];
     for (index, (command, output, outcome)) in child_writes.iter().enumerate() {
         let trace = writer.command_at_prompt(SHELL_PROMPT, command, commands.len() + 2 + index)?;
@@ -642,7 +682,7 @@ fn test_storage(disk: &Path) -> Result<()> {
         (b"load\r", "load\r\npersisted note after reboot\r\n"),
         (
             b"files\r",
-            "files\r\nalpha.txt\r\nbeta.txt\r\ngamma.txt\r\n",
+            "files\r\nalpha.txt\r\nbeta.txt\r\ngamma.txt\r\nmoved.txt\r\n",
         ),
         (
             b"cat alpha.txt\r",
@@ -656,6 +696,15 @@ fn test_storage(disk: &Path) -> Result<()> {
         (
             b"cat obsolete.txt\r",
             "cat obsolete.txt\r\nSaved file not found.\r\n",
+        ),
+        (b"cat moved.txt\r", "cat moved.txt\r\nkeep this\r\n"),
+        (
+            b"cat move.txt\r",
+            "cat move.txt\r\nSaved file not found.\r\n",
+        ),
+        (
+            b"cat drop.txt\r",
+            "cat drop.txt\r\nSaved file not found.\r\n",
         ),
     ];
     for (index, (input, expected)) in reads.iter().enumerate() {
@@ -673,7 +722,7 @@ fn test_storage(disk: &Path) -> Result<()> {
     let child_reads: &[(&[u8], &str, &str)] = &[
         (
             b"run fault.elf list-files\r",
-            "alpha.txt 84 bytes\r\nbeta.txt 11 bytes\r\ngamma.txt 41 bytes\r\n",
+            "alpha.txt 84 bytes\r\nbeta.txt 11 bytes\r\ngamma.txt 41 bytes\r\nmoved.txt 9 bytes\r\n",
             "Program exited.\r\n",
         ),
         (

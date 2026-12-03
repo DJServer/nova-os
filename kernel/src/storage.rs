@@ -11,8 +11,8 @@ use nova_abi::{
         FILES_APPEND, FILES_BEGIN, FILES_LIST, FILES_NAME, FILES_READ, FILES_REMOVE, FILES_WRITE,
         STORAGE_APPEND, STORAGE_BEGIN, STORAGE_BYTE, STORAGE_COMMIT, STORAGE_LOAD,
         TASK_BAD_ARGUMENT, TASK_DIRECTORY_FULL, TASK_DISK_EMPTY, TASK_DISK_INVALID,
-        TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE, TASK_FILE_MISSING, TASK_FILE_TOO_LONG,
-        TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
+        TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE, TASK_FILE_EXISTS, TASK_FILE_MISSING,
+        TASK_FILE_TOO_LONG, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
     },
 };
 use nova_hal::ata::{DataDisk, Error};
@@ -219,11 +219,13 @@ pub unsafe fn read_directory() -> Result<Directory, u64> {
 
 /// # Safety
 /// The BSP must have exclusive use of the data controller with interrupts masked.
-pub unsafe fn write_saved_file(name: &str, text: &[u8]) -> Result<(), u64> {
+pub unsafe fn update_saved_directory(
+    update: impl FnOnce(&mut Directory) -> Result<(), FileError>,
+) -> Result<(), u64> {
     // SAFETY: The caller owns the controller with interrupts masked.
     let (disk, sectors) = unsafe { open_pair(DIRECTORY_SECTORS)? };
     let (prior, mut directory) = decode_directory(&sectors)?;
-    directory.write(name, text).map_err(file_error)?;
+    update(&mut directory).map_err(file_error)?;
     commit_directory(disk, prior, &directory)
 }
 
@@ -271,6 +273,7 @@ fn file_error(error: FileError) -> u64 {
     match error {
         FileError::Full => TASK_DIRECTORY_FULL,
         FileError::Missing => TASK_FILE_MISSING,
+        FileError::Exists => TASK_FILE_EXISTS,
         FileError::InvalidName => TASK_INVALID_FILE_NAME,
         FileError::InvalidText => TASK_BAD_ARGUMENT,
         FileError::TooLong => TASK_FILE_TOO_LONG,

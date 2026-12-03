@@ -361,7 +361,10 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
             change_user_heap(index, root, operation, context.first_argument()),
         ),
         #[cfg(feature = "serial-console")]
-        nova_abi::user::TASK_READ_FILE | nova_abi::user::TASK_WRITE_FILE => {
+        nova_abi::user::TASK_READ_FILE
+        | nova_abi::user::TASK_WRITE_FILE
+        | nova_abi::user::TASK_REMOVE_FILE
+        | nova_abi::user::TASK_RENAME_FILE => {
             let (packet, name_length) = context.arguments();
             Some(children::transfer_file(
                 index,

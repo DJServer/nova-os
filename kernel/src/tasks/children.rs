@@ -13,8 +13,9 @@ use nova_abi::{
         TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED,
         TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME, TASK_GRANT_IPC,
         TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK,
-        TASK_READ_CONSOLE, TASK_SPAWN, TASK_SPAWN_ARGS, TASK_SPAWN_FILE_WRITER, TASK_STORAGE,
-        TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE, WORKER_SERVICE_MODE, stack_offset,
+        TASK_READ_CONSOLE, TASK_READ_FILE, TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_SPAWN,
+        TASK_SPAWN_ARGS, TASK_SPAWN_FILE_WRITER, TASK_STORAGE, TASK_WAIT, TASK_WAIT_DETAIL,
+        TASK_WRITE_FILE, WORKER_SERVICE_MODE, stack_offset,
     },
 };
 use nova_hal::{Serial, x86};
@@ -179,13 +180,18 @@ pub(super) fn transfer_file(
     name_length: u64,
     capacity: u64,
 ) -> Result<u64, u64> {
-    let writing = operation == TASK_WRITE_FILE;
-    check_file_access(index, writing)?;
+    let mutating = operation != TASK_READ_FILE;
+    check_file_access(index, mutating)?;
     if !(1..=MAX_NAME as u64).contains(&name_length) {
         return Err(TASK_INVALID_FILE_NAME);
     }
-    if capacity > MAX_FILE_TEXT as u64 {
-        return Err(TASK_BAD_ARGUMENT);
+    match operation {
+        TASK_REMOVE_FILE if capacity != 0 => return Err(TASK_BAD_ARGUMENT),
+        TASK_RENAME_FILE if !(1..=MAX_NAME as u64).contains(&capacity) => {
+            return Err(TASK_INVALID_FILE_NAME);
+        }
+        _ if capacity > MAX_FILE_TEXT as u64 => return Err(TASK_BAD_ARGUMENT),
+        _ => {}
     }
     let name_length = name_length as usize;
     let capacity = capacity as usize;
@@ -196,17 +202,28 @@ pub(super) fn transfer_file(
         let name = &mut name[..name_length];
         page.read_bytes(offset, name)
             .map_err(|_| TASK_BAD_ARGUMENT)?;
-        let name = core::str::from_utf8(name)
-            .ok()
-            .filter(|name| valid_name(name))
-            .ok_or(TASK_INVALID_FILE_NAME)?;
-        if writing {
+        let name = validated_file_name(name)?;
+        if mutating {
             let mut buffer = [0; MAX_FILE_TEXT];
-            let text = &mut buffer[..capacity];
-            page.read_bytes(offset + name_length, text)
+            let data = &mut buffer[..capacity];
+            page.read_bytes(offset + name_length, data)
                 .map_err(|_| TASK_BAD_ARGUMENT)?;
+            let replacement = if operation == TASK_RENAME_FILE {
+                Some(validated_file_name(data)?)
+            } else {
+                None
+            };
             // SAFETY: This is the only CPU, the shell is suspended, and IF is clear.
-            unsafe { crate::storage::write_saved_file(name, text)? };
+            unsafe {
+                crate::storage::update_saved_directory(|directory| match operation {
+                    TASK_WRITE_FILE => directory.write(name, data),
+                    TASK_REMOVE_FILE => directory.remove(name),
+                    TASK_RENAME_FILE => {
+                        directory.rename(name, replacement.expect("validated rename"))
+                    }
+                    _ => unreachable!(),
+                })?
+            };
             return Ok(0);
         }
         // SAFETY: This is the only CPU, the shell is suspended, and IF is clear.
@@ -219,6 +236,13 @@ pub(super) fn transfer_file(
             .map_err(|_| TASK_BAD_ARGUMENT)?;
         Ok(text.len() as u64)
     })
+}
+
+fn validated_file_name(bytes: &[u8]) -> Result<&str, u64> {
+    core::str::from_utf8(bytes)
+        .ok()
+        .filter(|name| valid_name(name))
+        .ok_or(TASK_INVALID_FILE_NAME)
 }
 
 pub(super) fn list_files(
