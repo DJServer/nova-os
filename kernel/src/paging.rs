@@ -9,6 +9,8 @@ use nova_hal::x86;
 const PRESENT: u64 = 1;
 const WRITE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
+const ACCESSED: u64 = 1 << 5;
+const DIRTY: u64 = 1 << 6;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const WINDOW_TABLE_ADDRESS: u64 = 0xffff_ff00_0000_0000;
@@ -102,13 +104,49 @@ impl TaskAddressSpace {
             .try_for_each(|slot| initialize_bytes(window, slot, &[]));
         let mapped = prepared.and_then(|()| {
             let table = &mut tables[self.heap_leaf];
-            edit_heap_table(window, table, base, slots)
+            edit_heap_table(window, table, base, slots, HeapEdit::Map)
         });
         if mapped.is_err() {
-            release_unpublished(allocator, slots.iter_mut().map(Option::take));
+            release_unmapped(allocator, slots.iter_mut().map(Option::take));
             return Err(user::TASK_NO_MEMORY);
         }
         self.heap_pages = end;
+        Ok(base)
+    }
+
+    pub fn shrink_heap(
+        &mut self,
+        count: u64,
+        allocator: &mut FrameAllocator<'_>,
+        window: &mut FrameWindow,
+    ) -> Result<u64, u64> {
+        let count = usize::try_from(count).map_err(|_| user::TASK_BAD_ARGUMENT)?;
+        let end = self
+            .heap_pages
+            .checked_sub(count)
+            .ok_or(user::TASK_BAD_ARGUMENT)?;
+        let base = self.heap_base + end as u64 * FRAME_SIZE;
+        if count == 0 {
+            return Ok(base);
+        }
+
+        let first = self.initial_frame_count() + end;
+        let (tables, rest) = self.frames.split_at_mut(first);
+        let slots = &mut rest[..count];
+        edit_heap_table(
+            window,
+            &mut tables[self.heap_leaf],
+            base,
+            slots,
+            HeapEdit::Unmap,
+        )
+        .map_err(|_| user::TASK_INVALID_OPERATION)?;
+        self.heap_pages = end;
+        for slot in slots.iter_mut() {
+            // A mapped heap frame has already been validated by the scratch window.
+            initialize_bytes(window, slot, &[]).expect("scrub detached heap frame");
+        }
+        release_unmapped(allocator, slots.iter_mut().rev().map(Option::take));
         Ok(base)
     }
 
@@ -193,7 +231,7 @@ impl TaskTemplate {
         let data_start = self.tables.data_start();
         let stack = data_start + self.writable_pages;
         if let Err(error) = self.initialize(window, &mut frames, stack) {
-            release_unpublished(allocator, frames);
+            release_unmapped(allocator, frames);
             return Err(error);
         }
         Ok(TaskAddressSpace {
@@ -296,11 +334,17 @@ impl TaskTemplate {
     }
 }
 
+enum HeapEdit {
+    Map,
+    Unmap,
+}
+
 fn edit_heap_table(
     window: &mut FrameWindow,
     slot: &mut Option<PhysicalFrame>,
     base: u64,
     frames: &[Option<PhysicalFrame>],
+    edit: HeapEdit,
 ) -> Result<(), &'static str> {
     let frame = slot.take().expect("missing stack and heap table");
     // SAFETY: This frame is the initialized, owned leaf of the inactive task root.
@@ -308,18 +352,22 @@ fn edit_heap_table(
     let mut table = unsafe { WindowFrame::from_initialized(frame) };
     let result = window.with_frame(&mut table, |mapped| {
         let first = table_index(base, 12);
-        for index in first..first + frames.len() {
-            if mapped.read_word(index)? != 0 {
-                return Err("heap overlaps a mapped page");
-            }
+        let mut replacement = [0; user::HEAP_MAX_PAGES];
+        let entries = &mut replacement[..frames.len()];
+        for (index, entry) in entries.iter_mut().enumerate() {
+            let actual = mapped.read_word(first + index)?;
+            let mapping = frame_address(frames, index) | PRESENT | USER | WRITE | NO_EXECUTE;
+            *entry = match edit {
+                HeapEdit::Map if actual == 0 => mapping,
+                // The CPU can set these bits after a user read or write.
+                HeapEdit::Unmap if (actual & !(ACCESSED | DIRTY)) == mapping => 0,
+                _ => return Err("unexpected heap page entry"),
+            };
         }
-        for index in 0..frames.len() {
-            // All entries above were checked before publishing any of them.
+        // All entries were checked before changing any of them.
+        for (index, &entry) in entries.iter().enumerate() {
             mapped
-                .write_word(
-                    first + index,
-                    frame_address(frames, index) | PRESENT | USER | WRITE | NO_EXECUTE,
-                )
+                .write_word(first + index, entry)
                 .expect("validated heap table index");
         }
         Ok(())
@@ -332,13 +380,13 @@ fn frame_address(frames: &[Option<PhysicalFrame>], index: usize) -> u64 {
     frames[index].as_ref().expect("reserved frame").start()
 }
 
-fn release_unpublished(
+fn release_unmapped(
     allocator: &mut FrameAllocator<'_>,
     frames: impl IntoIterator<Item = Option<PhysicalFrame>>,
 ) {
     for frame in frames.into_iter().flatten() {
         // SAFETY: No live mapping references these frames and all scratch guards have dropped.
-        unsafe { allocator.release(frame) }.expect("rollback frames exceed recycled pool");
+        unsafe { allocator.release(frame) }.expect("unmapped frames exceed recycled pool");
     }
 }
 
@@ -504,7 +552,7 @@ impl KernelPageTables {
                 if let Err(error) =
                     initialize_bytes(window, &mut shared[index], page_bytes(segment.bytes, page))
                 {
-                    release_unpublished(allocator, shared);
+                    release_unmapped(allocator, shared);
                     return Err(error);
                 }
                 index += 1;

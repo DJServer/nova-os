@@ -465,12 +465,13 @@ fn test_shell(disk: &Path) -> Result<()> {
     if !completed.contains("Task child: id=7 exited\n")
         || !completed.ends_with("Program exited.\r\n")
     {
-        return Err("general ELF or heap growth did not complete successfully".into());
+        return Err("general ELF or heap resize did not complete successfully".into());
     }
-    verify_reclaimed_frames(&completed, 2, root, Some(task.root), 15)?;
-    for (offset, error, address) in [
-        (7, 0x15, nova_abi::user::STACK_TOP),
-        (8, 0x4, nova_abi::user::STACK_TOP + nova_abi::FRAME_SIZE),
+    verify_reclaimed_frames(&completed, 2, root, Some(task.root), 13)?;
+    for (offset, error, address, frames) in [
+        (7, 0x15, nova_abi::user::STACK_TOP, 13),
+        (8, 0x4, nova_abi::user::STACK_TOP + nova_abi::FRAME_SIZE, 13),
+        (9, 0x4, nova_abi::user::STACK_TOP, 12),
     ] {
         let trace =
             guest.command_at_prompt(SHELL_PROMPT, b"run fault.elf\r", commands.len() + offset)?;
@@ -481,14 +482,14 @@ fn test_shell(disk: &Path) -> Result<()> {
         {
             return Err("heap page protections or demand allocation failed".into());
         }
-        verify_reclaimed_frames(&trace, 2, root, Some(task.root), 13)?;
+        verify_reclaimed_frames(&trace, 2, root, Some(task.root), frames)?;
     }
-    let good = guest.command_at_prompt(SHELL_PROMPT, b"run hello.elf\r", commands.len() + 9)?;
+    let good = guest.command_at_prompt(SHELL_PROMPT, b"run hello.elf\r", commands.len() + 10)?;
     let app = verify_task_launch_at(&good, 2, TEXT_BASE)?;
     if !shell.disjoint(&app)
-        || !good.contains("Task spawn: id=10 executable=1 reused=6\n")
+        || !good.contains("Task spawn: id=11 executable=1 reused=6\n")
         || !good.contains("Hello from a RAM filesystem program!\r\n")
-        || !good.contains("Task child: id=10 exited\n")
+        || !good.contains("Task child: id=11 exited\n")
         || !good.ends_with("Program exited.\r\n")
     {
         return Err("shell failed to run a valid executable after a fault".into());

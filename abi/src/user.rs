@@ -29,6 +29,7 @@ pub const TASK_FILE_NAME: u64 = 5;
 pub const TASK_STORAGE: u64 = 6;
 pub const TASK_WAIT_DETAIL: u64 = 7;
 pub const TASK_HEAP_GROW: u64 = 8;
+pub const TASK_HEAP_SHRINK: u64 = 9;
 pub const EXECUTABLE_HELLO: u64 = 1;
 pub const EXECUTABLE_HEALTH: u64 = 2;
 pub const EXECUTABLE_WORKER: u64 = 3;

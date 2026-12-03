@@ -108,6 +108,8 @@ core::arch::global_asm!(
         je .Lexecute_heap
         cmp r12, 9
         je .Lread_unmapped_heap
+        cmp r12, 10
+        je .Lread_released_heap
         mov eax, {heap_grow}
         mov edi, {heap_max}
         int {control}
@@ -128,7 +130,61 @@ core::arch::global_asm!(
         cmp byte ptr [r14 + 12287], 0
         jne .Lbad_mapping
         mov byte ptr [r14 + 12287], 0x5a
+
+        mov eax, {heap_shrink}
+        mov edi, 4
+        int {control}
+        cmp eax, {bad_argument}
+        jne .Lbad_mapping
+        test rdx, rdx
+        jne .Lbad_mapping
+        cmp byte ptr [r14 + 12287], 0x5a
+        jne .Lbad_mapping
+
+        mov eax, {heap_shrink}
+        xor edi, edi
+        int {control}
+        test eax, eax
+        jne .Lbad_mapping
+        lea rbx, [r14 + 12288]
+        cmp rdx, rbx
+        jne .Lbad_mapping
+
+        mov eax, {heap_shrink}
+        mov edi, 2
+        int {control}
+        test eax, eax
+        jne .Lbad_mapping
+        cmp rdx, r15
+        jne .Lbad_mapping
         cmp byte ptr [r14], 0xc3
+        jne .Lbad_mapping
+
+        mov eax, {heap_grow}
+        mov edi, 2
+        int {control}
+        test eax, eax
+        jne .Lbad_mapping
+        cmp rdx, r15
+        jne .Lbad_mapping
+        cmp byte ptr [r14 + 12287], 0
+        jne .Lbad_mapping
+
+        mov eax, {heap_shrink}
+        mov edi, 3
+        int {control}
+        test eax, eax
+        jne .Lbad_mapping
+        cmp rdx, r14
+        jne .Lbad_mapping
+        mov eax, {heap_grow}
+        mov edi, 1
+        int {control}
+        test eax, eax
+        jne .Lbad_mapping
+        cmp rdx, r14
+        jne .Lbad_mapping
+        cmp qword ptr [r14], 0
         jne .Lbad_mapping
         xor eax, eax
         int {exit}
@@ -137,6 +193,16 @@ core::arch::global_asm!(
         jmp r14
     .Lread_unmapped_heap:
         mov al, byte ptr [r14 + 4096]
+        jmp .Lbad_mapping
+    .Lread_released_heap:
+        mov eax, {heap_shrink}
+        mov edi, 1
+        int {control}
+        test eax, eax
+        jne .Lbad_mapping
+        cmp rdx, r14
+        jne .Lbad_mapping
+        mov al, byte ptr [r14]
         jmp .Lbad_mapping
     .endif
     .section .data.user,"aw"
@@ -161,6 +227,7 @@ core::arch::global_asm!(
     write_console = const user::CONSOLE_WRITE_VECTOR,
     exit = const user::EXIT_VECTOR,
     heap_grow = const user::TASK_HEAP_GROW,
+    heap_shrink = const user::TASK_HEAP_SHRINK,
     heap_max = const user::HEAP_MAX_PAGES,
     bad_argument = const user::TASK_BAD_ARGUMENT,
 );

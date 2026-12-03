@@ -355,8 +355,12 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
 extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
     let (index, root) = current_task((context as *mut x86::UserContext).addr() as u64);
-    if context.operation() == nova_abi::user::TASK_HEAP_GROW {
-        let result = grow_user_heap(index, root, context.first_argument());
+    let operation = context.operation();
+    if matches!(
+        operation,
+        nova_abi::user::TASK_HEAP_GROW | nova_abi::user::TASK_HEAP_SHRINK
+    ) {
+        let result = change_user_heap(index, root, operation, context.first_argument());
         match result {
             Ok(base) => {
                 context.set_status(nova_abi::user::TASK_OK);
@@ -385,16 +389,19 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     context.set_value(0);
 }
 
-fn grow_user_heap(index: usize, user_root: u64, pages: u64) -> Result<u64, u64> {
+fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) -> Result<u64, u64> {
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
         let programs = &mut runtime.programs;
+        let task = runtime.tasks[index]
+            .as_mut()
+            .expect("heap caller must be live");
+        if operation == nova_abi::user::TASK_HEAP_SHRINK {
+            return task.shrink_heap(pages, &mut programs.allocator, &mut programs.window);
+        }
         #[cfg(feature = "serial-console")]
         let recycled = programs.allocator.recycled_frames();
-        let result = runtime.tasks[index]
-            .as_mut()
-            .expect("heap caller must be live")
-            .grow_heap(pages, &mut programs.allocator, &mut programs.window);
+        let result = task.grow_heap(pages, &mut programs.allocator, &mut programs.window);
         #[cfg(feature = "serial-console")]
         {
             let returned = programs.allocator.recycled_frames();
