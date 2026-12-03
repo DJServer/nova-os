@@ -1,0 +1,21 @@
+# NovaOS native packages
+
+A version-one `.npkg` file contains one statically linked NovaOS x86_64 executable and metadata. Its name identifies the application independently of the host filename. Its three version components range from 0 to 65535. Every integer field is little-endian.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | ASCII `NOVA-PK1` |
+| 8 | 2 | NovaOS x86_64 application ABI identifier, currently 1 |
+| 10 | 1 | Name length, 1 through 20 bytes |
+| 11 | 1 | Reserved, zero |
+| 12 | 2 | Major version |
+| 14 | 2 | Minor version |
+| 16 | 2 | Patch version |
+| 18 | 4 | Executable length in bytes |
+| 22 | Variable | Name bytes followed immediately by the exact executable bytes |
+
+The name uses lowercase ASCII letters, digits and hyphens. It starts and ends with a letter or digit. The loader checks the package header, total length and the existing NovaOS user ELF rules, including the available heap window. The package contains no paths, scripts, resources, dependency declarations or signatures.
+
+Use `cargo xtask package NAME VERSION ELF OUTPUT.npkg` to build a package and `cargo xtask package-info FILE.npkg` to validate it and read its metadata. Identical inputs produce identical bytes. Building requires a new output path.
+
+The host console builder accepts a `.npkg` path and puts its executable in the read-only boot filesystem as `<name>.elf`. The package occupies one of the two optional boot entries. Its version exists on the host package, and the guest sees the executable. This stage uses the existing boot handoff. Persistent installation and a package database are planned.

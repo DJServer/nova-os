@@ -1,20 +1,20 @@
 use std::{
     fs,
-    io::Read,
     path::{Path, PathBuf},
 };
 
 use nova_abi::{
     elf::MAX_FILE_SIZE,
+    package::MAX_PACKAGE_SIZE,
     ramfs::{Archive, MAGIC, MAX_FILES, valid_name},
 };
 
-use crate::{OUTPUT, Result, artifact, freestanding};
+use crate::{OUTPUT, Result, artifact, freestanding, package, read_regular};
 
 pub fn image(user_feature: Option<&str>, applications: &[PathBuf], probe: bool) -> Result<PathBuf> {
     let count = 2 + if probe { 2 } else { applications.len() };
     if count > MAX_FILES {
-        return Err(format!("expected at most {} additional ELFs", MAX_FILES - 2).into());
+        return Err(format!("expected at most {} additional applications", MAX_FILES - 2).into());
     }
     let mut bytes = MAGIC.to_vec();
     bytes.push(count as u8);
@@ -28,6 +28,16 @@ pub fn image(user_feature: Option<&str>, applications: &[PathBuf], probe: bool) 
         append(&mut bytes, "broken.elf", b"invalid ELF")?;
     } else {
         for path in applications {
+            if path.extension().and_then(|suffix| suffix.to_str()) == Some("npkg") {
+                let data = read_regular(path, MAX_PACKAGE_SIZE)?;
+                let package = package::parse(path, &data)?;
+                append(
+                    &mut bytes,
+                    &format!("{}.elf", package.name()),
+                    package.executable(),
+                )?;
+                continue;
+            }
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -45,14 +55,7 @@ pub fn image(user_feature: Option<&str>, applications: &[PathBuf], probe: bool) 
 }
 
 fn append_file(bytes: &mut Vec<u8>, name: &str, path: &Path) -> Result<()> {
-    if !fs::metadata(path)?.is_file() {
-        return Err(format!("expected a regular ELF file: {}", path.display()).into());
-    }
-    let mut data = Vec::new();
-    fs::File::open(path)?
-        .take((MAX_FILE_SIZE + 1) as u64)
-        .read_to_end(&mut data)?;
-    append(bytes, name, &data)
+    append(bytes, name, &read_regular(path, MAX_FILE_SIZE)?)
 }
 
 fn append(bytes: &mut Vec<u8>, name: &str, data: &[u8]) -> Result<()> {

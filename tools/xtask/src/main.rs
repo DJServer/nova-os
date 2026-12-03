@@ -3,6 +3,7 @@ use std::{
     env,
     error::Error,
     fs,
+    io::Read,
     ops::Range,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -11,6 +12,7 @@ use std::{
 };
 
 mod console;
+mod package;
 mod ramfs;
 mod release;
 mod storage;
@@ -20,6 +22,20 @@ const TARGET: &str = "x86_64-unknown-none";
 const OUTPUT: &str = "target/genesis";
 const EFI: &str = "boot/vendor/limine/BOOTX64.EFI";
 const MIB: u64 = 1024 * 1024;
+
+fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(format!("expected a regular file at {}", path.display()).into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(format!("{} exceeds the limit of {limit} bytes", path.display()).into());
+    }
+    Ok(bytes)
+}
 
 fn checked(command: &mut Command) -> Result<()> {
     let status = command.status()?;
@@ -1243,16 +1259,26 @@ fn main() -> Result<()> {
                 console::test_keyboard(&console_image)?;
                 let writer_feature = Some("shell-app-fault-probe");
                 let writer = Path::new(OUTPUT).join("storage-writer.elf");
-                let reader = Path::new(OUTPUT).join("storage-cat.elf");
+                let reader = Path::new(OUTPUT).join("storage-reader.npkg");
                 fs::copy(artifact("nova-app", writer_feature), &writer)?;
                 freestanding("build", "nova-user", None)?;
-                fs::copy(artifact("nova-cat", None), &reader)?;
+                fs::write(
+                    &reader,
+                    package::encode(&artifact("nova-cat", None), "storage-cat", "1.0.0".parse()?)?,
+                )?;
                 let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test or release".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test, release, package or package-info".into()),
         },
+        [task, name, version, input, output] if task == "package" => package::build(
+            &invoked_from.join(input),
+            &invoked_from.join(output),
+            name,
+            version.parse()?,
+        ),
+        [task, path] if task == "package-info" => package::inspect(&invoked_from.join(path)),
         [task, flag] if task == "run" && flag == "--display" => run_image("default"),
         [task, apps @ ..] if matches!(task.as_str(), "console" | "console-image") => {
             let (display, apps) = if task == "console" && apps.first().is_some_and(|arg| arg == "--display") {
@@ -1273,7 +1299,7 @@ fn main() -> Result<()> {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--disk PATH] [ELF ...]|console-image [ELF ...]|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg|package-info PATH|check|test|release>".into()),
     }
 }
 

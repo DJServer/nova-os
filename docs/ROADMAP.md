@@ -50,6 +50,17 @@
 | 046 Bootstrap framebuffer | Map a validated Limine framebuffer in the kernel root, draw the first NovaOS start screen, and verify both its QEMU pixels and serial fallback. |
 | 047 Window console | Poll the QEMU PC keyboard and mirror the boot console, shell and permitted application output to the framebuffer. Verify commands typed through the emulated keyboard. |
 | 048 Console scrollback | Retain 64 earlier framebuffer lines, navigate with Page Up and Page Down, and return to the live prompt with End or text input. |
+| 049 Native package format | Build and inspect versioned local NovaOS packages on the host. Run a packaged application through the boot filesystem in QEMU. |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
+
+
+## Package management plan
+
+1. Add binary file storage with enough capacity for native executables, preserving access to existing data disks.
+2. Load validated executables from persistent storage and expose them to the shell.
+3. Add local `pkg install`, `pkg list` and `pkg remove` with an installed-package registry. Verify installation survives reboot and interruptions preserve a consistent registry and file set.
+4. Add versioned updates, dependency metadata and resolution, then a signed repository and network retrieval.
+
+Native packages follow the NovaOS application ABI. Compatibility with programs built for other systems is a separate track.

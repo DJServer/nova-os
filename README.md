@@ -12,8 +12,8 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask image` | Bootable 16 MiB FAT disk at `target/genesis/novaos.img` containing `kernel.elf` and `user.elf` |
 | `cargo xtask run` | Build and boot the ordinary image, with COM1 on the terminal. Press Ctrl-A then X to quit QEMU. |
 | `cargo xtask run --display` | Open the QEMU display on supported hosts and show the NovaOS start screen. Keep COM1 in the terminal. |
-| `cargo xtask console [--display] [--disk PATH] [ELF ...]` | Boot to `nova>`. Enter `run shell` to run programs and use an optional data disk. |
-| `cargo xtask console-image [ELF ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
+| `cargo xtask console [--display] [--disk PATH] [APP ...]` | Boot to `nova>`. Enter `run shell` to run programs and use an optional data disk. |
+| `cargo xtask console-image [APP ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
 | `cargo xtask test` | Host unit and integration tests plus 32 headless UEFI boots |
 | `cargo xtask release` | Checked production boot and deterministic ZIP with SHA-256 manifests. Uses Python 3. |
@@ -41,3 +41,16 @@ The Rust directory example shows saved names and their sizes in bytes. After `ca
 The Rust file-management example supports `run-write fs.elf rename old.txt new.txt`, `run-write fs.elf remove old.txt` and `run-write fs.elf patch plans.txt 6 Nova`. The patch offset is a zero-based byte position and the replacement is one word. After `cargo xtask build`, copy `target/x86_64-unknown-none/release/nova-fs` to `target/fs.elf` and include it in the console launch with a data disk attached. Renaming to a name already in use returns an error.
 
 Start with the [architecture](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md), [Genesis acceptance record](docs/milestones/001-genesis.md) and [first prototype acceptance guide](docs/milestones/016-prototype.md). NovaOS source is licensed under [Apache 2.0](LICENSE). The bundled loader has its [own license](boot/vendor/limine/LICENSE).
+
+### Local packages
+
+Build and inspect a native package on the host, then include it in a console boot.
+
+```sh
+cargo xtask build
+cargo xtask package echo 1.0.0 target/x86_64-unknown-none/release/nova-echo target/echo.npkg
+cargo xtask package-info target/echo.npkg
+cargo xtask console --display target/echo.npkg
+```
+
+In the guest, enter `run shell` and then `run echo.elf alpha beta`. The console runner places the validated executable in the boot filesystem. Persistent installation from within the guest is planned. See the [native package format](docs/specifications/PACKAGES.md) and [package management plan](docs/ROADMAP.md#package-management-plan).

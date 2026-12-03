@@ -7,6 +7,7 @@ pub mod elf;
 pub mod framebuffer;
 pub mod ipc;
 pub mod keyboard;
+pub mod package;
 pub mod ramfs;
 pub mod scrollback;
 pub mod storage;
