@@ -1,3 +1,11 @@
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Key {
+    Byte(u8),
+    PageUp,
+    PageDown,
+    End,
+}
+
 /// Decoder for the translated PS/2 scan-code set used by the PC controller.
 #[derive(Default)]
 pub struct Keyboard {
@@ -10,7 +18,7 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
-    pub fn decode(&mut self, scan: u8) -> Option<u8> {
+    pub fn decode(&mut self, scan: u8) -> Option<Key> {
         if self.pause_remaining != 0 {
             self.pause_remaining -= 1;
             return None;
@@ -26,8 +34,11 @@ impl Keyboard {
         }
         if core::mem::take(&mut self.extended) {
             return match scan {
-                0x1c => Some(b'\r'),
-                0x53 => Some(0x7f),
+                0x1c => Some(Key::Byte(b'\r')),
+                0x49 => Some(Key::PageUp),
+                0x4f => Some(Key::End),
+                0x51 => Some(Key::PageDown),
+                0x53 => Some(Key::Byte(0x7f)),
                 _ => None,
             };
         }
@@ -46,13 +57,12 @@ impl Keyboard {
             _ if down => {
                 let shifted = self.left_shift || self.right_shift;
                 let (plain, upper) = keys(code)?;
-                return Some(
-                    if shifted ^ (self.caps_lock && plain.is_ascii_lowercase()) {
-                        upper
-                    } else {
-                        plain
-                    },
-                );
+                let byte = if shifted ^ (self.caps_lock && plain.is_ascii_lowercase()) {
+                    upper
+                } else {
+                    plain
+                };
+                return Some(Key::Byte(byte));
             }
             _ => {}
         }

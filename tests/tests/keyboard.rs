@@ -1,4 +1,4 @@
-use nova_abi::keyboard::Keyboard;
+use nova_abi::keyboard::{Key, Keyboard};
 
 #[test]
 fn types_lowercase_and_edits_commands() {
@@ -7,7 +7,7 @@ fn types_lowercase_and_edits_commands() {
         .into_iter()
         .filter_map(|scan| keyboard.decode(scan))
         .collect();
-    assert_eq!(bytes, b"help\x08p\r");
+    assert_eq!(bytes, b"help\x08p\r".map(Key::Byte));
 }
 
 #[test]
@@ -20,5 +20,21 @@ fn decodes_shift_caps_and_extended_sequences() {
     .into_iter()
     .filter_map(|scan| keyboard.decode(scan))
     .collect();
-    assert_eq!(bytes, b"A!aAa\r\x7f ");
+    assert_eq!(bytes, b"A!aAa\r\x7f ".map(Key::Byte));
+}
+
+#[test]
+fn reports_navigation_without_emitting_text_or_key_releases() {
+    let mut keyboard = Keyboard::default();
+    let keys: Vec<_> = [
+        0x49, // Numeric keypad, without the extended prefix.
+        0xe0, 0x49, 0xe0, 0xc9, 0xe0, 0x51, 0xe0, 0xd1, 0xe0, 0x4f, 0xe0, 0xcf, 0x1e,
+    ]
+    .into_iter()
+    .filter_map(|scan| keyboard.decode(scan))
+    .collect();
+    assert_eq!(
+        keys,
+        [Key::PageUp, Key::PageDown, Key::End, Key::Byte(b'a')]
+    );
 }

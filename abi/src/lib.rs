@@ -8,6 +8,7 @@ pub mod framebuffer;
 pub mod ipc;
 pub mod keyboard;
 pub mod ramfs;
+pub mod scrollback;
 pub mod storage;
 pub mod user;
 

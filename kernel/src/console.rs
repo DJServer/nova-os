@@ -3,7 +3,7 @@ use core::{
     mem::MaybeUninit,
 };
 
-use nova_abi::Summary;
+use nova_abi::{Summary, keyboard::Key};
 use nova_hal::{Serial, SerialReceiveError, framebuffer::Framebuffer, keyboard::Ps2Keyboard, x86};
 
 use crate::{
@@ -51,8 +51,16 @@ fn devices<T>(use_devices: impl FnOnce(&mut Devices) -> T) -> T {
 
 pub fn read_byte(serial: &mut Serial) -> Result<u8, SerialReceiveError> {
     loop {
-        if let Some(byte) = devices(|devices| devices.keyboard.as_mut().and_then(Ps2Keyboard::poll))
-        {
+        if let Some(byte) = devices(|devices| {
+            let key = devices.keyboard.as_mut()?.poll()?;
+            if let Some(screen) = &mut devices.screen {
+                screen.navigate(key);
+            }
+            match key {
+                Key::Byte(byte) => Some(byte),
+                _ => None,
+            }
+        }) {
             return Ok(byte);
         }
         if let Some(byte) = serial.poll_byte() {

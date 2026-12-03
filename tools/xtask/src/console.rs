@@ -9,6 +9,7 @@ use std::{
 
 use nova_abi::{
     ipc::{RECEIVE, RECEIVE_WAIT},
+    scrollback::MAX_VISIBLE_ROWS,
     storage::{
         CATALOG_SECTORS, SECTOR_BYTES, Sector,
         files::{LEGACY_DIRECTORY_SECTORS, MAX_FILE_WRITE_CHUNK, MAX_SAVED_FILE_TEXT},
@@ -876,12 +877,6 @@ fn test_storage_migration(disk: &Path) -> Result<()> {
 pub fn test_keyboard(disk: &Path) -> Result<()> {
     let mut guest = Guest::start_with_io(disk, "keyboard", None, true)?;
     let screen = disk.with_extension("keyboard.ppm");
-    if let Err(error) = fs::remove_file(&screen)
-        && error.kind() != ErrorKind::NotFound
-    {
-        return Err(error.into());
-    }
-
     guest.prompt(1)?;
     guest.keys(&[
         "v",
@@ -905,7 +900,8 @@ pub fn test_keyboard(disk: &Path) -> Result<()> {
         )
         .into());
     }
-    guest.send(format!("screendump {}\n", screen.display()).as_bytes())?;
+    guest.capture(&screen)?;
+    let captures = capture_scrollback(&mut guest, disk)?;
     guest.keys(&["r", "u", "n", "spc", "s", "h", "e", "l", "l", "ret"])?;
     guest.prompt_text(SHELL_PROMPT, 1)?;
     guest.keys(&["l", "s", "ret"])?;
@@ -918,7 +914,7 @@ pub fn test_keyboard(disk: &Path) -> Result<()> {
         .into());
     }
     guest.keys(&["e", "x", "i", "t", "ret"])?;
-    guest.prompt(3)?;
+    guest.prompt(7)?;
     guest.keys(&["h", "a", "l", "t", "ret"])?;
     let trace = guest.exit(59)?;
     if !trace.contains("Shell closed.\r\nnova> halt\r\nHalting NovaOS.\r\n") {
@@ -938,6 +934,69 @@ pub fn test_keyboard(disk: &Path) -> Result<()> {
         || pixel(16 + 4 * scale, y) != [0xed, 0xf4, 0xf8]
     {
         return Err(format!("version was not visible in {}", screen.display()).into());
+    }
+    verify_scrollback(&captures, width, height, &pixels)?;
+    Ok(())
+}
+
+struct ScrollbackCaptures {
+    live: PathBuf,
+    older: PathBuf,
+    after_end: PathBuf,
+    after_down: PathBuf,
+    after_typing: PathBuf,
+}
+
+fn capture_scrollback(guest: &mut Guest, disk: &Path) -> Result<ScrollbackCaptures> {
+    let captures = ScrollbackCaptures {
+        live: disk.with_extension("keyboard-live.ppm"),
+        older: disk.with_extension("keyboard-history.ppm"),
+        after_end: disk.with_extension("keyboard-after-end.ppm"),
+        after_down: disk.with_extension("keyboard-after-down.ppm"),
+        after_typing: disk.with_extension("keyboard-after-typing.ppm"),
+    };
+    for prompts in 3..=6 {
+        guest.keys(&["h", "e", "l", "p", "ret"])?;
+        guest.prompt(prompts)?;
+    }
+    guest.capture(&captures.live)?;
+    guest.keys(&["pgup", "pgup", "pgup", "pgup"])?;
+    guest.capture(&captures.older)?;
+    guest.keys(&["end"])?;
+    guest.capture(&captures.after_end)?;
+    guest.keys(&["pgup", "pgdn"])?;
+    guest.capture(&captures.after_down)?;
+    guest.keys(&["pgup", "x", "backspace"])?;
+    guest.capture(&captures.after_typing)?;
+    Ok(captures)
+}
+
+fn verify_scrollback(
+    captures: &ScrollbackCaptures,
+    width: usize,
+    height: usize,
+    initial: &[u8],
+) -> Result<()> {
+    let (older_width, older_height, older) = release::read_screen(&captures.older)?;
+    let scale = if width >= 640 && height >= 400 { 2 } else { 1 };
+    let first_lines = 3 * width * (16 + 4 * 9 * scale);
+    let rows = ((height - 32) / (9 * scale)).min(MAX_VISIBLE_ROWS);
+    if (older_width, older_height) != (width, height)
+        || older[..first_lines] != initial[..first_lines]
+        || release::screen_pixel(width, &older, 16, 16 + rows * 9 * scale) != [0xad, 0xbe, 0xd2]
+    {
+        return Err("Page Up did not show the earlier version output and history label".into());
+    }
+
+    let live = fs::read(&captures.live)?;
+    for (path, action) in [
+        (&captures.after_end, "End"),
+        (&captures.after_down, "Page Down"),
+        (&captures.after_typing, "typing"),
+    ] {
+        if fs::read(path)? != live {
+            return Err(format!("{action} did not restore the live console").into());
+        }
     }
     Ok(())
 }
@@ -1115,6 +1174,15 @@ impl Guest {
             log,
             deadline: Instant::now() + Duration::from_secs(60),
         })
+    }
+
+    fn capture(&mut self, path: &Path) -> Result<()> {
+        if let Err(error) = fs::remove_file(path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        self.send(format!("screendump {}\n", path.display()).as_bytes())
     }
 
     fn keys(&mut self, keys: &[&str]) -> Result<()> {

@@ -1,12 +1,15 @@
-use super::{ACCENT, BACKGROUND, Framebuffer, TEXT, draw_text};
+use nova_abi::{
+    keyboard::Key,
+    scrollback::{COLUMNS, MAX_VISIBLE_ROWS, Scrollback},
+};
+
+use super::{ACCENT, BACKGROUND, Framebuffer, MUTED, TEXT, draw_text};
 
 const MARGIN: usize = 16;
-const COLUMNS: usize = 100;
-const ROWS: usize = 36;
 
 pub struct ScreenConsole {
     screen: Framebuffer,
-    viewport: [[u8; COLUMNS]; ROWS],
+    history: Scrollback,
     column: usize,
     row: usize,
     columns: usize,
@@ -19,7 +22,7 @@ impl ScreenConsole {
         let (width, height) = screen.dimensions();
         let scale = if width >= 640 && height >= 400 { 2 } else { 1 };
         let columns = (width.saturating_sub(2 * MARGIN) / (6 * scale)).min(COLUMNS);
-        let rows = (height.saturating_sub(2 * MARGIN) / (9 * scale)).min(ROWS);
+        let rows = (height.saturating_sub(2 * MARGIN) / (9 * scale)).min(MAX_VISIBLE_ROWS);
         if columns < 16 || rows < 4 {
             return None;
         }
@@ -27,7 +30,7 @@ impl ScreenConsole {
         screen.fill_rect(0, 0, width, 4, ACCENT);
         Some(Self {
             screen,
-            viewport: [[b' '; COLUMNS]; ROWS],
+            history: Scrollback::new(rows),
             column: 0,
             row: 0,
             columns,
@@ -36,7 +39,19 @@ impl ScreenConsole {
         })
     }
 
+    pub fn navigate(&mut self, key: Key) {
+        let changed = match key {
+            Key::PageUp => self.history.page_up(),
+            Key::PageDown => self.history.page_down(),
+            Key::End | Key::Byte(_) => self.history.end(),
+        };
+        if changed {
+            self.redraw();
+        }
+    }
+
     pub fn write(&mut self, bytes: &[u8]) {
+        self.navigate(Key::End);
         for &byte in bytes {
             match byte {
                 b'\r' => self.column = 0,
@@ -50,8 +65,8 @@ impl ScreenConsole {
                     if self.column == self.columns {
                         self.next_line();
                     }
-                    self.viewport[self.row][self.column] = byte;
-                    self.draw_cell();
+                    self.history.live_line(self.row)[self.column] = byte;
+                    self.draw_cell(byte);
                     self.column += 1;
                 }
                 _ => {}
@@ -59,19 +74,12 @@ impl ScreenConsole {
         }
     }
 
-    fn draw_cell(&mut self) {
+    fn draw_cell(&mut self, byte: u8) {
         let x = MARGIN + self.column * 6 * self.scale;
         let y = MARGIN + self.row * 9 * self.scale;
         self.screen
             .fill_rect(x, y, 6 * self.scale, 9 * self.scale, BACKGROUND);
-        draw_text(
-            &mut self.screen,
-            x,
-            y,
-            self.scale,
-            TEXT,
-            &[self.viewport[self.row][self.column]],
-        );
+        draw_text(&mut self.screen, x, y, self.scale, TEXT, &[byte]);
     }
 
     fn next_line(&mut self) {
@@ -80,16 +88,20 @@ impl ScreenConsole {
             self.row += 1;
             return;
         }
-        self.viewport.copy_within(1..self.rows, 0);
-        self.viewport[self.row].fill(b' ');
+        self.history.advance();
+        self.redraw();
+    }
+
+    fn redraw(&mut self) {
+        let height = self.rows * 9 * self.scale;
         self.screen.fill_rect(
             MARGIN,
             MARGIN,
             self.columns * 6 * self.scale,
-            self.rows * 9 * self.scale,
+            height + 7 * self.scale,
             BACKGROUND,
         );
-        for (row, line) in self.viewport[..self.rows - 1].iter().enumerate() {
+        for (row, line) in self.history.visible().enumerate() {
             draw_text(
                 &mut self.screen,
                 MARGIN,
@@ -97,6 +109,17 @@ impl ScreenConsole {
                 self.scale,
                 TEXT,
                 &line[..self.columns],
+            );
+        }
+        if self.history.viewing_history() {
+            let label = b"History - End: live";
+            draw_text(
+                &mut self.screen,
+                MARGIN,
+                MARGIN + height,
+                self.scale,
+                MUTED,
+                &label[..label.len().min(self.columns)],
             );
         }
     }

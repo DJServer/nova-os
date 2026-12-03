@@ -1,4 +1,4 @@
-use nova_abi::keyboard::Keyboard;
+use nova_abi::keyboard::{Key, Keyboard};
 
 use crate::{input, output};
 
@@ -41,7 +41,7 @@ impl Ps2Keyboard {
         })
     }
 
-    pub fn poll(&mut self) -> Option<u8> {
+    pub fn poll(&mut self) -> Option<Key> {
         let status = input(CONTROL);
         if status & OUTPUT_FULL == 0 {
             return None;
