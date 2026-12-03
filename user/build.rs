@@ -1,8 +1,16 @@
 fn main() {
     println!("cargo:rerun-if-changed=link.ld");
     println!("cargo:rerun-if-changed=link-general.ld");
-    for bin in ["nova-user", "nova-hello", "nova-shell", "nova-app"] {
-        let layout = if bin == "nova-app" && cfg!(feature = "shell-app-fault-probe") {
+    for bin in [
+        "nova-user",
+        "nova-hello",
+        "nova-shell",
+        "nova-app",
+        "nova-heap",
+    ] {
+        let layout = if bin == "nova-heap"
+            || (bin == "nova-app" && cfg!(feature = "shell-app-fault-probe"))
+        {
             "link-general.ld"
         } else {
             "link.ld"

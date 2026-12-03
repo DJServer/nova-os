@@ -49,3 +49,9 @@ ipc-wait-cancel-probe = []
 multi-service-probe = []
 launch-fault-probe = []
 shell-app-fault-probe = []
+
+[[bin]]
+name = "nova-heap"
+path = "src/heap_app.rs"
+test = false
+bench = false

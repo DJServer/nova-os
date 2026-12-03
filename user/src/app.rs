@@ -3,6 +3,9 @@
 
 use nova_abi::user;
 
+#[cfg(feature = "shell-app-fault-probe")]
+mod heap_demo;
+
 core::arch::global_asm!(
     r#"
     .section .text.entry,"ax"
@@ -94,6 +97,8 @@ core::arch::global_asm!(
         lea rax, [rsp + 8]
         cmp rax, rsi
         jne .Lbad_mapping
+        cmp qword ptr [rsp], 2
+        je .Lallocator_probe
         cmp qword ptr [rsp], 3
         jne .Lbad_mapping
         cmp qword ptr [rsi + 24], 0
@@ -122,6 +127,22 @@ core::arch::global_asm!(
         mov edi, 10
         int {write_console}
         jmp .Lexit
+
+    .Lallocator_probe:
+        mov rax, [rsi + 8]
+        cmp byte ptr [rax], 'h'
+        jne .Lbad_mapping
+        cmp byte ptr [rax + 1], 'e'
+        jne .Lbad_mapping
+        cmp byte ptr [rax + 2], 'a'
+        jne .Lbad_mapping
+        cmp byte ptr [rax + 3], 'p'
+        jne .Lbad_mapping
+        cmp byte ptr [rax + 4], 0
+        jne .Lbad_mapping
+        call nova_heap_demo
+        int {exit}
+        ud2
 
     .Lheap_probe:
         mov r12, rdi

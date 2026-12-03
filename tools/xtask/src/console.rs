@@ -512,6 +512,16 @@ fn test_shell(disk: &Path) -> Result<()> {
         return Err("child did not receive the expected argument vector".into());
     }
     verify_reclaimed_frames(&arguments, 2, root, Some(task.root), 12)?;
+    let allocated =
+        guest.command_at_prompt(SHELL_PROMPT, b"run fault.elf heap\r", commands.len() + 12)?;
+    let task = verify_task_launch_at(&allocated, 2, PROBE_TEXT)?;
+    if !allocated.contains("Heap allocator OK\r\n")
+        || !allocated.contains("Task child: id=13 exited\n")
+        || !allocated.ends_with("Program exited.\r\n")
+    {
+        return Err("Rust allocator probe did not succeed".into());
+    }
+    verify_reclaimed_frames(&allocated, 2, root, Some(task.root), 12)?;
     guest.send(b"exit\r")?;
     let closed = guest.prompt(2)?;
     verify_reclaimed(&closed, 1, root, Some(shell.root))?;

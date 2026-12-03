@@ -8,9 +8,9 @@ SECTIONS {
   . = 0x5ff000;
   .text : { KEEP(*(.text.entry)) *(.text .text.*) } :text
   . = 0x800000;
-  .rodata : { *(.rodata .rodata.*) } :rodata
+  .rodata : { KEEP(*(.rodata.probe)) *(.rodata .rodata.*) } :rodata
   . = 0x42000000;
-  .data : { *(.data .data.*) } :data
+  .data : { KEEP(*(.data.user)) *(.data .data.*) } :data
   .bss (NOLOAD) : { *(.bss .bss.*) *(COMMON) } :data
   /DISCARD/ : { *(.eh_frame*) *(.note*) }
 }
