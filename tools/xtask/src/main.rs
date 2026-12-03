@@ -1267,6 +1267,11 @@ fn main() -> Result<()> {
                     &reader,
                     package::encode(&artifact("nova-cat", None), "storage-cat", "1.0.0".parse()?)?,
                 )?;
+                console::test_disk_launch(
+                    &console_image,
+                    &artifact("nova-echo", None),
+                    &artifact("nova-app", writer_feature),
+                )?;
                 let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)

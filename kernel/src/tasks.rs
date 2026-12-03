@@ -85,8 +85,8 @@ pub struct Programs {
     pub kernel_root: u64,
     allocator: FrameAllocator<'static>,
     window: FrameWindow,
-    template: TaskTemplate,
-    hello: Option<TaskTemplate>,
+    template: TaskTemplate<'static>,
+    hello: Option<TaskTemplate<'static>>,
     #[cfg(feature = "serial-console")]
     ramfs: Option<&'static crate::ram_programs::RamPrograms>,
 }
@@ -96,8 +96,8 @@ impl Programs {
         kernel_root: u64,
         allocator: FrameAllocator<'static>,
         window: FrameWindow,
-        template: TaskTemplate,
-        hello: Option<TaskTemplate>,
+        template: TaskTemplate<'static>,
+        hello: Option<TaskTemplate<'static>>,
         #[cfg(feature = "serial-console")] ramfs: Option<&'static crate::ram_programs::RamPrograms>,
     ) -> Self {
         Self {

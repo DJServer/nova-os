@@ -11,7 +11,7 @@ use crate::paging::{FrameWindow, KernelPageTables, TaskTemplate};
 
 pub struct RamPrograms {
     archive: Archive<'static>,
-    templates: [Option<TaskTemplate>; MAX_FILES],
+    templates: [Option<TaskTemplate<'static>>; MAX_FILES],
 }
 
 // The BSP publishes this once after entering the bootstrap root. Later
@@ -55,7 +55,7 @@ impl RamPrograms {
         })
     }
 
-    pub fn shell(&self) -> Option<&TaskTemplate> {
+    pub fn shell(&self) -> Option<&TaskTemplate<'static>> {
         self.templates[0].as_ref()
     }
 
@@ -66,7 +66,7 @@ impl RamPrograms {
         self.archive.file(index).map(|file| file.name)
     }
 
-    pub fn executable(&self, index: usize) -> Result<&TaskTemplate, u64> {
+    pub fn executable(&self, index: usize) -> Result<&TaskTemplate<'static>, u64> {
         self.executable_name(index)
             .ok_or(nova_abi::user::TASK_NOT_FOUND)?;
         self.templates[index]

@@ -49,4 +49,4 @@ A header starts with `NOVA-BIN`, followed by a little-endian nonzero generation 
 
 The host invalidates and flushes the alternate header, writes and flushes the alternate payload and publishes its header last. The reader checks the payload before returning its bytes. If the newest copy fails checksum validation, the previous valid copy is used. A device I/O error is reported separately.
 
-Use `cargo xtask binary-put DISK NAME INPUT` while the disk is offline. The console launcher and importer use a sibling `.nova.lock` file to serialize access from NovaOS tools. The boot console command `binary NAME` verifies the data and summarizes its length and checksum. Loading executables from persistent storage is a later milestone.
+Use `cargo xtask binary-put DISK NAME INPUT` while the disk is offline. The console launcher and importer use a sibling `.nova.lock` file to serialize access from NovaOS tools. The boot console command `binary NAME` verifies the data and summarizes its length and checksum. The shell command `run-disk NAME [ARGS]` validates and launches a saved NovaOS ELF or native package.

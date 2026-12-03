@@ -1,10 +1,12 @@
 use core::mem;
 
 use nova_abi::{
+    elf::UserElf,
+    package::Package,
     ramfs::{MAX_NAME, valid_name},
     storage::{
         MAX_TEXT,
-        binary::BinaryInfo,
+        binary::{BinaryInfo, MAX_BINARY_BYTES},
         block::Error as BlockError,
         files::{FileError, MAX_SAVED_FILE_TEXT, SavedDirectory},
         printable,
@@ -15,8 +17,8 @@ use nova_abi::{
         STORAGE_APPEND, STORAGE_BEGIN, STORAGE_BYTE, STORAGE_COMMIT, STORAGE_LOAD,
         TASK_BAD_ARGUMENT, TASK_DIRECTORY_FULL, TASK_DISK_EMPTY, TASK_DISK_INVALID,
         TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE, TASK_FILE_EXISTS, TASK_FILE_MISSING,
-        TASK_FILE_TOO_LONG, TASK_INVALID_FILE_NAME, TASK_INVALID_FILE_OFFSET,
-        TASK_INVALID_OPERATION,
+        TASK_FILE_TOO_LONG, TASK_INVALID_EXECUTABLE, TASK_INVALID_FILE_NAME,
+        TASK_INVALID_FILE_OFFSET, TASK_INVALID_OPERATION,
     },
 };
 use nova_hal::ata::DataDisk;
@@ -239,6 +241,50 @@ pub unsafe fn verify_binary(name: &str) -> Result<BinaryInfo, u64> {
         .open_binary(name)
         .map(|file| file.info())
         .map_err(volume_error)
+}
+
+// The BSP fills this scratch only during a synchronous disk launch. The
+// callback copies segment data into task frames before returning.
+static mut DISK_EXECUTABLE: [u8; MAX_BINARY_BYTES] = [0; MAX_BINARY_BYTES];
+
+/// # Safety
+/// The BSP has exclusive controller access, interrupts are masked and no
+/// other disk launch can use the scratch buffer during the callback.
+pub unsafe fn with_binary_executable<T>(
+    name: &str,
+    launch: impl FnOnce(UserElf<'_>) -> Result<T, u64>,
+) -> Result<T, u64> {
+    let packaged = if name.ends_with(".npkg") {
+        true
+    } else if name.ends_with(".elf") {
+        false
+    } else {
+        return Err(TASK_INVALID_EXECUTABLE);
+    };
+    // SAFETY: The caller owns the controller for the whole transfer.
+    let mut volume = unsafe { open_volume()? };
+    let mut file = volume.open_binary(name).map_err(volume_error)?;
+    let scratch = &raw mut DISK_EXECUTABLE;
+    // SAFETY: The caller holds sole access to the mapped scratch buffer. The
+    // verified binary format bounds the length to the capacity of the buffer.
+    let bytes = unsafe { &mut *scratch }
+        .get_mut(..file.info().bytes)
+        .ok_or(TASK_DISK_INVALID)?;
+    if file.read_at(0, bytes).map_err(|_| TASK_DISK_IO_ERROR)? != bytes.len() {
+        return Err(TASK_DISK_IO_ERROR);
+    }
+    let executable = if packaged {
+        Package::parse(bytes)
+            .map_err(|_| TASK_INVALID_EXECUTABLE)?
+            .executable()
+    } else {
+        bytes
+    };
+    let elf = UserElf::parse(executable).map_err(|_| TASK_INVALID_EXECUTABLE)?;
+    if elf.heap_base().is_none() {
+        return Err(TASK_INVALID_EXECUTABLE);
+    }
+    launch(elf)
 }
 
 unsafe fn open_volume() -> Result<Volume<DataDisk>, u64> {

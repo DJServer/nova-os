@@ -114,6 +114,9 @@ _start:
     lea rdi, [rip + .Lrun]
     call .Lsame
     je .Lrun_file
+    lea rdi, [rip + .Lrun_disk]
+    call .Lsame
+    je .Lrun_disk_file
     lea rdi, [rip + .Lrun_write]
     call .Lsame
     je .Lrun_file_with_write
@@ -151,6 +154,9 @@ _start:
     jmp .Lrun_common
 .Lrun_file_with_write:
     mov ebp, {spawn_writer}
+    jmp .Lrun_common
+.Lrun_disk_file:
+    mov ebp, {spawn_disk}
 .Lrun_common:
     cmp r10, r11
     je .Lusage
@@ -170,6 +176,8 @@ _start:
     cmp byte ptr [r13], ' '
     je .Lskip_run_spaces
 .Lfind_executable:
+    cmp ebp, {spawn_disk}
+    je .Lexecute_disk
     mov r8d, 1
 .Lsearch_next:
     call .Lread_name
@@ -209,6 +217,44 @@ _start:
     mov rsi, rsp
     int {control}
     add rsp, {argument_bytes}
+    jmp .Lspawn_reply
+.Lexecute_disk:
+    mov r8, r12
+.Ldisk_name_size:
+    cmp byte ptr [r8], 0
+    je .Ldisk_packet
+    inc r8
+    jmp .Ldisk_name_size
+.Ldisk_packet:
+    sub r8, r12
+    cmp r8, {name_limit}
+    ja .Linvalid_disk_name
+    mov rdx, r11
+    sub rdx, r13
+    cmp rdx, {argument_bytes}
+    ja .Linvalid_arguments
+    sub rsp, {disk_packet_bytes}
+    mov rdi, rsp
+    mov rsi, r12
+    mov rcx, r8
+    cld
+    rep movsb
+    mov rsi, r13
+    mov rcx, rdx
+    rep movsb
+    mov eax, {spawn_disk}
+    mov rdi, rsp
+    mov rsi, r8
+    int {control}
+    add rsp, {disk_packet_bytes}
+    cmp eax, {file_missing}
+    je .Lnot_found
+    cmp eax, {invalid_file_name}
+    je .Linvalid_disk_name
+    cmp eax, {disk_unavailable}
+    je .Ldisk_no_device
+    cmp eax, {disk_invalid}
+    je .Ldisk_bad_data
 .Lspawn_reply:
     cmp eax, {bad_argument}
     je .Linvalid_arguments
@@ -442,7 +488,19 @@ _start:
     lea rbx, [rip + .Lusage_text]
     cmp ebp, {spawn_args}
     je .Lmessage
+    lea rbx, [rip + .Lrun_disk_usage_text]
+    cmp ebp, {spawn_disk}
+    je .Lmessage
     lea rbx, [rip + .Lrun_write_usage_text]
+    jmp .Lmessage
+.Linvalid_disk_name:
+    lea rbx, [rip + .Linvalid_file_name_text]
+    jmp .Lmessage
+.Ldisk_no_device:
+    lea rbx, [rip + .Ldisk_unavailable_text]
+    jmp .Lmessage
+.Ldisk_bad_data:
+    lea rbx, [rip + .Ldisk_invalid_text]
     jmp .Lmessage
 .Lsave_usage:
     lea rbx, [rip + .Lsave_usage_text]
@@ -518,6 +576,7 @@ _start:
 .Lexit: .asciz "exit"
 .Lrun: .asciz "run"
 .Lrun_write: .asciz "run-write"
+.Lrun_disk: .asciz "run-disk"
 .Lsave_command: .asciz "save"
 .Lload_command: .asciz "load"
 .Lfiles_command: .asciz "files"
@@ -527,9 +586,10 @@ _start:
 .Lrm_command: .asciz "rm"
 .Lbanner: .asciz "NovaOS user shell. Type help for commands.\n"
 .Lprompt_text: .asciz "nova$ "
-.Lhelp_text: .asciz "ls          List executables\nrun <name> [args]  Run an ELF file\nrun-write <name> [args]  Run with file write access\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\nappend <name> <text> Add a line to a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
+.Lhelp_text: .asciz "ls          List executables\nrun <name> [args]  Run an ELF file\nrun-disk <name> [args]  Run a disk ELF or package\nrun-write <name> [args]  Run with file write access\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\nappend <name> <text> Add a line to a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
 .Lusage_text: .asciz "Usage: run <name> [args]\n"
 .Lrun_write_usage_text: .asciz "Usage: run-write <name> [args]\n"
+.Lrun_disk_usage_text: .asciz "Usage: run-disk <name> [args]\n"
 .Lsave_usage_text: .asciz "Usage: save <text>\n"
 .Lsaved_text: .asciz "Saved.\n"
 .Lno_files_text: .asciz "No saved files.\n"

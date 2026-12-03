@@ -18,4 +18,4 @@ The name uses lowercase ASCII letters, digits and hyphens. It starts and ends wi
 
 Use `cargo xtask package NAME VERSION ELF OUTPUT.npkg` to build a package and `cargo xtask package-info FILE.npkg` to validate it and read its metadata. Identical inputs produce identical bytes. Building requires a new output path.
 
-The host console builder accepts a `.npkg` path and puts its executable in the read-only boot filesystem as `<name>.elf`. The package occupies one of the two optional boot entries. Its version exists on the host package, and the guest sees the executable. This stage uses the existing boot handoff. Persistent installation and a package database are planned.
+The host console builder accepts a `.npkg` path and puts its executable in the read-only boot filesystem as `<name>.elf`. The package occupies one of the two optional boot entries. Its version exists on the host package, and the guest sees the executable. A package stored on a data disk can also be started with `run-disk <name>.npkg` in the user shell. It passes the disk filename as `argv[0]`. Persistent installation and a package database are planned.

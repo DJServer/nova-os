@@ -15,8 +15,8 @@ use nova_abi::{
         TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
         TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_READ_CONSOLE, TASK_READ_FILE,
         TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_SPAWN, TASK_SPAWN_ARGS,
-        TASK_SPAWN_FILE_WRITER, TASK_STORAGE, TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE,
-        TASK_WRITE_FILE_AT, WORKER_SERVICE_MODE, stack_offset,
+        TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_STORAGE, TASK_WAIT, TASK_WAIT_DETAIL,
+        TASK_WRITE_FILE, TASK_WRITE_FILE_AT, WORKER_SERVICE_MODE, stack_offset,
     },
 };
 use nova_hal::{Serial, x86};
@@ -111,6 +111,16 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
                 address: argument,
                 length: context.value(),
                 write_files: operation == TASK_SPAWN_FILE_WRITER,
+            },
+        ),
+        TASK_SPAWN_DISK => spawn(
+            &mut serial,
+            caller_root,
+            0,
+            SpawnPayload::Disk {
+                address: selection,
+                name_length: argument,
+                argument_length: context.value(),
             },
         ),
         TASK_GRANT_IPC => grant_ipc(&mut serial, selection),
@@ -341,6 +351,11 @@ enum SpawnPayload {
         length: u64,
         write_files: bool,
     },
+    Disk {
+        address: u64,
+        name_length: u64,
+        argument_length: u64,
+    },
 }
 
 fn spawn(
@@ -350,7 +365,7 @@ fn spawn(
     payload: SpawnPayload,
 ) -> Result<u64, u64> {
     let (id, child, mode, file) = with_runtime(|runtime| {
-        if matches!(payload, SpawnPayload::Arguments { .. }) && runtime.program != Program::Shell {
+        if !matches!(payload, SpawnPayload::Legacy(_)) && runtime.program != Program::Shell {
             return Err(TASK_DENIED);
         }
         let (limit, mode, file) = match (runtime.program, executable) {
@@ -359,6 +374,7 @@ fn spawn(
             }
             (Program::Init, EXECUTABLE_HEALTH) => (CHILD_CAPACITY, Some(HEALTH_SERVICE_MODE), None),
             (Program::Init, EXECUTABLE_WORKER) => (CHILD_CAPACITY, Some(WORKER_SERVICE_MODE), None),
+            (Program::Shell, _) if matches!(payload, SpawnPayload::Disk { .. }) => (1, None, None),
             (Program::Shell, index) => {
                 let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
                 let fs = runtime.programs.ramfs.expect("shell has a RAM filesystem");
@@ -385,37 +401,92 @@ fn spawn(
     let result = with_runtime_mut(|runtime| -> Result<(usize, Option<Grant>), u64> {
         let programs = &mut runtime.programs;
         let recycled = programs.allocator.recycled_frames();
-        let template = if let Some((template, _)) = file {
-            template
-        } else if mode.is_some() {
-            &programs.template
-        } else {
-            programs.hello.as_ref().expect("validated child ELF")
+        let launch = (|| {
+            if let SpawnPayload::Disk {
+                address,
+                name_length,
+                argument_length,
+            } = payload
+            {
+                let name_length = usize::try_from(name_length)
+                    .ok()
+                    .filter(|length| (1..=MAX_NAME).contains(length))
+                    .ok_or(TASK_INVALID_FILE_NAME)?;
+                let argument_length = usize::try_from(argument_length)
+                    .ok()
+                    .filter(|&length| length <= MAX_ARGUMENT_BYTES)
+                    .ok_or(TASK_BAD_ARGUMENT)?;
+                let length = name_length + argument_length;
+                let offset = stack_offset(address, length).ok_or(TASK_BAD_ARGUMENT)?;
+                let mut packet = [0; MAX_NAME + MAX_ARGUMENT_BYTES];
+                let packet = &mut packet[..length];
+                runtime.tasks[PARENT_SLOT]
+                    .as_mut()
+                    .expect("disk launch caller must be live")
+                    .with_stack(&mut programs.window, |page| {
+                        page.read_bytes(offset, packet)
+                            .map_err(|_| TASK_BAD_ARGUMENT)
+                    })?;
+                let (name, arguments) = packet.split_at(name_length);
+                let name = validated_file_name(name)?;
+                let stack = InitialStack::build(name, arguments).ok_or(TASK_BAD_ARGUMENT)?;
+                // SAFETY: The shell is the sole task and is suspended while
+                // this BSP gate owns the controller and scratch storage.
+                let task = unsafe {
+                    crate::storage::with_binary_executable(name, |elf| {
+                        programs
+                            .template
+                            .allocate_disk(
+                                &mut programs.window,
+                                &mut programs.allocator,
+                                elf,
+                                &stack,
+                            )
+                            .map_err(|_| TASK_NO_MEMORY)
+                    })
+                }?;
+                return Ok((task, Some(stack)));
+            }
+            let template = if let Some((template, _)) = file {
+                template
+            } else if mode.is_some() {
+                &programs.template
+            } else {
+                programs.hello.as_ref().expect("validated child ELF")
+            };
+            let initial_stack = if let SpawnPayload::Arguments {
+                address, length, ..
+            } = payload
+            {
+                let length = usize::try_from(length).map_err(|_| TASK_BAD_ARGUMENT)?;
+                let mut line = [0; MAX_ARGUMENT_BYTES];
+                let bytes = line.get_mut(..length).ok_or(TASK_BAD_ARGUMENT)?;
+                runtime.tasks[PARENT_SLOT]
+                    .as_mut()
+                    .expect("argument caller must be live")
+                    .read_argument_line(&mut programs.window, address, bytes)?;
+                let (_, name) = file.expect("argument launch requires a catalog name");
+                Some(InitialStack::build(name, bytes).ok_or(TASK_BAD_ARGUMENT)?)
+            } else {
+                None
+            };
+            let task = template
+                .allocate_with_stack(
+                    &mut programs.allocator,
+                    &mut programs.window,
+                    initial_stack.as_ref(),
+                )
+                .map_err(|_| TASK_NO_MEMORY)?;
+            Ok((task, initial_stack))
+        })();
+        let (task, initial_stack) = match launch {
+            Ok(launch) => launch,
+            Err(error) => {
+                runtime.expected_returned_frames += programs.allocator.recycled_frames() - recycled;
+                return Err(error);
+            }
         };
-        let initial_stack = if let SpawnPayload::Arguments {
-            address, length, ..
-        } = payload
-        {
-            let length = usize::try_from(length).map_err(|_| TASK_BAD_ARGUMENT)?;
-            let mut line = [0; MAX_ARGUMENT_BYTES];
-            let bytes = line.get_mut(..length).ok_or(TASK_BAD_ARGUMENT)?;
-            runtime.tasks[PARENT_SLOT]
-                .as_mut()
-                .expect("argument caller must be live")
-                .read_argument_line(&mut programs.window, address, bytes)?;
-            let (_, name) = file.expect("argument launch requires a catalog name");
-            Some(InitialStack::build(name, bytes).ok_or(TASK_BAD_ARGUMENT)?)
-        } else {
-            None
-        };
-        let owned = template.owned_frames();
-        let task = template
-            .allocate_with_stack(
-                &mut programs.allocator,
-                &mut programs.window,
-                initial_stack.as_ref(),
-            )
-            .map_err(|_| TASK_NO_MEMORY)?;
+        let owned = task.allocated_frames();
         let reused = recycled - programs.allocator.recycled_frames();
         assert!(runtime.tasks[slot].is_none() && runtime.runnable[slot].is_none());
         let stack_top = initial_stack
@@ -454,11 +525,19 @@ fn spawn(
     unsafe { x86::switch_root(caller_root) };
     let (reused, old_grant) = result?;
     report_revocation(serial, old_grant);
-    writeln!(
-        serial,
-        "Task spawn: id={id} executable={executable} reused={reused}"
-    )
-    .unwrap();
+    if matches!(payload, SpawnPayload::Disk { .. }) {
+        writeln!(
+            serial,
+            "Task spawn: id={id} executable=disk reused={reused}"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            serial,
+            "Task spawn: id={id} executable={executable} reused={reused}"
+        )
+        .unwrap();
+    }
     report_task(serial, slot);
     Ok(id)
 }

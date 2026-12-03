@@ -193,6 +193,11 @@ impl TaskAddressSpace {
         result.map_err(|_| user::TASK_BAD_ARGUMENT)?
     }
 
+    #[cfg(feature = "serial-console")]
+    pub fn allocated_frames(&self) -> usize {
+        self.frames.iter().flatten().count()
+    }
+
     pub fn into_frames(self) -> TaskFrames {
         self.frames
     }
@@ -239,16 +244,87 @@ impl UserTables {
     }
 }
 
-pub struct TaskTemplate {
+pub struct TaskTemplate<'a> {
     upper: [u64; 256],
     shared: [Option<PhysicalFrame>; MAX_LOAD_PAGES],
-    elf: UserElf<'static>,
+    elf: UserElf<'a>,
     tables: UserTables,
     writable_pages: usize,
     heap_base: u64,
 }
 
-impl TaskTemplate {
+impl<'a> TaskTemplate<'a> {
+    fn load(
+        upper: [u64; 256],
+        window: &mut FrameWindow,
+        allocator: &mut FrameAllocator<'_>,
+        elf: UserElf<'a>,
+    ) -> Result<Self, &'static str> {
+        let tables = UserTables::for_elf(&elf);
+        let heap_base = elf.heap_base().ok_or("no room for a user heap")?;
+        let writable_pages = elf
+            .segments()
+            .filter(|s| s.permission == Permission::Write)
+            .map(|segment| segment.pages())
+            .sum::<usize>();
+        let shared_pages =
+            elf.segments().map(|segment| segment.pages()).sum::<usize>() - writable_pages;
+        let mut shared = [const { None }; MAX_LOAD_PAGES];
+        allocator
+            .allocate_into(&mut shared[..shared_pages])
+            .ok_or("out of shared ELF frames")?;
+        let mut index = 0;
+        for segment in elf.segments().filter(|s| s.permission != Permission::Write) {
+            for page in 0..segment.pages() {
+                if let Err(error) =
+                    initialize_bytes(window, &mut shared[index], page_bytes(segment.bytes, page))
+                {
+                    release_unmapped(allocator, shared);
+                    return Err(error);
+                }
+                index += 1;
+            }
+        }
+        Ok(Self {
+            upper,
+            shared,
+            elf,
+            tables,
+            writable_pages,
+            heap_base,
+        })
+    }
+
+    #[cfg(feature = "serial-console")]
+    pub fn allocate_disk(
+        &self,
+        window: &mut FrameWindow,
+        allocator: &mut FrameAllocator<'_>,
+        elf: UserElf<'_>,
+        arguments: &InitialStack,
+    ) -> Result<TaskAddressSpace, &'static str> {
+        let mut template = TaskTemplate::load(self.upper, window, allocator, elf)?;
+        match template.allocate_with_stack(allocator, window, Some(arguments)) {
+            Ok(mut task) => {
+                // Leave the entire heap reservation between the private image
+                // and its executable pages. Retirement owns both.
+                let first = task.initial_frame_count() + user::HEAP_MAX_PAGES;
+                for (slot, frame) in task.frames[first..]
+                    .iter_mut()
+                    .zip(template.shared.iter_mut().filter_map(Option::take))
+                {
+                    *slot = Some(frame);
+                }
+                assert!(template.shared.iter().all(Option::is_none));
+                Ok(task)
+            }
+            Err(error) => {
+                release_unmapped(allocator, template.shared);
+                Err(error)
+            }
+        }
+    }
+
     pub fn owned_frames(&self) -> usize {
         self.tables.data_start() + self.writable_pages + 1
     }
@@ -613,40 +689,8 @@ impl KernelPageTables {
         window: &mut FrameWindow,
         allocator: &mut FrameAllocator<'_>,
         elf: UserElf<'static>,
-    ) -> Result<TaskTemplate, &'static str> {
-        let tables = UserTables::for_elf(&elf);
-        let heap_base = elf.heap_base().ok_or("no room for a user heap")?;
-        let writable_pages = elf
-            .segments()
-            .filter(|s| s.permission == Permission::Write)
-            .map(|segment| segment.pages())
-            .sum::<usize>();
-        let shared_pages =
-            elf.segments().map(|segment| segment.pages()).sum::<usize>() - writable_pages;
-        let mut shared = [const { None }; MAX_LOAD_PAGES];
-        allocator
-            .allocate_into(&mut shared[..shared_pages])
-            .ok_or("out of shared ELF frames")?;
-        let mut index = 0;
-        for segment in elf.segments().filter(|s| s.permission != Permission::Write) {
-            for page in 0..segment.pages() {
-                if let Err(error) =
-                    initialize_bytes(window, &mut shared[index], page_bytes(segment.bytes, page))
-                {
-                    release_unmapped(allocator, shared);
-                    return Err(error);
-                }
-                index += 1;
-            }
-        }
-        Ok(TaskTemplate {
-            upper: self.upper,
-            shared,
-            elf,
-            tables,
-            writable_pages,
-            heap_base,
-        })
+    ) -> Result<TaskTemplate<'static>, &'static str> {
+        TaskTemplate::load(self.upper, window, allocator, elf)
     }
 }
 

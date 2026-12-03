@@ -39,6 +39,7 @@ pub const TASK_REMOVE_FILE: u64 = 15;
 pub const TASK_RENAME_FILE: u64 = 16;
 pub const TASK_READ_FILE_AT: u64 = 17;
 pub const TASK_WRITE_FILE_AT: u64 = 18;
+pub const TASK_SPAWN_DISK: u64 = 19;
 pub const EXECUTABLE_HELLO: u64 = 1;
 pub const EXECUTABLE_HEALTH: u64 = 2;
 pub const EXECUTABLE_WORKER: u64 = 3;

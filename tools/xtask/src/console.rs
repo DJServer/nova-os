@@ -1061,6 +1061,85 @@ pub fn test_binary_storage(disk: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn test_disk_launch(disk: &Path, echo: &Path, fault: &Path) -> Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let path = disk.with_extension(format!("disk-app-{}-{nonce}.img", std::process::id()));
+    let backing = storage::prepare(&path)?;
+    let package = crate::package::encode(echo, "disk-echo", "1.0.0".parse()?)?;
+    storage::store_binary(&backing, "echo.npkg", &package)?;
+    storage::store_binary(&backing, "echo.elf", &fs::read(echo)?)?;
+    storage::store_binary(&backing, "malformed.npkg", b"NOVA-PK1 invalid")?;
+    storage::store_binary(&backing, "crash.elf", &fs::read(fault)?)?;
+
+    let mut guest = open_storage_shell(disk, "disk-launch", &backing)?;
+    let root = release::bootstrap_root(&guest.trace()?)?;
+    let rejected: &[(&[u8], &str)] = &[
+        (b"run echo.elf\r", "File not found.\r\n"),
+        (b"run-disk absent.npkg\r", "File not found.\r\n"),
+        (b"run-disk malformed.npkg\r", "Invalid executable.\r\n"),
+        (b"run-disk ../echo.npkg\r", "Invalid file name.\r\n"),
+    ];
+    for (index, (command, expected)) in rejected.iter().enumerate() {
+        let trace = guest.command_at_prompt(SHELL_PROMPT, command, index + 1)?;
+        if !trace.ends_with(expected) || trace.contains("Task spawn:") {
+            return Err(format!("unexpected disk launch rejection: {trace:?}").into());
+        }
+    }
+    let mut first_frames = 0;
+    for (index, (command, expected)) in [
+        (
+            b"run-disk echo.npkg disk package\r".as_slice(),
+            "disk package\r\n",
+        ),
+        (b"run-disk echo.elf raw executable\r", "raw executable\r\n"),
+        (
+            b"run-disk crash.elf fail-writer\r",
+            "Program faulted. Vector 0x0000000000000006\r\n",
+        ),
+        (b"run-disk echo.npkg after fault\r", "after fault\r\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let trace = guest.command_at_prompt(SHELL_PROMPT, command, rejected.len() + index + 1)?;
+        let id = index + 2;
+        let trace = without_child_wait(&trace, id);
+        if !trace.contains(&format!("\n{expected}")) && !trace.ends_with(expected) {
+            return Err(format!("unexpected output from disk child: {trace:?}").into());
+        }
+        let frames: usize = serial_value(&trace, "Task 2 reclaim: ")?
+            .rsplit_once(" frames=")
+            .ok_or("missing disk task frame count")?
+            .1
+            .trim_end()
+            .parse()?;
+        verify_reclaimed_frames(&trace, 2, root, None, frames)?;
+        if index == 0 {
+            first_frames = frames;
+        } else if index != 2
+            && (frames != first_frames
+                || !trace.contains(&format!(
+                    "Task spawn: id={id} executable=disk reused={frames}"
+                )))
+        {
+            return Err("disk launch did not reuse the previous executable frames".into());
+        }
+        let result = if index == 2 {
+            expected
+        } else {
+            "Program exited.\r\n"
+        };
+        if !trace.ends_with(result) {
+            return Err(format!("unexpected disk program completion: {trace:?}").into());
+        }
+    }
+    halt_storage_shell(guest)?;
+    fs::remove_file(backing)?;
+    Ok(())
+}
+
 pub fn test_storage_acceptance(disk: &Path) -> Result<()> {
     const PATCH_OFFSET: usize = 1535;
     const PATCH: &str = "NEW";
