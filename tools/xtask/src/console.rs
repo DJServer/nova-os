@@ -789,10 +789,8 @@ fn test_storage(disk: &Path) -> Result<()> {
     ];
     for (index, (command, output, outcome)) in child_reads.iter().enumerate() {
         let trace = reader.command_at_prompt(SHELL_PROMPT, command, reads.len() + 2 + index)?;
-        // The timer can run a child before the shell reaches wait, so its log
-        // can appear inside the byte-by-byte console output.
-        let wait = format!("Task wait: id={} blocked\n", index + 3);
-        if !trace.replace(&wait, "").contains(output) || !trace.ends_with(outcome) {
+        let trace = without_child_wait(&trace, index + 3);
+        if !trace.contains(output) || !trace.ends_with(outcome) {
             return Err(format!("unexpected user file read response: {trace:?}").into());
         }
     }
@@ -890,17 +888,11 @@ pub fn test_storage_acceptance(disk: &Path) -> Result<()> {
         b"run-write storage-writer.elf save-max-file archive.txt\r",
         1,
     )?;
-    if !saved.contains("Full file saved and size limit verified.\r\n")
-        || !saved.ends_with("Program exited.\r\n")
-    {
-        return Err("the writer could not save a full-sized file".into());
-    }
+    verify_writer(&saved, 2, "Full file saved and size limit verified.")?;
     let patch_command =
         format!("run-write storage-writer.elf patch archive.txt {PATCH_OFFSET} {PATCH}\r");
     let patched = writer.command_at_prompt(SHELL_PROMPT, patch_command.as_bytes(), 2)?;
-    if !patched.contains("Patched.\r\n") || !patched.ends_with("Program exited.\r\n") {
-        return Err("the writer did not publish an updated file".into());
-    }
+    verify_writer(&patched, 3, "Patched.")?;
     halt_storage_shell(writer)?;
 
     let mut original = String::with_capacity(MAX_SAVED_FILE_TEXT);
@@ -947,9 +939,23 @@ fn halt_storage_shell(mut guest: Guest) -> Result<()> {
     Ok(())
 }
 
+fn without_child_wait(trace: &str, id: usize) -> String {
+    // The timer can run a child before the shell reaches wait, so its log
+    // can appear inside the byte-by-byte console output.
+    trace.replace(&format!("Task wait: id={id} blocked\n"), "")
+}
+
+fn verify_writer(trace: &str, id: usize, expected: &str) -> Result<()> {
+    let trace = without_child_wait(trace, id);
+    if !trace.contains(&format!("{expected}\r\n")) || !trace.ends_with("Program exited.\r\n") {
+        return Err(format!("unexpected response from storage writer: {trace:?}").into());
+    }
+    Ok(())
+}
+
 fn verify_storage_cat(guest: &mut Guest, expected: &str) -> Result<()> {
     let trace = guest.command_at_prompt(SHELL_PROMPT, b"run storage-cat.elf archive.txt\r", 1)?;
-    let trace = trace.replace("Task wait: id=2 blocked\n", "");
+    let trace = without_child_wait(&trace, 2);
     if !trace.contains(&format!("\n{expected}\r\n")) || !trace.ends_with("Program exited.\r\n") {
         return Err(format!(
             "cat did not read the expected full file. See {}",
