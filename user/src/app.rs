@@ -304,6 +304,7 @@ fn runtime_demo(args: nova_user::process::Args<'_>) -> u64 {
             };
             write_probe(name, LARGE_TEXT)
         }
+        ["save-max-file", name] => save_max_file(name),
         ["rewrite-file", name] => write_probe(name, "Replaced by child\nStill here after reboot"),
         ["bad-write", name] => {
             use nova_user::files::{self, FileError};
@@ -333,6 +334,32 @@ fn runtime_demo(args: nova_user::process::Args<'_>) -> u64 {
         }
         _ => 99,
     }
+}
+
+#[cfg(feature = "shell-app-fault-probe")]
+fn save_max_file(name: &str) -> u64 {
+    use nova_user::{
+        console,
+        files::{self, FileError, MAX_FILE_WRITE_CHUNK, MAX_SAVED_FILE_TEXT},
+    };
+
+    for offset in (0..MAX_SAVED_FILE_TEXT).step_by(MAX_FILE_WRITE_CHUNK) {
+        let letter = b'A' + (offset / MAX_FILE_WRITE_CHUNK) as u8;
+        let bytes = [letter; MAX_FILE_WRITE_CHUNK];
+        let text = core::str::from_utf8(&bytes).expect("ASCII test payload");
+        let result = if offset == 0 {
+            files::write(name, text)
+        } else {
+            files::write_at(name, offset as u64, text)
+        };
+        if result.is_err() {
+            return 90;
+        }
+    }
+    if files::write_at(name, MAX_SAVED_FILE_TEXT as u64, "!") != Err(FileError::TooLong) {
+        return 91;
+    }
+    u64::from(console::write("Full file saved and size limit verified.\n").is_err())
 }
 
 #[cfg(feature = "shell-app-fault-probe")]

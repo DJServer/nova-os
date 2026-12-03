@@ -9,7 +9,10 @@ use std::{
 
 use nova_abi::{
     ipc::{RECEIVE, RECEIVE_WAIT},
-    storage::{CATALOG_SECTORS, SECTOR_BYTES, Sector, files::LEGACY_DIRECTORY_SECTORS},
+    storage::{
+        CATALOG_SECTORS, SECTOR_BYTES, Sector,
+        files::{LEGACY_DIRECTORY_SECTORS, MAX_FILE_WRITE_CHUNK, MAX_SAVED_FILE_TEXT},
+    },
     user::{CHILD_IPC_BASE, CHILD_IPC_STRIDE, HELLO_EXIT_MARKER, TEXT_BASE},
 };
 
@@ -869,6 +872,91 @@ fn test_storage_migration(disk: &Path) -> Result<()> {
     reader.send(b"halt\r")?;
     reader.exit(59)?;
     fs::remove_file(backing)?;
+    Ok(())
+}
+
+pub fn test_storage_acceptance(disk: &Path) -> Result<()> {
+    const PATCH_OFFSET: usize = 1535;
+    const PATCH: &str = "NEW";
+
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let data_path = disk.with_extension(format!("acceptance-{}-{nonce}.img", std::process::id()));
+    let backing = storage::prepare(&data_path)?;
+    let mut writer = open_storage_shell(disk, "storage-app-save", &backing)?;
+    let saved = writer.command_at_prompt(
+        SHELL_PROMPT,
+        b"run-write storage-writer.elf save-max-file archive.txt\r",
+        1,
+    )?;
+    if !saved.contains("Full file saved and size limit verified.\r\n")
+        || !saved.ends_with("Program exited.\r\n")
+    {
+        return Err("the writer could not save a full-sized file".into());
+    }
+    let patch_command =
+        format!("run-write storage-writer.elf patch archive.txt {PATCH_OFFSET} {PATCH}\r");
+    let patched = writer.command_at_prompt(SHELL_PROMPT, patch_command.as_bytes(), 2)?;
+    if !patched.contains("Patched.\r\n") || !patched.ends_with("Program exited.\r\n") {
+        return Err("the writer did not publish an updated file".into());
+    }
+    halt_storage_shell(writer)?;
+
+    let mut original = String::with_capacity(MAX_SAVED_FILE_TEXT);
+    for index in 0..MAX_SAVED_FILE_TEXT / MAX_FILE_WRITE_CHUNK {
+        original.extend(std::iter::repeat_n(
+            char::from(b'A' + index as u8),
+            MAX_FILE_WRITE_CHUNK,
+        ));
+    }
+    let mut updated = original.clone();
+    updated.replace_range(PATCH_OFFSET..PATCH_OFFSET + PATCH.len(), PATCH);
+    let mut reader = open_storage_shell(disk, "storage-app-reboot", &backing)?;
+    verify_storage_cat(&mut reader, &updated)?;
+    halt_storage_shell(reader)?;
+
+    // One commit per write fills the file before the final patch alternates the slot.
+    let preceding_writes = MAX_SAVED_FILE_TEXT / MAX_FILE_WRITE_CHUNK;
+    let newest = CATALOG_SECTORS[preceding_writes % CATALOG_SECTORS.len()];
+    write_test_sector(
+        &backing,
+        newest + 1 + (PATCH_OFFSET / SECTOR_BYTES) as u32,
+        &[0; SECTOR_BYTES],
+    )?;
+    let mut reader = open_storage_shell(disk, "storage-app-recovery", &backing)?;
+    verify_storage_cat(&mut reader, &original)?;
+    halt_storage_shell(reader)?;
+    fs::remove_file(backing)?;
+    Ok(())
+}
+
+fn open_storage_shell(disk: &Path, case: &str, backing: &Path) -> Result<Guest> {
+    let mut guest = Guest::start_with_storage(disk, case, Some(backing))?;
+    guest.prompt(1)?;
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    Ok(guest)
+}
+
+fn halt_storage_shell(mut guest: Guest) -> Result<()> {
+    guest.send(b"exit\r")?;
+    guest.prompt(2)?;
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
+fn verify_storage_cat(guest: &mut Guest, expected: &str) -> Result<()> {
+    let trace = guest.command_at_prompt(SHELL_PROMPT, b"run storage-cat.elf archive.txt\r", 1)?;
+    let trace = trace.replace("Task wait: id=2 blocked\n", "");
+    if !trace.contains(&format!("\n{expected}\r\n")) || !trace.ends_with("Program exited.\r\n") {
+        return Err(format!(
+            "cat did not read the expected full file. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
     Ok(())
 }
 

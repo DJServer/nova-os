@@ -106,7 +106,9 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         Some("serial-console-fault-probe") => {
             (Some("serial-console-probe"), Some("user-kernel-read-probe"))
         }
-        Some("serial-console-invalid-hello-probe") => (Some("serial-console-probe"), None),
+        Some("serial-console-invalid-hello-probe" | "serial-console-storage-probe") => {
+            (Some("serial-console-probe"), None)
+        }
         Some("serial-console-launch-fault-probe") => {
             (Some("serial-console-probe"), Some("launch-fault-probe"))
         }
@@ -1232,7 +1234,15 @@ fn main() -> Result<()> {
                     &image(Some("serial-console-fault-probe"))?,
                     &image(Some("serial-console-invalid-hello-probe"))?,
                     &image(Some("serial-console-launch-fault-probe"))?,
-                )
+                )?;
+                let writer_feature = Some("shell-app-fault-probe");
+                let writer = Path::new(OUTPUT).join("storage-writer.elf");
+                let reader = Path::new(OUTPUT).join("storage-cat.elf");
+                fs::copy(artifact("nova-app", writer_feature), &writer)?;
+                freestanding("build", "nova-user", None)?;
+                fs::copy(artifact("nova-cat", None), &reader)?;
+                let image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
+                console::test_storage_acceptance(&image)
             }
             _ => Err("expected build, image, run, console, console-image, check, test or release".into()),
         },

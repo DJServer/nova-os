@@ -1,6 +1,6 @@
 # Testing NovaOS
 
-Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 32 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
+Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 35 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
@@ -36,6 +36,9 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Storage read, 128 MiB | Attach the same data disk to a new QEMU process with fresh firmware variables. Read the latest note and the file whose three lines exceed the old 64-byte limit. Read back the replacement and renamed file, and check that the old name and deleted entries stay absent and verify that a shell child can read the file after reboot through the read-only gate. Check all five saved names and their exact byte lengths through a child’s directory listing. Stream a 1202-byte file written and patched by an application and read across the final short range. Verify EOF, a very large offset, an empty buffer and the per-call chunk limit. Reject a missing file and a short buffer, and verify that the old shell-only storage operations are still denied to children. Exit the shell and halt. | 59 |
 | Storage migration, 128 MiB | Seed a disk with a known NOVA-FS2 snapshot. Read it and publish two successive NOVA-FS4 catalogs and payloads. Verify the newest text before shutdown. | 59 |
 | Storage recovery, 128 MiB | Clear the newest FS4 payload sector while leaving its catalog intact. A fresh guest must read the previous migrated snapshot. | 59 |
+| Application storage writer, 128 MiB | Boot the serial console test image with two supplied ELFs. Launch the writer with a grant, fill the file to 4096 bytes, reject a byte beyond that limit, and publish a three-byte patch across a sector boundary. | 59 |
+| Application storage reboot, 128 MiB | Attach the same disk and start standalone cat without a write grant. Compare its full 4096-byte output against the version with the patch. | 59 |
+| Application storage recovery, 128 MiB | Damage a payload sector of the newest snapshot without touching its catalog. Restart and confirm that standalone cat returns the exact earlier 4096-byte version. | 59 |
 
 The user-mode probes also require each retired task to return all its frames under the bootstrap root. The kernel allocates those exact frames again and reads all words before applying the normal first-map clear, then returns them to the pool. The permission probes must also reclaim the unstarted service.
 
