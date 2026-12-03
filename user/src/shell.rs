@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nova_abi::{ramfs, user};
+use nova_abi::{args, ramfs, user};
 
 core::arch::global_asm!(
     include_str!("shell.S"),
@@ -33,6 +33,8 @@ core::arch::global_asm!(
     file_too_long = const user::TASK_FILE_TOO_LONG,
     bad_argument = const user::TASK_BAD_ARGUMENT,
     spawn = const user::TASK_SPAWN,
+    spawn_args = const user::TASK_SPAWN_ARGS,
+    argument_bytes = const args::MAX_ARGUMENT_BYTES,
     wait = const user::TASK_WAIT_DETAIL,
     exited = const user::TASK_EXITED,
     failed = const user::TASK_FAILED,

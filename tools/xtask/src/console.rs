@@ -404,12 +404,16 @@ fn test_shell(disk: &Path) -> Result<()> {
         return Err("shell missed its user-mode startup".into());
     }
     let commands: &[(&[u8], &str)] = &[
-        (b"help\r", "run <name>  Run an ELF file"),
+        (b"help\r", "run <name> [args]  Run an ELF file"),
         (b"load\r", "Data disk unavailable."),
         ("ж\r".as_bytes(), "Invalid or too long command."),
         (b"lsx\x7f\r", "hello.elf\r\nfault.elf\r\nbroken.elf\r\n"),
         (b"run absent.elf\r", "File not found."),
         (b"run broken.elf\r", "Invalid executable."),
+        (
+            b"run fault.elf a b c d e f g h i\r",
+            "Invalid program arguments.",
+        ),
     ];
     for (index, (input, expected)) in commands.iter().enumerate() {
         let trace = guest.command_at_prompt(SHELL_PROMPT, input, index + 1)?;
@@ -495,6 +499,19 @@ fn test_shell(disk: &Path) -> Result<()> {
         return Err("shell failed to run a valid executable after a fault".into());
     }
     verify_reclaimed(&good, 2, root, Some(app.root))?;
+    let arguments = guest.command_at_prompt(
+        SHELL_PROMPT,
+        b"run fault.elf  alpha   beta\r",
+        commands.len() + 11,
+    )?;
+    let task = verify_task_launch_at(&arguments, 2, PROBE_TEXT)?;
+    if !arguments.contains("fault.elf|alpha|beta\r\n")
+        || !arguments.contains("Task child: id=12 exited\n")
+        || !arguments.ends_with("Program exited.\r\n")
+    {
+        return Err("child did not receive the expected argument vector".into());
+    }
+    verify_reclaimed_frames(&arguments, 2, root, Some(task.root), 12)?;
     guest.send(b"exit\r")?;
     let closed = guest.prompt(2)?;
     verify_reclaimed(&closed, 1, root, Some(shell.root))?;

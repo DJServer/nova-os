@@ -146,13 +146,28 @@ _start:
 .Lrun_file:
     cmp r10, r11
     je .Lusage
-    mov r11, r10
+    mov r12, r10
+    mov r13, r10
+.Lfind_run_arguments:
+    cmp r13, r11
+    je .Lfind_executable
+    cmp byte ptr [r13], ' '
+    je .Lend_executable_name
+    inc r13
+    jmp .Lfind_run_arguments
+.Lend_executable_name:
+    mov byte ptr [r13], 0
+.Lskip_run_spaces:
+    inc r13
+    cmp byte ptr [r13], ' '
+    je .Lskip_run_spaces
+.Lfind_executable:
     mov r8d, 1
 .Lsearch_next:
     call .Lread_name
     test eax, eax
     jnz .Lnot_found
-    mov rsi, r11
+    mov rsi, r12
     lea rdi, [rip + .Lname]
     call .Lsame
     je .Lexecute
@@ -161,10 +176,32 @@ _start:
     jb .Lsearch_next
     jmp .Lnot_found
 .Lexecute:
+    cmp r13, r11
+    jne .Lexecute_with_arguments
     mov eax, {spawn}
     mov rdi, r8
     xor esi, esi
     int {control}
+    jmp .Lspawn_reply
+.Lexecute_with_arguments:
+    mov rcx, r11
+    sub rcx, r13
+    cmp rcx, {argument_bytes}
+    ja .Linvalid_arguments
+    mov rdx, rcx
+    sub rsp, {argument_bytes}
+    mov rdi, rsp
+    mov rsi, r13
+    cld
+    rep movsb
+    mov eax, {spawn_args}
+    mov rdi, r8
+    mov rsi, rsp
+    int {control}
+    add rsp, {argument_bytes}
+.Lspawn_reply:
+    cmp eax, {bad_argument}
+    je .Linvalid_arguments
     cmp eax, {invalid_executable}
     je .Linvalid_elf
     test eax, eax
@@ -409,6 +446,9 @@ _start:
 .Linvalid_elf:
     lea rbx, [rip + .Linvalid_elf_text]
     jmp .Lmessage
+.Linvalid_arguments:
+    lea rbx, [rip + .Linvalid_arguments_text]
+    jmp .Lmessage
 .Lstart_failed:
     lea rbx, [rip + .Lstart_failed_text]
     jmp .Lmessage
@@ -473,8 +513,8 @@ _start:
 .Lrm_command: .asciz "rm"
 .Lbanner: .asciz "NovaOS user shell. Type help for commands.\n"
 .Lprompt_text: .asciz "nova$ "
-.Lhelp_text: .asciz "ls          List executables\nrun <name>  Run an ELF file\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\nappend <name> <text> Add a line to a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
-.Lusage_text: .asciz "Usage: run <name>\n"
+.Lhelp_text: .asciz "ls          List executables\nrun <name> [args]  Run an ELF file\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\nappend <name> <text> Add a line to a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
+.Lusage_text: .asciz "Usage: run <name> [args]\n"
 .Lsave_usage_text: .asciz "Usage: save <text>\n"
 .Lsaved_text: .asciz "Saved.\n"
 .Lno_files_text: .asciz "No saved files.\n"
@@ -496,6 +536,7 @@ _start:
 .Lunknown_text: .asciz "Unknown command. Type help for commands.\n"
 .Linvalid_text: .asciz "Invalid or too long command.\n"
 .Lnot_found_text: .asciz "File not found.\n"
+.Linvalid_arguments_text: .asciz "Invalid program arguments.\n"
 .Linvalid_elf_text: .asciz "Invalid executable.\n"
 .Lstart_failed_text: .asciz "Could not start program.\n"
 .Lchild_exited_text: .asciz "Program exited.\n"

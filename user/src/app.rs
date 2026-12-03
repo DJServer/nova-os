@@ -54,6 +54,8 @@ core::arch::global_asm!(
         cmp byte ptr [rip + .Lzero_page], 0
         jne .Lbad_mapping
         mov byte ptr [rip + .Lzero_page], 0x7f
+        test rsi, rsi
+        jnz .Largv_probe
         cmp rdi, 2
         je .Linvalid_opcode
         cmp rdi, 4
@@ -85,6 +87,41 @@ core::arch::global_asm!(
     .Lwrite_readonly:
         mov byte ptr [rip + .Lreadonly], 0x90
         jmp .Lbad_mapping
+
+    .Largv_probe:
+        test rsp, 15
+        jnz .Lbad_mapping
+        lea rax, [rsp + 8]
+        cmp rax, rsi
+        jne .Lbad_mapping
+        cmp qword ptr [rsp], 3
+        jne .Lbad_mapping
+        cmp qword ptr [rsi + 24], 0
+        jne .Lbad_mapping
+        mov r14, rsi
+        xor r13d, r13d
+    .Largv_next:
+        mov r15, [r14 + r13 * 8]
+    .Largv_byte:
+        movzx edi, byte ptr [r15]
+        test edi, edi
+        jz .Largv_separator
+        int {write_console}
+        test eax, eax
+        jnz .Lbad_mapping
+        inc r15
+        jmp .Largv_byte
+    .Largv_separator:
+        inc r13d
+        cmp r13d, 3
+        je .Largv_done
+        mov edi, '|'
+        int {write_console}
+        jmp .Largv_next
+    .Largv_done:
+        mov edi, 10
+        int {write_console}
+        jmp .Lexit
 
     .Lheap_probe:
         mov r12, rdi

@@ -199,6 +199,10 @@ impl UserContext {
         self.rip
     }
 
+    pub fn value(&self) -> u64 {
+        self.rdx
+    }
+
     pub fn set_value(&mut self, value: u64) {
         self.rdx = value;
     }

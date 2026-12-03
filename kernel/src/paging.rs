@@ -1,6 +1,7 @@
 use core::{marker::PhantomData, mem::size_of, ops::Range, ptr};
 use nova_abi::{
     FRAME_SIZE, FrameAllocator, PhysicalFrame,
+    args::InitialStack,
     elf::{MAX_LOAD_PAGES, MAX_SEGMENTS, Permission, USER_END, UserElf},
     user,
 };
@@ -150,6 +151,37 @@ impl TaskAddressSpace {
         Ok(base)
     }
 
+    #[cfg(feature = "serial-console")]
+    pub fn read_argument_line(
+        &mut self,
+        window: &mut FrameWindow,
+        address: u64,
+        bytes: &mut [u8],
+    ) -> Result<(), u64> {
+        let offset =
+            nova_abi::args::source_offset(address, bytes.len()).ok_or(user::TASK_BAD_ARGUMENT)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+
+        let slot = &mut self.frames[self.stack];
+        let frame = slot.take().expect("live task must own a stack");
+        // SAFETY: The stack was zeroed at creation and belongs to the suspended caller.
+        let mut stack = unsafe { WindowFrame::from_initialized(frame) };
+        let result = window.with_frame(&mut stack, |page| {
+            for (index, byte) in bytes.iter_mut().enumerate() {
+                let offset = offset + index;
+                let word = page.read_word(offset / size_of::<u64>())?.to_le_bytes();
+                *byte = word[offset % size_of::<u64>()];
+            }
+            Ok::<(), &'static str>(())
+        });
+        *slot = Some(stack.into_physical());
+        result
+            .and_then(|copied| copied)
+            .map_err(|_| user::TASK_BAD_ARGUMENT)
+    }
+
     pub fn into_frames(self) -> TaskFrames {
         self.frames
     }
@@ -215,11 +247,20 @@ impl TaskTemplate {
         allocator: &mut FrameAllocator<'_>,
         window: &mut FrameWindow,
     ) -> Result<TaskAddressSpace, &'static str> {
+        self.allocate_with_stack(allocator, window, None)
+    }
+
+    pub fn allocate_with_stack(
+        &self,
+        allocator: &mut FrameAllocator<'_>,
+        window: &mut FrameWindow,
+        arguments: Option<&InitialStack>,
+    ) -> Result<TaskAddressSpace, &'static str> {
         let mut frames = [const { None }; MAX_TASK_FRAMES];
         allocator
             .allocate_into(&mut frames[..self.owned_frames()])
             .ok_or("out of address-space frames")?;
-        self.rebuild(window, allocator, frames)
+        self.rebuild(window, allocator, frames, arguments)
     }
 
     pub fn rebuild(
@@ -227,10 +268,11 @@ impl TaskTemplate {
         window: &mut FrameWindow,
         allocator: &mut FrameAllocator<'_>,
         mut frames: TaskFrames,
+        arguments: Option<&InitialStack>,
     ) -> Result<TaskAddressSpace, &'static str> {
         let data_start = self.tables.data_start();
         let stack = data_start + self.writable_pages;
-        if let Err(error) = self.initialize(window, &mut frames, stack) {
+        if let Err(error) = self.initialize(window, &mut frames, stack, arguments) {
             release_unmapped(allocator, frames);
             return Err(error);
         }
@@ -251,6 +293,7 @@ impl TaskTemplate {
         window: &mut FrameWindow,
         frames: &mut TaskFrames,
         stack: usize,
+        arguments: Option<&InitialStack>,
     ) -> Result<(), &'static str> {
         let mut writable = self.tables.data_start();
         for segment in self
@@ -267,7 +310,8 @@ impl TaskTemplate {
                 writable += 1;
             }
         }
-        initialize_bytes(window, &mut frames[stack], &[])?;
+        let (offset, bytes) = arguments.map_or((0, &[][..]), |args| (args.offset(), args.bytes()));
+        initialize_bytes_at(window, &mut frames[stack], offset, bytes)?;
 
         let branch = PRESENT | WRITE | USER;
         let mut words = [0; FRAME_WORDS];
@@ -429,11 +473,22 @@ fn initialize_bytes(
     slot: &mut Option<PhysicalFrame>,
     bytes: &[u8],
 ) -> Result<(), &'static str> {
+    initialize_bytes_at(window, slot, 0, bytes)
+}
+
+fn initialize_bytes_at(
+    window: &mut FrameWindow,
+    slot: &mut Option<PhysicalFrame>,
+    offset: usize,
+    bytes: &[u8],
+) -> Result<(), &'static str> {
+    assert!(offset.is_multiple_of(size_of::<u64>()));
+    let first = offset / size_of::<u64>();
     initialize_slot(window, slot, |page| {
         for (index, chunk) in bytes.chunks(size_of::<u64>()).enumerate() {
             let mut word = [0; size_of::<u64>()];
             word[..chunk.len()].copy_from_slice(chunk);
-            page.write_word(index, u64::from_le_bytes(word))?;
+            page.write_word(first + index, u64::from_le_bytes(word))?;
         }
         Ok(())
     })

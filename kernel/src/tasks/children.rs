@@ -1,13 +1,14 @@
 use core::{fmt::Write, mem};
 
 use nova_abi::{
+    args::{InitialStack, MAX_ARGUMENT_BYTES},
     ipc::{DENIED, OK, Reply, SEND},
     user::{
         EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE, STACK_TOP,
-        TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED, TASK_EXITED, TASK_FAILED, TASK_FAULTED,
-        TASK_FILE_NAME, TASK_GRANT_IPC, TASK_INVALID_OPERATION, TASK_NO_MEMORY, TASK_NOT_FOUND,
-        TASK_OK, TASK_READ_CONSOLE, TASK_SPAWN, TASK_STORAGE, TASK_WAIT, TASK_WAIT_DETAIL,
-        WORKER_SERVICE_MODE,
+        TASK_BAD_ARGUMENT, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED, TASK_EXITED, TASK_FAILED,
+        TASK_FAULTED, TASK_FILE_NAME, TASK_GRANT_IPC, TASK_INVALID_OPERATION, TASK_NO_MEMORY,
+        TASK_NOT_FOUND, TASK_OK, TASK_READ_CONSOLE, TASK_SPAWN, TASK_SPAWN_ARGS, TASK_STORAGE,
+        TASK_WAIT, TASK_WAIT_DETAIL, WORKER_SERVICE_MODE,
     },
 };
 use nova_hal::{Serial, x86};
@@ -87,7 +88,21 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
     let mut serial = unsafe { Serial::use_initialized() };
     let (selection, argument) = context.arguments();
     let reply = match context.operation() {
-        TASK_SPAWN => spawn(&mut serial, caller_root, selection, argument),
+        TASK_SPAWN => spawn(
+            &mut serial,
+            caller_root,
+            selection,
+            SpawnPayload::Legacy(argument),
+        ),
+        TASK_SPAWN_ARGS => spawn(
+            &mut serial,
+            caller_root,
+            selection,
+            SpawnPayload::Arguments {
+                address: argument,
+                length: context.value(),
+            },
+        ),
         TASK_GRANT_IPC => grant_ipc(&mut serial, selection),
         TASK_READ_CONSOLE => read_console(&mut serial),
         TASK_FILE_NAME => file_name(selection, argument),
@@ -166,13 +181,22 @@ fn file_name(index: u64, offset: u64) -> Result<u64, u64> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum SpawnPayload {
+    Legacy(u64),
+    Arguments { address: u64, length: u64 },
+}
+
 fn spawn(
     serial: &mut Serial,
     caller_root: u64,
     executable: u64,
-    argument: u64,
+    payload: SpawnPayload,
 ) -> Result<u64, u64> {
     let (id, child, mode, file) = with_runtime(|runtime| {
+        if matches!(payload, SpawnPayload::Arguments { .. }) && runtime.program != Program::Shell {
+            return Err(TASK_DENIED);
+        }
         let (limit, mode, file) = match (runtime.program, executable) {
             (Program::Launcher, EXECUTABLE_HELLO) if runtime.programs.hello.is_some() => {
                 (1, None, None)
@@ -182,7 +206,11 @@ fn spawn(
             (Program::Shell, index) => {
                 let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
                 let fs = runtime.programs.ramfs.expect("shell has a RAM filesystem");
-                (1, None, Some(fs.executable(index)?))
+                let template = fs.executable(index)?;
+                let name = fs
+                    .executable_name(index)
+                    .expect("validated catalog executable");
+                (1, None, Some((template, name)))
             }
             _ => return Err(TASK_NOT_FOUND),
         };
@@ -201,23 +229,46 @@ fn spawn(
     let result = with_runtime_mut(|runtime| -> Result<(usize, Option<Grant>), u64> {
         let programs = &mut runtime.programs;
         let recycled = programs.allocator.recycled_frames();
-        let template = if let Some(file) = file {
-            file
+        let template = if let Some((template, _)) = file {
+            template
         } else if mode.is_some() {
             &programs.template
         } else {
             programs.hello.as_ref().expect("validated child ELF")
         };
+        let initial_stack = if let SpawnPayload::Arguments { address, length } = payload {
+            let length = usize::try_from(length).map_err(|_| TASK_BAD_ARGUMENT)?;
+            let mut line = [0; MAX_ARGUMENT_BYTES];
+            let bytes = line.get_mut(..length).ok_or(TASK_BAD_ARGUMENT)?;
+            runtime.tasks[PARENT_SLOT]
+                .as_mut()
+                .expect("argument caller must be live")
+                .read_argument_line(&mut programs.window, address, bytes)?;
+            let (_, name) = file.expect("argument launch requires a catalog name");
+            Some(InitialStack::build(name, bytes).ok_or(TASK_BAD_ARGUMENT)?)
+        } else {
+            None
+        };
         let owned = template.owned_frames();
         let task = template
-            .allocate(&mut programs.allocator, &mut programs.window)
+            .allocate_with_stack(
+                &mut programs.allocator,
+                &mut programs.window,
+                initial_stack.as_ref(),
+            )
             .map_err(|_| TASK_NO_MEMORY)?;
         let reused = recycled - programs.allocator.recycled_frames();
         assert!(runtime.tasks[slot].is_none() && runtime.runnable[slot].is_none());
-        let context = x86::UserContext::initial(task.entry, STACK_TOP, id, 0);
-        let context = match mode {
-            Some(mode) => context.with_startup_argument(mode, argument),
-            None => context,
+        let stack_top = initial_stack
+            .as_ref()
+            .map_or(STACK_TOP, InitialStack::pointer);
+        let context = x86::UserContext::initial(task.entry, stack_top, id, 0);
+        let context = match (mode, payload, initial_stack.as_ref()) {
+            (Some(mode), SpawnPayload::Legacy(argument), _) => {
+                context.with_startup_argument(mode, argument)
+            }
+            (_, _, Some(stack)) => context.with_startup_argument(0, stack.argv()),
+            _ => context,
         };
         runtime.tasks[slot] = Some(task);
         runtime.children.states[child] =
