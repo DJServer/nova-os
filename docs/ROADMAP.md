@@ -44,6 +44,7 @@
 | 040 Multi-sector directory snapshots | Store up to 16 files in checksummed four-sector snapshots, read earlier disks, and verify migration and recovery from a damaged newest snapshot. |
 | 041 File range reads | Read saved text in bounded chunks from explicit offsets, verify EOF and short reads, and stream the standalone cat application. |
 | 042 File range writes | Let a granted application overwrite a byte range or extend an existing saved file, and verify rejection of gaps and persistence after reboot. |
+| 043 Block device contract | Route note and directory reads and durable writes through a sector device, and verify interrupted commits with a host fault-injection device. |
 | Following milestones | Extend the file format, storage service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

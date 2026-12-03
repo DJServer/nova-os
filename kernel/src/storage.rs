@@ -3,12 +3,11 @@ use core::mem;
 use nova_abi::{
     ramfs::{MAX_NAME, valid_name},
     storage::{
-        MAX_TEXT, RECORD_SECTORS, SECTOR_BYTES, Sector, encode,
-        files::{
-            DIRECTORY_SECTORS, Directory, DirectorySlot, DirectorySnapshot, FileError,
-            LEGACY_DIRECTORY_SECTORS, MAX_FILE_TEXT, latest_directory,
-        },
-        header, latest, printable,
+        MAX_TEXT,
+        block::Error as BlockError,
+        files::{Directory, FileError, MAX_FILE_TEXT},
+        printable,
+        volume::{Error, Volume},
     },
     user::{
         FILES_APPEND, FILES_BEGIN, FILES_LIST, FILES_NAME, FILES_READ, FILES_REMOVE, FILES_WRITE,
@@ -19,7 +18,7 @@ use nova_abi::{
         TASK_INVALID_OPERATION,
     },
 };
-use nova_hal::ata::{DataDisk, Error};
+use nova_hal::ata::DataDisk;
 
 pub struct Storage {
     transfer: Transfer,
@@ -68,23 +67,19 @@ impl Storage {
             STORAGE_COMMIT => {
                 let text = self.take_stage(Staging::Note)?;
                 // SAFETY: This call owns the controller for the whole commit.
-                let (mut disk, sectors) = unsafe { open_pair(RECORD_SECTORS)? };
-                let prior = latest(&sectors)
-                    .map_err(|_| TASK_DISK_INVALID)?
-                    .map(|(slot, record)| (slot, record.generation));
-                let (sector, generation) = next_slot(RECORD_SECTORS, prior)?;
-                let data = encode(generation, text).map_err(|_| TASK_BAD_ARGUMENT)?;
-                disk.write(sector, &data).map_err(disk_error)?;
+                unsafe { open_volume()? }
+                    .write_note(text)
+                    .map_err(volume_error)?;
                 Ok(0)
             }
             STORAGE_LOAD => {
                 self.transfer = Transfer::Idle;
+                let mut note = [0; MAX_TEXT];
                 // SAFETY: This call owns the controller until both reads finish.
-                let (_, sectors) = unsafe { open_pair(RECORD_SECTORS)? };
-                let (_, record) = latest(&sectors)
-                    .map_err(|_| TASK_DISK_INVALID)?
-                    .ok_or(TASK_DISK_EMPTY)?;
-                Ok(self.stage_read(record.text))
+                let text = unsafe { open_volume()? }
+                    .read_note(&mut note)
+                    .map_err(volume_error)?;
+                Ok(self.stage_read(text))
             }
             STORAGE_BYTE => {
                 let Transfer::Reading { length } = self.transfer else {
@@ -196,18 +191,20 @@ impl Storage {
             .filter(|name| valid_name(name))
             .ok_or(TASK_INVALID_FILE_NAME)?;
         // SAFETY: The caller granted this operation exclusive disk access.
-        let (disk, prior, mut directory) = unsafe { open_directory()? };
-        match operation {
-            FILES_READ => {
-                let file = directory.find(name).ok_or(TASK_FILE_MISSING)?;
-                return Ok(self.stage_read(file.text()));
-            }
-            FILES_WRITE => directory.write(name, text).map_err(file_error)?,
-            FILES_APPEND => directory.append(name, text).map_err(file_error)?,
-            FILES_REMOVE => directory.remove(name).map_err(file_error)?,
-            _ => unreachable!(),
+        let mut volume = unsafe { open_volume()? };
+        if operation == FILES_READ {
+            let directory = volume.read_directory().map_err(volume_error)?;
+            let file = directory.find(name).ok_or(TASK_FILE_MISSING)?;
+            return Ok(self.stage_read(file.text()));
         }
-        commit_directory(disk, prior, &directory)?;
+        volume
+            .update_directory(|directory| match operation {
+                FILES_WRITE => directory.write(name, text),
+                FILES_APPEND => directory.append(name, text),
+                FILES_REMOVE => directory.remove(name),
+                _ => unreachable!(),
+            })
+            .map_err(volume_error)?;
         Ok(0)
     }
 }
@@ -216,8 +213,9 @@ impl Storage {
 /// The BSP must have exclusive use of the initialized data controller.
 pub unsafe fn read_directory() -> Result<Directory, u64> {
     // SAFETY: The caller owns the controller with interrupts masked.
-    let (_, _, directory) = unsafe { open_directory()? };
-    Ok(directory)
+    unsafe { open_volume()? }
+        .read_directory()
+        .map_err(volume_error)
 }
 
 /// # Safety
@@ -226,89 +224,15 @@ pub unsafe fn update_saved_directory(
     update: impl FnOnce(&mut Directory) -> Result<(), FileError>,
 ) -> Result<(), u64> {
     // SAFETY: The caller owns the controller with interrupts masked.
-    let (disk, prior, mut directory) = unsafe { open_directory()? };
-    update(&mut directory).map_err(file_error)?;
-    commit_directory(disk, prior, &directory)
+    unsafe { open_volume()? }
+        .update_directory(update)
+        .map_err(volume_error)
 }
 
-type Snapshot = Option<(DirectorySlot, u64)>;
-
-/// # Safety
-/// The BSP must own the data controller with interrupts masked.
-unsafe fn open_directory() -> Result<(DataDisk, Snapshot, Directory), u64> {
-    // SAFETY: The caller owns the controller.
-    let mut disk = unsafe { open_data_disk()? };
-    let mut legacy = [[0; SECTOR_BYTES]; 2];
-    for (sector, bytes) in LEGACY_DIRECTORY_SECTORS.into_iter().zip(&mut legacy) {
-        *bytes = disk.read(sector).map_err(disk_error)?;
-    }
-    let mut wide: [DirectorySnapshot; 2] =
-        [[[0; SECTOR_BYTES]; nova_abi::storage::files::DIRECTORY_SLOT_SECTORS]; 2];
-    for (sectors, slot) in DIRECTORY_SECTORS.into_iter().zip(&mut wide) {
-        for (sector, bytes) in sectors.into_iter().zip(slot) {
-            *bytes = disk.read(sector).map_err(disk_error)?;
-        }
-    }
-    let (prior, directory) =
-        match latest_directory(&legacy, &wide).map_err(|_| TASK_DISK_INVALID)? {
-            Some((slot, generation, directory)) => (Some((slot, generation)), directory),
-            None => (None, Directory::default()),
-        };
-    Ok((disk, prior, directory))
-}
-
-fn commit_directory(mut disk: DataDisk, prior: Snapshot, directory: &Directory) -> Result<(), u64> {
-    let (slot, generation) = match prior {
-        Some((slot, generation)) => {
-            let next = generation.checked_add(1).ok_or(TASK_DISK_INVALID)?;
-            let slot = match slot {
-                DirectorySlot::Wide(index) => 1 - index,
-                DirectorySlot::Legacy(_) => 0,
-            };
-            (slot, next)
-        }
-        None => (0, 1),
-    };
-    let sectors = DIRECTORY_SECTORS[slot];
-    let data = directory
-        .encode(generation)
-        .map_err(|_| TASK_DISK_INVALID)?;
-
-    // Invalidate the destination, then flush its payload before publishing its header.
-    // The other slot (or the untouched legacy record during migration) stays readable.
-    disk.write(sectors[0], &[0; SECTOR_BYTES])
-        .map_err(disk_error)?;
-    for (&sector, bytes) in sectors[1..].iter().zip(&data[1..]) {
-        disk.write(sector, bytes).map_err(disk_error)?;
-    }
-    disk.write(sectors[0], &data[0]).map_err(disk_error)
-}
-
-fn next_slot(sectors: [u32; 2], prior: Option<(usize, u64)>) -> Result<(u32, u64), u64> {
-    match prior {
-        Some((slot, generation)) => {
-            let next = generation.checked_add(1).ok_or(TASK_DISK_INVALID)?;
-            Ok((sectors[1 - slot], next))
-        }
-        None => Ok((sectors[0], 1)),
-    }
-}
-
-unsafe fn open_pair(sectors: [u32; 2]) -> Result<(DataDisk, [Sector; 2]), u64> {
+unsafe fn open_volume() -> Result<Volume<DataDisk>, u64> {
     // SAFETY: The caller holds exclusive controller ownership on the BSP.
-    let mut disk = unsafe { open_data_disk()? };
-    let first = disk.read(sectors[0]).map_err(disk_error)?;
-    let second = disk.read(sectors[1]).map_err(disk_error)?;
-    Ok((disk, [first, second]))
-}
-
-unsafe fn open_data_disk() -> Result<DataDisk, u64> {
-    // SAFETY: The caller holds exclusive controller ownership on the BSP.
-    let mut disk = unsafe { DataDisk::open().map_err(disk_error)? };
-    if disk.read(0).map_err(disk_error)? != header() {
-        return Err(TASK_DISK_INVALID);
-    }
-    Ok(disk)
+    let disk = unsafe { DataDisk::open() }.map_err(|error| volume_error(error.into()))?;
+    Volume::open(disk).map_err(volume_error)
 }
 
 fn file_error(error: FileError) -> u64 {
@@ -323,9 +247,13 @@ fn file_error(error: FileError) -> u64 {
     }
 }
 
-fn disk_error(error: Error) -> u64 {
+fn volume_error(error: Error) -> u64 {
     match error {
-        Error::Absent => TASK_DISK_UNAVAILABLE,
-        Error::Device | Error::Timeout => TASK_DISK_IO_ERROR,
+        Error::Block(BlockError::Absent) => TASK_DISK_UNAVAILABLE,
+        Error::Block(BlockError::Device | BlockError::Timeout) => TASK_DISK_IO_ERROR,
+        Error::Invalid => TASK_DISK_INVALID,
+        Error::Empty => TASK_DISK_EMPTY,
+        Error::InvalidNote => TASK_BAD_ARGUMENT,
+        Error::File(error) => file_error(error),
     }
 }

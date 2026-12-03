@@ -2,6 +2,8 @@
 
 The optional 1 MiB raw image is a separate writable drive on the QEMU ISA IDE controller at I/O bases `0x170` and `0x376`. The boot image keeps its snapshot overlay. The data image writes through to its backing file when the guest requests a cache flush. The HAL selects the ATA master and polls single-sector LBA28 transfers with bounded waits. [QEMU invocation reference](https://www.qemu.org/docs/master/system/qemu-manpage.html)
 
+The volume uses a 512-byte block device. A write succeeds after the device acknowledges its cache flush. The kernel grants one caller exclusive controller access for the duration of the operation and propagates read and write failures through the existing storage status codes.
+
 | Sector | Content |
 | --- | --- |
 | 0 | Bytes 0 through 8 are ASCII `NOVA-DATA`, byte 9 is version 1, and the rest are zero |

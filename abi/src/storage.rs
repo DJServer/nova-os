@@ -1,5 +1,7 @@
+pub mod block;
 pub mod files;
 pub mod listing;
+pub mod volume;
 
 pub const SECTOR_BYTES: usize = 512;
 pub const DISK_BYTES: u64 = 1024 * 1024;

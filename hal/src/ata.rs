@@ -1,6 +1,9 @@
 use core::arch::asm;
 
-use nova_abi::storage::{SECTOR_BYTES, Sector};
+use nova_abi::storage::{
+    SECTOR_BYTES, Sector,
+    block::{BlockDevice, Error},
+};
 
 use crate::{input, output};
 
@@ -22,13 +25,6 @@ const WRITE_SECTOR: u8 = 0x30;
 const FLUSH_CACHE: u8 = 0xe7;
 const POLL_LIMIT: usize = 300_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    Absent,
-    Device,
-    Timeout,
-}
-
 pub struct DataDisk {
     _exclusive: (),
 }
@@ -46,8 +42,10 @@ impl DataDisk {
         wait(READY, false)?;
         Ok(Self { _exclusive: () })
     }
+}
 
-    pub fn read(&mut self, sector: u32) -> Result<Sector, Error> {
+impl BlockDevice for DataDisk {
+    fn read(&mut self, sector: u32) -> Result<Sector, Error> {
         self.transfer(sector, READ_SECTOR)?;
         let mut result = [0; SECTOR_BYTES];
         for bytes in result.as_chunks_mut::<2>().0 {
@@ -64,7 +62,7 @@ impl DataDisk {
         Ok(result)
     }
 
-    pub fn write(&mut self, sector: u32, data: &Sector) -> Result<(), Error> {
+    fn write(&mut self, sector: u32, data: &Sector) -> Result<(), Error> {
         self.transfer(sector, WRITE_SECTOR)?;
         for &bytes in data.as_chunks::<2>().0 {
             let word = u16::from_le_bytes(bytes);
@@ -80,7 +78,9 @@ impl DataDisk {
         settle();
         wait(READY, true)
     }
+}
 
+impl DataDisk {
     fn transfer(&mut self, sector: u32, command: u8) -> Result<(), Error> {
         if sector > 0x0fff_ffff {
             return Err(Error::Device);
