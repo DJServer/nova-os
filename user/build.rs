@@ -7,8 +7,9 @@ fn main() {
         "nova-shell",
         "nova-app",
         "nova-heap",
+        "nova-echo",
     ] {
-        let layout = if bin == "nova-heap"
+        let layout = if matches!(bin, "nova-heap" | "nova-echo")
             || (bin == "nova-app" && cfg!(feature = "shell-app-fault-probe"))
         {
             "link-general.ld"

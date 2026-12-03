@@ -10,7 +10,7 @@ SECTIONS {
   . = 0x800000;
   .rodata : { KEEP(*(.rodata.probe)) *(.rodata .rodata.*) } :rodata
   . = 0x42000000;
-  .data : { KEEP(*(.data.user)) *(.data .data.*) } :data
+  .data : { KEEP(*(.data.user)) *(.data .data.*) *(.got .got.*) } :data
   .bss (NOLOAD) : { *(.bss .bss.*) *(COMMON) } :data
   /DISCARD/ : { *(.eh_frame*) *(.note*) }
 }

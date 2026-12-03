@@ -3,17 +3,11 @@
 
 mod heap_demo;
 
-core::arch::global_asm!(
-    r#"
-    .section .text.entry,"ax"
-    .global _start
-_start:
-    call nova_heap_demo
-    int {exit}
-    ud2
-"#,
-    exit = const nova_abi::user::EXIT_VECTOR,
-);
+nova_user::entry!(main);
+
+fn main(_: nova_user::process::Args<'_>) -> u64 {
+    heap_demo::nova_heap_demo()
+}
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {

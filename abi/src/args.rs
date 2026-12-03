@@ -85,3 +85,73 @@ pub fn source_offset(address: u64, length: usize) -> Option<usize> {
     let end = address.checked_add(length as u64)?;
     (address >= STACK_BASE && end <= STACK_TOP).then(|| (address - STACK_BASE) as usize)
 }
+
+/// Argument strings borrowed from a validated initial stack block.
+pub struct Arguments<'a> {
+    values: [&'a str; MAX_ARGUMENTS + 1],
+    count: usize,
+}
+
+impl<'a> Arguments<'a> {
+    pub const fn empty() -> Self {
+        Self {
+            values: [""; MAX_ARGUMENTS + 1],
+            count: 0,
+        }
+    }
+
+    pub fn parse(pointer: u64, bytes: &'a [u8]) -> Option<Self> {
+        if pointer < STACK_BASE
+            || !pointer.is_multiple_of(STACK_ALIGN as u64)
+            || bytes.len() > MAX_STACK_BYTES
+            || pointer.checked_add(bytes.len() as u64)? != STACK_TOP
+        {
+            return None;
+        }
+        let mut args = Self::empty();
+        let argc = usize::try_from(read_word(bytes, 0)?).ok()?;
+        if !(1..=args.values.len()).contains(&argc) || read_word(bytes, argc + 1)? != 0 {
+            return None;
+        }
+
+        let header = (argc + 2) * WORD_BYTES;
+        for (index, value) in args.values[..argc].iter_mut().enumerate() {
+            let address = read_word(bytes, index + 1)?;
+            let offset = usize::try_from(address.checked_sub(pointer)?).ok()?;
+            if offset < header {
+                return None;
+            }
+            let string = bytes.get(offset..)?;
+            let end = string.iter().position(|&byte| byte == 0)?;
+            if end == 0
+                || !string[..end]
+                    .iter()
+                    .all(|byte| (b' '..=b'~').contains(byte))
+            {
+                return None;
+            }
+            *value = core::str::from_utf8(&string[..end]).ok()?;
+        }
+
+        if !valid_name(args.values[0]) {
+            return None;
+        }
+        args.count = argc;
+        Some(args)
+    }
+
+    pub fn program_name(&self) -> Option<&'a str> {
+        self.values[..self.count].first().copied()
+    }
+
+    pub fn arguments(&self) -> &[&'a str] {
+        self.values[..self.count].get(1..).unwrap_or_default()
+    }
+}
+
+fn read_word(bytes: &[u8], index: usize) -> Option<u64> {
+    let offset = index * WORD_BYTES;
+    Some(u64::from_le_bytes(
+        bytes.get(offset..offset + WORD_BYTES)?.try_into().ok()?,
+    ))
+}

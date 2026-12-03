@@ -23,6 +23,8 @@ At `nova>`, enter `run shell`. At `nova$`, enter `ls`, `run hello.elf` or `exit`
 
 The `nova_user::heap::HeapAllocator` type implements Rust’s `GlobalAlloc` for NovaOS programs. Register it with `#[global_allocator]` to use `Box` and `Vec`. To run the included example after `cargo xtask build`, copy `target/x86_64-unknown-none/release/nova-heap` to `target/heap.elf`, run `cargo xtask console target/heap.elf`, enter `run shell` and then `run heap.elf`.
 
+Rust applications can register `nova_user::entry!(main)`, accept `nova_user::process::Args` and use `nova_user::console` for output. After `cargo xtask build`, copy `target/x86_64-unknown-none/release/nova-echo` to `target/echo.elf` and boot with `cargo xtask console target/echo.elf`. In the shell, `run echo.elf alpha beta` prints `alpha beta`.
+
 Run `cargo xtask console --disk target/nova-data.img` to use a persistent note. The runner creates the image if it is missing. Enter `run shell`, then `save Hello from NovaOS`. Quit QEMU with Ctrl-A then X, run the same launcher again, and enter `run shell` followed by `load`. The shell accepts one note of up to 59 printable ASCII characters. Each new save replaces the current note. See the [data disk format](docs/specifications/STORAGE.md).
 
 The same data disk also stores up to four named text files. In the shell, use `write plans.txt Hello from NovaOS`, `append plans.txt This is a second line`, `files`, `cat plans.txt` and `rm plans.txt`. Writing to an existing name replaces its contents. Each append adds a line and the directory's packed capacity is shared by all files. File names use the same ASCII rules as the RAM filesystem. The files and the note have separate records and persist when the same disk is attached again.

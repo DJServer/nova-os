@@ -1,5 +1,5 @@
 use nova_abi::{
-    args::{InitialStack, MAX_ARGUMENT_BYTES, source_offset},
+    args::{Arguments, InitialStack, MAX_ARGUMENT_BYTES, source_offset},
     user::{STACK_BASE, STACK_TOP},
 };
 
@@ -43,4 +43,32 @@ fn bounds_the_argument_count_and_validates_the_caller_range() {
     assert_eq!(source_offset(STACK_BASE - 1, 1), None);
     assert_eq!(source_offset(STACK_TOP - 1, 2), None);
     assert_eq!(source_offset(u64::MAX, 2), None);
+}
+
+#[test]
+fn decodes_owned_stack_strings_and_rejects_bad_metadata() {
+    let stack = InitialStack::build("echo.elf", b"red green").unwrap();
+    let args = Arguments::parse(stack.pointer(), stack.bytes()).unwrap();
+    assert_eq!(args.program_name(), Some("echo.elf"));
+    assert_eq!(args.arguments(), ["red", "green"]);
+    assert!(Arguments::empty().arguments().is_empty());
+    assert_eq!(Arguments::empty().program_name(), None);
+    assert!(Arguments::parse(stack.pointer() + 1, stack.bytes()).is_none());
+
+    for (index, value) in [
+        (0, 0),
+        (0, u64::MAX),
+        (1, stack.pointer()),
+        (2, STACK_TOP),
+        (4, 1),
+    ] {
+        let mut malformed = stack.bytes().to_vec();
+        malformed[index * 8..(index + 1) * 8].copy_from_slice(&value.to_le_bytes());
+        assert!(Arguments::parse(stack.pointer(), &malformed).is_none());
+    }
+
+    let mut malformed = stack.bytes().to_vec();
+    let last_word = (word(&malformed, 3) - stack.pointer()) as usize;
+    malformed[last_word..].fill(b'x');
+    assert!(Arguments::parse(stack.pointer(), &malformed).is_none());
 }

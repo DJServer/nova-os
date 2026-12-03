@@ -20,6 +20,8 @@ Spawn with arguments (operation 10) is available to the parent shell. RDI select
 
 With this operation, the child enters with the usual task ID in RDI, RSI pointing to argv, and RSP aligned to 16 bytes. The stack contains a 64-bit argc at RSP, followed by argc 64-bit argv pointers and a null pointer. Each pointer addresses a zero-terminated string in that same private stack. Argv[0] is the catalog name. The shell uses the original spawn operation for a command with no arguments.
 
+The Rust user library supplies `nova_user::entry!(main)` for a `fn(Args<'_>) -> u64` application. The stub passes the original startup stack to the library before calling main. An original spawn without an argument block produces an empty argument list and an absent program name. With an argument block, `program_name()` exposes argv[0] and `arguments()` exposes the remaining strings. The library exits with the status returned by main, or 126 if the startup metadata cannot be decoded. Its console module wraps vector 0x83 and supports `core::fmt::Write`.
+
 For wait, RDI selects the parent's child ID. RDX returns exited (0) or faulted (1). A successful wait consumes the result. A worker pending its first request returns busy. Child IDs are unique within the parent invocation. Yield is available to `init` and its children and returns the ID of the task it scheduled, or zero when the caller remains the only runnable task.
 
 For grant IPC, `init` passes the pending worker's child ID in RDI. The gate returns the new handle base in RDX. The four endpoint handles for vector 0x81 are base + 0 for parent request send, base + 1 for parent reply receive, base + 2 for worker request receive and base + 3 for worker reply send.

@@ -1,12 +1,9 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{arch::asm, hint::black_box};
-use nova_abi::{
-    FRAME_SIZE,
-    user::{CONSOLE_WRITE_VECTOR, HEAP_MAX_PAGES},
-};
-use nova_user::heap::HeapAllocator;
+use core::hint::black_box;
+use nova_abi::{FRAME_SIZE, user::HEAP_MAX_PAGES};
+use nova_user::{console, heap::HeapAllocator};
 
 #[global_allocator]
 static HEAP: HeapAllocator = HeapAllocator;
@@ -15,25 +12,12 @@ static HEAP: HeapAllocator = HeapAllocator;
 struct Aligned(u64);
 
 #[unsafe(no_mangle)]
-extern "C" fn nova_heap_demo() -> u64 {
+pub(crate) extern "C" fn nova_heap_demo() -> u64 {
     if !exercise() {
         return 70;
     }
-    for byte in b"Heap allocator OK\n" {
-        let status: u64;
-        // SAFETY: The shell's output gate accepts one ASCII byte and returns status.
-        unsafe {
-            asm!(
-                "int {vector}",
-                vector = const CONSOLE_WRITE_VECTOR,
-                in("rdi") u64::from(*byte),
-                lateout("rax") status,
-                options(nostack, preserves_flags),
-            );
-        }
-        if status != 0 {
-            return 71;
-        }
+    if console::write("Heap allocator OK\n").is_err() {
+        return 71;
     }
     0
 }

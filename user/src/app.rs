@@ -92,56 +92,8 @@ core::arch::global_asm!(
         jmp .Lbad_mapping
 
     .Largv_probe:
-        test rsp, 15
-        jnz .Lbad_mapping
-        lea rax, [rsp + 8]
-        cmp rax, rsi
-        jne .Lbad_mapping
-        cmp qword ptr [rsp], 2
-        je .Lallocator_probe
-        cmp qword ptr [rsp], 3
-        jne .Lbad_mapping
-        cmp qword ptr [rsi + 24], 0
-        jne .Lbad_mapping
-        mov r14, rsi
-        xor r13d, r13d
-    .Largv_next:
-        mov r15, [r14 + r13 * 8]
-    .Largv_byte:
-        movzx edi, byte ptr [r15]
-        test edi, edi
-        jz .Largv_separator
-        int {write_console}
-        test eax, eax
-        jnz .Lbad_mapping
-        inc r15
-        jmp .Largv_byte
-    .Largv_separator:
-        inc r13d
-        cmp r13d, 3
-        je .Largv_done
-        mov edi, '|'
-        int {write_console}
-        jmp .Largv_next
-    .Largv_done:
-        mov edi, 10
-        int {write_console}
-        jmp .Lexit
-
-    .Lallocator_probe:
-        mov rax, [rsi + 8]
-        cmp byte ptr [rax], 'h'
-        jne .Lbad_mapping
-        cmp byte ptr [rax + 1], 'e'
-        jne .Lbad_mapping
-        cmp byte ptr [rax + 2], 'a'
-        jne .Lbad_mapping
-        cmp byte ptr [rax + 3], 'p'
-        jne .Lbad_mapping
-        cmp byte ptr [rax + 4], 0
-        jne .Lbad_mapping
-        call nova_heap_demo
-        int {exit}
+        mov rdi, rsp
+        call nova_runtime_probe
         ud2
 
     .Lheap_probe:
@@ -289,6 +241,33 @@ core::arch::global_asm!(
     heap_max = const user::HEAP_MAX_PAGES,
     bad_argument = const user::TASK_BAD_ARGUMENT,
 );
+
+#[cfg(feature = "shell-app-fault-probe")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nova_runtime_probe(stack: u64, argv: u64) -> ! {
+    // SAFETY: The probe entry stub forwards the original stack pointer and RSI.
+    unsafe { nova_user::process::start(stack, argv, runtime_demo) }
+}
+
+#[cfg(feature = "shell-app-fault-probe")]
+fn runtime_demo(args: nova_user::process::Args<'_>) -> u64 {
+    use core::fmt::Write;
+    use nova_user::console::{self, Console, Error};
+
+    match args.arguments() {
+        ["heap"] => heap_demo::nova_heap_demo(),
+        [left, right] => {
+            let Some(program) = args.program_name() else {
+                return 99;
+            };
+            if console::write("\0") != Err(Error::InvalidByte) {
+                return 98;
+            }
+            u64::from(writeln!(Console, "{program}|{left}|{right}").is_err())
+        }
+        _ => 99,
+    }
+}
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {

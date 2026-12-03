@@ -36,6 +36,7 @@
 | 032 Heap page release | Remove pages from the live heap tail, scrub and recycle their frames, and verify that removed pages fault and are zero-filled when added again. |
 | 033 Process arguments | Pass shell arguments through a validated caller stack range into a private child argc/argv block and preserve the original spawn contract. |
 | 034 Rust user allocator | Provide a process-wide GlobalAlloc over the heap gates. Verify collection growth, aligned and reused allocations, recoverable exhaustion and return of free tail pages. |
+| 035 Rust process startup | Provide a reusable entry stub, a bounded argument decoder, fallible console output and task exit. Run standalone echo and allocator applications through the same entry API. |
 | Following milestones | Extend the file format, storage service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
