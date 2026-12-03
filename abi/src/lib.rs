@@ -6,6 +6,7 @@ pub mod args;
 pub mod elf;
 pub mod framebuffer;
 pub mod ipc;
+pub mod keyboard;
 pub mod ramfs;
 pub mod storage;
 pub mod user;

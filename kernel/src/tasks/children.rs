@@ -151,9 +151,8 @@ fn read_console(serial: &mut Serial) -> Result<u64, u64> {
     if !allowed {
         return Err(TASK_DENIED);
     }
-    // There is no other live task to schedule while the shell waits on COM1.
-    serial
-        .read_byte()
+    // There is no other live task to schedule while the shell waits for input.
+    crate::console::read_byte(serial)
         .map(u64::from)
         .map_err(|_| TASK_CONSOLE_ERROR)
 }

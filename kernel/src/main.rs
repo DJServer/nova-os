@@ -234,16 +234,18 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     let table_frames = tables.used_frames;
     // SAFETY: This CPU stays on the verified root with interrupts masked through this entry.
     let mut window = unsafe { tables.activate() }.expect("cannot activate paging");
-    if let Some(framebuffer) = framebuffer {
+    let mut screen = framebuffer.map(|framebuffer| {
         // SAFETY: This bootstrap root maps the validated, exclusive framebuffer
         // extent. This entry runs on the BSP with interrupts still masked.
-        let mut screen = unsafe {
+        unsafe {
             nova_hal::framebuffer::Framebuffer::new(
                 framebuffer_virtual(framebuffer.physical),
                 framebuffer.layout,
             )
-        };
-        display::draw_start_screen(&mut screen);
+        }
+    });
+    if let Some(screen) = &mut screen {
+        display::draw_start_screen(screen);
         let (width, height) = screen.dimensions();
         writeln!(serial, "Framebuffer: {width}x{height} RGB32 screen drawn").unwrap();
     } else {
@@ -390,7 +392,12 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
             ramfs,
         );
         #[cfg(feature = "serial-console")]
-        console::enter(&mut serial, programs);
+        {
+            // SAFETY: The BSP still owns the framebuffer and controller. No
+            // console access or task interrupts are live before initialization.
+            unsafe { console::initialize(screen) };
+            console::enter(&mut serial, programs);
+        }
         #[cfg(not(feature = "serial-console"))]
         {
             let count = if cfg!(any(not(feature = "smoke"), feature = "multi-service-probe")) {

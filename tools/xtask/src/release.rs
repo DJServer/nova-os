@@ -197,7 +197,7 @@ fn finish_boot(guest: &mut Child, serial: &Path, capture: Option<&Path>) -> Resu
     }
 }
 
-fn verify_screen(path: &Path, display: &str) -> Result<()> {
+pub(super) fn read_screen(path: &Path) -> Result<(usize, usize, Vec<u8>)> {
     let ppm = fs::read(path)?;
     let mut lines = ppm.splitn(4, |&byte| byte == b'\n');
     if lines.next() != Some(b"P6") {
@@ -215,17 +215,23 @@ fn verify_screen(path: &Path, display: &str) -> Result<()> {
     let expected_bytes = width
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(3));
-    if expected_bytes != Some(pixels.len())
-        || display != format!("{width}x{height} RGB32 screen drawn")
-        || width < 320
-        || height < 200
-    {
+    if expected_bytes != Some(pixels.len()) {
+        return Err("unexpected PPM image size".into());
+    }
+    Ok((width, height, pixels.to_vec()))
+}
+
+pub(super) fn screen_pixel(width: usize, pixels: &[u8], x: usize, y: usize) -> &[u8] {
+    let start = (y * width + x) * 3;
+    &pixels[start..start + 3]
+}
+
+fn verify_screen(path: &Path, display: &str) -> Result<()> {
+    let (width, height, pixels) = read_screen(path)?;
+    if display != format!("{width}x{height} RGB32 screen drawn") || width < 320 || height < 200 {
         return Err("screen image and reported video mode disagree".into());
     }
-    let pixel = |x, y| {
-        let start = (y * width + x) * 3;
-        &pixels[start..start + 3]
-    };
+    let pixel = |x, y| screen_pixel(width, &pixels, x, y);
     let scale = (width / 160).clamp(1, 6).min((height / 96).max(1));
     let (x, y) = (width / 12, height / 4);
     if pixel(0, 0) != [0x64, 0xe8, 0xbc]

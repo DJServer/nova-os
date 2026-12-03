@@ -3,6 +3,7 @@ use core::{arch::asm, fmt};
 
 pub mod ata;
 pub mod framebuffer;
+pub mod keyboard;
 pub mod x86;
 
 const COM1: u16 = 0x3f8;
@@ -57,21 +58,15 @@ impl Serial {
         status
     }
 
-    /// Poll COM1 until a byte or receive error arrives.
-    pub fn read_byte(&mut self) -> Result<u8, SerialReceiveError> {
-        loop {
-            let ready = self.line_status() & DATA_READY != 0;
-            if core::mem::take(&mut self.receive_error) {
-                if ready {
-                    input(COM1);
-                }
-                return Err(SerialReceiveError);
-            }
+    pub fn poll_byte(&mut self) -> Option<Result<u8, SerialReceiveError>> {
+        let ready = self.line_status() & DATA_READY != 0;
+        if core::mem::take(&mut self.receive_error) {
             if ready {
-                return Ok(input(COM1));
+                input(COM1);
             }
-            core::hint::spin_loop();
+            return Some(Err(SerialReceiveError));
         }
+        ready.then(|| Ok(input(COM1)))
     }
 }
 impl fmt::Write for Serial {

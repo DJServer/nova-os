@@ -1,4 +1,12 @@
+mod glyphs;
+#[cfg(feature = "serial-console")]
+mod terminal;
+
 use nova_hal::framebuffer::Framebuffer;
+
+use glyphs::glyph;
+#[cfg(feature = "serial-console")]
+pub use terminal::ScreenConsole;
 
 const BACKGROUND: u32 = 0x10_18_24;
 const ACCENT: u32 = 0x64_e8_bc;
@@ -40,24 +48,5 @@ fn draw_text(screen: &mut Framebuffer, x: usize, y: usize, scale: usize, color: 
                 }
             }
         }
-    }
-}
-
-// Five pixels per row, from the most significant used bit to the least.
-fn glyph(character: u8) -> [u8; 7] {
-    match character {
-        b'A' => [14, 17, 17, 31, 17, 17, 17],
-        b'C' => [14, 17, 16, 16, 16, 17, 14],
-        b'E' => [31, 16, 16, 30, 16, 16, 31],
-        b'I' => [31, 4, 4, 4, 4, 4, 31],
-        b'L' => [16, 16, 16, 16, 16, 16, 31],
-        b'M' => [17, 27, 21, 21, 17, 17, 17],
-        b'N' => [17, 25, 25, 21, 19, 19, 17],
-        b'O' => [14, 17, 17, 17, 17, 17, 14],
-        b'R' => [30, 17, 17, 30, 20, 18, 17],
-        b'S' => [15, 16, 16, 14, 1, 1, 30],
-        b'V' => [17, 17, 17, 17, 17, 10, 4],
-        b'1' => [4, 12, 4, 4, 4, 4, 14],
-        _ => [0; 7],
     }
 }

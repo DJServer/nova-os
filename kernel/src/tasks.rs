@@ -343,11 +343,15 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
     // SAFETY: The ring-zero interrupt gate masks interrupts on the sole CPU.
     // COM1 was configured at boot. Leave its FIFOs intact during byte writes.
     let mut serial = unsafe { Serial::use_initialized() };
-    let result = if byte == u64::from(b'\n') {
-        serial.write_str("\r\n")
+    let mut encoded = [0; 4];
+    let text = if byte == u64::from(b'\n') {
+        "\r\n"
     } else {
-        serial.write_char(char::from(byte as u8))
+        char::from(byte as u8).encode_utf8(&mut encoded)
     };
+    #[cfg(feature = "serial-console")]
+    crate::console::mirror(text);
+    let result = serial.write_str(text);
     context.set_status(if result.is_ok() { OK } else { CONSOLE_IO_ERROR });
 }
 

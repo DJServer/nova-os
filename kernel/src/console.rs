@@ -4,14 +4,80 @@ use core::{
 };
 
 use nova_abi::Summary;
-use nova_hal::{Serial, x86};
+use nova_hal::{Serial, SerialReceiveError, framebuffer::Framebuffer, keyboard::Ps2Keyboard, x86};
 
 use crate::{
-    STACK_SIZE, kernel_stack_bottom,
+    STACK_SIZE,
+    display::ScreenConsole,
+    kernel_stack_bottom,
     tasks::{self, Program, Programs},
 };
 
 const LINE_LIMIT: usize = 64;
+
+struct Devices {
+    screen: Option<ScreenConsole>,
+    keyboard: Option<Ps2Keyboard>,
+}
+
+// One owner at a time. Only the BSP's boot console and synchronous user
+// console gates use this state, with interrupts masked and no nested access.
+static mut DEVICES: Devices = Devices {
+    screen: None,
+    keyboard: None,
+};
+
+/// # Safety
+/// Call once on the BSP before exposing the console, with interrupts masked.
+pub unsafe fn initialize(screen: Option<Framebuffer>) {
+    // SAFETY: At this point the BSP owns the PC keyboard controller.
+    let keyboard = unsafe { Ps2Keyboard::init() };
+    let devices = &raw mut DEVICES;
+    // SAFETY: This is the first and only initialization of the console devices.
+    unsafe {
+        devices.write(Devices {
+            screen: screen.and_then(ScreenConsole::new),
+            keyboard,
+        })
+    };
+}
+
+fn devices<T>(use_devices: impl FnOnce(&mut Devices) -> T) -> T {
+    let devices = &raw mut DEVICES;
+    // SAFETY: All callers are synchronous handlers on the sole CPU with
+    // interrupts masked. The closures here never enter another handler.
+    use_devices(unsafe { &mut *devices })
+}
+
+pub fn read_byte(serial: &mut Serial) -> Result<u8, SerialReceiveError> {
+    loop {
+        if let Some(byte) = devices(|devices| devices.keyboard.as_mut().and_then(Ps2Keyboard::poll))
+        {
+            return Ok(byte);
+        }
+        if let Some(byte) = serial.poll_byte() {
+            return byte;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+pub fn mirror(text: &str) {
+    devices(|devices| {
+        if let Some(screen) = &mut devices.screen {
+            screen.write(text.as_bytes());
+        }
+    });
+}
+
+struct Terminal<'a>(&'a mut Serial);
+
+impl Write for Terminal<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        mirror(text);
+        self.0.write_str(text)
+    }
+}
 
 struct ReturnedProgram {
     programs: Programs,
@@ -23,7 +89,7 @@ struct ReturnedProgram {
 static mut RETURNED_PROGRAM: MaybeUninit<ReturnedProgram> = MaybeUninit::uninit();
 
 pub fn enter(serial: &mut Serial, programs: Programs) -> ! {
-    serial
+    Terminal(serial)
         .write_str("\r\nNovaOS boot console. Type help for commands.\r\n")
         .expect("serial console output failed");
     read_and_start(serial, programs)
@@ -73,13 +139,13 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         (Program::Shell, true) => "Shell closed.",
         (Program::Shell, false) => "Shell finished with errors.",
     };
-    write!(serial, "\r\n{status}\r\n").expect("serial console output failed");
+    write!(Terminal(&mut serial), "\r\n{status}\r\n").expect("serial console output failed");
     read_and_start(&mut serial, programs)
 }
 
 fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
     let program = read_commands(
-        serial,
+        &mut Terminal(serial),
         programs.memory(),
         programs.has_hello(),
         programs.has_shell(),
@@ -96,7 +162,7 @@ fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
 }
 
 fn read_commands(
-    serial: &mut Serial,
+    terminal: &mut Terminal<'_>,
     map: &Summary,
     has_hello: bool,
     has_shell: bool,
@@ -104,14 +170,14 @@ fn read_commands(
     let mut buffer = [0; LINE_LIMIT];
     let mut skip_lf = false;
     loop {
-        serial.write_str("nova> ")?;
-        let Some(length) = read_line(serial, &mut buffer, &mut skip_lf)? else {
+        terminal.write_str("nova> ")?;
+        let Some(length) = read_line(terminal, &mut buffer, &mut skip_lf)? else {
             continue;
         };
         let command = core::str::from_utf8(&buffer[..length]).expect("console stores ASCII");
         match command.trim_matches(' ') {
             "" => (),
-            "help" => serial.write_str(
+            "help" => terminal.write_str(
                 "help     List commands\r\nversion  Show the NovaOS version\r\n\
                  memory   Show usable physical memory\r\nrun      Start the task demo\r\n\
                  run hello  Start the standalone hello program\r\n\
@@ -122,67 +188,67 @@ fn read_commands(
                  halt     Stop the guest CPU\r\n",
             )?,
             "version" => write!(
-                serial,
+                terminal,
                 "Version: NovaOS {} x86_64\r\n",
                 env!("CARGO_PKG_VERSION")
             )?,
             "memory" => write!(
-                serial,
+                terminal,
                 "Usable physical memory: {} bytes in {} map entries\r\n",
                 map.usable_bytes, map.entries
             )?,
             "run" => {
-                serial.write_str("Starting task demo.\r\n")?;
+                terminal.write_str("Starting task demo.\r\n")?;
                 return Ok(Program::Demo);
             }
             "run hello" if has_hello => {
-                serial.write_str("Starting hello.\r\n")?;
+                terminal.write_str("Starting hello.\r\n")?;
                 return Ok(Program::Hello);
             }
-            "run hello" => serial.write_str("Program hello is unavailable.\r\n")?,
+            "run hello" => terminal.write_str("Program hello is unavailable.\r\n")?,
             "run launcher" if has_hello => {
-                serial.write_str("Starting launcher.\r\n")?;
+                terminal.write_str("Starting launcher.\r\n")?;
                 return Ok(Program::Launcher);
             }
-            "run launcher" => serial.write_str("Launcher child hello is unavailable.\r\n")?,
+            "run launcher" => terminal.write_str("Launcher child hello is unavailable.\r\n")?,
             "run init" => {
-                serial.write_str("Starting init.\r\n")?;
+                terminal.write_str("Starting init.\r\n")?;
                 return Ok(Program::Init);
             }
             "run shell" if has_shell => {
-                serial.write_str("Starting shell.\r\n")?;
+                terminal.write_str("Starting shell.\r\n")?;
                 return Ok(Program::Shell);
             }
-            "run shell" => serial.write_str("User shell is unavailable.\r\n")?,
+            "run shell" => terminal.write_str("User shell is unavailable.\r\n")?,
             command if command == "increment" || command.starts_with("increment ") => {
                 let argument = command["increment".len()..].trim_matches(' ');
                 if let Ok(value) = argument.parse::<u64>() {
-                    serial.write_str("Starting increment.\r\n")?;
+                    terminal.write_str("Starting increment.\r\n")?;
                     return Ok(Program::Increment(value));
                 }
-                serial.write_str("Usage: increment <unsigned 64-bit decimal integer>\r\n")?;
+                terminal.write_str("Usage: increment <unsigned 64-bit decimal integer>\r\n")?;
             }
             "halt" => {
-                serial.write_str("Halting NovaOS.\r\n")?;
+                terminal.write_str("Halting NovaOS.\r\n")?;
                 if cfg!(feature = "serial-console-probe") {
                     nova_hal::test_exit(0x1d);
                 }
                 nova_hal::halt();
             }
-            _ => serial.write_str("Unknown command. Type help for commands.\r\n")?,
+            _ => terminal.write_str("Unknown command. Type help for commands.\r\n")?,
         }
     }
 }
 
 fn read_line(
-    serial: &mut Serial,
+    terminal: &mut Terminal<'_>,
     buffer: &mut [u8; LINE_LIMIT],
     skip_lf: &mut bool,
 ) -> Result<Option<usize>, fmt::Error> {
     let mut length = 0;
     let mut rejected = None;
     loop {
-        let Ok(byte) = serial.read_byte() else {
+        let Ok(byte) = read_byte(terminal.0) else {
             rejected = Some("Serial receive error.");
             *skip_lf = false;
             continue;
@@ -192,9 +258,9 @@ fn read_line(
         }
         if byte == b'\r' || byte == b'\n' {
             *skip_lf = byte == b'\r';
-            serial.write_str("\r\n")?;
+            terminal.write_str("\r\n")?;
             if let Some(reason) = rejected {
-                write!(serial, "{reason}\r\n")?;
+                write!(terminal, "{reason}\r\n")?;
                 return Ok(None);
             }
             return Ok(Some(length));
@@ -206,13 +272,13 @@ fn read_line(
             0x08 | 0x7f => {
                 if length != 0 {
                     length -= 1;
-                    serial.write_str("\x08 \x08")?;
+                    terminal.write_str("\x08 \x08")?;
                 }
             }
             b' '..=b'~' if length < buffer.len() => {
                 buffer[length] = byte;
                 length += 1;
-                serial.write_char(char::from(byte))?;
+                terminal.write_char(char::from(byte))?;
             }
             b' '..=b'~' => rejected = Some("Command is too long."),
             _ => rejected = Some("Invalid console input."),

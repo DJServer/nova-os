@@ -1144,7 +1144,7 @@ fn main() -> Result<()> {
             }
             "image" => image(None).map(|_| ()),
             "run" => run_image("none"),
-            "console" => run_console(&[], None),
+            "console" => run_console(&[], None, "none"),
             "console-image" => image(Some("serial-console")).map(|_| ()),
             "release" => release::build(),
             "check" => {
@@ -1233,12 +1233,14 @@ fn main() -> Result<()> {
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }
+                let console_image = image(Some("serial-console-probe"))?;
                 console::test(
-                    &image(Some("serial-console-probe"))?,
+                    &console_image,
                     &image(Some("serial-console-fault-probe"))?,
                     &image(Some("serial-console-invalid-hello-probe"))?,
                     &image(Some("serial-console-launch-fault-probe"))?,
                 )?;
+                console::test_keyboard(&console_image)?;
                 let writer_feature = Some("shell-app-fault-probe");
                 let writer = Path::new(OUTPUT).join("storage-writer.elf");
                 let reader = Path::new(OUTPUT).join("storage-cat.elf");
@@ -1253,6 +1255,11 @@ fn main() -> Result<()> {
         },
         [task, flag] if task == "run" && flag == "--display" => run_image("default"),
         [task, apps @ ..] if matches!(task.as_str(), "console" | "console-image") => {
+            let (display, apps) = if task == "console" && apps.first().is_some_and(|arg| arg == "--display") {
+                ("default", &apps[1..])
+            } else {
+                ("none", apps)
+            };
             let (data_disk, apps) = if task == "console" && apps.first().is_some_and(|arg| arg == "--disk") {
                 let (path, rest) = apps[1..].split_first().ok_or("expected a path after --disk")?;
                 (Some(invoked_from.join(path)), rest)
@@ -1261,12 +1268,12 @@ fn main() -> Result<()> {
             };
             let apps: Vec<_> = apps.iter().map(|path| invoked_from.join(path)).collect();
             if task == "console" {
-                run_console(&apps, data_disk.as_deref())
+                run_console(&apps, data_disk.as_deref(), display)
             } else {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--disk PATH] [ELF ...]|console-image [ELF ...]|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--disk PATH] [ELF ...]|console-image [ELF ...]|check|test|release>".into()),
     }
 }
 
@@ -1274,9 +1281,13 @@ fn run_image(display: &str) -> Result<()> {
     checked(qemu_with_display(&image(None)?, 128, display)?.args(["-serial", "mon:stdio"]))
 }
 
-fn run_console(apps: &[PathBuf], data_disk: Option<&Path>) -> Result<()> {
+fn run_console(apps: &[PathBuf], data_disk: Option<&Path>, display: &str) -> Result<()> {
     let backing = data_disk.map(storage::prepare).transpose()?;
-    let mut command = qemu(&image_with_apps(Some("serial-console"), apps)?, 128)?;
+    let mut command = qemu_with_display(
+        &image_with_apps(Some("serial-console"), apps)?,
+        128,
+        display,
+    )?;
     if let Some(backing) = backing {
         storage::attach(&mut command, &backing)?;
     }

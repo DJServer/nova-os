@@ -1,0 +1,24 @@
+use nova_abi::keyboard::Keyboard;
+
+#[test]
+fn types_lowercase_and_edits_commands() {
+    let mut keyboard = Keyboard::default();
+    let bytes: Vec<_> = [0x23, 0xa3, 0x12, 0x26, 0x19, 0x0e, 0x19, 0x1c]
+        .into_iter()
+        .filter_map(|scan| keyboard.decode(scan))
+        .collect();
+    assert_eq!(bytes, b"help\x08p\r");
+}
+
+#[test]
+fn decodes_shift_caps_and_extended_sequences() {
+    let mut keyboard = Keyboard::default();
+    let bytes: Vec<_> = [
+        0x2a, 0x1e, 0x02, 0xaa, 0x1e, 0x3a, 0x3a, 0x1e, 0x36, 0x1e, 0xb6, 0xba, 0xe0, 0x48, 0xe0,
+        0x1c, 0xe0, 0x53, 0xe1, 0x1d, 0x45, 0xe1, 0x9d, 0xc5, 0x39,
+    ]
+    .into_iter()
+    .filter_map(|scan| keyboard.decode(scan))
+    .collect();
+    assert_eq!(bytes, b"A!aAa\r\x7f ");
+}

@@ -12,7 +12,7 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask image` | Bootable 16 MiB FAT disk at `target/genesis/novaos.img` containing `kernel.elf` and `user.elf` |
 | `cargo xtask run` | Build and boot the ordinary image, with COM1 on the terminal. Press Ctrl-A then X to quit QEMU. |
 | `cargo xtask run --display` | Open the QEMU display on supported hosts and show the NovaOS start screen. Keep COM1 in the terminal. |
-| `cargo xtask console [--disk PATH] [ELF ...]` | Boot to `nova>`. Enter `run shell` to run programs and use an optional data disk. |
+| `cargo xtask console [--display] [--disk PATH] [ELF ...]` | Boot to `nova>`. Enter `run shell` to run programs and use an optional data disk. |
 | `cargo xtask console-image [ELF ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
 | `cargo xtask test` | Host unit and integration tests plus 32 headless UEFI boots |
@@ -20,7 +20,7 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 
 For a custom firmware location, set both `OVMF_CODE` and `OVMF_VARS`. The runner copies the variable store before boot and uses a snapshot overlay for the boot disk. Once the Rust toolchain is available, these commands work offline. The UEFI loader and its license ship under `boot/vendor/limine`.
 
-The start screen shows the NovaOS title and identifies the serial console. Run `cargo xtask console` for interactive commands on COM1. [Display architecture](docs/adr/0046-bootstrap-framebuffer.md)
+Run `cargo xtask console --display` to type in the QEMU window. At `nova>`, try `version` or `run shell`. The window keyboard uses a US ASCII layout and supports Enter, Backspace, Shift and Caps Lock. Boot-console and application output appear in the window and on COM1. `cargo xtask console` also works from a terminal over COM1. [Console architecture](docs/adr/0047-window-console.md)
 
 At `nova>`, enter `run shell`. At `nova$`, enter `ls`, `run hello.elf` or `exit`. To supply an independently built application, run `cargo xtask console /path/to/myapp.elf` and then enter `run myapp.elf` in the shell. The runner packs the file into the read-only RAM filesystem without linking it into the kernel. The image accepts two extra ELFs with distinct names of at most 24 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. Run a program with arguments by entering a command such as `run myapp.elf alpha beta`. The shell accepts up to eight space-separated arguments within its 64-character command line. Applications use the [NovaOS ELF layout and register ABI](docs/specifications/ABI.md).
 

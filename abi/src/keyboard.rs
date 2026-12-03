@@ -1,0 +1,79 @@
+/// Decoder for the translated PS/2 scan-code set used by the PC controller.
+#[derive(Default)]
+pub struct Keyboard {
+    left_shift: bool,
+    right_shift: bool,
+    caps_lock: bool,
+    caps_down: bool,
+    extended: bool,
+    pause_remaining: u8,
+}
+
+impl Keyboard {
+    pub fn decode(&mut self, scan: u8) -> Option<u8> {
+        if self.pause_remaining != 0 {
+            self.pause_remaining -= 1;
+            return None;
+        }
+        if scan == 0xe0 {
+            self.extended = true;
+            return None;
+        }
+        if scan == 0xe1 {
+            self.pause_remaining = 5;
+            self.extended = false;
+            return None;
+        }
+        if core::mem::take(&mut self.extended) {
+            return match scan {
+                0x1c => Some(b'\r'),
+                0x53 => Some(0x7f),
+                _ => None,
+            };
+        }
+
+        let down = scan & 0x80 == 0;
+        let code = scan & 0x7f;
+        match code {
+            0x2a => self.left_shift = down,
+            0x36 => self.right_shift = down,
+            0x3a => {
+                if down && !self.caps_down {
+                    self.caps_lock = !self.caps_lock;
+                }
+                self.caps_down = down;
+            }
+            _ if down => {
+                let shifted = self.left_shift || self.right_shift;
+                let (plain, upper) = keys(code)?;
+                return Some(
+                    if shifted ^ (self.caps_lock && plain.is_ascii_lowercase()) {
+                        upper
+                    } else {
+                        plain
+                    },
+                );
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+fn keys(code: u8) -> Option<(u8, u8)> {
+    let (index, plain, shifted): (usize, &[u8], &[u8]) = match code {
+        0x02..=0x0d => (usize::from(code - 0x02), b"1234567890-=", b"!@#$%^&*()_+"),
+        0x10..=0x1b => (usize::from(code - 0x10), b"qwertyuiop[]", b"QWERTYUIOP{}"),
+        0x1e..=0x29 => (
+            usize::from(code - 0x1e),
+            b"asdfghjkl;'\x60",
+            b"ASDFGHJKL:\"~",
+        ),
+        0x2b..=0x35 => (usize::from(code - 0x2b), b"\\zxcvbnm,./", b"|ZXCVBNM<>?"),
+        0x0e => return Some((8, 8)),
+        0x1c => return Some((b'\r', b'\r')),
+        0x39 => return Some((b' ', b' ')),
+        _ => return None,
+    };
+    Some((plain[index], shifted[index]))
+}

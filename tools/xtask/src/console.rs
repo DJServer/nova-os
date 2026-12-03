@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{Seek, SeekFrom, Write},
+    io::{ErrorKind, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Stdio},
     thread,
@@ -873,6 +873,75 @@ fn test_storage_migration(disk: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn test_keyboard(disk: &Path) -> Result<()> {
+    let mut guest = Guest::start_with_io(disk, "keyboard", None, true)?;
+    let screen = disk.with_extension("keyboard.ppm");
+    if let Err(error) = fs::remove_file(&screen)
+        && error.kind() != ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+
+    guest.prompt(1)?;
+    guest.keys(&[
+        "v",
+        "e",
+        "r",
+        "s",
+        "i",
+        "o",
+        "shift-x",
+        "backspace",
+        "n",
+        "ret",
+    ])?;
+    let trace = guest.prompt(2)?;
+    if !trace.contains("nova> versioX\x08 \x08n\r\nVersion: NovaOS ")
+        || !trace.contains(" x86_64\r\nnova> ")
+    {
+        return Err(format!(
+            "keyboard edit did not run version. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    guest.send(format!("screendump {}\n", screen.display()).as_bytes())?;
+    guest.keys(&["r", "u", "n", "spc", "s", "h", "e", "l", "l", "ret"])?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    guest.keys(&["l", "s", "ret"])?;
+    let trace = guest.prompt_text(SHELL_PROMPT, 2)?;
+    if !trace.contains("nova$ ls\r\n") || !trace.contains("hello.elf\r\n") {
+        return Err(format!(
+            "keyboard did not reach the user shell. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    guest.keys(&["e", "x", "i", "t", "ret"])?;
+    guest.prompt(3)?;
+    guest.keys(&["h", "a", "l", "t", "ret"])?;
+    let trace = guest.exit(59)?;
+    if !trace.contains("Shell closed.\r\nnova> halt\r\nHalting NovaOS.\r\n") {
+        return Err("keyboard did not return to the boot console and halt".into());
+    }
+
+    let (width, height, pixels) = release::read_screen(&screen)?;
+    if width < 320 || height < 200 {
+        return Err("unexpected keyboard test screen size".into());
+    }
+    let scale = if width >= 640 && height >= 400 { 2 } else { 1 };
+    let y = 16 + 3 * 9 * scale;
+    // The response begins with V. Its first row lights columns zero and four.
+    let pixel = |x, y| release::screen_pixel(width, &pixels, x, y);
+    if pixel(16, y) != [0xed, 0xf4, 0xf8]
+        || pixel(16 + scale, y) != [0x10, 0x18, 0x24]
+        || pixel(16 + 4 * scale, y) != [0xed, 0xf4, 0xf8]
+    {
+        return Err(format!("version was not visible in {}", screen.display()).into());
+    }
+    Ok(())
+}
+
 pub fn test_storage_acceptance(disk: &Path) -> Result<()> {
     const PATCH_OFFSET: usize = 1535;
     const PATCH: &str = "NEW";
@@ -1006,23 +1075,38 @@ impl Guest {
     }
 
     fn start_with_storage(disk: &Path, case: &str, backing: Option<&Path>) -> Result<Self> {
+        Self::start_with_io(disk, case, backing, false)
+    }
+
+    fn start_with_io(
+        disk: &Path,
+        case: &str,
+        backing: Option<&Path>,
+        monitor: bool,
+    ) -> Result<Self> {
         let log = disk.with_extension(format!("{case}.serial"));
         fs::File::create(&log)?;
         let mut command = qemu(disk, 128)?;
         if let Some(backing) = backing {
             storage::attach(&mut command, backing)?;
         }
-        let child = command
-            .args([
+        if monitor {
+            command.args([
+                "-serial",
+                &format!("file:{}", log.display()),
+                "-monitor",
+                "stdio",
+            ]);
+        } else {
+            command.args([
                 "-chardev",
                 &format!("stdio,id=console,signal=off,logfile={}", log.display()),
-            ])
-            .args([
                 "-serial",
                 "chardev:console",
-                "-device",
-                "isa-debug-exit,iobase=0xf4,iosize=0x04",
-            ])
+            ]);
+        }
+        let child = command
+            .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()?;
@@ -1031,6 +1115,14 @@ impl Guest {
             log,
             deadline: Instant::now() + Duration::from_secs(60),
         })
+    }
+
+    fn keys(&mut self, keys: &[&str]) -> Result<()> {
+        for key in keys {
+            self.send(format!("sendkey {key} 25\n").as_bytes())?;
+            thread::sleep(Duration::from_millis(60));
+        }
+        Ok(())
     }
 
     fn trace(&self) -> Result<String> {
