@@ -41,6 +41,7 @@
 | 037 Application file writes | Give a shell child an explicit write grant at launch, use the existing alternating directory commit, and verify that the grant expires on exit or fault. |
 | 038 Application directory listings | Return names and exact sizes from one validated directory snapshot. Verify empty and populated listings, including after reboot, and provide a standalone ls application. |
 | 039 Application directory mutations | Reuse the writer grant to rename and remove saved files, detect destination conflicts, and verify that the directory changes survive reboot. |
+| 040 Multi-sector directory snapshots | Store up to 16 files in checksummed four-sector snapshots, read earlier disks, and verify migration and recovery from a damaged newest snapshot. |
 | Following milestones | Extend the file format, storage service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

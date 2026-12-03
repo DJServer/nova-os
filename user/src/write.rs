@@ -16,7 +16,7 @@ fn main(args: Args<'_>) -> u64 {
         return 2;
     };
 
-    let mut text = [0; files::MAX_FILE_TEXT];
+    let mut text = [0; nova_abi::args::MAX_ARGUMENT_BYTES];
     let mut length = 0;
     for word in core::iter::once(first).chain(rest) {
         if length != 0 {

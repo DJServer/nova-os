@@ -21,7 +21,7 @@ impl Listing {
     pub fn from_directory(directory: &Directory) -> Self {
         let mut bytes = [0; MAX_LIST_BYTES];
         let mut position = 0;
-        for file in (0..MAX_FILES).filter_map(|index| directory.file(index)) {
+        for file in directory.files() {
             let name = file.name().as_bytes();
             let start = position + ENTRY_HEADER;
             let end = start + name.len();

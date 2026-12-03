@@ -14,7 +14,7 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask console [--disk PATH] [ELF ...]` | Boot to `nova>`. Enter `run shell` to run programs and use an optional data disk. |
 | `cargo xtask console-image [ELF ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
-| `cargo xtask test` | Host unit and integration tests plus thirty headless UEFI boots |
+| `cargo xtask test` | Host unit and integration tests plus 32 headless UEFI boots |
 | `cargo xtask release` | Checked production boot and deterministic ZIP with SHA-256 manifests. Uses Python 3. |
 
 For a custom firmware location, set both `OVMF_CODE` and `OVMF_VARS`. The runner copies the variable store before boot and uses a snapshot overlay for the boot disk. Once the Rust toolchain is available, these commands work offline. The UEFI loader and its license ship under `boot/vendor/limine`.
@@ -27,7 +27,7 @@ Rust applications can register `nova_user::entry!(main)`, accept `nova_user::pro
 
 Run `cargo xtask console --disk target/nova-data.img` to use a persistent note. The runner creates the image if it is missing. Enter `run shell`, then `save Hello from NovaOS`. Quit QEMU with Ctrl-A then X, run the same launcher again, and enter `run shell` followed by `load`. The shell accepts one note of up to 59 printable ASCII characters. Each new save replaces the current note. See the [data disk format](docs/specifications/STORAGE.md).
 
-The same data disk also stores up to four named text files. In the shell, use `write plans.txt Hello from NovaOS`, `append plans.txt This is a second line`, `files`, `cat plans.txt` and `rm plans.txt`. Writing to an existing name replaces its contents. Each append adds a line and the directory's packed capacity is shared by all files. File names use the same ASCII rules as the RAM filesystem. The files and the note have separate records and persist when the same disk is attached again.
+The same data disk also stores up to 16 named text files, with up to 1536 bytes per file and 2027 bytes shared across names, metadata and file contents. In the shell, use `write plans.txt Hello from NovaOS`, `append plans.txt This is a second line`, `files`, `cat plans.txt` and `rm plans.txt`. Writing to an existing name replaces its contents. Each append adds a line and the directory's packed capacity is shared by all files. File names use the same ASCII rules as the RAM filesystem. The files and the note have separate records and persist when the same disk is attached again.
 
 The included Rust cat application reads saved files through the user API. After `cargo xtask build`, copy `target/x86_64-unknown-none/release/nova-cat` to `target/cat.elf` and boot with `cargo xtask console --disk target/nova-data.img target/cat.elf`. In the shell, run `run cat.elf plans.txt` to read a previously saved file.
 

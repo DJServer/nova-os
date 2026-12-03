@@ -266,6 +266,13 @@ fn runtime_demo(args: nova_user::process::Args<'_>) -> u64 {
         ["list-files"] => list_demo::show(),
         ["rename" | "remove", ..] => fs_demo::run(args.arguments()),
         ["write-file", name] => write_probe(name, "First child value"),
+        ["large-file", name] => {
+            const LARGE_TEXT: &str = match core::str::from_utf8(&[b'Z'; 1200]) {
+                Ok(text) => text,
+                Err(_) => unreachable!(),
+            };
+            write_probe(name, LARGE_TEXT)
+        }
         ["rewrite-file", name] => write_probe(name, "Replaced by child\nStill here after reboot"),
         ["bad-write", name] => {
             use nova_user::files::{self, FileError};

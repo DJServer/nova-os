@@ -3,8 +3,11 @@ use core::mem;
 use nova_abi::{
     ramfs::{MAX_NAME, valid_name},
     storage::{
-        MAX_TEXT, RECORD_SECTORS, Sector, encode,
-        files::{DIRECTORY_SECTORS, Directory, FileError, MAX_FILE_TEXT, latest_directory},
+        MAX_TEXT, RECORD_SECTORS, SECTOR_BYTES, Sector, encode,
+        files::{
+            DIRECTORY_SECTORS, Directory, DirectorySlot, DirectorySnapshot, FileError,
+            LEGACY_DIRECTORY_SECTORS, MAX_FILE_TEXT, latest_directory,
+        },
         header, latest, printable,
     },
     user::{
@@ -192,8 +195,7 @@ impl Storage {
             .filter(|name| valid_name(name))
             .ok_or(TASK_INVALID_FILE_NAME)?;
         // SAFETY: The caller granted this operation exclusive disk access.
-        let (disk, sectors) = unsafe { open_pair(DIRECTORY_SECTORS)? };
-        let (prior, mut directory) = decode_directory(&sectors)?;
+        let (disk, prior, mut directory) = unsafe { open_directory()? };
         match operation {
             FILES_READ => {
                 let file = directory.find(name).ok_or(TASK_FILE_MISSING)?;
@@ -213,8 +215,8 @@ impl Storage {
 /// The BSP must have exclusive use of the initialized data controller.
 pub unsafe fn read_directory() -> Result<Directory, u64> {
     // SAFETY: The caller owns the controller with interrupts masked.
-    let (_, sectors) = unsafe { open_pair(DIRECTORY_SECTORS)? };
-    decode_directory(&sectors).map(|(_, directory)| directory)
+    let (_, _, directory) = unsafe { open_directory()? };
+    Ok(directory)
 }
 
 /// # Safety
@@ -223,29 +225,62 @@ pub unsafe fn update_saved_directory(
     update: impl FnOnce(&mut Directory) -> Result<(), FileError>,
 ) -> Result<(), u64> {
     // SAFETY: The caller owns the controller with interrupts masked.
-    let (disk, sectors) = unsafe { open_pair(DIRECTORY_SECTORS)? };
-    let (prior, mut directory) = decode_directory(&sectors)?;
+    let (disk, prior, mut directory) = unsafe { open_directory()? };
     update(&mut directory).map_err(file_error)?;
     commit_directory(disk, prior, &directory)
 }
 
-type Snapshot = Option<(usize, u64)>;
+type Snapshot = Option<(DirectorySlot, u64)>;
 
-fn decode_directory(sectors: &[Sector; 2]) -> Result<(Snapshot, Directory), u64> {
-    Ok(
-        match latest_directory(sectors).map_err(|_| TASK_DISK_INVALID)? {
+/// # Safety
+/// The BSP must own the data controller with interrupts masked.
+unsafe fn open_directory() -> Result<(DataDisk, Snapshot, Directory), u64> {
+    // SAFETY: The caller owns the controller.
+    let mut disk = unsafe { open_data_disk()? };
+    let mut legacy = [[0; SECTOR_BYTES]; 2];
+    for (sector, bytes) in LEGACY_DIRECTORY_SECTORS.into_iter().zip(&mut legacy) {
+        *bytes = disk.read(sector).map_err(disk_error)?;
+    }
+    let mut wide: [DirectorySnapshot; 2] =
+        [[[0; SECTOR_BYTES]; nova_abi::storage::files::DIRECTORY_SLOT_SECTORS]; 2];
+    for (sectors, slot) in DIRECTORY_SECTORS.into_iter().zip(&mut wide) {
+        for (sector, bytes) in sectors.into_iter().zip(slot) {
+            *bytes = disk.read(sector).map_err(disk_error)?;
+        }
+    }
+    let (prior, directory) =
+        match latest_directory(&legacy, &wide).map_err(|_| TASK_DISK_INVALID)? {
             Some((slot, generation, directory)) => (Some((slot, generation)), directory),
             None => (None, Directory::default()),
-        },
-    )
+        };
+    Ok((disk, prior, directory))
 }
 
 fn commit_directory(mut disk: DataDisk, prior: Snapshot, directory: &Directory) -> Result<(), u64> {
-    let (sector, generation) = next_slot(DIRECTORY_SECTORS, prior)?;
+    let (slot, generation) = match prior {
+        Some((slot, generation)) => {
+            let next = generation.checked_add(1).ok_or(TASK_DISK_INVALID)?;
+            let slot = match slot {
+                DirectorySlot::Wide(index) => 1 - index,
+                DirectorySlot::Legacy(_) => 0,
+            };
+            (slot, next)
+        }
+        None => (0, 1),
+    };
+    let sectors = DIRECTORY_SECTORS[slot];
     let data = directory
         .encode(generation)
         .map_err(|_| TASK_DISK_INVALID)?;
-    disk.write(sector, &data).map_err(disk_error)
+
+    // Invalidate the destination, then flush its payload before publishing its header.
+    // The other slot (or the untouched legacy record during migration) stays readable.
+    disk.write(sectors[0], &[0; SECTOR_BYTES])
+        .map_err(disk_error)?;
+    for (&sector, bytes) in sectors[1..].iter().zip(&data[1..]) {
+        disk.write(sector, bytes).map_err(disk_error)?;
+    }
+    disk.write(sectors[0], &data[0]).map_err(disk_error)
 }
 
 fn next_slot(sectors: [u32; 2], prior: Option<(usize, u64)>) -> Result<(u32, u64), u64> {
@@ -260,13 +295,19 @@ fn next_slot(sectors: [u32; 2], prior: Option<(usize, u64)>) -> Result<(u32, u64
 
 unsafe fn open_pair(sectors: [u32; 2]) -> Result<(DataDisk, [Sector; 2]), u64> {
     // SAFETY: The caller holds exclusive controller ownership on the BSP.
+    let mut disk = unsafe { open_data_disk()? };
+    let first = disk.read(sectors[0]).map_err(disk_error)?;
+    let second = disk.read(sectors[1]).map_err(disk_error)?;
+    Ok((disk, [first, second]))
+}
+
+unsafe fn open_data_disk() -> Result<DataDisk, u64> {
+    // SAFETY: The caller holds exclusive controller ownership on the BSP.
     let mut disk = unsafe { DataDisk::open().map_err(disk_error)? };
     if disk.read(0).map_err(disk_error)? != header() {
         return Err(TASK_DISK_INVALID);
     }
-    let first = disk.read(sectors[0]).map_err(disk_error)?;
-    let second = disk.read(sectors[1]).map_err(disk_error)?;
-    Ok((disk, [first, second]))
+    Ok(disk)
 }
 
 fn file_error(error: FileError) -> u64 {

@@ -33,9 +33,10 @@ pub use FileError as ReadError;
 
 /// Read one saved file into the caller's buffer and return its byte count.
 /// The output is left alone on failure and bytes after the file are preserved.
+#[inline(never)]
 pub fn read(name: &str, output: &mut [u8]) -> Result<usize, ReadError> {
-    let mut packet = packet(name)?;
-    let length = name.len();
+    let mut packet = [0; MAX_NAME + MAX_FILE_TEXT];
+    let length = put_name(&mut packet, name)?;
     let capacity = output.len().min(MAX_FILE_TEXT);
     let received = transfer(TASK_READ_FILE, &mut packet, length, capacity)?;
     if received > capacity {
@@ -47,20 +48,22 @@ pub fn read(name: &str, output: &mut [u8]) -> Result<usize, ReadError> {
 
 /// Create or replace a saved text file. The shell must grant file write access
 /// to this process when launching it. Text may contain printable ASCII and LF.
+#[inline(never)]
 pub fn write(name: &str, text: &str) -> Result<(), FileError> {
-    let mut packet = packet(name)?;
     if text.len() > MAX_FILE_TEXT {
         return Err(FileError::TooLong);
     }
-    let length = name.len();
+    let mut packet = [0; MAX_NAME + MAX_FILE_TEXT];
+    let length = put_name(&mut packet, name)?;
     packet[length..length + text.len()].copy_from_slice(text.as_bytes());
     transfer(TASK_WRITE_FILE, &mut packet, length, text.len()).map(|_| ())
 }
 
 /// Remove a saved file. This process needs a file write grant.
 pub fn remove(name: &str) -> Result<(), FileError> {
-    let mut packet = packet(name)?;
-    transfer(TASK_REMOVE_FILE, &mut packet, name.len(), 0).map(|_| ())
+    let mut packet = [0; MAX_NAME];
+    let length = put_name(&mut packet, name)?;
+    transfer(TASK_REMOVE_FILE, &mut packet, length, 0).map(|_| ())
 }
 
 /// Rename a saved file to an unused name. This process needs a file write grant.
@@ -68,8 +71,8 @@ pub fn rename(name: &str, replacement: &str) -> Result<(), FileError> {
     if !valid_name(replacement) {
         return Err(FileError::InvalidName);
     }
-    let mut packet = packet(name)?;
-    let length = name.len();
+    let mut packet = [0; 2 * MAX_NAME];
+    let length = put_name(&mut packet, name)?;
     packet[length..length + replacement.len()].copy_from_slice(replacement.as_bytes());
     transfer(TASK_RENAME_FILE, &mut packet, length, replacement.len()).map(|_| ())
 }
@@ -81,13 +84,12 @@ pub fn list() -> Result<Listing, FileError> {
     Listing::decode(bytes, length).ok_or(FileError::InvalidRequest)
 }
 
-fn packet(name: &str) -> Result<[u8; MAX_NAME + MAX_FILE_TEXT], FileError> {
+fn put_name(packet: &mut [u8], name: &str) -> Result<usize, FileError> {
     if !valid_name(name) {
         return Err(FileError::InvalidName);
     }
-    let mut packet = [0; MAX_NAME + MAX_FILE_TEXT];
     packet[..name.len()].copy_from_slice(name.as_bytes());
-    Ok(packet)
+    Ok(name.len())
 }
 
 fn transfer(

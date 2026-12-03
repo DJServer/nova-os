@@ -1,10 +1,18 @@
+extern crate alloc;
+
+use alloc::vec::Vec;
 use nova_user::{
     console,
     files::{self, MAX_FILE_TEXT, ReadError},
 };
 
 pub fn show(name: &str) -> u64 {
-    let mut output = [0; MAX_FILE_TEXT];
+    let mut output = Vec::new();
+    if output.try_reserve_exact(MAX_FILE_TEXT).is_err() {
+        let _ = console::write("Out of memory.\n");
+        return 1;
+    }
+    output.resize(MAX_FILE_TEXT, 0);
     let length = match files::read(name, &mut output) {
         Ok(length) => length,
         Err(error) => {

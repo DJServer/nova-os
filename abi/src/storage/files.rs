@@ -1,19 +1,31 @@
+use core::ops::Range;
+
 use crate::ramfs::{MAX_NAME, valid_name};
 
 use super::{
-    CHECKSUM_OFFSET, InvalidRecord, MAX_TEXT, Sector, latest_record, printable, record_generation,
-    record_sector, seal,
+    CHECKSUM_OFFSET, InvalidRecord, MAX_TEXT, SECTOR_BYTES, Sector, checksum, printable,
+    record_generation,
 };
 
-pub const MAX_FILES: usize = 4;
-pub const DIRECTORY_SECTORS: [u32; 2] = [3, 4];
-const LEGACY_MAGIC: &[u8; 8] = b"NOVA-FS1";
-const MAGIC: &[u8; 8] = b"NOVA-FS2";
+pub const MAX_FILES: usize = 16;
+pub const LEGACY_DIRECTORY_SECTORS: [u32; 2] = [3, 4];
+pub const DIRECTORY_SLOT_SECTORS: usize = 4;
+pub const DIRECTORY_SECTORS: [[u32; DIRECTORY_SLOT_SECTORS]; 2] = [[5, 6, 7, 8], [9, 10, 11, 12]];
+pub const MAX_FILE_TEXT: usize = 1536;
+pub type DirectorySnapshot = [Sector; DIRECTORY_SLOT_SECTORS];
+
+const LEGACY_FIXED_MAGIC: &[u8; 8] = b"NOVA-FS1";
+const LEGACY_PACKED_MAGIC: &[u8; 8] = b"NOVA-FS2";
+const MAGIC: &[u8; 8] = b"NOVA-FS3";
+const LEGACY_MAX_FILES: usize = 4;
 const FIRST_ENTRY: usize = 17;
 const LEGACY_ENTRY_BYTES: usize = 2 + MAX_NAME + MAX_TEXT;
 const ENTRY_HEADER_BYTES: usize = 3;
-pub const MAX_FILE_TEXT: usize = CHECKSUM_OFFSET - FIRST_ENTRY - ENTRY_HEADER_BYTES - 1;
-const _: () = assert!(FIRST_ENTRY + MAX_FILES * LEGACY_ENTRY_BYTES <= CHECKSUM_OFFSET);
+const SNAPSHOT_BYTES: usize = DIRECTORY_SLOT_SECTORS * SECTOR_BYTES;
+const SNAPSHOT_CHECKSUM: usize = SNAPSHOT_BYTES - size_of::<u32>();
+const PACKED_BYTES: usize = SNAPSHOT_CHECKSUM - FIRST_ENTRY;
+const _: () = assert!(FIRST_ENTRY + LEGACY_MAX_FILES * LEGACY_ENTRY_BYTES <= CHECKSUM_OFFSET);
+const _: () = assert!(MAX_FILE_TEXT + MAX_NAME + ENTRY_HEADER_BYTES <= PACKED_BYTES);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileError {
@@ -25,199 +37,211 @@ pub enum FileError {
     Exists,
 }
 
-#[derive(Clone, Copy)]
-pub struct File {
-    name: [u8; MAX_NAME],
-    text: [u8; MAX_FILE_TEXT],
-    name_length: u8,
-    text_length: u16,
+pub struct File<'a> {
+    name: &'a str,
+    text: &'a [u8],
 }
 
-impl File {
-    fn new(name: &str, text: &[u8]) -> Result<Self, FileError> {
-        if !valid_name(name) {
-            return Err(FileError::InvalidName);
-        }
-        if text.len() > MAX_FILE_TEXT {
-            return Err(FileError::TooLong);
-        }
-        if text.is_empty()
-            || !text
-                .iter()
-                .copied()
-                .all(|byte| printable(byte) || byte == b'\n')
-        {
-            return Err(FileError::InvalidText);
-        }
-        let mut file = Self {
-            name: [0; MAX_NAME],
-            text: [0; MAX_FILE_TEXT],
-            name_length: name.len() as u8,
-            text_length: text.len() as u16,
-        };
-        file.name[..name.len()].copy_from_slice(name.as_bytes());
-        file.text[..text.len()].copy_from_slice(text);
-        Ok(file)
+impl<'a> File<'a> {
+    pub fn name(&self) -> &'a str {
+        self.name
     }
 
-    pub fn name(&self) -> &str {
-        core::str::from_utf8(&self.name[..usize::from(self.name_length)])
-            .expect("validated file name")
-    }
-
-    pub fn text(&self) -> &[u8] {
-        &self.text[..usize::from(self.text_length)]
+    pub fn text(&self) -> &'a [u8] {
+        self.text
     }
 
     fn packed_size(&self) -> usize {
-        ENTRY_HEADER_BYTES + usize::from(self.name_length) + usize::from(self.text_length)
+        ENTRY_HEADER_BYTES + self.name.len() + self.text.len()
     }
 }
 
-#[derive(Default)]
 pub struct Directory {
-    files: [Option<File>; MAX_FILES],
+    bytes: [u8; PACKED_BYTES],
+    length: usize,
+    count: usize,
+}
+
+impl Default for Directory {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Directory {
     pub const fn new() -> Self {
         Self {
-            files: [None; MAX_FILES],
+            bytes: [0; PACKED_BYTES],
+            length: 0,
+            count: 0,
         }
     }
 
     pub fn count(&self) -> usize {
-        self.files.iter().flatten().count()
+        self.count
     }
 
-    pub fn file(&self, index: usize) -> Option<&File> {
-        self.files.get(index)?.as_ref()
+    pub fn files(&self) -> impl Iterator<Item = File<'_>> {
+        let mut remaining = &self.bytes[..self.length];
+        core::iter::from_fn(move || {
+            let (file, rest) = split_entry(remaining)?;
+            remaining = rest;
+            Some(file)
+        })
     }
 
-    pub fn find(&self, name: &str) -> Option<&File> {
-        self.file(self.index_of(name)?)
+    pub fn file(&self, index: usize) -> Option<File<'_>> {
+        self.files().nth(index)
     }
 
-    fn index_of(&self, name: &str) -> Option<usize> {
-        self.files
-            .iter()
-            .position(|file| file.as_ref().is_some_and(|file| file.name() == name))
+    pub fn find(&self, name: &str) -> Option<File<'_>> {
+        self.files().find(|file| file.name() == name)
+    }
+
+    fn range(&self, name: &str) -> Option<Range<usize>> {
+        let mut offset = 0;
+        for file in self.files() {
+            let end = offset + file.packed_size();
+            if file.name() == name {
+                return Some(offset..end);
+            }
+            offset = end;
+        }
+        None
     }
 
     pub fn write(&mut self, name: &str, text: &[u8]) -> Result<(), FileError> {
-        let file = File::new(name, text)?;
-        let index = self
-            .index_of(name)
-            .or_else(|| self.files.iter().position(Option::is_none))
-            .ok_or(FileError::Full)?;
-        self.replace(index, file)
+        if !valid_name(name) {
+            return Err(FileError::InvalidName);
+        }
+        validate_text(text)?;
+        if let Some(range) = self.range(name) {
+            self.replace(range, name, text)
+        } else {
+            if self.count == MAX_FILES {
+                return Err(FileError::Full);
+            }
+            self.replace(self.length..self.length, name, text)?;
+            self.count += 1;
+            Ok(())
+        }
     }
 
     pub fn append(&mut self, name: &str, line: &[u8]) -> Result<(), FileError> {
-        let index = self.index_of(name).ok_or(FileError::Missing)?;
-        let mut file = *self.file(index).expect("matched file");
+        let range = self.range(name).ok_or(FileError::Missing)?;
         if line.is_empty() || !line.iter().copied().all(printable) {
             return Err(FileError::InvalidText);
         }
-        let end = file.text().len();
-        if line.len() >= MAX_FILE_TEXT - end {
+        let text = split_entry(&self.bytes[range.clone()])
+            .expect("validated entry")
+            .0
+            .text();
+        if line.len() >= MAX_FILE_TEXT - text.len() {
             return Err(FileError::TooLong);
         }
-        let length = end + 1 + line.len();
-        file.text[end] = b'\n';
-        file.text[end + 1..length].copy_from_slice(line);
-        file.text_length = length as u16;
-        self.replace(index, file)
-    }
-
-    fn replace(&mut self, index: usize, file: File) -> Result<(), FileError> {
-        let other_bytes: usize = self
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(slot, _)| *slot != index)
-            .filter_map(|(_, entry)| entry.as_ref())
-            .map(File::packed_size)
-            .sum();
-        if FIRST_ENTRY + other_bytes + file.packed_size() > CHECKSUM_OFFSET {
-            return Err(FileError::Full);
-        }
-        self.files[index] = Some(file);
-        Ok(())
+        let length = text.len() + 1 + line.len();
+        let mut updated = [0; MAX_FILE_TEXT];
+        updated[..text.len()].copy_from_slice(text);
+        updated[text.len()] = b'\n';
+        updated[text.len() + 1..length].copy_from_slice(line);
+        self.replace(range, name, &updated[..length])
     }
 
     pub fn rename(&mut self, name: &str, replacement: &str) -> Result<(), FileError> {
         if !valid_name(name) || !valid_name(replacement) {
             return Err(FileError::InvalidName);
         }
-        let index = self.index_of(name).ok_or(FileError::Missing)?;
+        let range = self.range(name).ok_or(FileError::Missing)?;
         if name == replacement {
             return Ok(());
         }
         if self.find(replacement).is_some() {
             return Err(FileError::Exists);
         }
-        let mut file = *self.file(index).expect("matched file");
-        file.name.fill(0);
-        file.name[..replacement.len()].copy_from_slice(replacement.as_bytes());
-        file.name_length = replacement.len() as u8;
-        self.replace(index, file)
+        let text = split_entry(&self.bytes[range.clone()])
+            .expect("validated entry")
+            .0
+            .text();
+        let mut saved = [0; MAX_FILE_TEXT];
+        let length = text.len();
+        saved[..length].copy_from_slice(text);
+        self.replace(range, replacement, &saved[..length])
     }
 
     pub fn remove(&mut self, name: &str) -> Result<(), FileError> {
-        let index = self.index_of(name).ok_or(FileError::Missing)?;
-        self.files[index..].rotate_left(1);
-        self.files[MAX_FILES - 1] = None;
+        let range = self.range(name).ok_or(FileError::Missing)?;
+        self.bytes.copy_within(range.end..self.length, range.start);
+        self.length -= range.len();
+        self.count -= 1;
         Ok(())
     }
 
-    pub fn encode(&self, generation: u64) -> Result<Sector, InvalidRecord> {
+    fn replace(&mut self, range: Range<usize>, name: &str, text: &[u8]) -> Result<(), FileError> {
+        let size = ENTRY_HEADER_BYTES + name.len() + text.len();
+        let length = self.length - range.len() + size;
+        if length > PACKED_BYTES {
+            return Err(FileError::Full);
+        }
+        self.bytes
+            .copy_within(range.end..self.length, range.start + size);
+        let entry = &mut self.bytes[range.start..range.start + size];
+        entry[0] = name.len() as u8;
+        entry[1..ENTRY_HEADER_BYTES].copy_from_slice(&(text.len() as u16).to_le_bytes());
+        let name_end = ENTRY_HEADER_BYTES + name.len();
+        entry[ENTRY_HEADER_BYTES..name_end].copy_from_slice(name.as_bytes());
+        entry[name_end..].copy_from_slice(text);
+        self.length = length;
+        Ok(())
+    }
+
+    pub fn encode(&self, generation: u64) -> Result<DirectorySnapshot, InvalidRecord> {
         if generation == 0 {
             return Err(InvalidRecord);
         }
-        let mut sector = record_sector(MAGIC, generation);
-        sector[16] = self.count() as u8;
-        let mut offset = FIRST_ENTRY;
-        for file in self.files.iter().flatten() {
-            let name_start = offset + ENTRY_HEADER_BYTES;
-            let text_start = name_start + file.name().len();
-            let end = offset + file.packed_size();
-            sector[offset] = file.name_length;
-            sector[offset + 1..name_start].copy_from_slice(&file.text_length.to_le_bytes());
-            sector[name_start..text_start].copy_from_slice(file.name().as_bytes());
-            sector[text_start..end].copy_from_slice(file.text());
-            offset = end;
-        }
-        Ok(seal(sector))
+        let mut bytes = [0; SNAPSHOT_BYTES];
+        bytes[..8].copy_from_slice(MAGIC);
+        bytes[8..16].copy_from_slice(&generation.to_le_bytes());
+        bytes[16] = self.count as u8;
+        bytes[FIRST_ENTRY..FIRST_ENTRY + self.length].copy_from_slice(&self.bytes[..self.length]);
+        let digest = checksum(&bytes[..SNAPSHOT_CHECKSUM]);
+        bytes[SNAPSHOT_CHECKSUM..].copy_from_slice(&digest.to_le_bytes());
+        Ok(bytes
+            .as_chunks::<SECTOR_BYTES>()
+            .0
+            .try_into()
+            .expect("snapshot sectors"))
     }
 
-    fn decode(sector: &Sector) -> Option<(u64, Self)> {
-        if sector.starts_with(LEGACY_MAGIC) {
-            return Self::decode_legacy(sector);
-        }
-        let generation = record_generation(sector, MAGIC)?;
-        let count = usize::from(sector[16]);
-        if count > MAX_FILES {
+    fn decode(snapshot: &DirectorySnapshot) -> Option<(u64, Self)> {
+        let bytes = snapshot.as_flattened();
+        if !bytes.starts_with(MAGIC) {
             return None;
         }
-        let mut directory = Self::new();
-        let mut entries = &sector[FIRST_ENTRY..CHECKSUM_OFFSET];
-        for index in 0..count {
-            let (header, tail) = entries.split_at_checked(ENTRY_HEADER_BYTES)?;
-            let name_length = usize::from(header[0]);
-            let text_length = usize::from(u16::from_le_bytes([header[1], header[2]]));
-            let (name, tail) = tail.split_at_checked(name_length)?;
-            let (text, tail) = tail.split_at_checked(text_length)?;
-            directory.add_decoded(index, name, text)?;
-            entries = tail;
+        let generation = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let expected = u32::from_le_bytes(bytes[SNAPSHOT_CHECKSUM..].try_into().ok()?);
+        if generation == 0 || checksum(&bytes[..SNAPSHOT_CHECKSUM]) != expected {
+            return None;
         }
-        Some((generation, directory))
+        Self::decode_packed(
+            usize::from(bytes[16]),
+            &bytes[FIRST_ENTRY..SNAPSHOT_CHECKSUM],
+            MAX_FILES,
+        )
+        .map(|directory| (generation, directory))
     }
 
     fn decode_legacy(sector: &Sector) -> Option<(u64, Self)> {
-        let generation = record_generation(sector, LEGACY_MAGIC)?;
+        if let Some(generation) = record_generation(sector, LEGACY_PACKED_MAGIC) {
+            return Self::decode_packed(
+                usize::from(sector[16]),
+                &sector[FIRST_ENTRY..CHECKSUM_OFFSET],
+                LEGACY_MAX_FILES,
+            )
+            .map(|directory| (generation, directory));
+        }
+        let generation = record_generation(sector, LEGACY_FIXED_MAGIC)?;
         let count = usize::from(sector[16]);
-        if count > MAX_FILES {
+        if count > LEGACY_MAX_FILES {
             return None;
         }
         let mut directory = Self::new();
@@ -228,29 +252,87 @@ impl Directory {
             if name_length > MAX_NAME || text_length > MAX_TEXT {
                 return None;
             }
-            let name = &sector[offset + 2..offset + 2 + name_length];
+            let name = core::str::from_utf8(&sector[offset + 2..offset + 2 + name_length]).ok()?;
             let start = offset + 2 + MAX_NAME;
             let text = &sector[start..start + text_length];
-            if !text.iter().copied().all(printable) {
+            if directory.find(name).is_some() || !text.iter().copied().all(printable) {
                 return None;
             }
-            directory.add_decoded(index, name, text)?;
+            directory.write(name, text).ok()?;
         }
         Some((generation, directory))
     }
 
-    fn add_decoded(&mut self, index: usize, name: &[u8], text: &[u8]) -> Option<()> {
-        let name = core::str::from_utf8(name).ok()?;
-        if self.find(name).is_some() {
+    fn decode_packed(count: usize, bytes: &[u8], limit: usize) -> Option<Self> {
+        if count > limit {
             return None;
         }
-        self.files[index] = Some(File::new(name, text).ok()?);
-        Some(())
+        let mut directory = Self::new();
+        let mut remaining = bytes;
+        for _ in 0..count {
+            let (file, rest) = split_entry(remaining)?;
+            if directory.find(file.name()).is_some() {
+                return None;
+            }
+            directory.write(file.name(), file.text()).ok()?;
+            remaining = rest;
+        }
+        Some(directory)
     }
 }
 
+fn split_entry(bytes: &[u8]) -> Option<(File<'_>, &[u8])> {
+    let (header, tail) = bytes.split_first_chunk::<ENTRY_HEADER_BYTES>()?;
+    let length = usize::from(u16::from_le_bytes([header[1], header[2]]));
+    let (name, tail) = tail.split_at_checked(usize::from(header[0]))?;
+    let name = core::str::from_utf8(name).ok()?;
+    let (text, rest) = tail.split_at_checked(length)?;
+    Some((File { name, text }, rest))
+}
+
+fn validate_text(text: &[u8]) -> Result<(), FileError> {
+    if text.len() > MAX_FILE_TEXT {
+        return Err(FileError::TooLong);
+    }
+    if text.is_empty()
+        || !text
+            .iter()
+            .copied()
+            .all(|byte| printable(byte) || byte == b'\n')
+    {
+        return Err(FileError::InvalidText);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectorySlot {
+    Legacy(usize),
+    Wide(usize),
+}
+
 pub fn latest_directory(
-    sectors: &[Sector; 2],
-) -> Result<Option<(usize, u64, Directory)>, InvalidRecord> {
-    latest_record(sectors, Directory::decode)
+    legacy: &[Sector; 2],
+    wide: &[DirectorySnapshot; 2],
+) -> Result<Option<(DirectorySlot, u64, Directory)>, InvalidRecord> {
+    let old = legacy.iter().enumerate().filter_map(|(index, sector)| {
+        let (generation, directory) = Directory::decode_legacy(sector)?;
+        Some((DirectorySlot::Legacy(index), generation, directory))
+    });
+    let new = wide.iter().enumerate().filter_map(|(index, snapshot)| {
+        let (generation, directory) = Directory::decode(snapshot)?;
+        Some((DirectorySlot::Wide(index), generation, directory))
+    });
+    if let Some(record) = old.chain(new).max_by_key(|(_, generation, _)| *generation) {
+        return Ok(Some(record));
+    }
+    if legacy.as_flattened().iter().all(|&byte| byte == 0)
+        && wide
+            .iter()
+            .all(|slot| slot.as_flattened().iter().all(|&byte| byte == 0))
+    {
+        Ok(None)
+    } else {
+        Err(InvalidRecord)
+    }
 }

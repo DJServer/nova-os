@@ -3,10 +3,14 @@
 
 use nova_user::{
     console,
+    heap::HeapAllocator,
     process::{self, Args},
 };
 
 mod file_demo;
+
+#[global_allocator]
+static HEAP: HeapAllocator = HeapAllocator;
 
 nova_user::entry!(main);
 
