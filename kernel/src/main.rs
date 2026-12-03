@@ -3,6 +3,7 @@
 
 #[cfg(feature = "serial-console")]
 mod console;
+mod display;
 mod ipc;
 mod paging;
 #[cfg(feature = "serial-console")]
@@ -16,11 +17,11 @@ use nova_abi::{
     FRAME_SIZE, FrameAllocator, Region,
     elf::{MAX_FILE_SIZE, Permission, UserElf},
 };
-use nova_boot::MAX_MEMORY_ENTRIES;
+use nova_boot::{BootFramebuffer, MAX_MEMORY_ENTRIES};
 use nova_hal::{Serial, x86};
 use paging::{
     FRAME_WINDOW_ADDRESS, FRAME_WORDS, FrameWindow, KernelPageTables, WindowFrame,
-    double_fault_stack,
+    double_fault_stack, framebuffer_virtual,
 };
 
 const STACK_SIZE: usize = 64 * 1024;
@@ -82,6 +83,7 @@ struct PrivateState {
     regions: &'static [Region],
     tables: KernelPageTables,
     module: &'static [u8],
+    framebuffer: Option<BootFramebuffer>,
     #[cfg(feature = "serial-console")]
     hello: Option<&'static [u8]>,
     #[cfg(feature = "serial-console")]
@@ -154,10 +156,19 @@ pub unsafe extern "C" fn _start() -> ! {
     let frames = map.usable_bytes / FRAME_SIZE;
     writeln!(serial, "Frame allocator: {frames} frames available").unwrap();
 
+    // SAFETY: The trusted Limine response and the copied memory map are still
+    // accessible through the loader root. The handoff supplied this HHDM offset.
+    let framebuffer = unsafe { nova_boot::framebuffer(boot.regions, boot.direct_map_offset) };
     // SAFETY: The Limine direct map is active and the bootstrap allocator owns the usable frames.
-    let tables =
-        unsafe { KernelPageTables::build(&mut allocator, &boot.kernel, boot.direct_map_offset) }
-            .expect("cannot build private page tables");
+    let tables = unsafe {
+        KernelPageTables::build(
+            &mut allocator,
+            &boot.kernel,
+            boot.direct_map_offset,
+            framebuffer,
+        )
+    }
+    .expect("cannot build private page tables");
     // SAFETY: The BSP is at ring zero and check_paging_mode confirmed PCID is disabled.
     let old_root = unsafe { x86::active_root() };
     let root = tables.root();
@@ -176,6 +187,7 @@ pub unsafe extern "C" fn _start() -> ! {
             regions: boot.regions,
             tables,
             module,
+            framebuffer,
             #[cfg(feature = "serial-console")]
             hello,
             #[cfg(feature = "serial-console")]
@@ -212,6 +224,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         regions,
         tables,
         module,
+        framebuffer,
         #[cfg(feature = "serial-console")]
         hello,
         #[cfg(feature = "serial-console")]
@@ -221,6 +234,21 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     let table_frames = tables.used_frames;
     // SAFETY: This CPU stays on the verified root with interrupts masked through this entry.
     let mut window = unsafe { tables.activate() }.expect("cannot activate paging");
+    if let Some(framebuffer) = framebuffer {
+        // SAFETY: This bootstrap root maps the validated, exclusive framebuffer
+        // extent. This entry runs on the BSP with interrupts still masked.
+        let mut screen = unsafe {
+            nova_hal::framebuffer::Framebuffer::new(
+                framebuffer_virtual(framebuffer.physical),
+                framebuffer.layout,
+            )
+        };
+        display::draw_start_screen(&mut screen);
+        let (width, height) = screen.dimensions();
+        writeln!(serial, "Framebuffer: {width}x{height} RGB32 screen drawn").unwrap();
+    } else {
+        writeln!(serial, "Framebuffer: unavailable").unwrap();
+    }
     let mut first = WindowFrame::new(allocator.allocate().expect("first scratch frame"));
     let mut second = WindowFrame::new(allocator.allocate().expect("second scratch frame"));
     verify_frame_window(&mut window, &mut first, &mut second);

@@ -4,6 +4,7 @@ use core::{ops::Range, slice};
 
 pub mod args;
 pub mod elf;
+pub mod framebuffer;
 pub mod ipc;
 pub mod ramfs;
 pub mod storage;

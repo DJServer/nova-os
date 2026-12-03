@@ -22,6 +22,10 @@ nova_hhdm_response: .quad 0
 .quad 0
 .global nova_module_response
 nova_module_response: .quad 0
+.quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b, 0x9d5827dcd881dd75, 0xa3148604f6fab11b
+.quad 0
+.global nova_framebuffer_response
+nova_framebuffer_response: .quad 0
 .section .requests.end,"aw"
 .balign 8
 .quad 0xadc0e0531bb10d03, 0x9572709f31764c62

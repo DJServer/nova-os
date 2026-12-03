@@ -5,17 +5,25 @@ use nova_abi::{
     elf::{MAX_LOAD_PAGES, MAX_SEGMENTS, Permission, USER_END, UserElf},
     user,
 };
+use nova_boot::BootFramebuffer;
 use nova_hal::x86;
 
 const PRESENT: u64 = 1;
 const WRITE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
+// PAT index 3 selects uncacheable memory in the Limine x86 handoff.
+const UNCACHEABLE: u64 = (1 << 3) | (1 << 4);
 const ACCESSED: u64 = 1 << 5;
 const DIRTY: u64 = 1 << 6;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+const FRAMEBUFFER_ADDRESS: u64 = 0xffff_fe80_0000_0000;
 const WINDOW_TABLE_ADDRESS: u64 = 0xffff_ff00_0000_0000;
 pub const FRAME_WINDOW_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + FRAME_SIZE;
+pub fn framebuffer_virtual(physical: u64) -> u64 {
+    FRAMEBUFFER_ADDRESS + (physical & (FRAME_SIZE - 1))
+}
+
 pub const FRAME_WORDS: usize = FRAME_SIZE as usize / size_of::<u64>();
 const PAGE_BYTES: usize = FRAME_SIZE as usize;
 const LEAF_SPAN: u64 = user::SMALL_PAGE_TABLE_SPAN;
@@ -505,6 +513,7 @@ impl KernelPageTables {
         allocator: &mut FrameAllocator<'_>,
         kernel: &Range<u64>,
         direct_map: u64,
+        framebuffer: Option<BootFramebuffer>,
     ) -> Result<Self, &'static str> {
         let start = (&raw const __nova_kernel_start).addr() as u64;
         let text = (&raw const __nova_text_start).addr() as u64;
@@ -554,6 +563,20 @@ impl KernelPageTables {
             window_table.physical,
             WRITE | NO_EXECUTE,
         )?;
+        if let Some(framebuffer) = framebuffer {
+            let pages = framebuffer
+                .layout
+                .page_range(framebuffer.physical)
+                .ok_or("invalid framebuffer page range")?;
+            for physical in pages.clone().step_by(PAGE_BYTES) {
+                builder.map(
+                    root,
+                    FRAMEBUFFER_ADDRESS + (physical - pages.start),
+                    physical,
+                    WRITE | NO_EXECUTE | UNCACHEABLE,
+                )?;
+            }
+        }
         let mut upper = [0; 256];
         // SAFETY: The initialized bootstrap root has 512 words and is still directly mapped.
         unsafe {

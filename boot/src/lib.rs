@@ -2,6 +2,9 @@
 use core::{mem, ops::Range, ptr, slice};
 use nova_abi::Region;
 
+mod framebuffer;
+pub use framebuffer::{BootFramebuffer, framebuffer};
+
 core::arch::global_asm!(include_str!("requests.S"));
 
 pub const MAX_MEMORY_ENTRIES: usize = 4096;

@@ -219,6 +219,10 @@ fn firmware() -> Result<(PathBuf, PathBuf)> {
 }
 
 fn qemu(img: &Path, ram: u32) -> Result<Command> {
+    qemu_with_display(img, ram, "none")
+}
+
+fn qemu_with_display(img: &Path, ram: u32, display: &str) -> Result<Command> {
     let (code, template) = firmware()?;
     let vars = Path::new(OUTPUT).join("vars.fd");
     fs::copy(template, &vars)?;
@@ -231,7 +235,7 @@ fn qemu(img: &Path, ram: u32) -> Result<Command> {
         "-smp",
         "1",
         "-display",
-        "none",
+        display,
         "-monitor",
         "none",
         "-nic",
@@ -1139,7 +1143,7 @@ fn main() -> Result<()> {
                 freestanding("build", "nova-user", None)
             }
             "image" => image(None).map(|_| ()),
-            "run" => checked(qemu(&image(None)?, 128)?.args(["-serial", "mon:stdio"])),
+            "run" => run_image("none"),
             "console" => run_console(&[], None),
             "console-image" => image(Some("serial-console")).map(|_| ()),
             "release" => release::build(),
@@ -1241,11 +1245,13 @@ fn main() -> Result<()> {
                 fs::copy(artifact("nova-app", writer_feature), &writer)?;
                 freestanding("build", "nova-user", None)?;
                 fs::copy(artifact("nova-cat", None), &reader)?;
-                let image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
-                console::test_storage_acceptance(&image)
+                let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
+                console::test_storage_acceptance(&storage_image)?;
+                release::verify_ordinary_boot(&image(None)?, false)
             }
             _ => Err("expected build, image, run, console, console-image, check, test or release".into()),
         },
+        [task, flag] if task == "run" && flag == "--display" => run_image("default"),
         [task, apps @ ..] if matches!(task.as_str(), "console" | "console-image") => {
             let (data_disk, apps) = if task == "console" && apps.first().is_some_and(|arg| arg == "--disk") {
                 let (path, rest) = apps[1..].split_first().ok_or("expected a path after --disk")?;
@@ -1260,8 +1266,12 @@ fn main() -> Result<()> {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run|console [--disk PATH] [ELF ...]|console-image [ELF ...]|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--disk PATH] [ELF ...]|console-image [ELF ...]|check|test|release>".into()),
     }
+}
+
+fn run_image(display: &str) -> Result<()> {
+    checked(qemu_with_display(&image(None)?, 128, display)?.args(["-serial", "mon:stdio"]))
 }
 
 fn run_console(apps: &[PathBuf], data_disk: Option<&Path>) -> Result<()> {

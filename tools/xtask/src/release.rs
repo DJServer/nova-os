@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::Write,
+    io::{ErrorKind, Write},
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -14,7 +14,7 @@ use crate::{
 pub fn build() -> Result<()> {
     let disk = image(None)?;
     verify_disk_members(&disk)?;
-    verify_ordinary_boot(&disk)?;
+    verify_ordinary_boot(&disk, true)?;
     checked(
         Command::new("python3")
             .arg("tools/pack_release.py")
@@ -46,11 +46,25 @@ fn verify_disk_members(disk: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_ordinary_boot(disk: &Path) -> Result<()> {
-    let serial_log = Path::new(OUTPUT).join("release.serial");
-    let monitor_log = Path::new(OUTPUT).join("release.monitor");
+pub(super) fn verify_ordinary_boot(disk: &Path, video: bool) -> Result<()> {
+    let log_prefix = if video { "release" } else { "serial-only" };
+    let serial_log = Path::new(OUTPUT).join(format!("{log_prefix}.serial"));
+    let monitor_log = Path::new(OUTPUT).join(format!("{log_prefix}.monitor"));
+    let screenshot = Path::new(OUTPUT).join("release-screen.ppm");
+    let capture = video.then_some(screenshot.as_path());
+    if let Some(path) = capture
+        && let Err(error) = fs::remove_file(path)
+        && error.kind() != ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+
     fs::File::create(&serial_log)?;
-    let mut guest = qemu(disk, 128)?
+    let mut command = qemu(disk, 128)?;
+    if !video {
+        command.args(["-vga", "none"]);
+    }
+    let mut guest = command
         .args([
             "-serial",
             &format!("file:{}", serial_log.display()),
@@ -60,7 +74,7 @@ fn verify_ordinary_boot(disk: &Path) -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(fs::File::create(&monitor_log)?)
         .spawn()?;
-    let result = finish_boot(&mut guest, &serial_log);
+    let result = finish_boot(&mut guest, &serial_log, capture);
     if guest.try_wait()?.is_none() {
         guest.kill()?;
         guest.wait()?;
@@ -69,6 +83,12 @@ fn verify_ordinary_boot(disk: &Path) -> Result<()> {
     let monitor = fs::read_to_string(monitor_log)?;
     let kernel_root = bootstrap_root(&serial)?;
     verify_demo(&serial, kernel_root)?;
+    let display = serial_value(&serial, "Framebuffer: ")?;
+    if let Some(path) = capture {
+        verify_screen(path, display)?;
+    } else if display != "unavailable" {
+        return Err("the no-VGA boot did not select the serial fallback".into());
+    }
     let flags = u64::from_str_radix(monitor_register(&monitor, "RFL")?, 16)?;
     let root = u64::from_str_radix(monitor_register(&monitor, "CR3")?, 16)?;
     if monitor_register(&monitor, "CPL")? != "0"
@@ -127,7 +147,7 @@ pub(super) fn verify_demo(serial: &str, kernel_root: u64) -> Result<()> {
     Ok(())
 }
 
-fn finish_boot(guest: &mut Child, serial: &Path) -> Result<String> {
+fn finish_boot(guest: &mut Child, serial: &Path, capture: Option<&Path>) -> Result<String> {
     let started = Instant::now();
     let trace = loop {
         let trace = String::from_utf8_lossy(&fs::read(serial)?).into_owned();
@@ -156,11 +176,11 @@ fn finish_boot(guest: &mut Child, serial: &Path) -> Result<String> {
         thread::sleep(Duration::from_millis(50));
     };
     thread::sleep(Duration::from_millis(50));
-    guest
-        .stdin
-        .take()
-        .ok_or("missing QEMU monitor input")?
-        .write_all(b"info registers\nquit\n")?;
+    let mut monitor = guest.stdin.take().ok_or("missing QEMU monitor input")?;
+    if let Some(path) = capture {
+        writeln!(monitor, "screendump {}", path.display())?;
+    }
+    monitor.write_all(b"info registers\nquit\n")?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = guest.try_wait()? {
@@ -175,6 +195,52 @@ fn finish_boot(guest: &mut Child, serial: &Path) -> Result<String> {
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn verify_screen(path: &Path, display: &str) -> Result<()> {
+    let ppm = fs::read(path)?;
+    let mut lines = ppm.splitn(4, |&byte| byte == b'\n');
+    if lines.next() != Some(b"P6") {
+        return Err("QEMU did not capture a P6 screen image".into());
+    }
+    let dimensions = std::str::from_utf8(lines.next().ok_or("missing screen dimensions")?)?;
+    let (width, height) = dimensions
+        .split_once(' ')
+        .ok_or("invalid screen dimensions")?;
+    let (width, height): (usize, usize) = (width.parse()?, height.parse()?);
+    if lines.next() != Some(b"255") {
+        return Err("expected eight-bit PPM channels".into());
+    }
+    let pixels = lines.next().ok_or("missing screen data")?;
+    let expected_bytes = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(3));
+    if expected_bytes != Some(pixels.len())
+        || display != format!("{width}x{height} RGB32 screen drawn")
+        || width < 320
+        || height < 200
+    {
+        return Err("screen image and reported video mode disagree".into());
+    }
+    let pixel = |x, y| {
+        let start = (y * width + x) * 3;
+        &pixels[start..start + 3]
+    };
+    let scale = (width / 160).clamp(1, 6).min((height / 96).max(1));
+    let (x, y) = (width / 12, height / 4);
+    if pixel(0, 0) != [0x64, 0xe8, 0xbc]
+        || pixel(0, 4) != [0x10, 0x18, 0x24]
+        || pixel(x, y) != [0xed, 0xf4, 0xf8]
+        || pixel(x + scale, y) != [0x10, 0x18, 0x24]
+        || pixel(x + scale.div_ceil(2), y + 12 * scale) != [0xad, 0xbe, 0xd2]
+    {
+        return Err("QEMU screen is missing the banner, title or console label".into());
+    }
+    println!(
+        "Acceptance: {width}x{height} NovaOS screen captured at {}",
+        path.display()
+    );
+    Ok(())
 }
 
 fn monitor_register<'a>(log: &'a str, name: &str) -> Result<&'a str> {

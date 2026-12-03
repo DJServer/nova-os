@@ -47,6 +47,7 @@
 | 043 Block device contract | Route note and directory reads and durable writes through a sector device, and verify interrupted commits with a host fault-injection device. |
 | 044 Separate file catalog and data | Store file data in separate sectors, raise the file limit to 4096 bytes, and preserve migration and fallback from prior disk formats. |
 | 045 Storage application acceptance | Persist a 4096-byte file from a granted process, read it from standalone cat after reboot, and verify the full previous version after payload corruption. |
-| Next phase | Start screen output, keyboard input and an on-screen console in QEMU. Extend storage and capability handling as applications require. |
+| 046 Bootstrap framebuffer | Map a validated Limine framebuffer in the kernel root, draw the first NovaOS start screen, and verify both its QEMU pixels and serial fallback. |
+| Next phase | Add keyboard input and an on-screen console in QEMU. Extend storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

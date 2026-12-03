@@ -1,6 +1,6 @@
 # Testing NovaOS
 
-Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 35 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
+Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 36 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
@@ -39,6 +39,7 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Application storage writer, 128 MiB | Boot the serial console test image with two supplied ELFs. Launch the writer with a grant, fill the file to 4096 bytes, reject a byte beyond that limit, and publish a three-byte patch across a sector boundary. | 59 |
 | Application storage reboot, 128 MiB | Attach the same disk and start standalone cat without a write grant. Compare its full 4096-byte output against the version with the patch. | 59 |
 | Application storage recovery, 128 MiB | Damage a payload sector of the newest snapshot without touching its catalog. Restart and confirm that standalone cat returns the exact earlier 4096-byte version. | 59 |
+| Ordinary boot without VGA, 128 MiB | Boot with QEMU `-vga none`, observe `Framebuffer: unavailable` over COM1, and verify the usual four tasks, service replies and halted CPU state. The monitor quits the emulator. | 0 |
 
 The user-mode probes also require each retired task to return all its frames under the bootstrap root. The kernel allocates those exact frames again and reads all words before applying the normal first-map clear, then returns them to the pool. The permission probes must also reclaim the unstarted service.
 
@@ -48,6 +49,6 @@ The scheduler, blocking IPC and two-pair tests use QEMU's instruction-driven vir
 
 GitHub Actions runs the same commands on an Ubuntu 24.04 x86_64 runner. For a local reproduction comparison, run `cargo xtask image` in two fresh checkouts with the same tool versions and compare SHA-256 of both ELFs and the raw image. The memory numbers can vary with firmware and kernel size, so tests check relationships and bounds.
 
-Run `cargo xtask release` for production acceptance. It checks that the FAT volume contains the built ELFs, boots the ordinary image and checks both replies, all four task exits and the final halted CPU state. It keeps `target/genesis/release.serial` and `target/genesis/release.monitor`. CI rebuilds the ZIP from a clean source archive, compares the bytes and uploads the checked bundle and logs. See the [first prototype acceptance guide](milestones/016-prototype.md).
+Run `cargo xtask release` for production acceptance. It checks that the FAT volume contains the built ELFs, boots the ordinary image and checks both replies, all four task exits and the final halted CPU state. It keeps `target/genesis/release.serial`, `target/genesis/release.monitor` and `target/genesis/release-screen.ppm`. The QEMU screen capture must match the reported video dimensions and the expected pixels in the banner, title and console label. CI rebuilds the ZIP from a clean source archive, compares the bytes and uploads the checked bundle and logs. See the [first prototype acceptance guide](milestones/016-prototype.md).
 
 For Milestone 002, an optimized native Rust 1.100.1 build on an Apple M3 Pro (macOS 27.2.1, arm64) timed allocation across 16 usable extents of 4096 frames each, separated by equally sized bootloader-reclaimable extents. The median of 31 complete passes was 2.69 ns per issued frame (range 2.68–3.55 ns). Timing excludes map construction and validation. The result includes the loop and optimizer barriers and measures native host code. In that build the allocator state was 48 bytes. The x86_64 kernel ELF contains 96 KiB of BSS for its copy of the descriptor array.

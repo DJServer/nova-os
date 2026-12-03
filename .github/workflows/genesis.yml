@@ -42,4 +42,5 @@ jobs:
             target/genesis/novaos-*-x86_64.zip.sha256
             target/genesis/release.serial
             target/genesis/release.monitor
+            target/genesis/release-screen.ppm
           if-no-files-found: error
