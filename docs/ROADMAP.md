@@ -38,6 +38,7 @@
 | 034 Rust user allocator | Provide a process-wide GlobalAlloc over the heap gates. Verify collection growth, aligned and reused allocations, recoverable exhaustion and return of free tail pages. |
 | 035 Rust process startup | Provide a reusable entry stub, a bounded argument decoder, fallible console output and task exit. Run standalone echo and allocator applications through the same entry API. |
 | 036 Application file reads | Let shell children read saved text into a validated private stack packet. Verify reboot persistence and run a standalone cat application. |
+| 037 Application file writes | Give a shell child an explicit write grant at launch, use the existing alternating directory commit, and verify that the grant expires on exit or fault. |
 | Following milestones | Extend the file format, storage service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

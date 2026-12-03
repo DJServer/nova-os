@@ -10,8 +10,8 @@ use nova_abi::{
         TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED,
         TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME, TASK_GRANT_IPC,
         TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK,
-        TASK_READ_CONSOLE, TASK_SPAWN, TASK_SPAWN_ARGS, TASK_STORAGE, TASK_WAIT, TASK_WAIT_DETAIL,
-        WORKER_SERVICE_MODE, stack_offset,
+        TASK_READ_CONSOLE, TASK_SPAWN, TASK_SPAWN_ARGS, TASK_SPAWN_FILE_WRITER, TASK_STORAGE,
+        TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE, WORKER_SERVICE_MODE, stack_offset,
     },
 };
 use nova_hal::{Serial, x86};
@@ -39,7 +39,7 @@ pub(super) struct Children {
 enum State {
     Empty,
     Pending { id: u64, context: x86::UserContext },
-    Running { id: u64 },
+    Running { id: u64, write_files: bool },
     Finished { id: u64, completion: Completion },
 }
 
@@ -47,7 +47,7 @@ impl State {
     fn id(&self) -> Option<u64> {
         match self {
             Self::Empty => None,
-            Self::Pending { id, .. } | Self::Running { id } | Self::Finished { id, .. } => {
+            Self::Pending { id, .. } | Self::Running { id, .. } | Self::Finished { id, .. } => {
                 Some(*id)
             }
         }
@@ -90,20 +90,22 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
     // SAFETY: The sole CPU is in a user interrupt gate with interrupts masked.
     let mut serial = unsafe { Serial::use_initialized() };
     let (selection, argument) = context.arguments();
-    let reply = match context.operation() {
+    let operation = context.operation();
+    let reply = match operation {
         TASK_SPAWN => spawn(
             &mut serial,
             caller_root,
             selection,
             SpawnPayload::Legacy(argument),
         ),
-        TASK_SPAWN_ARGS => spawn(
+        TASK_SPAWN_ARGS | TASK_SPAWN_FILE_WRITER => spawn(
             &mut serial,
             caller_root,
             selection,
             SpawnPayload::Arguments {
                 address: argument,
                 length: context.value(),
+                write_files: operation == TASK_SPAWN_FILE_WRITER,
             },
         ),
         TASK_GRANT_IPC => grant_ipc(&mut serial, selection),
@@ -166,14 +168,24 @@ fn storage(operation: u64, argument: u64) -> Result<u64, u64> {
     })
 }
 
-pub(super) fn read_file(
+pub(super) fn transfer_file(
     index: usize,
     caller_root: u64,
+    operation: u64,
     packet: u64,
     name_length: u64,
     capacity: u64,
 ) -> Result<u64, u64> {
-    if index < FIRST_CHILD_SLOT || !with_runtime(|runtime| runtime.program == Program::Shell) {
+    let child = index.checked_sub(FIRST_CHILD_SLOT).ok_or(TASK_DENIED)?;
+    let writing = operation == TASK_WRITE_FILE;
+    let allowed = with_runtime(|runtime| {
+        runtime.program == Program::Shell
+            && matches!(
+                runtime.children.states.get(child),
+                Some(State::Running { write_files, .. }) if !writing || *write_files
+            )
+    });
+    if !allowed {
         return Err(TASK_DENIED);
     }
     if !(1..=MAX_NAME as u64).contains(&name_length) {
@@ -190,7 +202,7 @@ pub(super) fn read_file(
     let result = with_runtime_mut(|runtime| {
         let task = runtime.tasks[index]
             .as_mut()
-            .expect("file reader must be live");
+            .expect("file caller must be live");
         task.with_stack(&mut runtime.programs.window, |page| {
             let mut name = [0; MAX_NAME];
             let name = &mut name[..name_length];
@@ -200,7 +212,16 @@ pub(super) fn read_file(
                 .ok()
                 .filter(|name| valid_name(name))
                 .ok_or(TASK_INVALID_FILE_NAME)?;
-            // SAFETY: This is the only CPU; the shell is suspended and IF is clear.
+            if writing {
+                let mut buffer = [0; MAX_FILE_TEXT];
+                let text = &mut buffer[..capacity];
+                page.read_bytes(offset + name_length, text)
+                    .map_err(|_| TASK_BAD_ARGUMENT)?;
+                // SAFETY: This is the only CPU, the shell is suspended, and IF is clear.
+                unsafe { crate::storage::write_saved_file(name, text)? };
+                return Ok(0);
+            }
+            // SAFETY: This is the only CPU, the shell is suspended, and IF is clear.
             let directory = unsafe { crate::storage::read_directory()? };
             let text = directory.find(name).ok_or(TASK_FILE_MISSING)?.text();
             if text.len() > capacity {
@@ -237,7 +258,11 @@ fn file_name(index: u64, offset: u64) -> Result<u64, u64> {
 #[derive(Clone, Copy)]
 enum SpawnPayload {
     Legacy(u64),
-    Arguments { address: u64, length: u64 },
+    Arguments {
+        address: u64,
+        length: u64,
+        write_files: bool,
+    },
 }
 
 fn spawn(
@@ -289,7 +314,10 @@ fn spawn(
         } else {
             programs.hello.as_ref().expect("validated child ELF")
         };
-        let initial_stack = if let SpawnPayload::Arguments { address, length } = payload {
+        let initial_stack = if let SpawnPayload::Arguments {
+            address, length, ..
+        } = payload
+        {
             let length = usize::try_from(length).map_err(|_| TASK_BAD_ARGUMENT)?;
             let mut line = [0; MAX_ARGUMENT_BYTES];
             let bytes = line.get_mut(..length).ok_or(TASK_BAD_ARGUMENT)?;
@@ -329,7 +357,16 @@ fn spawn(
                 State::Pending { id, context }
             } else {
                 runtime.runnable[slot] = Some(context);
-                State::Running { id }
+                State::Running {
+                    id,
+                    write_files: matches!(
+                        payload,
+                        SpawnPayload::Arguments {
+                            write_files: true,
+                            ..
+                        }
+                    ),
+                }
             };
         runtime.children.next_id += 1;
         runtime.expected_returned_frames += owned - reused;
@@ -402,7 +439,10 @@ pub(super) fn ipc(task: usize, context: &mut x86::UserContext) {
             let slot = FIRST_CHILD_SLOT + child;
             assert!(runtime.runnable[slot].is_none());
             runtime.runnable[slot] = Some(context);
-            runtime.children.states[child] = State::Running { id };
+            runtime.children.states[child] = State::Running {
+                id,
+                write_files: false,
+            };
         }
         let revoked = if grant.drained(parent, handle, reply) {
             runtime.children.grants[child].take()
@@ -506,7 +546,7 @@ pub(super) fn complete(serial: &mut Serial, slot: usize, completion: Completion)
     let child = slot - FIRST_CHILD_SLOT;
     let id = with_runtime_mut(|runtime| {
         let state = &mut runtime.children.states[child];
-        let State::Running { id } = mem::replace(state, State::Empty) else {
+        let State::Running { id, .. } = mem::replace(state, State::Empty) else {
             panic!("missing active child");
         };
         if let Some(Waiter {
@@ -545,7 +585,7 @@ pub(super) fn cancel_all(serial: &mut Serial) {
             )
         });
         report_revocation(serial, grant);
-        if let State::Pending { id, .. } | State::Running { id } = state {
+        if let State::Pending { id, .. } | State::Running { id, .. } = state {
             reclaim(serial, FIRST_CHILD_SLOT + child);
             writeln!(serial, "Task cancel: id={id}").unwrap();
         }

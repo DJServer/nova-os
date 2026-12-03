@@ -67,3 +67,9 @@ name = "nova-cat"
 path = "src/cat.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "nova-write"
+path = "src/write.rs"
+test = false
+bench = false

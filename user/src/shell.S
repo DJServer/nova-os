@@ -114,6 +114,9 @@ _start:
     lea rdi, [rip + .Lrun]
     call .Lsame
     je .Lrun_file
+    lea rdi, [rip + .Lrun_write]
+    call .Lsame
+    je .Lrun_file_with_write
     lea rdi, [rip + .Lwrite_command]
     call .Lsame
     je .Lwrite_file
@@ -144,6 +147,11 @@ _start:
     jb .Llist_next
     jmp .Lprompt
 .Lrun_file:
+    mov ebp, {spawn_args}
+    jmp .Lrun_common
+.Lrun_file_with_write:
+    mov ebp, {spawn_writer}
+.Lrun_common:
     cmp r10, r11
     je .Lusage
     mov r12, r10
@@ -178,6 +186,8 @@ _start:
 .Lexecute:
     cmp r13, r11
     jne .Lexecute_with_arguments
+    cmp ebp, {spawn_args}
+    jne .Lexecute_with_arguments
     mov eax, {spawn}
     mov rdi, r8
     xor esi, esi
@@ -194,7 +204,7 @@ _start:
     mov rsi, r13
     cld
     rep movsb
-    mov eax, {spawn_args}
+    mov eax, ebp
     mov rdi, r8
     mov rsi, rsp
     int {control}
@@ -430,6 +440,9 @@ _start:
     jmp .Lmessage
 .Lusage:
     lea rbx, [rip + .Lusage_text]
+    cmp ebp, {spawn_args}
+    je .Lmessage
+    lea rbx, [rip + .Lrun_write_usage_text]
     jmp .Lmessage
 .Lsave_usage:
     lea rbx, [rip + .Lsave_usage_text]
@@ -504,6 +517,7 @@ _start:
 .Lls: .asciz "ls"
 .Lexit: .asciz "exit"
 .Lrun: .asciz "run"
+.Lrun_write: .asciz "run-write"
 .Lsave_command: .asciz "save"
 .Lload_command: .asciz "load"
 .Lfiles_command: .asciz "files"
@@ -513,8 +527,9 @@ _start:
 .Lrm_command: .asciz "rm"
 .Lbanner: .asciz "NovaOS user shell. Type help for commands.\n"
 .Lprompt_text: .asciz "nova$ "
-.Lhelp_text: .asciz "ls          List executables\nrun <name> [args]  Run an ELF file\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\nappend <name> <text> Add a line to a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
+.Lhelp_text: .asciz "ls          List executables\nrun <name> [args]  Run an ELF file\nrun-write <name> [args]  Run with file write access\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\nappend <name> <text> Add a line to a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
 .Lusage_text: .asciz "Usage: run <name> [args]\n"
+.Lrun_write_usage_text: .asciz "Usage: run-write <name> [args]\n"
 .Lsave_usage_text: .asciz "Usage: save <text>\n"
 .Lsaved_text: .asciz "Saved.\n"
 .Lno_files_text: .asciz "No saved files.\n"

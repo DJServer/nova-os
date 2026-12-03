@@ -259,6 +259,16 @@ fn runtime_demo(args: nova_user::process::Args<'_>) -> u64 {
     match args.arguments() {
         ["heap"] => heap_demo::nova_heap_demo(),
         ["file", name] => file_demo::show(name),
+        ["write-file", name] => write_probe(name, "First child value"),
+        ["rewrite-file", name] => write_probe(name, "Replaced by child\nStill here after reboot"),
+        ["bad-write", name] => {
+            use nova_user::files::{self, FileError};
+            if files::write(name, "invalid\ttext") != Err(FileError::InvalidRequest) {
+                return 96;
+            }
+            u64::from(console::write("Invalid write rejected.\n").is_err())
+        }
+        ["fail-writer"] => panic!("retire a writable child"),
         ["small-file", name] => {
             use nova_user::files::{self, ReadError};
             let mut output = [0xa5; 1];
@@ -278,6 +288,22 @@ fn runtime_demo(args: nova_user::process::Args<'_>) -> u64 {
             u64::from(writeln!(Console, "{program}|{left}|{right}").is_err())
         }
         _ => 99,
+    }
+}
+
+#[cfg(feature = "shell-app-fault-probe")]
+fn write_probe(name: &str, text: &str) -> u64 {
+    use nova_user::{
+        console,
+        files::{self, FileError},
+    };
+    match files::write(name, text) {
+        Ok(()) => u64::from(console::write("Written by child.\n").is_err()),
+        Err(FileError::Denied) => {
+            let _ = console::write("File write access denied.\n");
+            1
+        }
+        Err(_) => 95,
     }
 }
 

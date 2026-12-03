@@ -586,6 +586,45 @@ fn test_storage(disk: &Path) -> Result<()> {
             return Err(format!("unexpected data disk write response: {trace:?}").into());
         }
     }
+    let denied = "Program returned an error. Status 0x0000000000000001\r\n";
+    let child_writes: &[(&[u8], &str, &str)] = &[
+        (
+            b"run fault.elf write-file gamma.txt\r",
+            "File write access denied.\r\n",
+            denied,
+        ),
+        (
+            b"run-write fault.elf write-file gamma.txt\r",
+            "Written by child.\r\n",
+            "Program exited.\r\n",
+        ),
+        (
+            b"run-write fault.elf fail-writer\r",
+            "User FAULT:",
+            "Program faulted. Vector 0x0000000000000006\r\n",
+        ),
+        (
+            b"run fault.elf rewrite-file gamma.txt\r",
+            "File write access denied.\r\n",
+            denied,
+        ),
+        (
+            b"run-write fault.elf rewrite-file gamma.txt\r",
+            "Written by child.\r\n",
+            "Program exited.\r\n",
+        ),
+        (
+            b"run-write fault.elf bad-write gamma.txt\r",
+            "Invalid write rejected.\r\n",
+            "Program exited.\r\n",
+        ),
+    ];
+    for (index, (command, output, outcome)) in child_writes.iter().enumerate() {
+        let trace = writer.command_at_prompt(SHELL_PROMPT, command, commands.len() + 1 + index)?;
+        if !trace.contains(output) || !trace.ends_with(outcome) {
+            return Err(format!("unexpected application file write response: {trace:?}").into());
+        }
+    }
     writer.send(b"exit\r")?;
     writer.prompt(2)?;
     writer.send(b"halt\r")?;
@@ -597,12 +636,19 @@ fn test_storage(disk: &Path) -> Result<()> {
     reader.prompt_text(SHELL_PROMPT, 1)?;
     let reads: &[(&[u8], &str)] = &[
         (b"load\r", "load\r\npersisted note after reboot\r\n"),
-        (b"files\r", "files\r\nalpha.txt\r\nbeta.txt\r\n"),
+        (
+            b"files\r",
+            "files\r\nalpha.txt\r\nbeta.txt\r\ngamma.txt\r\n",
+        ),
         (
             b"cat alpha.txt\r",
             "cat alpha.txt\r\nlatest  file text\r\nsecond line is longer than before\r\nthird line persists across boots\r\n",
         ),
         (b"cat beta.txt\r", "cat beta.txt\r\nsecond file\r\n"),
+        (
+            b"cat gamma.txt\r",
+            "cat gamma.txt\r\nReplaced by child\r\nStill here after reboot\r\n",
+        ),
         (
             b"cat obsolete.txt\r",
             "cat obsolete.txt\r\nSaved file not found.\r\n",

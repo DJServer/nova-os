@@ -34,6 +34,7 @@ core::arch::global_asm!(
     bad_argument = const user::TASK_BAD_ARGUMENT,
     spawn = const user::TASK_SPAWN,
     spawn_args = const user::TASK_SPAWN_ARGS,
+    spawn_writer = const user::TASK_SPAWN_FILE_WRITER,
     argument_bytes = const args::MAX_ARGUMENT_BYTES,
     wait = const user::TASK_WAIT_DETAIL,
     exited = const user::TASK_EXITED,

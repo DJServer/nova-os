@@ -192,12 +192,8 @@ impl Storage {
             .filter(|name| valid_name(name))
             .ok_or(TASK_INVALID_FILE_NAME)?;
         // SAFETY: The caller granted this operation exclusive disk access.
-        let (mut disk, sectors) = unsafe { open_pair(DIRECTORY_SECTORS)? };
-        let (prior, mut directory) =
-            match latest_directory(&sectors).map_err(|_| TASK_DISK_INVALID)? {
-                Some((slot, generation, directory)) => (Some((slot, generation)), directory),
-                None => (None, Directory::default()),
-            };
+        let (disk, sectors) = unsafe { open_pair(DIRECTORY_SECTORS)? };
+        let (prior, mut directory) = decode_directory(&sectors)?;
         match operation {
             FILES_READ => {
                 let file = directory.find(name).ok_or(TASK_FILE_MISSING)?;
@@ -208,11 +204,7 @@ impl Storage {
             FILES_REMOVE => directory.remove(name).map_err(file_error)?,
             _ => unreachable!(),
         }
-        let (sector, generation) = next_slot(DIRECTORY_SECTORS, prior)?;
-        let data = directory
-            .encode(generation)
-            .map_err(|_| TASK_DISK_INVALID)?;
-        disk.write(sector, &data).map_err(disk_error)?;
+        commit_directory(disk, prior, &directory)?;
         Ok(0)
     }
 }
@@ -222,9 +214,36 @@ impl Storage {
 pub unsafe fn read_directory() -> Result<Directory, u64> {
     // SAFETY: The caller owns the controller with interrupts masked.
     let (_, sectors) = unsafe { open_pair(DIRECTORY_SECTORS)? };
-    latest_directory(&sectors)
-        .map_err(|_| TASK_DISK_INVALID)
-        .map(|entry| entry.map(|(_, _, directory)| directory).unwrap_or_default())
+    decode_directory(&sectors).map(|(_, directory)| directory)
+}
+
+/// # Safety
+/// The BSP must have exclusive use of the data controller with interrupts masked.
+pub unsafe fn write_saved_file(name: &str, text: &[u8]) -> Result<(), u64> {
+    // SAFETY: The caller owns the controller with interrupts masked.
+    let (disk, sectors) = unsafe { open_pair(DIRECTORY_SECTORS)? };
+    let (prior, mut directory) = decode_directory(&sectors)?;
+    directory.write(name, text).map_err(file_error)?;
+    commit_directory(disk, prior, &directory)
+}
+
+type Snapshot = Option<(usize, u64)>;
+
+fn decode_directory(sectors: &[Sector; 2]) -> Result<(Snapshot, Directory), u64> {
+    Ok(
+        match latest_directory(sectors).map_err(|_| TASK_DISK_INVALID)? {
+            Some((slot, generation, directory)) => (Some((slot, generation)), directory),
+            None => (None, Directory::default()),
+        },
+    )
+}
+
+fn commit_directory(mut disk: DataDisk, prior: Snapshot, directory: &Directory) -> Result<(), u64> {
+    let (sector, generation) = next_slot(DIRECTORY_SECTORS, prior)?;
+    let data = directory
+        .encode(generation)
+        .map_err(|_| TASK_DISK_INVALID)?;
+    disk.write(sector, &data).map_err(disk_error)
 }
 
 fn next_slot(sectors: [u32; 2], prior: Option<(usize, u64)>) -> Result<(u32, u64), u64> {
