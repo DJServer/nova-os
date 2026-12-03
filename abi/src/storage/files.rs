@@ -11,7 +11,10 @@ pub const MAX_FILES: usize = 16;
 pub const LEGACY_DIRECTORY_SECTORS: [u32; 2] = [3, 4];
 pub const DIRECTORY_SLOT_SECTORS: usize = 4;
 pub const DIRECTORY_SECTORS: [[u32; DIRECTORY_SLOT_SECTORS]; 2] = [[5, 6, 7, 8], [9, 10, 11, 12]];
+// Maximum size of the legacy whole-file task packet and FS1–FS3 files.
 pub const MAX_FILE_TEXT: usize = 1536;
+pub const MAX_SAVED_FILE_TEXT: usize = 4096;
+pub(super) const SAVED_PACKED_BYTES: usize = 12 * SECTOR_BYTES;
 pub const MAX_FILE_READ_CHUNK: usize = 256;
 pub const MAX_FILE_WRITE_CHUNK: usize = 256;
 pub type DirectorySnapshot = [Sector; DIRECTORY_SLOT_SECTORS];
@@ -65,22 +68,31 @@ impl<'a> File<'a> {
     }
 }
 
-pub struct Directory {
-    bytes: [u8; PACKED_BYTES],
+pub type Directory = PackedDirectory<PACKED_BYTES>;
+pub type SavedDirectory = PackedDirectory<SAVED_PACKED_BYTES>;
+
+pub struct PackedDirectory<const CAPACITY: usize> {
+    bytes: [u8; CAPACITY],
     length: usize,
     count: usize,
 }
 
-impl Default for Directory {
+impl<const CAPACITY: usize> Default for PackedDirectory<CAPACITY> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Directory {
+impl<const CAPACITY: usize> PackedDirectory<CAPACITY> {
+    const TEXT_LIMIT: usize = if CAPACITY == PACKED_BYTES {
+        MAX_FILE_TEXT
+    } else {
+        MAX_SAVED_FILE_TEXT
+    };
+
     pub const fn new() -> Self {
         Self {
-            bytes: [0; PACKED_BYTES],
+            bytes: [0; CAPACITY],
             length: 0,
             count: 0,
         }
@@ -123,7 +135,7 @@ impl Directory {
         if !valid_name(name) {
             return Err(FileError::InvalidName);
         }
-        validate_text(text)?;
+        validate_text(text, Self::TEXT_LIMIT)?;
         if let Some(range) = self.range(name) {
             self.replace(range, name, text)
         } else {
@@ -137,7 +149,7 @@ impl Directory {
     }
 
     pub fn write_at(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<(), FileError> {
-        validate_text(data)?;
+        validate_text(data, Self::TEXT_LIMIT)?;
         let range = self.range(name).ok_or(FileError::Missing)?;
         let text = split_entry(&self.bytes[range.clone()])
             .expect("validated entry")
@@ -148,11 +160,11 @@ impl Directory {
         }
         let start = offset as usize;
         let end = start + data.len();
-        if end > MAX_FILE_TEXT {
+        if end > Self::TEXT_LIMIT {
             return Err(FileError::TooLong);
         }
 
-        let mut updated = [0; MAX_FILE_TEXT];
+        let mut updated = [0; MAX_SAVED_FILE_TEXT];
         updated[..text.len()].copy_from_slice(text);
         updated[start..end].copy_from_slice(data);
         self.replace(range, name, &updated[..text.len().max(end)])
@@ -167,11 +179,11 @@ impl Directory {
             .expect("validated entry")
             .0
             .text();
-        if line.len() >= MAX_FILE_TEXT - text.len() {
+        if line.len() >= Self::TEXT_LIMIT - text.len() {
             return Err(FileError::TooLong);
         }
         let length = text.len() + 1 + line.len();
-        let mut updated = [0; MAX_FILE_TEXT];
+        let mut updated = [0; MAX_SAVED_FILE_TEXT];
         updated[..text.len()].copy_from_slice(text);
         updated[text.len()] = b'\n';
         updated[text.len() + 1..length].copy_from_slice(line);
@@ -193,7 +205,7 @@ impl Directory {
             .expect("validated entry")
             .0
             .text();
-        let mut saved = [0; MAX_FILE_TEXT];
+        let mut saved = [0; MAX_SAVED_FILE_TEXT];
         let length = text.len();
         saved[..length].copy_from_slice(text);
         self.replace(range, replacement, &saved[..length])
@@ -210,7 +222,7 @@ impl Directory {
     fn replace(&mut self, range: Range<usize>, name: &str, text: &[u8]) -> Result<(), FileError> {
         let size = ENTRY_HEADER_BYTES + name.len() + text.len();
         let length = self.length - range.len() + size;
-        if length > PACKED_BYTES {
+        if length > CAPACITY {
             return Err(FileError::Full);
         }
         self.bytes
@@ -224,7 +236,9 @@ impl Directory {
         self.length = length;
         Ok(())
     }
+}
 
+impl Directory {
     pub fn encode(&self, generation: u64) -> Result<DirectorySnapshot, InvalidRecord> {
         if generation == 0 {
             return Err(InvalidRecord);
@@ -321,8 +335,8 @@ fn split_entry(bytes: &[u8]) -> Option<(File<'_>, &[u8])> {
     Some((File { name, text }, rest))
 }
 
-fn validate_text(text: &[u8]) -> Result<(), FileError> {
-    if text.len() > MAX_FILE_TEXT {
+fn validate_text(text: &[u8], limit: usize) -> Result<(), FileError> {
+    if text.len() > limit {
         return Err(FileError::TooLong);
     }
     if text.is_empty()

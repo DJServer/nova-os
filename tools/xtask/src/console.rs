@@ -9,10 +9,7 @@ use std::{
 
 use nova_abi::{
     ipc::{RECEIVE, RECEIVE_WAIT},
-    storage::{
-        SECTOR_BYTES, Sector,
-        files::{DIRECTORY_SECTORS, LEGACY_DIRECTORY_SECTORS},
-    },
+    storage::{CATALOG_SECTORS, SECTOR_BYTES, Sector, files::LEGACY_DIRECTORY_SECTORS},
     user::{CHILD_IPC_BASE, CHILD_IPC_STRIDE, HELLO_EXIT_MARKER, TEXT_BASE},
 };
 
@@ -856,8 +853,8 @@ fn test_storage_migration(disk: &Path) -> Result<()> {
     writer.send(b"halt\r")?;
     writer.exit(59)?;
 
-    // The second wide slot is latest. Discard its last sector, including its checksum.
-    let torn_sector = DIRECTORY_SECTORS[1][DIRECTORY_SECTORS[1].len() - 1];
+    // Corrupt the newest payload while keeping its catalog intact.
+    let torn_sector = CATALOG_SECTORS[1] + 1;
     write_test_sector(&backing, torn_sector, &[0; SECTOR_BYTES])?;
     let mut reader = Guest::start_with_storage(disk, "storage-recover", Some(&backing))?;
     reader.prompt(1)?;
@@ -865,7 +862,7 @@ fn test_storage_migration(disk: &Path) -> Result<()> {
     reader.prompt_text(SHELL_PROMPT, 1)?;
     let recovered = reader.command_at_prompt(SHELL_PROMPT, b"cat legacy.txt\r", 1)?;
     if recovered != "cat legacy.txt\r\nfrom old format\r\nmigrated copy\r\n" {
-        return Err("a torn FS3 snapshot did not recover the previous generation".into());
+        return Err("a torn FS4 payload did not recover the previous generation".into());
     }
     reader.send(b"exit\r")?;
     reader.prompt(2)?;

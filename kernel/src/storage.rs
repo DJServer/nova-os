@@ -5,7 +5,7 @@ use nova_abi::{
     storage::{
         MAX_TEXT,
         block::Error as BlockError,
-        files::{Directory, FileError, MAX_FILE_TEXT},
+        files::{FileError, MAX_SAVED_FILE_TEXT, SavedDirectory},
         printable,
         volume::{Error, Volume},
     },
@@ -22,12 +22,12 @@ use nova_hal::ata::DataDisk;
 
 pub struct Storage {
     transfer: Transfer,
-    directory: Directory,
-    buffer: [u8; MAX_FILE_TEXT],
+    directory: SavedDirectory,
+    buffer: [u8; MAX_SAVED_FILE_TEXT],
 }
 
 const MAX_STAGED: usize = MAX_NAME + MAX_TEXT + 1;
-const _: () = assert!(MAX_STAGED <= MAX_FILE_TEXT);
+const _: () = assert!(MAX_STAGED <= MAX_SAVED_FILE_TEXT);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Staging {
@@ -52,8 +52,8 @@ impl Storage {
     pub const fn new() -> Self {
         Self {
             transfer: Transfer::Idle,
-            directory: Directory::new(),
-            buffer: [0; MAX_FILE_TEXT],
+            directory: SavedDirectory::new(),
+            buffer: [0; MAX_SAVED_FILE_TEXT],
         }
     }
 
@@ -211,7 +211,7 @@ impl Storage {
 
 /// # Safety
 /// The BSP must have exclusive use of the initialized data controller.
-pub unsafe fn read_directory() -> Result<Directory, u64> {
+pub unsafe fn read_directory() -> Result<SavedDirectory, u64> {
     // SAFETY: The caller owns the controller with interrupts masked.
     unsafe { open_volume()? }
         .read_directory()
@@ -221,7 +221,7 @@ pub unsafe fn read_directory() -> Result<Directory, u64> {
 /// # Safety
 /// The BSP must have exclusive use of the data controller with interrupts masked.
 pub unsafe fn update_saved_directory(
-    update: impl FnOnce(&mut Directory) -> Result<(), FileError>,
+    update: impl FnOnce(&mut SavedDirectory) -> Result<(), FileError>,
 ) -> Result<(), u64> {
     // SAFETY: The caller owns the controller with interrupts masked.
     unsafe { open_volume()? }

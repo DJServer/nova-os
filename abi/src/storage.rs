@@ -1,7 +1,10 @@
 pub mod block;
+mod catalog;
 pub mod files;
 pub mod listing;
 pub mod volume;
+
+pub use catalog::CATALOG_SECTORS;
 
 pub const SECTOR_BYTES: usize = 512;
 pub const DISK_BYTES: u64 = 1024 * 1024;

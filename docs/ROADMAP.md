@@ -45,6 +45,7 @@
 | 041 File range reads | Read saved text in bounded chunks from explicit offsets, verify EOF and short reads, and stream the standalone cat application. |
 | 042 File range writes | Let a granted application overwrite a byte range or extend an existing saved file, and verify rejection of gaps and persistence after reboot. |
 | 043 Block device contract | Route note and directory reads and durable writes through a sector device, and verify interrupted commits with a host fault-injection device. |
+| 044 Separate file catalog and data | Store file data in separate sectors, raise the file limit to 4096 bytes, and preserve migration and fallback from prior disk formats. |
 | Following milestones | Extend the file format, storage service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

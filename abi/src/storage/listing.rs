@@ -1,6 +1,6 @@
 use crate::ramfs::{MAX_NAME, valid_name};
 
-use super::files::{Directory, MAX_FILE_TEXT, MAX_FILES};
+use super::files::{MAX_FILES, MAX_SAVED_FILE_TEXT, PackedDirectory};
 
 const ENTRY_HEADER: usize = 3;
 pub const MAX_LIST_BYTES: usize = MAX_FILES * (ENTRY_HEADER + MAX_NAME);
@@ -18,7 +18,7 @@ pub struct Listing {
 }
 
 impl Listing {
-    pub fn from_directory(directory: &Directory) -> Self {
+    pub fn from_directory<const N: usize>(directory: &PackedDirectory<N>) -> Self {
         let mut bytes = [0; MAX_LIST_BYTES];
         let mut position = 0;
         for file in directory.files() {
@@ -64,7 +64,7 @@ impl Listing {
 fn entry(bytes: &[u8]) -> Option<(Entry<'_>, &[u8])> {
     let (header, tail) = bytes.split_first_chunk::<ENTRY_HEADER>()?;
     let size = usize::from(u16::from_le_bytes([header[1], header[2]]));
-    if !(1..=MAX_FILE_TEXT).contains(&size) {
+    if !(1..=MAX_SAVED_FILE_TEXT).contains(&size) {
         return None;
     }
     let (name, rest) = tail.split_at_checked(usize::from(header[0]))?;

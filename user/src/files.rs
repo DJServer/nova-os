@@ -12,7 +12,7 @@ use nova_abi::{
 };
 
 pub use nova_abi::storage::{
-    files::{MAX_FILE_READ_CHUNK, MAX_FILE_TEXT, MAX_FILE_WRITE_CHUNK},
+    files::{MAX_FILE_READ_CHUNK, MAX_FILE_TEXT, MAX_FILE_WRITE_CHUNK, MAX_SAVED_FILE_TEXT},
     listing::Listing,
 };
 
@@ -37,6 +37,7 @@ pub use FileError as ReadError;
 
 /// Read one saved file into the caller's buffer and return its byte count.
 /// The output is left alone on failure and bytes after the file are preserved.
+/// Files larger than the whole-file packet limit require read_at.
 #[inline(never)]
 pub fn read(name: &str, output: &mut [u8]) -> Result<usize, ReadError> {
     let mut packet = [0; MAX_NAME + MAX_FILE_TEXT];
@@ -69,6 +70,7 @@ fn read_into(
 
 /// Create or replace a saved text file. The shell must grant file write access
 /// to this process when launching it. Text may contain printable ASCII and LF.
+/// To exceed the whole-file packet limit, create the file and extend it with write_at.
 #[inline(never)]
 pub fn write(name: &str, text: &str) -> Result<(), FileError> {
     if text.len() > MAX_FILE_TEXT {
