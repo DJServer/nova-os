@@ -5,6 +5,8 @@ pub const DATA_BASE: u64 = TEXT_BASE + FRAME_SIZE;
 pub const STACK_GUARD: u64 = DATA_BASE + FRAME_SIZE;
 pub const STACK_BASE: u64 = STACK_GUARD + FRAME_SIZE;
 pub const STACK_TOP: u64 = STACK_BASE + FRAME_SIZE;
+pub const SMALL_PAGE_TABLE_SPAN: u64 = 512 * FRAME_SIZE;
+pub const HEAP_MAX_PAGES: usize = 16;
 pub const EXTENDED_TEXT_BASE: u64 = 0x41_0000;
 pub const EXTENDED_DATA_BASE: u64 = 0x41_4000;
 
@@ -26,6 +28,7 @@ pub const TASK_READ_CONSOLE: u64 = 4;
 pub const TASK_FILE_NAME: u64 = 5;
 pub const TASK_STORAGE: u64 = 6;
 pub const TASK_WAIT_DETAIL: u64 = 7;
+pub const TASK_HEAP_GROW: u64 = 8;
 pub const EXECUTABLE_HELLO: u64 = 1;
 pub const EXECUTABLE_HEALTH: u64 = 2;
 pub const EXECUTABLE_WORKER: u64 = 3;

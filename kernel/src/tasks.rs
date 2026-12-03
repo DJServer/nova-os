@@ -354,9 +354,23 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
 #[unsafe(no_mangle)]
 extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
+    let (index, root) = current_task((context as *mut x86::UserContext).addr() as u64);
+    if context.operation() == nova_abi::user::TASK_HEAP_GROW {
+        let result = grow_user_heap(index, root, context.first_argument());
+        match result {
+            Ok(base) => {
+                context.set_status(nova_abi::user::TASK_OK);
+                context.set_value(base);
+            }
+            Err(status) => {
+                context.set_status(status);
+                context.set_value(0);
+            }
+        }
+        return;
+    }
     #[cfg(feature = "serial-console")]
     {
-        let (index, root) = current_task((context as *mut x86::UserContext).addr() as u64);
         let program = with_runtime(|runtime| runtime.program);
         if program == Program::Init && context.operation() == nova_abi::user::TASK_YIELD {
             children::yield_task(context, index);
@@ -369,6 +383,32 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     }
     context.set_status(nova_abi::user::TASK_DENIED);
     context.set_value(0);
+}
+
+fn grow_user_heap(index: usize, user_root: u64, pages: u64) -> Result<u64, u64> {
+    enter_bootstrap_root();
+    let result = with_runtime_mut(|runtime| {
+        let programs = &mut runtime.programs;
+        #[cfg(feature = "serial-console")]
+        let recycled = programs.allocator.recycled_frames();
+        let result = runtime.tasks[index]
+            .as_mut()
+            .expect("heap caller must be live")
+            .grow_heap(pages, &mut programs.allocator, &mut programs.window);
+        #[cfg(feature = "serial-console")]
+        {
+            let returned = programs.allocator.recycled_frames();
+            runtime.expected_returned_frames += if result.is_ok() {
+                pages as usize - (recycled - returned)
+            } else {
+                returned - recycled
+            };
+        }
+        result
+    });
+    // SAFETY: The caller is still live. Reloading its root discards old user translations.
+    unsafe { x86::switch_root(user_root) };
+    result
 }
 
 fn task_context(entry: u64, index: usize) -> x86::UserContext {
@@ -648,13 +688,16 @@ fn reclaim(serial: &mut Serial, index: usize) {
     }
     let retired = task.root();
     assert_ne!(retired, active);
+    let initial_frames = task.initial_frame_count();
     let frames = task.into_frames();
     let addresses = frames
         .each_ref()
         .map(|frame| frame.as_ref().map(PhysicalFrame::start));
     let count = addresses.iter().flatten().count();
     if runtime.program.uses_services() && !is_client(index) {
-        runtime.retired_services[service_group(index)] = Some(addresses);
+        let mut restart_frames = addresses;
+        restart_frames[initial_frames..].fill(None);
+        runtime.retired_services[service_group(index)] = Some(restart_frames);
     }
     for frame in frames.into_iter().flatten() {
         let mut mapped = WindowFrame::new(frame);

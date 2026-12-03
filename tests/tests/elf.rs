@@ -176,3 +176,20 @@ fn keeps_the_previous_extended_addresses_valid() {
     }
     assert!(UserElf::parse(&bytes).is_ok());
 }
+
+#[test]
+fn chooses_a_heap_window_outside_loaded_segments() {
+    let mut bytes = elf();
+    assert_eq!(
+        UserElf::parse(&bytes).unwrap().heap_base(),
+        Some(user::STACK_TOP)
+    );
+
+    let window = user::HEAP_MAX_PAGES as u64 * FRAME_SIZE;
+    write(&mut bytes, DATA_HEADER + 16, &user::STACK_TOP.to_le_bytes());
+    write(&mut bytes, DATA_HEADER + 40, &(window + 1).to_le_bytes());
+    assert_eq!(
+        UserElf::parse(&bytes).unwrap().heap_base(),
+        Some(user::STACK_TOP + 2 * window),
+    );
+}

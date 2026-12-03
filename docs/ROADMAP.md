@@ -32,6 +32,7 @@
 | 028 Child completion details | Carry the full exit status or CPU exception vector from a shell child to its parent and preserve the original wait ABI. Verify fault recovery, a nonzero 64-bit status and successful reuse of the private frames. |
 | 029 Multi-page user ELF | Add an extended fixed layout with up to four pages per segment, keeping the legacy layout. Verify execution from the second text page, initialized and zero-filled data, frame reuse and permissions. |
 | 030 ELF segment placement | Validate each PT_LOAD independently, budget total mapped pages, allocate only the page tables required by the declared addresses, and run a larger three-segment ELF from the RAM filesystem. |
+| 031 User heap | Grow a private zero-filled heap on demand, reject requests above the per-task bound, and verify NX, unmapped pages and frame reclamation on exit or fault. |
 | Following milestones | Extend the file format, storage service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

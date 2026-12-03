@@ -15,13 +15,14 @@ const WINDOW_TABLE_ADDRESS: u64 = 0xffff_ff00_0000_0000;
 pub const FRAME_WINDOW_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + FRAME_SIZE;
 pub const FRAME_WORDS: usize = FRAME_SIZE as usize / size_of::<u64>();
 const PAGE_BYTES: usize = FRAME_SIZE as usize;
-const LEAF_SPAN: u64 = 1 << 21;
+const LEAF_SPAN: u64 = user::SMALL_PAGE_TABLE_SPAN;
 const DIRECTORY_SPAN: u64 = 1 << 30;
 const MAX_DIRECTORIES: usize = (USER_END / DIRECTORY_SPAN) as usize;
 // A segment is shorter than one leaf span and can touch at most two leaves.
 const MAX_LEAVES: usize = 2 * MAX_SEGMENTS + 1;
 const _: () = assert!(MAX_LOAD_PAGES as u64 * FRAME_SIZE < LEAF_SPAN);
-pub const MAX_TASK_FRAMES: usize = 2 + MAX_DIRECTORIES + MAX_LEAVES + MAX_LOAD_PAGES + 1;
+pub const MAX_TASK_FRAMES: usize =
+    2 + MAX_DIRECTORIES + MAX_LEAVES + MAX_LOAD_PAGES + 1 + user::HEAP_MAX_PAGES;
 pub type TaskFrames = [Option<PhysicalFrame>; MAX_TASK_FRAMES];
 
 unsafe extern "C" {
@@ -51,6 +52,9 @@ pub struct TaskAddressSpace {
     frames: TaskFrames,
     stack: usize,
     data: Option<usize>,
+    heap_base: u64,
+    heap_pages: usize,
+    heap_leaf: usize,
     pub entry: u64,
 }
 
@@ -66,6 +70,46 @@ impl TaskAddressSpace {
     pub fn data_frame(&self) -> u64 {
         self.data
             .map_or(0, |index| frame_address(&self.frames, index))
+    }
+
+    pub fn initial_frame_count(&self) -> usize {
+        self.stack + 1
+    }
+
+    pub fn grow_heap(
+        &mut self,
+        count: u64,
+        allocator: &mut FrameAllocator<'_>,
+        window: &mut FrameWindow,
+    ) -> Result<u64, u64> {
+        let count = usize::try_from(count).map_err(|_| user::TASK_BAD_ARGUMENT)?;
+        let end = self
+            .heap_pages
+            .checked_add(count)
+            .filter(|&pages| pages <= user::HEAP_MAX_PAGES)
+            .ok_or(user::TASK_BAD_ARGUMENT)?;
+        let base = self.heap_base + self.heap_pages as u64 * FRAME_SIZE;
+        if count == 0 {
+            return Ok(base);
+        }
+
+        let first = self.initial_frame_count() + self.heap_pages;
+        let (tables, rest) = self.frames.split_at_mut(first);
+        let slots = &mut rest[..count];
+        allocator.allocate_into(slots).ok_or(user::TASK_NO_MEMORY)?;
+        let prepared = slots
+            .iter_mut()
+            .try_for_each(|slot| initialize_bytes(window, slot, &[]));
+        let mapped = prepared.and_then(|()| {
+            let table = &mut tables[self.heap_leaf];
+            edit_heap_table(window, table, base, slots)
+        });
+        if mapped.is_err() {
+            release_unpublished(allocator, slots.iter_mut().map(Option::take));
+            return Err(user::TASK_NO_MEMORY);
+        }
+        self.heap_pages = end;
+        Ok(base)
     }
 
     pub fn into_frames(self) -> TaskFrames {
@@ -120,6 +164,7 @@ pub struct TaskTemplate {
     elf: UserElf<'static>,
     tables: UserTables,
     writable_pages: usize,
+    heap_base: u64,
 }
 
 impl TaskTemplate {
@@ -155,6 +200,10 @@ impl TaskTemplate {
             frames,
             stack,
             data: (self.writable_pages != 0).then_some(data_start),
+            heap_base: self.heap_base,
+            heap_pages: 0,
+            // The stack was the first region recorded, and the heap is in its leaf.
+            heap_leaf: 2 + self.tables.directory_count,
             entry: self.elf.entry,
         })
     }
@@ -247,6 +296,38 @@ impl TaskTemplate {
     }
 }
 
+fn edit_heap_table(
+    window: &mut FrameWindow,
+    slot: &mut Option<PhysicalFrame>,
+    base: u64,
+    frames: &[Option<PhysicalFrame>],
+) -> Result<(), &'static str> {
+    let frame = slot.take().expect("missing stack and heap table");
+    // SAFETY: This frame is the initialized, owned leaf of the inactive task root.
+    // The scratch mapping must retain the stack and any previously mapped pages.
+    let mut table = unsafe { WindowFrame::from_initialized(frame) };
+    let result = window.with_frame(&mut table, |mapped| {
+        let first = table_index(base, 12);
+        for index in first..first + frames.len() {
+            if mapped.read_word(index)? != 0 {
+                return Err("heap overlaps a mapped page");
+            }
+        }
+        for index in 0..frames.len() {
+            // All entries above were checked before publishing any of them.
+            mapped
+                .write_word(
+                    first + index,
+                    frame_address(frames, index) | PRESENT | USER | WRITE | NO_EXECUTE,
+                )
+                .expect("validated heap table index");
+        }
+        Ok(())
+    });
+    *slot = Some(table.into_physical());
+    result?
+}
+
 fn frame_address(frames: &[Option<PhysicalFrame>], index: usize) -> u64 {
     frames[index].as_ref().expect("reserved frame").start()
 }
@@ -256,7 +337,7 @@ fn release_unpublished(
     frames: impl IntoIterator<Item = Option<PhysicalFrame>>,
 ) {
     for frame in frames.into_iter().flatten() {
-        // SAFETY: The task root was never active or published and all scratch guards have dropped.
+        // SAFETY: No live mapping references these frames and all scratch guards have dropped.
         unsafe { allocator.release(frame) }.expect("rollback frames exceed recycled pool");
     }
 }
@@ -405,6 +486,7 @@ impl KernelPageTables {
         elf: UserElf<'static>,
     ) -> Result<TaskTemplate, &'static str> {
         let tables = UserTables::for_elf(&elf);
+        let heap_base = elf.heap_base().ok_or("no room for a user heap")?;
         let writable_pages = elf
             .segments()
             .filter(|s| s.permission == Permission::Write)
@@ -434,6 +516,7 @@ impl KernelPageTables {
             elf,
             tables,
             writable_pages,
+            heap_base,
         })
     }
 }
