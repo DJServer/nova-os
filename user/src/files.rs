@@ -6,12 +6,15 @@ use nova_abi::{
         TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_CONTROL_VECTOR, TASK_DENIED,
         TASK_DIRECTORY_FULL, TASK_DISK_INVALID, TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE,
         TASK_FILE_EXISTS, TASK_FILE_MISSING, TASK_FILE_TOO_LONG, TASK_INVALID_FILE_NAME,
-        TASK_LIST_FILES, TASK_OK, TASK_READ_FILE, TASK_REMOVE_FILE, TASK_RENAME_FILE,
-        TASK_WRITE_FILE,
+        TASK_LIST_FILES, TASK_OK, TASK_READ_FILE, TASK_READ_FILE_AT, TASK_REMOVE_FILE,
+        TASK_RENAME_FILE, TASK_WRITE_FILE,
     },
 };
 
-pub use nova_abi::storage::{files::MAX_FILE_TEXT, listing::Listing};
+pub use nova_abi::storage::{
+    files::{MAX_FILE_READ_CHUNK, MAX_FILE_TEXT},
+    listing::Listing,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileError {
@@ -36,9 +39,26 @@ pub use FileError as ReadError;
 #[inline(never)]
 pub fn read(name: &str, output: &mut [u8]) -> Result<usize, ReadError> {
     let mut packet = [0; MAX_NAME + MAX_FILE_TEXT];
-    let length = put_name(&mut packet, name)?;
-    let capacity = output.len().min(MAX_FILE_TEXT);
-    let received = transfer(TASK_READ_FILE, &mut packet, length, capacity)?;
+    read_into(TASK_READ_FILE, name, 0, output, &mut packet)
+}
+
+/// Read up to one chunk at the given byte offset. A zero count marks EOF
+/// or an empty destination. Unused output bytes are preserved.
+pub fn read_at(name: &str, offset: u64, output: &mut [u8]) -> Result<usize, ReadError> {
+    let mut packet = [0; MAX_NAME + MAX_FILE_READ_CHUNK];
+    read_into(TASK_READ_FILE_AT, name, offset, output, &mut packet)
+}
+
+fn read_into(
+    operation: u64,
+    name: &str,
+    offset: u64,
+    output: &mut [u8],
+    packet: &mut [u8],
+) -> Result<usize, ReadError> {
+    let length = put_name(packet, name)?;
+    let capacity = output.len().min(packet.len() - MAX_NAME);
+    let received = transfer(operation, packet, length, capacity, offset)?;
     if received > capacity {
         return Err(FileError::InvalidRequest);
     }
@@ -56,14 +76,14 @@ pub fn write(name: &str, text: &str) -> Result<(), FileError> {
     let mut packet = [0; MAX_NAME + MAX_FILE_TEXT];
     let length = put_name(&mut packet, name)?;
     packet[length..length + text.len()].copy_from_slice(text.as_bytes());
-    transfer(TASK_WRITE_FILE, &mut packet, length, text.len()).map(|_| ())
+    transfer(TASK_WRITE_FILE, &mut packet, length, text.len(), 0).map(|_| ())
 }
 
 /// Remove a saved file. This process needs a file write grant.
 pub fn remove(name: &str) -> Result<(), FileError> {
     let mut packet = [0; MAX_NAME];
     let length = put_name(&mut packet, name)?;
-    transfer(TASK_REMOVE_FILE, &mut packet, length, 0).map(|_| ())
+    transfer(TASK_REMOVE_FILE, &mut packet, length, 0, 0).map(|_| ())
 }
 
 /// Rename a saved file to an unused name. This process needs a file write grant.
@@ -74,13 +94,13 @@ pub fn rename(name: &str, replacement: &str) -> Result<(), FileError> {
     let mut packet = [0; 2 * MAX_NAME];
     let length = put_name(&mut packet, name)?;
     packet[length..length + replacement.len()].copy_from_slice(replacement.as_bytes());
-    transfer(TASK_RENAME_FILE, &mut packet, length, replacement.len()).map(|_| ())
+    transfer(TASK_RENAME_FILE, &mut packet, length, replacement.len(), 0).map(|_| ())
 }
 
 /// Read a single snapshot of the saved-file directory.
 pub fn list() -> Result<Listing, FileError> {
     let mut bytes = [0; MAX_LIST_BYTES];
-    let length = transfer(TASK_LIST_FILES, &mut bytes, 0, MAX_LIST_BYTES)?;
+    let length = transfer(TASK_LIST_FILES, &mut bytes, 0, MAX_LIST_BYTES, 0)?;
     Listing::decode(bytes, length).ok_or(FileError::InvalidRequest)
 }
 
@@ -97,6 +117,7 @@ fn transfer(
     packet: &mut [u8],
     name_length: usize,
     text_length: usize,
+    offset: u64,
 ) -> Result<usize, FileError> {
     let status: u64;
     let received: usize;
@@ -110,6 +131,7 @@ fn transfer(
             in("rdi") packet.as_mut_ptr(),
             in("rsi") name_length,
             inlateout("rdx") text_length => received,
+            in("rcx") offset,
             options(nostack, preserves_flags),
         );
     }

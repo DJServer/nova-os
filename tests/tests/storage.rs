@@ -260,3 +260,17 @@ fn recovers_the_previous_wide_slot_after_a_torn_payload_or_header() {
     slots[0][0].fill(0);
     assert!(latest_directory(&OLD_EMPTY, &slots).is_err());
 }
+
+#[test]
+fn reads_ranges_across_a_sector_boundary_with_exact_eof() {
+    let mut directory = Directory::new();
+    let mut text = [b'a'; 1024];
+    text[510..514].copy_from_slice(b"edge");
+    directory.write("range.txt", &text).unwrap();
+    let file = directory.find("range.txt").unwrap();
+    assert_eq!(file.read_at(511, 3), b"dge");
+    assert_eq!(file.read_at(1022, usize::MAX), b"aa");
+    assert_eq!(file.read_at(1024, 3), b"");
+    assert_eq!(file.read_at(u64::MAX, 3), b"");
+    assert_eq!(file.read_at(0, 0), b"");
+}

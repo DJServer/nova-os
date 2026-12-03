@@ -203,6 +203,10 @@ impl UserContext {
         self.rdx
     }
 
+    pub fn fourth_argument(&self) -> u64 {
+        self.rcx
+    }
+
     pub fn set_value(&mut self, value: u64) {
         self.rdx = value;
     }

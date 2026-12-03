@@ -756,6 +756,16 @@ fn test_storage(disk: &Path) -> Result<()> {
             "Short buffer rejected.\r\n",
             "Program exited.\r\n",
         ),
+        (
+            b"run fault.elf read-range beta.txt\r",
+            "Partial reads and EOF verified.\r\n",
+            "Program exited.\r\n",
+        ),
+        (
+            b"run fault.elf chunk-limit wide.txt\r",
+            "Read capped at one chunk.\r\n",
+            "Program exited.\r\n",
+        ),
     ];
     for (index, (command, output, outcome)) in child_reads.iter().enumerate() {
         let trace = reader.command_at_prompt(SHELL_PROMPT, command, reads.len() + 2 + index)?;

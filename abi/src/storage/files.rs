@@ -12,6 +12,7 @@ pub const LEGACY_DIRECTORY_SECTORS: [u32; 2] = [3, 4];
 pub const DIRECTORY_SLOT_SECTORS: usize = 4;
 pub const DIRECTORY_SECTORS: [[u32; DIRECTORY_SLOT_SECTORS]; 2] = [[5, 6, 7, 8], [9, 10, 11, 12]];
 pub const MAX_FILE_TEXT: usize = 1536;
+pub const MAX_FILE_READ_CHUNK: usize = 256;
 pub type DirectorySnapshot = [Sector; DIRECTORY_SLOT_SECTORS];
 
 const LEGACY_FIXED_MAGIC: &[u8; 8] = b"NOVA-FS1";
@@ -49,6 +50,12 @@ impl<'a> File<'a> {
 
     pub fn text(&self) -> &'a [u8] {
         self.text
+    }
+
+    pub fn read_at(&self, offset: u64, capacity: usize) -> &'a [u8] {
+        let start = offset.min(self.text.len() as u64) as usize;
+        let remaining = &self.text[start..];
+        &remaining[..remaining.len().min(capacity)]
     }
 
     fn packed_size(&self) -> usize {

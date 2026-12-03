@@ -42,6 +42,7 @@
 | 038 Application directory listings | Return names and exact sizes from one validated directory snapshot. Verify empty and populated listings, including after reboot, and provide a standalone ls application. |
 | 039 Application directory mutations | Reuse the writer grant to rename and remove saved files, detect destination conflicts, and verify that the directory changes survive reboot. |
 | 040 Multi-sector directory snapshots | Store up to 16 files in checksummed four-sector snapshots, read earlier disks, and verify migration and recovery from a damaged newest snapshot. |
+| 041 File range reads | Read saved text in bounded chunks from explicit offsets, verify EOF and short reads, and stream the standalone cat application. |
 | Following milestones | Extend the file format, storage service and capability lifecycle as real clients require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

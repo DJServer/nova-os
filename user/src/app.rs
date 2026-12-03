@@ -264,6 +264,37 @@ fn runtime_demo(args: nova_user::process::Args<'_>) -> u64 {
         ["heap"] => heap_demo::nova_heap_demo(),
         ["file", name] => file_demo::show(name),
         ["list-files"] => list_demo::show(),
+        ["read-range", name] => {
+            use nova_user::files;
+            let mut output = [0xa5; 8];
+            if files::read_at(name, 7, &mut output) != Ok(4)
+                || output != [b'f', b'i', b'l', b'e', 0xa5, 0xa5, 0xa5, 0xa5]
+            {
+                return 94;
+            }
+            let before = output;
+            if files::read_at(name, 11, &mut output) != Ok(0)
+                || files::read_at(name, u64::MAX, &mut output) != Ok(0)
+                || files::read_at(name, 0, &mut []) != Ok(0)
+                || output != before
+            {
+                return 93;
+            }
+            u64::from(console::write("Partial reads and EOF verified.\n").is_err())
+        }
+        ["chunk-limit", name] => {
+            use nova_user::files::{self, MAX_FILE_READ_CHUNK};
+            let mut output = [0xa5; MAX_FILE_READ_CHUNK + 1];
+            if files::read_at(name, 256, &mut output) != Ok(MAX_FILE_READ_CHUNK)
+                || !output[..MAX_FILE_READ_CHUNK]
+                    .iter()
+                    .all(|&byte| byte == b'Z')
+                || output[MAX_FILE_READ_CHUNK] != 0xa5
+            {
+                return 92;
+            }
+            u64::from(console::write("Read capped at one chunk.\n").is_err())
+        }
         ["rename" | "remove", ..] => fs_demo::run(args.arguments()),
         ["write-file", name] => write_probe(name, "First child value"),
         ["large-file", name] => {
