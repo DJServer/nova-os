@@ -13,8 +13,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, TASK_OWNED_FRAMES, enter_bootstrap_root, reclaim, report_task, switch_user_frame,
-    with_runtime, with_runtime_mut,
+    Program, enter_bootstrap_root, reclaim, report_task, switch_user_frame, with_runtime,
+    with_runtime_mut,
 };
 
 mod channel;
@@ -201,8 +201,6 @@ fn spawn(
     let result = with_runtime_mut(|runtime| -> Result<(usize, Option<Grant>), u64> {
         let programs = &mut runtime.programs;
         let recycled = programs.allocator.recycled_frames();
-        let frames = programs.allocator.allocate_batch().ok_or(TASK_NO_MEMORY)?;
-        let reused = recycled - programs.allocator.recycled_frames();
         let template = if let Some(file) = file {
             file
         } else if mode.is_some() {
@@ -210,6 +208,11 @@ fn spawn(
         } else {
             programs.hello.as_ref().expect("validated child ELF")
         };
+        let owned = template.owned_frames();
+        let frames = template
+            .reserve(&mut programs.allocator)
+            .ok_or(TASK_NO_MEMORY)?;
+        let reused = recycled - programs.allocator.recycled_frames();
         let task = template
             .rebuild(&mut programs.window, frames)
             .expect("cannot map owned child frames");
@@ -228,7 +231,7 @@ fn spawn(
                 State::Running { id }
             };
         runtime.children.next_id += 1;
-        runtime.expected_returned_frames += TASK_OWNED_FRAMES - reused;
+        runtime.expected_returned_frames += owned - reused;
         Ok((reused, runtime.children.grants[child].take()))
     });
     // SAFETY: The caller remains live. Both roots map its supervisor trap stack.

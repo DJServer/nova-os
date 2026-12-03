@@ -12,7 +12,7 @@ use nova_hal::{Serial, x86};
 use crate::{
     STACK_SIZE, ipc, kernel_stack_bottom,
     paging::{
-        FRAME_WORDS, FrameWindow, TASK_OWNED_FRAMES, TaskAddressSpace, TaskTemplate, WindowFrame,
+        FRAME_WORDS, FrameWindow, MAX_TASK_FRAMES, TaskAddressSpace, TaskTemplate, WindowFrame,
     },
 };
 
@@ -23,7 +23,7 @@ pub const SERVICE_COUNT: usize = 2;
 pub const TASK_COUNT: usize = 2 * SERVICE_COUNT;
 const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642, 0x4e4f5643, 0x4e4f5644];
 
-const _: () = assert!(RECYCLED_FRAME_CAPACITY >= TASK_COUNT * TASK_OWNED_FRAMES);
+const _: () = assert!(RECYCLED_FRAME_CAPACITY >= TASK_COUNT * MAX_TASK_FRAMES);
 
 pub const fn service_group(task: usize) -> usize {
     task / 2
@@ -142,7 +142,7 @@ struct Runtime {
     runnable: [Option<x86::UserContext>; TASK_COUNT],
     waiting_ipc: [Option<IpcWait>; TASK_COUNT],
     services: [ServiceState; SERVICE_COUNT],
-    retired_services: [Option<[u64; TASK_OWNED_FRAMES]>; SERVICE_COUNT],
+    retired_services: [Option<[Option<u64>; MAX_TASK_FRAMES]>; SERVICE_COUNT],
     clients_clean: bool,
 }
 
@@ -219,6 +219,8 @@ pub unsafe fn start(
             programs.hello.as_ref().expect("missing hello ELF template")
         }
     };
+    #[cfg(feature = "serial-console")]
+    let owned = count * template.owned_frames();
     for space in &mut spaces[..count] {
         *space = Some(
             template
@@ -256,7 +258,7 @@ pub unsafe fn start(
             programs,
             program,
             #[cfg(feature = "serial-console")]
-            expected_returned_frames: recycled.max(count * TASK_OWNED_FRAMES),
+            expected_returned_frames: recycled.max(owned),
             #[cfg(feature = "serial-console")]
             children: children::Children::new(),
             #[cfg(feature = "serial-console")]
@@ -583,7 +585,7 @@ fn enter_bootstrap_root() -> u64 {
 
 fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64 {
     enter_bootstrap_root();
-    let (root, stack) = {
+    let (root, stack, reused) = {
         let slot = &raw mut RUNTIME;
         // SAFETY: Only the BSP mutates the runtime, with interrupts masked.
         let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
@@ -592,25 +594,31 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
             .take()
             .expect("missing retired service frames");
         let frames = expected.map(|address| {
-            runtime
-                .programs
-                .allocator
-                .take_recycled(address)
-                .expect("missing recycled service frame")
+            address.map(|address| {
+                runtime
+                    .programs
+                    .allocator
+                    .take_recycled(address)
+                    .expect("missing recycled service frame")
+            })
         });
         let task = runtime
             .programs
             .template
             .rebuild(&mut runtime.programs.window, frames)
             .expect("rebuild service");
-        let addresses = (task.root(), task.stack_frame());
+        let addresses = (
+            task.root(),
+            task.stack_frame(),
+            runtime.programs.template.owned_frames(),
+        );
         runtime.tasks[service] = Some(task);
         addresses
     };
     let generation = ipc::restart(service);
     writeln!(
         serial,
-        "Service restart: generation={generation} root=0x{root:x} stack_frame=0x{stack:x} reused={TASK_OWNED_FRAMES}"
+        "Service restart: generation={generation} root=0x{root:x} stack_frame=0x{stack:x} reused={reused}"
     )
     .unwrap();
     // SAFETY: The client is live and maps the kernel stack containing this trap frame.
@@ -637,59 +645,64 @@ fn reclaim(serial: &mut Serial, index: usize) {
     let retired = task.root();
     assert_ne!(retired, active);
     let frames = task.into_frames();
-    let addresses = frames.each_ref().map(|frame| frame.start());
+    let addresses = frames
+        .each_ref()
+        .map(|frame| frame.as_ref().map(PhysicalFrame::start));
+    let count = addresses.iter().flatten().count();
     if runtime.program.uses_services() && !is_client(index) {
         runtime.retired_services[service_group(index)] = Some(addresses);
     }
-    let scrubbed = frames.map(|frame| {
+    for frame in frames.into_iter().flatten() {
         let mut mapped = WindowFrame::new(frame);
         runtime
             .programs
             .window
             .with_frame(&mut mapped, |_| ())
             .expect("scrub retired frame");
-        mapped.into_physical()
-    });
-    for frame in scrubbed {
         // SAFETY: The active root has changed, the owner is removed, and the
         // frame belongs only to the retired task. The scratch guard unmapped it.
-        unsafe { runtime.programs.allocator.release(frame) }.expect("retired frame pool full");
+        unsafe { runtime.programs.allocator.release(mapped.into_physical()) }
+            .expect("retired frame pool full");
     }
     let id = index + 1;
     writeln!(
         serial,
-        "Task {id} reclaim: retired=0x{retired:x} active=0x{active:x} frames={TASK_OWNED_FRAMES}"
+        "Task {id} reclaim: retired=0x{retired:x} active=0x{active:x} frames={count}"
     )
     .unwrap();
     if cfg!(feature = "smoke") {
         verify_recycled(runtime, addresses);
-        writeln!(serial, "Task {id} reuse: {TASK_OWNED_FRAMES} zeroed frames").unwrap();
+        writeln!(serial, "Task {id} reuse: {count} zeroed frames").unwrap();
     }
 }
 
-fn verify_recycled(runtime: &mut Runtime, addresses: [u64; TASK_OWNED_FRAMES]) {
-    let frames: [PhysicalFrame; TASK_OWNED_FRAMES] = core::array::from_fn(|index| {
-        let frame = runtime
-            .programs
-            .allocator
-            .allocate()
-            .expect("missing recycled frame");
-        assert_eq!(frame.start(), addresses[TASK_OWNED_FRAMES - 1 - index]);
-        // SAFETY: The matching retired frame was initialized in the builder.
-        // Inspect it without the first-map zeroing step to verify the scrub.
-        let mut mapped = unsafe { WindowFrame::from_initialized(frame) };
-        runtime
-            .programs
-            .window
-            .with_frame(&mut mapped, |page| {
-                for word in 0..FRAME_WORDS {
-                    assert_eq!(page.read_word(word).unwrap(), 0);
-                }
-            })
-            .expect("inspect recycled frame");
-        mapped.into_physical()
+fn verify_recycled(runtime: &mut Runtime, addresses: [Option<u64>; MAX_TASK_FRAMES]) {
+    let frames = addresses.map(|address| address.map(|_| ()));
+    let mut expected = addresses.into_iter().rev().flatten();
+    let frames = frames.map(|slot| {
+        slot.map(|()| {
+            let frame = runtime
+                .programs
+                .allocator
+                .allocate()
+                .expect("missing recycled frame");
+            assert_eq!(Some(frame.start()), expected.next());
+            // SAFETY: The matching retired frame was initialized in the builder.
+            // Inspect it without the first-map zeroing step to verify the scrub.
+            let mut mapped = unsafe { WindowFrame::from_initialized(frame) };
+            runtime
+                .programs
+                .window
+                .with_frame(&mut mapped, |page| {
+                    for word in 0..FRAME_WORDS {
+                        assert_eq!(page.read_word(word).unwrap(), 0);
+                    }
+                })
+                .expect("inspect recycled frame");
+            mapped.into_physical()
+        })
     });
-    for frame in frames.into_iter().rev() {
+    for frame in frames.into_iter().rev().flatten() {
         // SAFETY: This came from the same allocator and its temporary map is gone.
         unsafe { runtime.programs.allocator.release(frame) }.expect("recycled pool full");
     }

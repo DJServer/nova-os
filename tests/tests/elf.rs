@@ -102,3 +102,46 @@ fn rejects_wrong_machine_permissions_mappings_and_entry() {
         assert!(UserElf::parse(&bytes).is_err(), "field {offset} = {value}");
     }
 }
+
+#[test]
+fn extended_layout_has_bounded_segments_and_a_file_backed_entry() {
+    let capacity = FRAME_SIZE * user::MAX_SEGMENT_PAGES as u64;
+    let mut bytes = elf();
+    let data_offset = TEXT_OFFSET as u64 + capacity;
+    bytes.resize((data_offset + FRAME_SIZE + 1) as usize, 0);
+    let entry = user::EXTENDED_TEXT_BASE + capacity - 1;
+    for (offset, value) in [
+        (24, entry),
+        (TEXT_HEADER + 16, user::EXTENDED_TEXT_BASE),
+        (TEXT_HEADER + 32, capacity),
+        (TEXT_HEADER + 40, capacity),
+        (DATA_HEADER + 8, data_offset),
+        (DATA_HEADER + 16, user::EXTENDED_DATA_BASE),
+        (DATA_HEADER + 32, FRAME_SIZE + 1),
+        (DATA_HEADER + 40, capacity),
+    ] {
+        write(&mut bytes, offset, &value.to_le_bytes());
+    }
+    let parsed = UserElf::parse(&bytes).unwrap();
+    assert_eq!(parsed.entry, entry);
+    assert_eq!(parsed.text_base, user::EXTENDED_TEXT_BASE);
+    assert_eq!(parsed.data_base, user::EXTENDED_DATA_BASE);
+    assert_eq!(parsed.text_memory_bytes, capacity as usize);
+    assert_eq!(parsed.bss_bytes, (capacity - FRAME_SIZE - 1) as usize);
+
+    for (offset, value) in [
+        (24, user::EXTENDED_DATA_BASE),
+        (TEXT_HEADER + 32, capacity - 1),
+        (TEXT_HEADER + 40, capacity + 1),
+        (DATA_HEADER + 8, data_offset - FRAME_SIZE),
+        (DATA_HEADER + 16, user::DATA_BASE),
+        (DATA_HEADER + 40, capacity + 1),
+    ] {
+        let mut malformed = bytes.clone();
+        write(&mut malformed, offset, &value.to_le_bytes());
+        assert!(
+            UserElf::parse(&malformed).is_err(),
+            "field {offset} = {value}"
+        );
+    }
+}

@@ -37,6 +37,9 @@ fn frame_batch_failure_preserves_recycled_and_untouched_frames() {
     // SAFETY: This frame came from the allocator and was never mapped.
     unsafe { allocator.release(first) }.unwrap();
     assert!(allocator.allocate_batch::<4>().is_none());
+    let mut slots = [const { None }; 4];
+    assert!(allocator.allocate_into(&mut slots).is_none());
+    assert!(slots.iter().all(Option::is_none));
     assert_eq!(allocator.recycled_frames(), 1);
     assert_eq!(
         allocator

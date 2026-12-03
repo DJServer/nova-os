@@ -9,12 +9,15 @@ use std::{
 
 use nova_abi::{
     ipc::{RECEIVE, RECEIVE_WAIT},
-    user::{CHILD_IPC_BASE, CHILD_IPC_STRIDE, HELLO_EXIT_MARKER, TEXT_BASE},
+    user::{
+        CHILD_IPC_BASE, CHILD_IPC_STRIDE, EXTENDED_DATA_BASE, EXTENDED_TEXT_BASE,
+        HELLO_EXIT_MARKER, TEXT_BASE,
+    },
 };
 
 use crate::{
     Result, expect_ordered_lines, qemu, release, serial_value, storage, verify_reclaimed,
-    verify_task_launch, verify_task_launch_at,
+    verify_reclaimed_frames, verify_task_launch, verify_task_launch_at,
 };
 
 const PROMPT: &str = "nova> ";
@@ -422,7 +425,7 @@ fn test_shell(disk: &Path) -> Result<()> {
         }
     }
     let fault = guest.command_at_prompt(SHELL_PROMPT, b"run fault.elf\r", commands.len() + 1)?;
-    let faulty = verify_task_launch_at(&fault, 2, TEXT_BASE)?;
+    let faulty = verify_task_launch_at(&fault, 2, EXTENDED_TEXT_BASE)?;
     if !shell.disjoint(&faulty)
         || !fault.contains("User FAULT: task=2 vector=6 ")
         || !fault.contains("Task child: id=2 faulted\n")
@@ -430,22 +433,39 @@ fn test_shell(disk: &Path) -> Result<()> {
     {
         return Err("faulting executable did not return to the shell".into());
     }
-    verify_reclaimed(&fault, 2, root, Some(faulty.root))?;
+    verify_reclaimed_frames(&fault, 2, root, Some(faulty.root), 8)?;
     let failure = guest.command_at_prompt(SHELL_PROMPT, b"run fault.elf\r", commands.len() + 2)?;
-    let failed = verify_task_launch_at(&failure, 2, TEXT_BASE)?;
+    let failed = verify_task_launch_at(&failure, 2, EXTENDED_TEXT_BASE)?;
     if !shell.disjoint(&failed)
+        || !failure.contains("Task spawn: id=3 executable=2 reused=8\n")
         || !failure.contains("Task child: id=3 failed\n")
         || !failure.ends_with("Program returned an error. Status 0xfedcba9876543210\r\n")
     {
         return Err("shell lost the child's full exit status".into());
     }
-    verify_reclaimed(&failure, 2, root, Some(failed.root))?;
-    let good = guest.command_at_prompt(SHELL_PROMPT, b"run hello.elf\r", commands.len() + 3)?;
+    verify_reclaimed_frames(&failure, 2, root, Some(failed.root), 8)?;
+    for (offset, error, address) in [
+        (3, 0x7, EXTENDED_TEXT_BASE + nova_abi::FRAME_SIZE),
+        (4, 0x15, EXTENDED_DATA_BASE + nova_abi::FRAME_SIZE),
+    ] {
+        let trace =
+            guest.command_at_prompt(SHELL_PROMPT, b"run fault.elf\r", commands.len() + offset)?;
+        let task = verify_task_launch_at(&trace, 2, EXTENDED_TEXT_BASE)?;
+        if !shell.disjoint(&task)
+            || !trace.contains(&format!("User FAULT: CPL=3 vector=14 error=0x{error:x} "))
+            || !trace.contains(&format!(" cr2=0x{address:x} rsp0=verified"))
+            || !trace.ends_with("Program faulted. Vector 0x000000000000000e\r\n")
+        {
+            return Err("extended ELF page permissions were not enforced".into());
+        }
+        verify_reclaimed_frames(&trace, 2, root, Some(task.root), 8)?;
+    }
+    let good = guest.command_at_prompt(SHELL_PROMPT, b"run hello.elf\r", commands.len() + 5)?;
     let app = verify_task_launch_at(&good, 2, TEXT_BASE)?;
     if !shell.disjoint(&app)
-        || !good.contains("Task spawn: id=4 executable=1 reused=6\n")
+        || !good.contains("Task spawn: id=6 executable=1 reused=6\n")
         || !good.contains("Hello from a RAM filesystem program!\r\n")
-        || !good.contains("Task child: id=4 exited\n")
+        || !good.contains("Task child: id=6 exited\n")
         || !good.ends_with("Program exited.\r\n")
     {
         return Err("shell failed to run a valid executable after a fault".into());

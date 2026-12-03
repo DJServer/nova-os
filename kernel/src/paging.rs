@@ -11,8 +11,22 @@ const WINDOW_TABLE_ADDRESS: u64 = 0xffff_ff00_0000_0000;
 pub const FRAME_WINDOW_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + FRAME_SIZE;
 pub const FRAME_WORDS: usize = FRAME_SIZE as usize / size_of::<u64>();
 const TASK_TABLE_FRAMES: usize = 4;
-pub const TASK_OWNED_FRAMES: usize = TASK_TABLE_FRAMES + 2;
-const _: () = assert!(user::TEXT_BASE >> 21 == user::STACK_BASE >> 21);
+const PAGE_BYTES: usize = FRAME_SIZE as usize;
+const BASE_TASK_FRAMES: usize = TASK_TABLE_FRAMES + 2;
+pub const MAX_TASK_FRAMES: usize = BASE_TASK_FRAMES + user::MAX_SEGMENT_PAGES - 1;
+pub type TaskFrames = [Option<PhysicalFrame>; MAX_TASK_FRAMES];
+const _: () = {
+    assert!(user::TEXT_BASE >> 21 == user::STACK_BASE >> 21);
+    assert!(user::EXTENDED_TEXT_BASE >= user::STACK_TOP);
+    assert!(
+        user::EXTENDED_TEXT_BASE + FRAME_SIZE * user::MAX_SEGMENT_PAGES as u64
+            <= user::EXTENDED_DATA_BASE
+    );
+    assert!(
+        (user::EXTENDED_DATA_BASE + FRAME_SIZE * user::MAX_SEGMENT_PAGES as u64 - 1) >> 21
+            == user::TEXT_BASE >> 21
+    );
+};
 
 unsafe extern "C" {
     static __nova_kernel_start: u8;
@@ -41,6 +55,7 @@ pub struct TaskAddressSpace {
     tables: [PhysicalFrame; TASK_TABLE_FRAMES],
     data: PhysicalFrame,
     stack: PhysicalFrame,
+    extra_data: [Option<PhysicalFrame>; user::MAX_SEGMENT_PAGES - 1],
     pub entry: u64,
 }
 
@@ -57,27 +72,41 @@ impl TaskAddressSpace {
         self.data.start()
     }
 
-    pub fn into_frames(self) -> [PhysicalFrame; TASK_OWNED_FRAMES] {
-        let [root, pdpt, directory, leaf] = self.tables;
-        [root, pdpt, directory, leaf, self.data, self.stack]
+    pub fn into_frames(self) -> TaskFrames {
+        let mut primary = self.tables.into_iter().chain([self.data, self.stack]);
+        let mut extra = self.extra_data.into_iter();
+        core::array::from_fn(|_| primary.next().or_else(|| extra.next().flatten()))
     }
 }
 
 pub struct TaskTemplate {
     upper: [u64; 256],
-    code: PhysicalFrame,
+    code: [Option<PhysicalFrame>; user::MAX_SEGMENT_PAGES],
+    text_base: u64,
+    data_base: u64,
     data: &'static [u8],
+    data_pages: usize,
     entry: u64,
 }
 
 impl TaskTemplate {
+    pub fn owned_frames(&self) -> usize {
+        BASE_TASK_FRAMES + self.data_pages - 1
+    }
+
+    pub fn reserve(&self, allocator: &mut FrameAllocator<'_>) -> Option<TaskFrames> {
+        let mut frames = [const { None }; MAX_TASK_FRAMES];
+        allocator.allocate_into(&mut frames[..self.owned_frames()])?;
+        Some(frames)
+    }
+
     pub fn allocate(
         &self,
         allocator: &mut FrameAllocator<'_>,
         window: &mut FrameWindow,
     ) -> Result<TaskAddressSpace, &'static str> {
-        let frames = allocator
-            .allocate_batch()
+        let frames = self
+            .reserve(allocator)
             .ok_or("out of address-space frames")?;
         self.rebuild(window, frames)
     }
@@ -85,9 +114,19 @@ impl TaskTemplate {
     pub fn rebuild(
         &self,
         window: &mut FrameWindow,
-        frames: [PhysicalFrame; TASK_OWNED_FRAMES],
+        frames: TaskFrames,
     ) -> Result<TaskAddressSpace, &'static str> {
-        let [root, pdpt, directory, leaf, data, stack] = frames;
+        let [
+            root,
+            pdpt,
+            directory,
+            leaf,
+            data,
+            stack,
+            mut extra_data @ ..,
+        ] = frames;
+        let [root, pdpt, directory, leaf, data, stack] = [root, pdpt, directory, leaf, data, stack]
+            .map(|frame| frame.expect("reserved task frame"));
         let branch = PRESENT | WRITE | USER;
         let mut words = [0; FRAME_WORDS];
         words[256..].copy_from_slice(&self.upper);
@@ -100,19 +139,41 @@ impl TaskTemplate {
         words[table_index(user::TEXT_BASE, 21)] = leaf.start() | branch;
         let directory = initialize_table(window, directory, &words)?;
         words.fill(0);
-        words[table_index(user::TEXT_BASE, 12)] = self.code.start() | PRESENT | USER;
-        words[table_index(user::DATA_BASE, 12)] = data.start() | branch | NO_EXECUTE;
-        words[table_index(user::STACK_BASE, 12)] = stack.start() | branch | NO_EXECUTE;
+        let text_index = table_index(self.text_base, 12);
+        for (index, frame) in self.code.iter().flatten().enumerate() {
+            words[text_index + index] = frame.start() | PRESENT | USER;
+        }
+        let data_index = table_index(self.data_base, 12);
+        let data_flags = branch | NO_EXECUTE;
+        words[data_index] = data.start() | data_flags;
+        for (index, slot) in extra_data[..self.data_pages - 1].iter_mut().enumerate() {
+            let page = index + 1;
+            let frame = slot.take().expect("reserved data frame");
+            words[data_index + page] = frame.start() | data_flags;
+            *slot = Some(initialize_bytes(
+                window,
+                frame,
+                page_bytes(self.data, page),
+            )?);
+        }
+        words[table_index(user::STACK_BASE, 12)] = stack.start() | data_flags;
         let leaf = initialize_table(window, leaf, &words)?;
-        let data = initialize_bytes(window, data, self.data)?;
+        let data = initialize_bytes(window, data, page_bytes(self.data, 0))?;
         let stack = initialize_bytes(window, stack, &[])?;
         Ok(TaskAddressSpace {
             tables: [root, pdpt, directory, leaf],
             data,
             stack,
+            extra_data,
             entry: self.entry,
         })
     }
+}
+
+fn page_bytes(bytes: &[u8], page: usize) -> &[u8] {
+    let start = (page * PAGE_BYTES).min(bytes.len());
+    let end = (start + PAGE_BYTES).min(bytes.len());
+    &bytes[start..end]
 }
 
 fn allocate_frame(allocator: &mut FrameAllocator<'_>) -> Result<PhysicalFrame, &'static str> {
@@ -245,10 +306,22 @@ impl KernelPageTables {
         allocator: &mut FrameAllocator<'_>,
         elf: UserElf<'static>,
     ) -> Result<TaskTemplate, &'static str> {
+        let mut code = [const { None }; user::MAX_SEGMENT_PAGES];
+        let text_pages = elf.text_memory_bytes.div_ceil(PAGE_BYTES);
+        allocator
+            .allocate_into(&mut code[..text_pages])
+            .ok_or("out of user text frames")?;
+        for (page, slot) in code[..text_pages].iter_mut().enumerate() {
+            let frame = slot.take().expect("reserved text frame");
+            *slot = Some(initialize_bytes(window, frame, page_bytes(elf.text, page))?);
+        }
         Ok(TaskTemplate {
             upper: self.upper,
-            code: initialize_bytes(window, allocate_frame(allocator)?, elf.text)?,
+            code,
+            text_base: elf.text_base,
+            data_base: elf.data_base,
             data: elf.data,
+            data_pages: (elf.data.len() + elf.bss_bytes).div_ceil(PAGE_BYTES),
             entry: elf.entry,
         })
     }

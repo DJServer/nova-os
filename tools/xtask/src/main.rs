@@ -417,6 +417,16 @@ fn verify_task_launch_at(log: &str, id: u8, expected_entry: u64) -> Result<TaskL
 }
 
 fn verify_reclaimed(log: &str, id: u8, kernel_root: u64, retired_root: Option<u64>) -> Result<u64> {
+    verify_reclaimed_frames(log, id, kernel_root, retired_root, 6)
+}
+
+fn verify_reclaimed_frames(
+    log: &str,
+    id: u8,
+    kernel_root: u64,
+    retired_root: Option<u64>,
+    frames: usize,
+) -> Result<u64> {
     let prefix = format!("\nTask {id} reclaim: retired=");
     let (_, trace) = log.split_once(&prefix).ok_or("missing task reclamation")?;
     let (line, after) = trace
@@ -433,8 +443,8 @@ fn verify_reclaimed(log: &str, id: u8, kernel_root: u64, retired_root: Option<u6
         || retired == kernel_root
         || !retired.is_multiple_of(FRAME_SIZE)
         || retired_root.is_some_and(|expected| retired != expected)
-        || count.trim_end() != "6"
-        || serial_value(after, &format!("Task {id} reuse: "))? != "6 zeroed frames"
+        || count.trim_end().parse::<usize>().ok() != Some(frames)
+        || serial_value(after, &format!("Task {id} reuse: "))? != format!("{frames} zeroed frames")
     {
         return Err("task frames were not scrubbed and recycled under the bootstrap root".into());
     }

@@ -9,12 +9,7 @@ core::arch::global_asm!(
     .global _start
     _start:
     .if {fault}
-        # First launch raises #UD. The next reports a status with high bits set.
-        cmp rdi, 2
-        je .Lfailed
-        movabs rax, 0xfedcba9876543210
-        int {exit}
-        ud2
+        jmp .Lextended
     .endif
         cmp byte ptr [rip + .Linitialized], 0x5a
         jne .Lfailed
@@ -49,8 +44,43 @@ core::arch::global_asm!(
     .Lfailed:
         ud2
     .Lmessage: .asciz "Hello from a RAM filesystem program!\n"
+    .if {fault}
+        .org 4096
+    .Lextended:
+        cmp byte ptr [rip + .Lsecond_page], 0xa5
+        jne .Lbad_mapping
+        cmp byte ptr [rip + .Lzero_page], 0
+        jne .Lbad_mapping
+        mov byte ptr [rip + .Lzero_page], 0x7f
+        cmp rdi, 2
+        je .Linvalid_opcode
+        cmp rdi, 4
+        je .Lwrite_text
+        cmp rdi, 5
+        je .Lexecute_data
+        movabs rax, 0xfedcba9876543210
+        int {exit}
+    .Lbad_mapping:
+        mov eax, 99
+        int {exit}
+    .Linvalid_opcode:
+        ud2
+    .Lwrite_text:
+        mov byte ptr [rip + .Lextended], 0x90
+        jmp .Lbad_mapping
+    .Lexecute_data:
+        lea rax, [rip + .Lsecond_page]
+        jmp rax
+    .endif
     .section .data.user,"aw"
     .Linitialized: .byte 0x5a
+    .if {fault}
+        .org 4096
+    .Lsecond_page: .byte 0xa5
+        .section .bss.user,"aw",@nobits
+        .zero 4095
+    .Lzero_page: .zero 1
+    .endif
     "#,
     fault = const cfg!(feature = "shell-app-fault-probe") as u8,
     control = const user::TASK_CONTROL_VECTOR,

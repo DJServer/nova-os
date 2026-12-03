@@ -5,14 +5,17 @@ use crate::{FRAME_SIZE, user};
 const HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
 const PROGRAM_HEADER_COUNT: usize = 2;
-pub const MAX_FILE_SIZE: usize = 16 * 1024;
+pub const MAX_FILE_SIZE: usize = 48 * 1024;
 
-/// The supported static x86_64 user image, with one text page and one data page.
+/// The supported static x86_64 user image, with bounded RX text and RW data segments.
 pub struct UserElf<'a> {
     pub entry: u64,
+    pub text_base: u64,
+    pub data_base: u64,
     pub text: &'a [u8],
     pub data: &'a [u8],
     pub bss_bytes: usize,
+    pub text_memory_bytes: usize,
 }
 
 impl<'a> UserElf<'a> {
@@ -36,19 +39,33 @@ impl<'a> UserElf<'a> {
             .filter(|&end| offset >= HEADER_SIZE && end <= bytes.len())
             .ok_or("invalid ELF program header table")?;
         let (text_header, data_header) = bytes[offset..table_end].split_at(PROGRAM_HEADER_SIZE);
-        let (text, _) = segment(text_header, user::TEXT_BASE, 5, table_end, bytes.len())?;
-        let (data, bss_bytes) = segment(data_header, user::DATA_BASE, 6, table_end, bytes.len())?;
+        let text_base = u64::from_le_bytes(field(text_header, 16));
+        let (data_base, capacity) = match text_base {
+            user::TEXT_BASE => (user::DATA_BASE, FRAME_SIZE),
+            user::EXTENDED_TEXT_BASE => (
+                user::EXTENDED_DATA_BASE,
+                FRAME_SIZE * user::MAX_SEGMENT_PAGES as u64,
+            ),
+            _ => return Err("unsupported ELF address layout"),
+        };
+        let (text, text_memory_bytes) =
+            segment(text_header, text_base, 5, capacity, table_end, bytes.len())?;
+        let (data, data_memory_bytes) =
+            segment(data_header, data_base, 6, capacity, table_end, bytes.len())?;
         if text.end > data.start {
             return Err("overlapping or unordered ELF file ranges");
         }
-        if !(user::TEXT_BASE..user::TEXT_BASE + text.len() as u64).contains(&entry) {
+        if !(text_base..text_base + text.len() as u64).contains(&entry) {
             return Err("ELF entry lies outside file-backed text");
         }
         Ok(Self {
             entry,
+            text_base,
+            data_base,
+            text_memory_bytes,
+            bss_bytes: data_memory_bytes - data.len(),
             text: &bytes[text],
             data: &bytes[data],
-            bss_bytes,
         })
     }
 }
@@ -57,6 +74,7 @@ fn segment(
     header: &[u8],
     base: u64,
     permissions: u32,
+    capacity: u64,
     table_end: usize,
     file_size: usize,
 ) -> Result<(Range<usize>, usize), &'static str> {
@@ -66,7 +84,7 @@ fn segment(
         || u32::from_le_bytes(field(header, 4)) != permissions
         || u64::from_le_bytes(field(header, 16)) != base
         || u64::from_le_bytes(field(header, 48)) != FRAME_SIZE
-        || !(1..=FRAME_SIZE).contains(&memory_size)
+        || !(1..=capacity).contains(&memory_size)
         || size > memory_size
     {
         return Err("unsupported ELF load segment");
@@ -79,7 +97,7 @@ fn segment(
             offset >= table_end && end <= file_size && offset.is_multiple_of(FRAME_SIZE as usize)
         })
         .ok_or("ELF segment lies outside the file or is misaligned")?;
-    Ok((offset..end, (memory_size - size) as usize))
+    Ok((offset..end, memory_size as usize))
 }
 
 fn field<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {

@@ -4,6 +4,9 @@ pub const TEXT_BASE: u64 = 0x40_0000;
 pub const DATA_BASE: u64 = TEXT_BASE + FRAME_SIZE;
 pub const STACK_BASE: u64 = DATA_BASE + 2 * FRAME_SIZE;
 pub const STACK_TOP: u64 = STACK_BASE + FRAME_SIZE;
+pub const EXTENDED_TEXT_BASE: u64 = 0x41_0000;
+pub const EXTENDED_DATA_BASE: u64 = 0x41_4000;
+pub const MAX_SEGMENT_PAGES: usize = 4;
 
 pub const EXIT_VECTOR: u64 = 0x80;
 pub const IPC_VECTOR: u64 = 0x81;

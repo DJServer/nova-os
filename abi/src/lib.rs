@@ -9,7 +9,7 @@ pub mod storage;
 pub mod user;
 
 pub const FRAME_SIZE: u64 = 4096;
-pub const RECYCLED_FRAME_CAPACITY: usize = 24;
+pub const RECYCLED_FRAME_CAPACITY: usize = 36;
 pub const USABLE: u64 = 0;
 pub const BOOTLOADER_RECLAIMABLE: u64 = 5;
 
@@ -145,21 +145,31 @@ impl<'a> FrameAllocator<'a> {
 
     /// Allocate the whole batch or leave the allocator untouched.
     pub fn allocate_batch<const N: usize>(&mut self) -> Option<[PhysicalFrame; N]> {
+        self.can_allocate(N)
+            .then(|| core::array::from_fn(|_| self.allocate().expect("reserved frame batch")))
+    }
+
+    /// Fill every slot with a frame or leave both the slots and allocator untouched.
+    pub fn allocate_into(&mut self, slots: &mut [Option<PhysicalFrame>]) -> Option<()> {
+        assert!(slots.iter().all(Option::is_none));
+        if !self.can_allocate(slots.len()) {
+            return None;
+        }
+        slots.fill_with(|| Some(self.allocate().expect("reserved frame batch")));
+        Some(())
+    }
+
+    fn can_allocate(&self, count: usize) -> bool {
         let mut available = self.recycled_count as u64 + (self.end - self.next) / FRAME_SIZE;
         for region in self.remaining.as_slice() {
-            if available >= N as u64 {
+            if available >= count as u64 {
                 break;
             }
             if region.kind == USABLE {
                 available += region.length / FRAME_SIZE;
             }
         }
-        if available < N as u64 {
-            return None;
-        }
-        Some(core::array::from_fn(|_| {
-            self.allocate().expect("reserved frame batch")
-        }))
+        available >= count as u64
     }
 
     /// Reissue one previously returned frame while preserving the other frames' order.
