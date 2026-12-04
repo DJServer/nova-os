@@ -527,9 +527,10 @@ pub(super) fn stage_package(
             .map_err(|_| TASK_BAD_ARGUMENT)?;
         let name = core::str::from_utf8(&stage.name[..stage.name_length])
             .map_err(|_| TASK_BAD_ARGUMENT)?;
+        let buffer = &raw const PACKAGE_STAGE;
         // SAFETY: The gate masks interrupts and the BSP owns staging and the disk.
         unsafe {
-            let bytes = &*(&raw const PACKAGE_STAGE);
+            let bytes = &*buffer;
             crate::storage::stage_package(
                 destination,
                 name,
@@ -602,8 +603,9 @@ pub(super) fn stage_package(
                 if end > stage.length {
                     return Err(TASK_BAD_ARGUMENT);
                 }
+                let buffer = &raw mut PACKAGE_STAGE;
                 // SAFETY: Interrupts are masked and this caller owns the stage.
-                let buffer = unsafe { &mut *(&raw mut PACKAGE_STAGE) };
+                let buffer = unsafe { &mut *buffer };
                 buffer[stage.written..end].copy_from_slice(bytes);
                 stage.written = end;
             }
