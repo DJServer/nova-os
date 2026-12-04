@@ -2,16 +2,22 @@ use crate::{input, output};
 
 const SELECT: u16 = 0x70;
 const DATA: u16 = 0x71;
+/// Status register D. Selecting it afterwards leaves the index on a register
+/// whose read has no side effects.
+const PARKED: u8 = 0x0d;
 
 /// Read the PC RTC as UTC.
+///
+/// Port 0x70 is write-only on PC chipsets, so the previous index and NMI mask
+/// cannot be read back. Every select keeps bit 7 clear, which leaves NMI
+/// delivery enabled as firmware hands it over.
 ///
 /// # Safety
 /// The bootstrap CPU must exclusively own the RTC ports with interrupts masked.
 /// The platform must supply the Q35 CMOS century byte.
 pub unsafe fn unix_seconds() -> Option<u64> {
-    let selector = input(SELECT);
-    let read = |register| {
-        output(SELECT, (selector & 0x80) | register);
+    let read = |register: u8| {
+        output(SELECT, register & 0x7f);
         input(DATA)
     };
     let result = (0..128).find_map(|_| {
@@ -25,7 +31,7 @@ pub unsafe fn unix_seconds() -> Option<u64> {
         let first = sample()?;
         (sample() == Some(first)).then(|| decode(first)).flatten()
     });
-    output(SELECT, selector);
+    output(SELECT, PARKED);
     result
 }
 
