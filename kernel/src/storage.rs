@@ -643,12 +643,7 @@ impl PackageVolume<'_, '_> {
         match self {
             Self::Legacy(volume) => {
                 let mut file = volume.open_binary(name).map_err(volume_error)?;
-                let info = file.info();
-                let bytes = scratch.get_mut(..info.bytes).ok_or(TASK_DISK_INVALID)?;
-                if file.read_at(0, bytes).map_err(|_| TASK_DISK_IO_ERROR)? != bytes.len() {
-                    return Err(TASK_DISK_IO_ERROR);
-                }
-                Ok(info)
+                file.read_verified(scratch).map_err(volume_error)
             }
             Self::Writable(volume) => Packages::open(volume)
                 .and_then(|mut packages| packages.read_binary(name, scratch))

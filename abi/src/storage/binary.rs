@@ -84,8 +84,20 @@ impl<D: BlockDevice> BinaryFile<'_, D> {
         self.info
     }
 
-    /// Copy the selected extent into the destination. A device failure can
-    /// occur after a prefix was copied.
+    /// Copy the whole payload into the start of `output` and check the
+    /// checksum of exactly the copied bytes. Use this to load an executable:
+    /// `open_binary` verified an earlier read, which a changing device need
+    /// not repeat.
+    pub fn read_verified(&mut self, output: &mut [u8]) -> Result<BinaryInfo, Error> {
+        let bytes = output.get_mut(..self.info.bytes).ok_or(Error::Invalid)?;
+        if self.read_at(0, bytes)? != bytes.len() || checksum(bytes) != self.info.checksum {
+            return Err(Error::Invalid);
+        }
+        Ok(self.info)
+    }
+
+    /// Copy the selected extent into the destination without verification.
+    /// A device failure can occur after a prefix was copied.
     pub fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, BlockError> {
         let offset = offset.min(self.info.bytes as u64) as usize;
         let length = output.len().min(self.info.bytes - offset);

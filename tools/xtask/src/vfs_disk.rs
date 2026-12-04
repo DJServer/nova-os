@@ -296,11 +296,8 @@ fn inventory(image: &[u8]) -> Result<Inventory> {
             let mut name = [0; MAX_NAME];
             if let Some(name) = storage_result(source.binary_name(slot, &mut name))? {
                 let mut file = storage_result(source.open_binary(name))?;
-                let info = file.info();
-                let mut bytes = vec![0; info.bytes];
-                if storage_result(file.read_at(0, &mut bytes))? != info.bytes {
-                    return Err(format!("truncated legacy binary {name}").into());
-                }
+                let mut bytes = vec![0; file.info().bytes];
+                let info = storage_result(file.read_verified(&mut bytes))?;
                 binaries.push((name.to_owned(), info, bytes));
             }
         }

@@ -331,3 +331,58 @@ fn interrupted_repository_batch_preserves_registry_and_can_retry() {
         );
     }
 }
+
+/// Returns different payload bytes after the first read of one sector.
+struct Changing {
+    sectors: Vec<Sector>,
+    target: usize,
+    reads: usize,
+}
+
+impl BlockDevice for &mut Changing {
+    fn read(&mut self, sector: u32) -> Result<Sector, BlockError> {
+        let mut bytes = *self
+            .sectors
+            .get(sector as usize)
+            .ok_or(BlockError::Device)?;
+        if sector as usize == self.target {
+            self.reads += 1;
+            if self.reads > 1 {
+                bytes[0] ^= 1;
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn write(&mut self, _: u32, _: &Sector) -> Result<(), BlockError> {
+        Err(BlockError::Device)
+    }
+}
+
+#[test]
+fn loading_verifies_the_bytes_it_copies() {
+    let mut disk = Disk::new();
+    let payload: Vec<u8> = (0..2 * SECTOR_BYTES).map(|i| (i * 7 + 3) as u8).collect();
+    let mut volume = Volume::open(&mut disk).unwrap();
+    let stored = volume.store_binary("app.npkg", &payload).unwrap();
+    let mut scratch = vec![0; MAX_BINARY_BYTES];
+    let mut file = volume.open_binary("app.npkg").unwrap();
+    assert_eq!(file.read_verified(&mut scratch), Ok(stored));
+    assert_eq!(&scratch[..payload.len()], &payload[..]);
+    assert_eq!(file.read_verified(&mut scratch[..1]), Err(Error::Invalid));
+
+    let target = disk
+        .sectors
+        .iter()
+        .position(|sector| sector[..] == payload[..SECTOR_BYTES])
+        .unwrap();
+    let mut device = Changing {
+        sectors: disk.sectors,
+        target,
+        reads: 0,
+    };
+    // open_binary checks the first read; the copy then sees altered bytes.
+    let mut volume = Volume::open(&mut device).unwrap();
+    let mut file = volume.open_binary("app.npkg").unwrap();
+    assert_eq!(file.read_verified(&mut scratch), Err(Error::Invalid));
+}
