@@ -97,7 +97,21 @@ impl<D: BlockDevice> Volume<D> {
                 return Ok((Snapshot::Current(index, catalog.generation), directory));
             }
         }
-        self.open_legacy_directory(headers.iter().all(|sector| *sector == [0; SECTOR_BYTES]))
+        let opened =
+            self.open_legacy_directory(headers.iter().all(|sector| *sector == [0; SECTOR_BYTES]))?;
+        // A legacy directory is the predecessor of the first packed generation
+        // only. Once a later packed generation committed, it is stale.
+        let newest = catalogs
+            .iter()
+            .flatten()
+            .map(|catalog| catalog.generation)
+            .max();
+        if let (Snapshot::Legacy(generation), Some(newest)) = (opened.0, newest)
+            && newest > next_generation(generation)?
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(opened)
     }
 
     fn open_legacy_directory(

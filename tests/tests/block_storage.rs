@@ -152,3 +152,31 @@ fn full_size_files_are_listed_and_cannot_grow_past_the_limit() {
     assert_eq!(decoded.entries().next().unwrap().size, MAX_SAVED_FILE_TEXT);
     assert_eq!(directory.find("max.txt").unwrap().text(), full_file);
 }
+
+#[test]
+fn stale_fs3_directory_is_not_revived_after_later_fs4_generations() {
+    let mut disk = Disk::new();
+    let mut legacy = Directory::new();
+    legacy.write("legacy.txt", b"from FS3").unwrap();
+    for (sector, bytes) in DIRECTORY_SECTORS[0]
+        .into_iter()
+        .zip(legacy.encode(7).unwrap())
+    {
+        disk.sectors[sector as usize] = bytes;
+    }
+    let mut volume = Volume::open(&mut disk).unwrap();
+    for text in [&b"first"[..], b"second"] {
+        volume
+            .update_directory(|directory| directory.write("legacy.txt", text))
+            .unwrap();
+    }
+
+    // Both FS4 generations are damaged; FS3 is two generations behind.
+    for catalog in CATALOG_SECTORS {
+        disk.sectors[(catalog + 1) as usize][0] ^= 1;
+    }
+    assert!(matches!(
+        Volume::open(&mut disk).unwrap().read_directory(),
+        Err(Error::Invalid)
+    ));
+}
