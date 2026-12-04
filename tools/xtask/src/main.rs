@@ -123,9 +123,11 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         Some("serial-console-fault-probe") => {
             (Some("serial-console-probe"), Some("user-kernel-read-probe"))
         }
-        Some("serial-console-invalid-hello-probe" | "serial-console-storage-probe") => {
-            (Some("serial-console-probe"), None)
-        }
+        Some(
+            "serial-console-invalid-hello-probe"
+            | "serial-console-storage-probe"
+            | "serial-console-udp-probe",
+        ) => (Some("serial-console-probe"), None),
         Some("serial-console-launch-fault-probe") => {
             (Some("serial-console-probe"), Some("launch-fault-probe"))
         }
@@ -1292,7 +1294,7 @@ fn main() -> Result<()> {
                 console::test_package_dependencies(&console_image, &artifact("nova-echo", None))?;
                 let udp = Path::new(OUTPUT).join("udp.elf");
                 fs::copy(artifact("nova-udp", None), &udp)?;
-                let udp_image = image_with_apps(Some("serial-console-probe"), &[udp])?;
+                let udp_image = image_with_apps(Some("serial-console-udp-probe"), &[udp])?;
                 console::test_udp(&udp_image)?;
                 let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
                 console::test_storage_acceptance(&storage_image)?;
