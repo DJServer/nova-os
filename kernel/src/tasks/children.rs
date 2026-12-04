@@ -6,8 +6,9 @@ use nova_abi::{
     ramfs::{MAX_NAME, valid_name},
     storage::{
         files::{MAX_FILE_READ_CHUNK, MAX_FILE_TEXT, MAX_FILE_WRITE_CHUNK},
-        installed::MAX_LIST_BYTES as PACKAGE_LIST_BYTES,
+        installed::MAX_LIST_BYTES as LEGACY_PACKAGE_LIST_BYTES,
         listing::{Listing, MAX_LIST_BYTES},
+        vfs_packages::MAX_LIST_BYTES as PACKAGE_LIST_BYTES,
     },
     user::{
         EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE,
@@ -334,7 +335,7 @@ pub(super) fn list_files(
     })
 }
 
-fn check_file_access(index: usize, writing: bool) -> Result<(), u64> {
+pub(super) fn check_file_access(index: usize, writing: bool) -> Result<(), u64> {
     let child = index.checked_sub(FIRST_CHILD_SLOT).ok_or(TASK_DENIED)?;
     with_runtime(|runtime| {
         (runtime.program == Program::Shell
@@ -550,10 +551,10 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
             .as_mut()
             .expect("package caller must be live");
         match operation {
-            PACKAGE_LIST if size == PACKAGE_LIST_BYTES => {
+            PACKAGE_LIST if matches!(size, PACKAGE_LIST_BYTES | LEGACY_PACKAGE_LIST_BYTES) => {
                 let mut listing = [0; PACKAGE_LIST_BYTES];
                 // SAFETY: The shell is alone on the BSP and the gate masks interrupts.
-                let length = unsafe { crate::storage::list_packages(&mut listing)? };
+                let length = unsafe { crate::storage::list_packages(&mut listing[..size])? };
                 shell.with_stack(window, |page| {
                     page.write_bytes(offset, &listing[..=length])
                         .map_err(|_| TASK_BAD_ARGUMENT)

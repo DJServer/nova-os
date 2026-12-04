@@ -19,6 +19,21 @@ use nova_abi::{
 use crate::{OUTPUT, Result, read_regular};
 
 pub fn prepare(path: &Path) -> Result<PathBuf> {
+    let path = disk_path(path)?;
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => {
+            file.set_len(DISK_BYTES)?;
+            file.write_all(&header())?;
+            file.sync_all()?;
+            println!("Created data disk {}", path.display());
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => validate(&path)?,
+        Err(error) => return Err(error.into()),
+    }
+    Ok(path)
+}
+
+pub fn disk_path(path: &Path) -> Result<PathBuf> {
     let path = match path.canonicalize() {
         Ok(path) => path,
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -28,9 +43,13 @@ pub fn prepare(path: &Path) -> Result<PathBuf> {
         }
         Err(error) => return Err(error.into()),
     };
-    let output = fs::canonicalize(OUTPUT)?;
+    let root = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
+    let output = root.join(OUTPUT);
+    let output = output.canonicalize().unwrap_or(output);
     for name in [
         "serial-console.img",
+        "serial-console-vfs-probe.img",
+        "novaos.img",
         "staging.img",
         "ramfs.bin",
         "vars.fd",
@@ -44,16 +63,6 @@ pub fn prepare(path: &Path) -> Result<PathBuf> {
         {
             return Err("the data disk path conflicts with a generated console file".into());
         }
-    }
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut file) => {
-            file.set_len(DISK_BYTES)?;
-            file.write_all(&header())?;
-            file.sync_all()?;
-            println!("Created data disk {}", path.display());
-        }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => validate(&path)?,
-        Err(error) => return Err(error.into()),
     }
     Ok(path)
 }
@@ -85,7 +94,7 @@ pub fn lock_disk(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-struct DiskFile(File);
+pub struct DiskFile(pub File);
 
 impl BlockDevice for DiskFile {
     fn read(&mut self, sector: u32) -> std::result::Result<Sector, BlockError> {
@@ -120,6 +129,9 @@ pub fn store_binary(path: &Path, name: &str, bytes: &[u8]) -> Result<BinaryInfo>
     if !valid_name(name) || !(1..=MAX_BINARY_BYTES).contains(&bytes.len()) {
         return Err("invalid binary name or size".into());
     }
+    if crate::vfs_disk::recognized_image(path)? {
+        return crate::vfs_disk::put_binary(path, name, bytes);
+    }
     let path = prepare(path)?;
     let _disk_lock = lock_disk(&path)?;
     let file = OpenOptions::new().read(true).write(true).open(&path)?;
@@ -143,22 +155,90 @@ pub fn store_binary(path: &Path, name: &str, bytes: &[u8]) -> Result<BinaryInfo>
 }
 
 pub fn attach(command: &mut Command, path: &Path) -> Result<()> {
-    let path = path
-        .to_str()
-        .ok_or("data disk path must be UTF-8")?
-        .replace(',', ",,");
+    attach_at(
+        command,
+        path,
+        "nova-store",
+        "nova-data",
+        "0x170",
+        "0x376",
+        15,
+    )
+}
+
+pub fn attach_vfs(command: &mut Command, path: &Path) -> Result<()> {
+    let path = qemu_path(path)?;
+    attach_virtio(command, &path, false);
+    Ok(())
+}
+
+pub fn attach_vfs_ata(command: &mut Command, path: &Path) -> Result<()> {
+    attach_at(
+        command,
+        path,
+        "nova-vfs",
+        "nova-volume",
+        "0x1e8",
+        "0x3ee",
+        11,
+    )
+}
+
+pub fn attach_readonly_vfs(command: &mut Command, path: &Path) -> Result<()> {
+    let path = qemu_path(path)?;
+    attach_virtio(command, &path, true);
+    Ok(())
+}
+
+pub fn attach_vfs_fault(command: &mut Command, path: &Path, config: &Path) -> Result<()> {
+    let config = qemu_path(config)?;
+    let path = qemu_path(path)?;
+    attach_virtio(command, &format!("blkdebug:{config}:{path}"), false);
+    Ok(())
+}
+
+fn attach_virtio(command: &mut Command, file: &str, readonly: bool) {
+    let readonly = if readonly { "on" } else { "off" };
     command
-        .args([
-            "-device",
-            "isa-ide,id=nova-store,iobase=0x170,iobase2=0x376,irq=15",
-        ])
         .arg("-drive")
         .arg(format!(
-            "if=none,id=nova-data,format=raw,snapshot=off,file={path}"
+            "if=none,id=nova-volume,format=raw,snapshot=off,cache=writeback,readonly={readonly},file={file}"
         ))
         .args([
             "-device",
-            "ide-hd,bus=nova-store.0,drive=nova-data,rerror=report,werror=report",
+            "virtio-blk-pci,drive=nova-volume,disable-modern=on,disable-legacy=off,vectors=0",
         ]);
+}
+
+fn qemu_path(path: &Path) -> Result<String> {
+    Ok(path
+        .to_str()
+        .ok_or("data disk path must be UTF-8")?
+        .replace(',', ",,"))
+}
+
+fn attach_at(
+    command: &mut Command,
+    path: &Path,
+    controller: &str,
+    drive: &str,
+    base: &str,
+    control: &str,
+    irq: u8,
+) -> Result<()> {
+    let path = qemu_path(path)?;
+    command
+        .arg("-device")
+        .arg(format!(
+            "isa-ide,id={controller},iobase={base},iobase2={control},irq={irq}"
+        ))
+        .arg("-drive")
+        .arg(format!(
+            "if=none,id={drive},format=raw,snapshot=off,file={path}"
+        ))
+        .arg("-device")
+        .arg(format!(
+            "ide-hd,bus={controller}.0,drive={drive},rerror=report,werror=report"
+        ));
     Ok(())
 }

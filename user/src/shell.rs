@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use nova_abi::{args, ramfs, storage::installed, user};
+use nova_abi::{args, ramfs, storage::vfs_packages, user};
 
 core::arch::global_asm!(
     include_str!("shell.S"),
@@ -46,7 +46,7 @@ core::arch::global_asm!(
     package_dependency_unsatisfied = const user::TASK_PACKAGE_DEPENDENCY_UNSATISFIED,
     package_dependency_cycle = const user::TASK_PACKAGE_DEPENDENCY_CYCLE,
     package_required = const user::TASK_PACKAGE_REQUIRED,
-    package_list_bytes = const installed::MAX_LIST_BYTES,
+    package_list_bytes = const vfs_packages::MAX_LIST_BYTES,
     file_exists = const user::TASK_FILE_EXISTS,
     disk_packet_bytes = const (args::MAX_ARGUMENT_BYTES + ramfs::MAX_NAME),
     spawn_writer = const user::TASK_SPAWN_FILE_WRITER,

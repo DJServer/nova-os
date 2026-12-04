@@ -1,5 +1,7 @@
 # Persistent data disk
 
+This specification describes the legacy ATA compatibility format. The separate writable namespace and package backend are documented in the [VFS data volume specification](VFS-DATA.md).
+
 The optional raw image is a separate writable drive on the QEMU ISA IDE controller at I/O bases `0x170` and `0x376`. The boot image keeps its snapshot overlay. The data image writes through to its backing file when the guest requests a cache flush. The HAL selects the ATA master and polls single-sector LBA28 transfers with bounded waits. [QEMU invocation reference](https://www.qemu.org/docs/master/system/qemu-manpage.html)
 
 New images are 4 MiB. The host accepts legacy 1 MiB images and extends them on the first binary import. Note and file sectors keep their existing positions.

@@ -1,0 +1,13 @@
+# 0069 Use Virtio-blk for the writable data volume
+
+`cargo xtask console --volume IMAGE` presents the existing raw `NOVA-V01` image as a Virtio PCI block device. `--volume-ata IMAGE` selects the dedicated ATA controller for the same image. The legacy `--disk IMAGE` interface stays on its own ATA controller and can run alongside either writable-volume transport. VFS file and package code share one writable-disk adapter and the on-disk format is transport-independent.
+
+Use the legacy PCI I/O interface on QEMU's transitional device family, as the existing Virtio network driver does. The driver accepts one supported block function on bus zero. It requires firmware-enabled I/O and a legacy BAR0 and rejects active MSI-X, modern-only block devices, and multiple block candidates. If no Virtio block device is present, the kernel tries the dedicated ATA volume. A present but unsupported, failed or unformatted Virtio disk reports an error instead of selecting a different volume. [Virtio 1.2 PCI transport and block device](https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html)
+
+The HAL disables INTx and bus mastering before reset and queue setup. It uses one split queue with one request outstanding, polled on the BSP with interrupts masked. A four-page reservation in the mapped kernel image holds the aligned ring, request header, bounce sector and status byte. It stays out of the allocator for the life of the kernel. Validate the queue size, physical extent, configured capacity and completion index and descriptor before using them. Do not issue any request outside the device capacity. A timeout or malformed completion disables bus mastering and retires the driver for that boot. A completed request bearing a device I/O error can be retried.
+
+Negotiate read-only and flush support. Require flush on writable devices. A successful block-device write requires a completed data write followed by a completed flush. A failed flush returns an I/O error and leaves recovery to the volume's existing catalog and registry rules. A read-only device serves reads and rejects mutations before queue submission. The driver has no writeback cache, batching, interrupt mode, hotplug, or modern PCI capability transport. GPT and block caching are separate milestones.
+
+QEMU tests inject a one-time flush failure after a write has reached the backing backend. The guest must report the error, find no published directory and succeed when retrying. A read-only guest must list the existing files, reject mutation and preserve the image byte for byte. [QEMU blkdebug](https://www.qemu.org/docs/master/devel/testing/blkdebug.html)
+
+[ADR 0070](0070-gpt-data-partition.md) adds GPT discovery over the same controllers.

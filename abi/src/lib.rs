@@ -14,6 +14,7 @@ pub mod repository;
 pub mod scrollback;
 pub mod storage;
 pub mod user;
+pub mod vfs;
 
 pub const FRAME_SIZE: u64 = 4096;
 pub const RECYCLED_FRAME_CAPACITY: usize = 416;

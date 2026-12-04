@@ -1297,8 +1297,13 @@ pub fn test_repository(echo: &Path) -> Result<()> {
     crate::https::build_repository(&fixture.root(), &public, &executable)?;
     let image = crate::image_with_apps(Some("serial-console-repository-probe"), &[executable])?;
     let backing = storage::prepare(&fixture.path("data.img"))?;
-    let mut guest =
-        open_repository_shell(&image, "https-repository", &backing, fixture.trusted_port)?;
+    let mut guest = open_repository_shell(
+        &image,
+        "https-repository",
+        &backing,
+        fixture.trusted_port,
+        false,
+    )?;
 
     let download = b"run-repo repo.elf packages.nova.test echo 1.0.0 inbox.npkg\r";
     let mut prompt = 1;
@@ -1353,9 +1358,19 @@ pub fn test_repository(echo: &Path) -> Result<()> {
     )
 }
 
-fn open_repository_shell(image: &Path, case: &str, backing: &Path, port: u16) -> Result<Guest> {
+fn open_repository_shell(
+    image: &Path,
+    case: &str,
+    backing: &Path,
+    port: u16,
+    writable: bool,
+) -> Result<Guest> {
     let mut command = qemu(image, 128)?;
-    storage::attach(&mut command, backing)?;
+    if writable {
+        storage::attach_vfs(&mut command, backing)?;
+    } else {
+        storage::attach(&mut command, backing)?;
+    }
     crate::attach_network(&mut command, crate::HOST_NETWORK);
     let mut guest = Guest::start_configured(command, image, case, false)?;
     guest.prompt(1)?;
@@ -1370,7 +1385,7 @@ fn open_repository_shell(image: &Path, case: &str, backing: &Path, port: u16) ->
     Ok(guest)
 }
 
-pub fn test_repository_dependencies(echo: &Path) -> Result<()> {
+pub fn test_repository_dependencies(echo: &Path, writable: bool) -> Result<()> {
     use crate::repository::{self, Scratch, Validity};
     use nova_abi::package::{Dependencies, Dependency};
 
@@ -1426,14 +1441,20 @@ pub fn test_repository_dependencies(echo: &Path) -> Result<()> {
     let executable = Path::new(crate::OUTPUT).join("repo.elf");
     crate::https::build_repository(&fixture.root(), &public, &executable)?;
     let image = crate::image_with_apps(Some("serial-console-repository-probe"), &[executable])?;
-    let backing = storage::prepare(&fixture.path("data.img"))?;
+    let mut backing = fixture.path("data.img");
+    let case = if writable {
+        crate::vfs_disk::create(&backing, crate::vfs_disk::Format::Raw)?;
+        for (filename, name) in [("extra-a.npkg", "extra-a"), ("extra-b.npkg", "extra-b")] {
+            let package = encode(filename, name, "1.0.0", &[])?;
+            storage::store_binary(&backing, filename, &fs::read(package)?)?;
+        }
+        "vfs-repository"
+    } else {
+        backing = storage::prepare(&backing)?;
+        "repository-dependencies"
+    };
     storage::store_binary(&backing, "base-old.npkg", &fs::read(older)?)?;
-    let mut guest = open_repository_shell(
-        &image,
-        "repository-dependencies",
-        &backing,
-        fixture.trusted_port,
-    )?;
+    let mut guest = open_repository_shell(&image, case, &backing, fixture.trusted_port, writable)?;
 
     let install = b"run-repo repo.elf packages.nova.test app 1.0.0\r";
     let mut prompt = 1;
@@ -1469,16 +1490,25 @@ pub fn test_repository_dependencies(echo: &Path) -> Result<()> {
     )?;
     check(b"pkg list\r", "pkg list\r\nbase 1.0.0\r\n")?;
     fs::write(&dependency, bytes)?;
+    if writable {
+        check(b"pkg install extra-a.npkg\r", "Package installed.\r\n")?;
+        check(b"pkg install extra-b.npkg\r", "Package installed.\r\n")?;
+    }
     check(install, "Repository: installed app 1.0.0.\r\n")?;
-    check(
-        b"pkg list\r",
-        "base 1.10.0\r\napp 1.0.0\r\nhelper 1.0.0\r\n",
-    )?;
+    let installed = if writable {
+        "base 1.10.0\r\nextra-a 1.0.0\r\nextra-b 1.0.0\r\napp 1.0.0\r\nhelper 1.0.0\r\n"
+    } else {
+        "base 1.10.0\r\napp 1.0.0\r\nhelper 1.0.0\r\n"
+    };
+    check(b"pkg list\r", installed)?;
     check(install, "Repository: app 1.0.0 already installed.\r\n")?;
     guest.send(b"exit\r")?;
     guest.prompt(4)?;
     guest.send(b"halt\r")?;
     guest.exit(59)?;
+    if writable {
+        return verify_vfs_registry(&image, &backing, installed, fixture.trusted_port, install);
+    }
     check_package_commands(
         &image,
         &backing,
@@ -1488,6 +1518,59 @@ pub fn test_repository_dependencies(echo: &Path) -> Result<()> {
             "dependencies ready\r\nProgram exited.\r\n",
         )],
     )
+}
+
+fn verify_vfs_registry(
+    disk: &Path,
+    backing: &Path,
+    installed: &str,
+    port: u16,
+    install: &[u8],
+) -> Result<()> {
+    if crate::vfs_disk::remove_binary(backing, "base-old.npkg").is_ok() {
+        return Err("the VFS package backend released its rollback source".into());
+    }
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, backing)?;
+    let mut guest = Guest::start_configured(command, disk, "vfs-repository-reboot", false)?;
+    guest.prompt(1)?;
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (b"pkg list\r", installed),
+            (
+                b"pkg run app dependencies ready\r",
+                "dependencies ready\r\nProgram exited.\r\n",
+            ),
+            (
+                b"pkg remove base\r",
+                "Package is required by another package.\r\n",
+            ),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+
+    crate::vfs_disk::damage_package_snapshot(backing)?;
+    let mut guest = open_repository_shell(disk, "vfs-repository-recovery", backing, port, true)?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (
+                b"pkg list\r",
+                "base 1.0.0\r\nextra-a 1.0.0\r\nextra-b 1.0.0\r\n",
+            ),
+            (b"pkg run app\r", "Package not found.\r\n"),
+            (install, "Repository: installed app 1.0.0.\r\n"),
+            (b"pkg list\r", installed),
+        ],
+    )?;
+    guest.send(b"exit\r")?;
+    guest.prompt(4)?;
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
 }
 
 pub fn test_keyboard(disk: &Path) -> Result<()> {
@@ -1996,6 +2079,503 @@ pub fn test_package_dependencies(disk: &Path, echo: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn test_vfs(disk: &Path, app_bytes: u64) -> Result<()> {
+    let mut guest = Guest::start(disk, "vfs-boot-mount")?;
+    guest.prompt(1)?;
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    let size = format!("{app_bytes} bytes\r\n");
+    let requests = [
+        (b"run fs.elf vfs-ls /\r".as_slice(), "boot\r\n", true),
+        (
+            b"run fs.elf vfs-ls /boot\r",
+            "shell.elf\r\nhello.elf\r\nfs.elf\r\n",
+            true,
+        ),
+        (b"run fs.elf vfs-size /boot/fs.elf\r", &size, true),
+        (
+            b"run fs.elf vfs-size /boot/../fs.elf\r",
+            "VFS operation failed: InvalidPath\r\n",
+            false,
+        ),
+        (
+            b"run fs.elf vfs-size /boot\r",
+            "VFS operation failed: IsDirectory\r\n",
+            false,
+        ),
+        (
+            b"run fs.elf vfs-size /boot/missing\r",
+            "VFS operation failed: NotFound\r\n",
+            false,
+        ),
+        (b"run fs.elf vfs-size /boot/fs.elf\r", &size, true),
+    ];
+    for (index, (input, expected, success)) in requests.into_iter().enumerate() {
+        let trace = guest.command_at_prompt(SHELL_PROMPT, input, index + 1)?;
+        let trace = without_child_wait(&trace, index + 2);
+        let completion = if success {
+            "Program exited.\r\n"
+        } else {
+            "Program returned an error. Status 0x0000000000000001\r\n"
+        };
+        if !trace.contains(&format!("\n{expected}")) || !trace.ends_with(completion) {
+            return Err(format!("unexpected VFS response. See {}", guest.log.display()).into());
+        }
+    }
+    halt_storage_shell(guest)
+}
+
+pub fn test_vfs_data(disk: &Path, app_bytes: u64) -> Result<()> {
+    use nova_abi::storage::data::HEADER_SECTORS;
+
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let backing = disk.with_extension(format!("vfs-data-{nonce}.img"));
+    let legacy = storage::prepare(&disk.with_extension(format!("vfs-legacy-{nonce}.img")))?;
+    crate::vfs_disk::create(&backing, crate::vfs_disk::Format::Raw)?;
+    let mut guest = start_data_shell(disk, "vfs-data-write", &legacy, &backing, false)?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (b"run fs.elf vfs-ls /\r", "boot\r\ndata\r\n"),
+            (b"save legacy on second controller\r", "Saved.\r\n"),
+            (
+                b"run fs.elf vfs-mkdir /data/a\r",
+                "VFS operation failed: Denied\r\n",
+            ),
+            (
+                b"run-write fs.elf vfs-rm /data/system/registry\r",
+                "VFS operation failed: Denied\r\n",
+            ),
+            (
+                b"run-write fs.elf vfs-mkdir /data/a\r",
+                "VFS operation completed.\r\n",
+            ),
+            (
+                b"run-write fs.elf vfs-mkdir /data/a/b\r",
+                "VFS operation completed.\r\n",
+            ),
+            (
+                b"run-write fs.elf vfs-cp /boot/fs.elf /data/a/b/x\r",
+                "VFS operation completed.\r\n",
+            ),
+            (
+                b"run-write fs.elf vfs-rm /data/a\r",
+                "VFS operation failed: NotEmpty\r\n",
+            ),
+            (
+                b"run-write fs.elf vfs-mv /data/a/b/x /boot/x\r",
+                "VFS operation failed: CrossMount\r\n",
+            ),
+            (
+                b"run-write fs.elf vfs-mv /data/a/b/x /data/a/x\r",
+                "VFS operation completed.\r\n",
+            ),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+
+    let exact = format!("Matched {app_bytes} bytes.\r\n");
+    let mut guest = start_data_shell(disk, "vfs-data-reboot", &legacy, &backing, false)?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (b"load\r", "legacy on second controller\r\n"),
+            (b"run fs.elf vfs-cmp /boot/fs.elf /data/a/x\r", &exact),
+            (
+                b"run fs.elf vfs-size /data/a/b/x\r",
+                "VFS operation failed: NotFound\r\n",
+            ),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+
+    let mut guest = start_data_shell(disk, "vfs-data-ata-reboot", &legacy, &backing, true)?;
+    vfs_commands(
+        &mut guest,
+        &[(b"run fs.elf vfs-cmp /boot/fs.elf /data/a/x\r", &exact)],
+    )?;
+    halt_storage_shell(guest)?;
+
+    let mut file = fs::File::open(&backing)?;
+    let mut newest = (0, 0);
+    for sector in HEADER_SECTORS {
+        file.seek(SeekFrom::Start(u64::from(sector) * SECTOR_BYTES as u64 + 8))?;
+        let mut generation = [0; 8];
+        file.read_exact(&mut generation)?;
+        newest = newest.max((u64::from_le_bytes(generation), sector));
+    }
+    drop(file);
+    write_test_sector(&backing, newest.1, &[0; SECTOR_BYTES])?;
+    let mut guest = start_data_shell(disk, "vfs-data-recovery", &legacy, &backing, false)?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (b"run fs.elf vfs-cmp /boot/fs.elf /data/a/b/x\r", &exact),
+            (
+                b"run fs.elf vfs-size /data/a/x\r",
+                "VFS operation failed: NotFound\r\n",
+            ),
+            (
+                b"run-write fs.elf vfs-rm /data/a/b/x\r",
+                "VFS operation completed.\r\n",
+            ),
+            (
+                b"run-write fs.elf vfs-rm /data/a/b\r",
+                "VFS operation completed.\r\n",
+            ),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+    fs::remove_file(backing)?;
+    fs::remove_file(legacy)?;
+    Ok(())
+}
+
+pub fn test_gpt(disk: &Path, app_bytes: u64, echo: &Path) -> Result<()> {
+    use crate::vfs_disk::{self, GPT_SECTORS, GPT_START};
+    use nova_abi::storage::{
+        block::{BlockDevice, Extent},
+        gpt::{self, DATA_TYPE, Partition},
+        media::VOLUME_SECTORS,
+    };
+
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let backing = disk.with_extension(format!("gpt-data-{nonce}.img"));
+    vfs_disk::create(&backing, vfs_disk::Format::Gpt)?;
+    let last = GPT_START + VOLUME_SECTORS - 1;
+    // Add two neighboring partitions to this closed test image and seed their
+    // sectors nearest to the volume. The volume's own bytes remain in place.
+    let mut device = storage::DiskFile(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&backing)?,
+    );
+    let entries = [
+        Partition {
+            kind: [1; 16],
+            id: [2; 16],
+            extent: Extent::new(1024, GPT_START - 1, GPT_SECTORS).unwrap(),
+        },
+        Partition {
+            kind: DATA_TYPE,
+            id: [3; 16],
+            extent: Extent::new(GPT_START, last, GPT_SECTORS).unwrap(),
+        },
+        Partition {
+            kind: [1; 16],
+            id: [4; 16],
+            extent: Extent::new(last + 1, last + 128, GPT_SECTORS).unwrap(),
+        },
+    ];
+    gpt::format(&mut device, GPT_SECTORS, [5; 16], &entries)
+        .map_err(|error| format!("GPT fixture: {error:?}"))?;
+    device
+        .write((GPT_START - 1) as u32, &[0x33; SECTOR_BYTES])
+        .map_err(|error| format!("{error:?}"))?;
+    device
+        .write((last + 1) as u32, &[0x55; SECTOR_BYTES])
+        .map_err(|error| format!("{error:?}"))?;
+    drop(device);
+
+    let package = crate::package::encode(echo, "gpt-app", "1.0.0".parse()?)?;
+    storage::store_binary(&backing, "gpt.npkg", &package)?;
+    let before = fs::read(&backing)?;
+    let partition = GPT_START as usize * SECTOR_BYTES..(last as usize + 1) * SECTOR_BYTES;
+    let unchanged_outside = |snapshot: &[u8]| -> Result<()> {
+        let after = fs::read(&backing)?;
+        if snapshot[..partition.start] != after[..partition.start]
+            || snapshot[partition.end..] != after[partition.end..]
+        {
+            return Err("GPT metadata or a neighboring partition changed".into());
+        }
+        Ok(())
+    };
+
+    let expected = format!("VFS volume: GPT LBAs {GPT_START}-{last} (both tables).");
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = start_gpt_shell(disk, "gpt-write", command, &expected, true)?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (b"run fs.elf vfs-ls /\r", "boot\r\ndata\r\n"),
+            (
+                b"run-write fs.elf vfs-mkdir /data/gpt\r",
+                "VFS operation completed.\r\n",
+            ),
+            (
+                b"run-write fs.elf vfs-cp /boot/fs.elf /data/gpt/fs\r",
+                "VFS operation completed.\r\n",
+            ),
+            (b"pkg install gpt.npkg\r", "Package installed.\r\n"),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+    unchanged_outside(&before)?;
+
+    let exact = format!("Matched {app_bytes} bytes.\r\n");
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = start_gpt_shell(disk, "gpt-reboot", command, &expected, true)?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (b"run fs.elf vfs-cmp /boot/fs.elf /data/gpt/fs\r", &exact),
+            (
+                b"pkg run gpt-app gpt package persisted\r",
+                "gpt package persisted\r\nProgram exited.\r\n",
+            ),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+
+    write_test_sector(&backing, 1, &[0; SECTOR_BYTES])?;
+    let degraded = fs::read(&backing)?;
+    let expected = format!("VFS volume: GPT LBAs {GPT_START}-{last} (backup table).");
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs_ata(&mut command, &backing)?;
+    let mut guest = start_gpt_shell(disk, "gpt-backup-ata", command, &expected, false)?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (b"run fs.elf vfs-cmp /boot/fs.elf /data/gpt/fs\r", &exact),
+            (
+                b"run-write fs.elf vfs-mkdir /data/gpt/backup\r",
+                "VFS operation completed.\r\n",
+            ),
+            (b"pkg list\r", "gpt-app 1.0.0\r\n"),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+    unchanged_outside(&degraded)?;
+
+    let mut invalid = fs::read(&backing)?;
+    invalid[SECTOR_BYTES..2 * SECTOR_BYTES]
+        .copy_from_slice(&before[SECTOR_BYTES..2 * SECTOR_BYTES]);
+    let disk_last = GPT_SECTORS as usize - 1;
+    for (header, entries) in [(1, 2), (disk_last, disk_last - 32)] {
+        let array = &mut invalid[entries * SECTOR_BYTES..(entries + 32) * SECTOR_BYTES];
+        // The CRCs will validate, but the data partition now overlaps its successor.
+        array[128 + 40..128 + 48].copy_from_slice(&(last + 1).to_le_bytes());
+        let checksum = gpt::crc32(array);
+        let header = &mut invalid[header * SECTOR_BYTES..(header + 1) * SECTOR_BYTES];
+        header[88..92].copy_from_slice(&checksum.to_le_bytes());
+        header[16..20].fill(0);
+        let checksum = gpt::crc32(&header[..92]);
+        header[16..20].copy_from_slice(&checksum.to_le_bytes());
+    }
+    fs::write(&backing, &invalid)?;
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = start_gpt_shell(
+        disk,
+        "gpt-rejected",
+        command,
+        "VFS volume rejected: Gpt(NoValidCopy).",
+        true,
+    )?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (
+                b"run-write fs.elf vfs-mkdir /data/rejected\r",
+                "VFS operation failed: InvalidDisk\r\n",
+            ),
+            (b"pkg list\r", "Invalid data disk or record.\r\n"),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+    if fs::read(&backing)? != invalid {
+        return Err("guest changed a rejected GPT image".into());
+    }
+    fs::remove_file(backing)?;
+    Ok(())
+}
+
+fn start_gpt_shell(
+    disk: &Path,
+    case: &str,
+    command: Command,
+    expected: &str,
+    virtio: bool,
+) -> Result<Guest> {
+    let mut guest = Guest::start_configured(command, disk, case, false)?;
+    let boot = guest.prompt(1)?;
+    let capacity = crate::vfs_disk::GPT_SECTORS;
+    let has_virtio = boot.lines().any(|line| {
+        line.starts_with("VFS disk: Virtio-blk PCI ")
+            && line.ends_with(&format!("{capacity} sectors, flush enabled."))
+    });
+    if !boot.lines().any(|line| line == expected) || virtio != has_virtio {
+        return Err(format!(
+            "expected GPT mount result {expected:?}. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    Ok(guest)
+}
+
+fn start_data_shell(
+    disk: &Path,
+    case: &str,
+    legacy: &Path,
+    backing: &Path,
+    ata: bool,
+) -> Result<Guest> {
+    let mut command = qemu(disk, 128)?;
+    storage::attach(&mut command, legacy)?;
+    if ata {
+        storage::attach_vfs_ata(&mut command, backing)?;
+    } else {
+        storage::attach_vfs(&mut command, backing)?;
+    }
+    start_vfs_shell(disk, case, command, (!ata).then_some("flush enabled."))
+}
+
+pub fn test_virtio_blk_errors(disk: &Path) -> Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let backing = disk.with_extension(format!("virtio-blk-errors-{nonce}.img"));
+    let config = backing.with_extension("conf");
+    crate::vfs_disk::create(&backing, crate::vfs_disk::Format::Raw)?;
+    fs::write(
+        &config,
+        b"\
+[set-state]\n\
+event = \"write_aio\"\n\
+state = \"1\"\n\
+new_state = \"2\"\n\
+\n\
+[inject-error]\n\
+event = \"flush_to_disk\"\n\
+iotype = \"flush\"\n\
+state = \"2\"\n\
+errno = \"5\"\n\
+once = \"on\"\n",
+    )?;
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs_fault(&mut command, &backing, &config)?;
+    let mut guest = start_vfs_shell(
+        disk,
+        "virtio-blk-flush-error",
+        command,
+        Some("flush enabled."),
+    )?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (
+                b"run-write fs.elf vfs-mkdir /data/retry\r",
+                "VFS operation failed: Device\r\n",
+            ),
+            (
+                b"run fs.elf vfs-ls /data/retry\r",
+                "VFS operation failed: NotFound\r\n",
+            ),
+            (
+                b"run-write fs.elf vfs-mkdir /data/retry\r",
+                "VFS operation completed.\r\n",
+            ),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+
+    let before = fs::read(&backing)?;
+    let mut command = qemu(disk, 128)?;
+    storage::attach_readonly_vfs(&mut command, &backing)?;
+    let mut guest = start_vfs_shell(disk, "virtio-blk-read-only", command, Some("read-only."))?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (b"run fs.elf vfs-ls /data\r", "system\r\nretry\r\n"),
+            (
+                b"run-write fs.elf vfs-mkdir /data/refused\r",
+                "VFS operation failed: Device\r\n",
+            ),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+    if fs::read(&backing)? != before {
+        return Err("read-only Virtio guest changed its backing image".into());
+    }
+    fs::remove_file(config)?;
+    fs::remove_file(backing)?;
+    Ok(())
+}
+
+fn start_vfs_shell(
+    disk: &Path,
+    case: &str,
+    command: Command,
+    virtio_mode: Option<&str>,
+) -> Result<Guest> {
+    let mut guest = Guest::start_configured(command, disk, case, false)?;
+    let boot = guest.prompt(1)?;
+    let marker = boot
+        .lines()
+        .find(|line| line.starts_with("VFS disk: Virtio-blk PCI "));
+    match (virtio_mode, marker) {
+        (Some(mode), Some(line)) if line.ends_with(&format!("32768 sectors, {mode}")) => {}
+        (None, None) => {}
+        _ => {
+            return Err(format!(
+                "unexpected writable-volume transport. See {}",
+                guest.log.display()
+            )
+            .into());
+        }
+    }
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    Ok(guest)
+}
+
+fn vfs_commands(guest: &mut Guest, cases: &[(&[u8], &str)]) -> Result<()> {
+    for (index, &(command, marker)) in cases.iter().enumerate() {
+        let trace = guest.command_at_prompt(SHELL_PROMPT, command, index + 1)?;
+        let trace = vfs_response(&trace);
+        let matched = if let Some(output) = marker.strip_suffix("Program exited.\r\n") {
+            trace.contains(&format!("\r\n{output}")) && trace.ends_with("Program exited.")
+        } else {
+            trace.contains(marker.trim_end())
+        };
+        if !matched {
+            return Err(
+                format!("missing VFS marker {marker:?}. See {}", guest.log.display()).into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn vfs_response(trace: &str) -> String {
+    let caller = trace.lines().find_map(|line| {
+        line.strip_prefix("Task spawn: id=")?
+            .split_ascii_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    });
+    // A timer can deliver the parent's wait log between any two bytes
+    // printed by the child, including inside a line of application output.
+    match caller {
+        Some(id) => without_child_wait(trace, id),
+        None => trace.to_owned(),
+    }
+    .lines()
+    .collect::<Vec<_>>()
+    .join("\r\n")
+}
+
 pub fn test_storage_acceptance(disk: &Path) -> Result<()> {
     const PATCH_OFFSET: usize = 1535;
     const PATCH: &str = "NEW";
@@ -2282,5 +2862,19 @@ impl Drop for Guest {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod vfs_tests {
+    use super::vfs_response;
+
+    #[test]
+    fn removes_scheduler_output_between_application_bytes() {
+        let trace = "Task spawn: id=3 executable=disk reused=10\ngTask wait: id=3 blocked\npt package persisted\r\nProgram exited.\r\n";
+        assert_eq!(
+            vfs_response(trace),
+            "Task spawn: id=3 executable=disk reused=10\r\ngpt package persisted\r\nProgram exited."
+        );
     }
 }

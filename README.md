@@ -12,7 +12,7 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask image` | Bootable 16 MiB FAT disk at `target/genesis/novaos.img` containing `kernel.elf` and `user.elf` |
 | `cargo xtask run` | Build and boot the ordinary image, with COM1 on the terminal. Press Ctrl-A then X to quit QEMU. |
 | `cargo xtask run --display` | Open the QEMU display on supported hosts and show the NovaOS start screen. Keep COM1 in the terminal. |
-| `cargo xtask console [--display] [--net or --net-host] [--disk PATH] [APP ...]` | Boot to `nova>`. Enter `run shell` to run programs and use an optional data disk. |
+| `cargo xtask console [--display] [--net or --net-host] [--disk PATH] [--volume PATH or --volume-ata PATH] [APP ...]` | Boot to `nova>`. Enter `run shell` to run programs. Mount the same writable volume over Virtio-blk or ATA. |
 | `cargo xtask console-image [APP ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
 | `cargo xtask test` | Host unit and integration tests plus 59 headless UEFI scenarios |
@@ -78,6 +78,10 @@ The Rust write example can create or replace named files when launched with writ
 The Rust directory example shows saved names and their sizes in bytes. After `cargo xtask build`, copy `target/x86_64-unknown-none/release/nova-ls` to `target/ls.elf` and boot with `cargo xtask console --disk target/nova-data.img target/ls.elf`. In the shell, enter `run ls.elf`.
 
 The Rust file-management example supports `run-write fs.elf rename old.txt new.txt`, `run-write fs.elf remove old.txt` and `run-write fs.elf patch plans.txt 6 Nova`. The patch offset is a zero-based byte position and the replacement is one word. After `cargo xtask build`, copy `target/x86_64-unknown-none/release/nova-fs` to `target/fs.elf` and include it in the console launch with a data disk attached. Renaming to a name already in use returns an error.
+
+For hierarchical storage, create a new image with `cargo xtask vfs-create target/volume.img` or run `cargo xtask vfs-import OLD.img target/volume.img` with the source offline. Include the built file utility in `cargo xtask console --volume target/volume.img target/fs.elf`. After `run shell`, enter `run-write fs.elf vfs-mkdir /data/docs`, then `run-write fs.elf vfs-cp /boot/fs.elf /data/docs/fs.elf`. Use `run fs.elf vfs-ls /data/docs` to list the directory. The same tool supports `vfs-size`, `vfs-mv`, `vfs-rm` and `vfs-cmp`. See the [volume specification](docs/specifications/VFS-DATA.md).
+
+Append `--gpt` to `vfs-create` or `vfs-import` to put the volume in a GPT partition. The same `--volume` and `--volume-ata` options detect raw and GPT layouts.
 
 Start with the [architecture](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md), [Genesis acceptance record](docs/milestones/001-genesis.md) and [first prototype acceptance guide](docs/milestones/016-prototype.md). NovaOS source is licensed under [Apache 2.0](LICENSE). The bundled loader has its [own license](boot/vendor/limine/LICENSE).
 

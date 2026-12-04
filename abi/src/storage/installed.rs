@@ -19,9 +19,9 @@ pub const REGISTRY_SECTORS: [u32; 2] = [END_SECTOR, END_SECTOR + 1];
 pub const MAX_LIST_BYTES: usize = MAX_BINARY_FILES * (MAX_NAME + 1 + 17 + 1) + 1;
 const MAGIC: &[u8; 8] = b"NOVA-PKG";
 const DEPENDENCY_MAGIC: &[u8; 8] = b"NOVA-PR2";
-const RECORD_SIZE: usize = 16 + MAX_NAME + MAX_SOURCE;
+pub(super) const RECORD_SIZE: usize = 16 + MAX_NAME + MAX_SOURCE;
 const DEPENDENCIES_START: usize = 17 + MAX_BINARY_FILES * RECORD_SIZE;
-const DEPENDENCIES_SIZE: usize = 1 + MAX_DEPENDENCIES * DEPENDENCY_BYTES;
+pub(super) const DEPENDENCIES_SIZE: usize = 1 + MAX_DEPENDENCIES * DEPENDENCY_BYTES;
 const _: () =
     assert!(DEPENDENCIES_START + MAX_BINARY_FILES * DEPENDENCIES_SIZE <= SECTOR_BYTES - 4);
 const _: () = assert!((REGISTRY_SECTORS[1] as u64 + 1) * SECTOR_BYTES as u64 <= DISK_BYTES);
@@ -73,7 +73,7 @@ impl Registration {
             .expect("validated source")
     }
 
-    fn encode(self, bytes: &mut [u8; RECORD_SIZE]) {
+    pub(super) fn encode(self, bytes: &mut [u8; RECORD_SIZE]) {
         bytes[0] = self.name_len;
         bytes[1] = self.source_len;
         bytes[2..4].copy_from_slice(&self.version.0.to_le_bytes());
@@ -85,7 +85,7 @@ impl Registration {
         bytes[16 + MAX_NAME..].copy_from_slice(&self.source);
     }
 
-    fn decode(bytes: &[u8; RECORD_SIZE]) -> Option<Self> {
+    pub(super) fn decode(bytes: &[u8; RECORD_SIZE]) -> Option<Self> {
         let (name, source) = bytes[16..].split_at(MAX_NAME);
         let text = |slice| core::str::from_utf8(slice).ok();
         Self::new(
@@ -110,14 +110,16 @@ pub struct RepositoryPackage<'a> {
     pub bytes: &'a [u8],
 }
 
-pub struct Registry {
-    entries: [Option<Registration>; MAX_BINARY_FILES],
+#[derive(Clone)]
+pub struct Registry<const LIMIT: usize = MAX_BINARY_FILES> {
+    entries: [Option<Registration>; LIMIT],
 }
 
-impl Registry {
-    const fn new() -> Self {
+impl<const LIMIT: usize> Registry<LIMIT> {
+    pub(super) const fn new() -> Self {
+        assert!(LIMIT > 0 && LIMIT <= u32::BITS as usize);
         Self {
-            entries: [None; MAX_BINARY_FILES],
+            entries: [None; LIMIT],
         }
     }
 
@@ -136,8 +138,8 @@ impl Registry {
         })
     }
 
-    fn validate(&self) -> Result<(), Error> {
-        let mut edges = [0_u8; MAX_BINARY_FILES];
+    pub(super) fn validate(&self) -> Result<(), Error> {
+        let mut edges = [0_u32; LIMIT];
         for (index, entry) in self.entries().enumerate() {
             for dependency in entry.dependencies.iter() {
                 let target = self
@@ -150,7 +152,7 @@ impl Registry {
                 edges[index] |= 1 << target;
             }
         }
-        for index in 0..MAX_BINARY_FILES {
+        for index in 0..LIMIT {
             let outgoing = edges[index];
             for edge in &mut edges {
                 if *edge & (1 << index) != 0 {
@@ -180,7 +182,7 @@ impl Registry {
         Ok(())
     }
 
-    fn update(&mut self, entry: Registration) -> Result<(), Error> {
+    pub(super) fn update(&mut self, entry: Registration) -> Result<(), Error> {
         let current = self
             .entries
             .iter_mut()
@@ -207,10 +209,12 @@ impl Registry {
             .position(|slot| slot.as_ref().is_some_and(|entry| entry.name() == name))
             .ok_or(FileError::Missing)?;
         self.entries.copy_within(index + 1.., index);
-        self.entries[MAX_BINARY_FILES - 1] = None;
+        self.entries[LIMIT - 1] = None;
         Ok(())
     }
+}
 
+impl Registry {
     fn encode(&self, generation: u64) -> Sector {
         let has_dependencies = self
             .entries()
@@ -279,6 +283,17 @@ impl Registry {
 impl<D: BlockDevice> Volume<D> {
     pub fn installed_packages(&mut self) -> Result<Registry, Error> {
         self.open_registry().map(|(_, registry)| registry)
+    }
+
+    /// Return the selected legacy registry and its checksum-valid predecessor.
+    /// The caller verifies all executable sources against the returned metadata.
+    pub fn registry_history(&mut self) -> Result<(Registry, Option<Registry>), Error> {
+        let sectors = self.read_registry_sectors()?;
+        let (active, registry) = select_registry(&sectors)?;
+        let previous = active
+            .and_then(|(slot, _)| Registry::decode(&sectors[1 - slot]))
+            .map(|(_, registry)| registry);
+        Ok((registry, previous))
     }
 
     pub fn update_packages(

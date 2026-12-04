@@ -18,6 +18,7 @@ mod ramfs;
 mod release;
 mod repository;
 mod storage;
+mod vfs_disk;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TARGET: &str = "x86_64-unknown-none";
@@ -127,6 +128,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         Some(
             "serial-console-invalid-hello-probe"
             | "serial-console-storage-probe"
+            | "serial-console-vfs-probe"
             | "serial-console-udp-probe"
             | "serial-console-tcp-probe"
             | "serial-console-tcp-stream-probe"
@@ -1168,6 +1170,30 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     Ok(usable)
 }
 
+fn vfs_probe_image() -> Result<(PathBuf, u64)> {
+    freestanding("build", "nova-user", None)?;
+    let app = Path::new(OUTPUT).join("fs.elf");
+    fs::copy(artifact("nova-fs", None), &app)?;
+    let image = image_with_apps(Some("serial-console-vfs-probe"), std::slice::from_ref(&app))?;
+    Ok((image, fs::metadata(app)?.len()))
+}
+
+fn test_vfs() -> Result<()> {
+    let (image, app_bytes) = vfs_probe_image()?;
+    console::test_vfs(&image, app_bytes)
+}
+
+fn test_vfs_data() -> Result<()> {
+    let (image, app_bytes) = vfs_probe_image()?;
+    console::test_vfs_data(&image, app_bytes)?;
+    console::test_virtio_blk_errors(&image)
+}
+
+fn test_gpt() -> Result<()> {
+    let (image, app_bytes) = vfs_probe_image()?;
+    console::test_gpt(&image, app_bytes, &artifact("nova-echo", None))
+}
+
 fn main() -> Result<()> {
     let invoked_from = env::current_dir()?;
     env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
@@ -1182,8 +1208,15 @@ fn main() -> Result<()> {
             }
             "image" => image(None).map(|_| ()),
             "run" => run_image("none"),
-            "console" => run_console(&[], None, "none", None),
+            "console" => run_console(&[], None, None, "none", None),
             "console-image" => image(Some("serial-console")).map(|_| ()),
+            "test-vfs" => test_vfs(),
+            "test-vfs-data" => test_vfs_data(),
+            "test-gpt" => test_gpt(),
+            "test-vfs-packages" => {
+                freestanding("build", "nova-user", None)?;
+                console::test_repository_dependencies(&artifact("nova-echo", None), true)
+            }
             "release" => release::build(),
             "check" => {
                 checked(cargo().args(["fmt", "--all", "--", "--check"]))?;
@@ -1281,6 +1314,9 @@ fn main() -> Result<()> {
                     &image(Some("serial-console-launch-fault-probe"))?,
                 )?;
                 console::test_keyboard(&console_image)?;
+                test_vfs()?;
+                test_vfs_data()?;
+                test_gpt()?;
                 console::test_network(&console_image)?;
                 console::test_ipv4(&console_image)?;
                 console::test_binary_storage(&console_image)?;
@@ -1316,12 +1352,13 @@ fn main() -> Result<()> {
                 console::test_tcp_stream(&stream_image)?;
                 console::test_https()?;
                 console::test_repository(&artifact("nova-echo", None))?;
-                console::test_repository_dependencies(&artifact("nova-echo", None))?;
+                console::test_repository_dependencies(&artifact("nova-echo", None), false)?;
+                console::test_repository_dependencies(&artifact("nova-echo", None), true)?;
                 let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test, release, package or package-info".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test, test-gpt, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
         },
         [task, root, output] if task == "https-client" => {
             https::build(&invoked_from.join(root), &invoked_from.join(output))
@@ -1360,6 +1397,17 @@ fn main() -> Result<()> {
             name,
             &invoked_from.join(input),
         ),
+        [task, path] if task == "vfs-create" => vfs_disk::create(&invoked_from.join(path), vfs_disk::Format::Raw),
+        [task, path, option] if task == "vfs-create" && option == "--gpt" => {
+            vfs_disk::create(&invoked_from.join(path), vfs_disk::Format::Gpt)
+        }
+        [task, path, name] if task == "binary-remove" => vfs_disk::remove_binary(&invoked_from.join(path), name),
+        [task, source, target] if task == "vfs-import" => {
+            vfs_disk::import_legacy(&invoked_from.join(source), &invoked_from.join(target), vfs_disk::Format::Raw)
+        }
+        [task, source, target, option] if task == "vfs-import" && option == "--gpt" => {
+            vfs_disk::import_legacy(&invoked_from.join(source), &invoked_from.join(target), vfs_disk::Format::Gpt)
+        }
         [task, name, version, input, output, options @ ..] if task == "package" => package::build(
             &invoked_from.join(input),
             &invoked_from.join(output),
@@ -1385,20 +1433,35 @@ fn main() -> Result<()> {
                 None
             };
             let apps = if network.is_some() { &apps[1..] } else { apps };
-            let (data_disk, apps) = if task == "console" && apps.first().is_some_and(|arg| arg == "--disk") {
-                let (path, rest) = apps[1..].split_first().ok_or("expected a path after --disk")?;
-                (Some(invoked_from.join(path)), rest)
-            } else {
-                (None, apps)
-            };
+            let (mut data_disk, mut volume, mut ata_volume, mut apps) = (None, None, false, apps);
+            if task == "console" {
+                loop {
+                    let destination = match apps.first().map(String::as_str) {
+                        Some("--disk") => &mut data_disk,
+                        Some("--volume" | "--volume-ata") => {
+                            ata_volume = apps[0] == "--volume-ata";
+                            &mut volume
+                        }
+                        _ => break,
+                    };
+                    let (path, rest) = apps[1..].split_first().ok_or("expected a disk image path")?;
+                    if destination.replace(invoked_from.join(path)).is_some() {
+                        return Err("each disk option must be supplied at most once".into());
+                    }
+                    apps = rest;
+                }
+            }
             let apps: Vec<_> = apps.iter().map(|path| invoked_from.join(path)).collect();
             if task == "console" {
-                run_console(&apps, data_disk.as_deref(), display, network)
+                run_console(
+                    &apps, data_disk.as_deref(),
+                    volume.as_deref().map(|path| (path, ata_volume)), display, network,
+                )
             } else {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net|--net-host] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|https-client ROOT.der OUTPUT.elf|repo-client ROOT.der PUBLIC.pem OUTPUT.elf|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net|--net-host] [--disk PATH] [--volume PATH|--volume-ata PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|https-client ROOT.der OUTPUT.elf|repo-client ROOT.der PUBLIC.pem OUTPUT.elf|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|binary-remove VOLUME NAME|vfs-create PATH [--gpt]|vfs-import SOURCE TARGET [--gpt]|check|test|release>".into()),
     }
 }
 
@@ -1409,11 +1472,18 @@ fn run_image(display: &str) -> Result<()> {
 fn run_console(
     apps: &[PathBuf],
     data_disk: Option<&Path>,
+    volume: Option<(&Path, bool)>,
     display: &str,
     network: Option<&str>,
 ) -> Result<()> {
     let backing = data_disk.map(storage::prepare).transpose()?;
     let _disk_lock = backing.as_deref().map(storage::lock_disk).transpose()?;
+    let (volume, ata_volume) = volume.map_or((None, false), |(path, ata)| (Some(path), ata));
+    let volume = volume.map(storage::disk_path).transpose()?;
+    let _volume_lock = volume.as_deref().map(storage::lock_disk).transpose()?;
+    if let Some(volume) = &volume {
+        vfs_disk::open(volume)?;
+    }
     let mut command = qemu_with_display(
         &image_with_apps(Some("serial-console"), apps)?,
         128,
@@ -1421,6 +1491,13 @@ fn run_console(
     )?;
     if let Some(backing) = backing {
         storage::attach(&mut command, &backing)?;
+    }
+    if let Some(volume) = volume {
+        if ata_volume {
+            storage::attach_vfs_ata(&mut command, &volume)?;
+        } else {
+            storage::attach_vfs(&mut command, &volume)?;
+        }
     }
     if let Some(backend) = network {
         attach_network(&mut command, backend);

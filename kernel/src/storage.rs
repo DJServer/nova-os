@@ -1,6 +1,7 @@
 use core::{
     fmt::{self, Write},
     mem,
+    ops::Range,
 };
 
 use nova_abi::{
@@ -8,26 +9,171 @@ use nova_abi::{
     package::Package,
     ramfs::{MAX_NAME, valid_name},
     storage::{
-        MAX_TEXT,
+        MAX_TEXT, Sector,
         binary::{BinaryInfo, MAX_BINARY_BYTES},
-        block::Error as BlockError,
+        block::{BlockDevice, Error as BlockError, Extent, Slice},
+        data,
         files::{FileError, MAX_SAVED_FILE_TEXT, SavedDirectory},
-        installed::{MAX_LIST_BYTES, Registration, RepositoryPackage},
-        printable,
+        gpt::Tables,
+        installed::{Registration, RepositoryPackage},
+        media, printable,
+        vfs_packages::{self, Installed, Packages},
         volume::{Error, Volume},
     },
     user::{
         FILES_APPEND, FILES_BEGIN, FILES_LIST, FILES_NAME, FILES_READ, FILES_REMOVE, FILES_WRITE,
         STORAGE_APPEND, STORAGE_BEGIN, STORAGE_BYTE, STORAGE_COMMIT, STORAGE_LOAD,
-        TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DIRECTORY_FULL, TASK_DISK_EMPTY, TASK_DISK_INVALID,
-        TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE, TASK_FILE_EXISTS, TASK_FILE_MISSING,
-        TASK_FILE_TOO_LONG, TASK_INVALID_EXECUTABLE, TASK_INVALID_FILE_NAME,
-        TASK_INVALID_FILE_OFFSET, TASK_INVALID_OPERATION, TASK_PACKAGE_DEPENDENCY_CYCLE,
-        TASK_PACKAGE_DEPENDENCY_UNSATISFIED, TASK_PACKAGE_NOT_INSTALLED, TASK_PACKAGE_REQUIRED,
-        TASK_PACKAGE_VERSION_NOT_NEWER,
+        TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_DIRECTORY_FULL, TASK_DISK_EMPTY,
+        TASK_DISK_INVALID, TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE, TASK_FILE_EXISTS,
+        TASK_FILE_MISSING, TASK_FILE_TOO_LONG, TASK_INVALID_EXECUTABLE, TASK_INVALID_FILE_NAME,
+        TASK_INVALID_FILE_OFFSET, TASK_INVALID_OPERATION, TASK_NOT_FOUND,
+        TASK_PACKAGE_DEPENDENCY_CYCLE, TASK_PACKAGE_DEPENDENCY_UNSATISFIED,
+        TASK_PACKAGE_NOT_INSTALLED, TASK_PACKAGE_REQUIRED, TASK_PACKAGE_VERSION_NOT_NEWER,
+        TASK_VFS_IS_DIRECTORY, TASK_VFS_NOT_DIRECTORY, TASK_VFS_NOT_EMPTY,
     },
 };
-use nova_hal::ata::DataDisk;
+use nova_hal::{Serial, ata::DataDisk, virtio_blk};
+
+enum VfsController {
+    Absent,
+    Ata(DataDisk, Extent),
+    Virtio(virtio_blk::Disk, Extent),
+    Failed(u64),
+}
+
+// All writable-volume I/O uses the BSP with interrupts masked. The DMA region
+// stays mapped and reserved for the life of the kernel, including after errors.
+static mut VFS_CONTROLLER: VfsController = VfsController::Absent;
+static mut VFS_DMA: virtio_blk::DmaMemory = virtio_blk::DmaMemory::ZEROED;
+
+pub fn dma_physical(kernel: &Range<u64>) -> Option<u64> {
+    crate::paging::kernel_data_physical(
+        kernel,
+        (&raw mut VFS_DMA).addr() as u64,
+        size_of::<virtio_blk::DmaMemory>(),
+    )
+}
+
+/// # Safety
+/// Call once in the boot console path on the BSP before any user task runs.
+/// Interrupts are masked and the physical address describes the reserved DMA region.
+pub unsafe fn initialize(serial: &mut Serial, physical: Option<u64>) {
+    // SAFETY: The BSP owns the controller and passes the permanent DMA reservation.
+    let controller = match unsafe { virtio_blk::Disk::probe(&raw mut VFS_DMA, physical) } {
+        Ok(Some(mut disk)) => {
+            let capacity = disk.capacity();
+            writeln!(
+                serial,
+                "VFS disk: Virtio-blk PCI {}, {} sectors, {}.",
+                disk.address(),
+                capacity,
+                if disk.read_only() {
+                    "read-only"
+                } else {
+                    "flush enabled"
+                },
+            )
+            .unwrap();
+            match discover_volume(serial, &mut disk, capacity) {
+                Ok(extent) => VfsController::Virtio(disk, extent),
+                Err(status) => VfsController::Failed(status),
+            }
+        }
+        Ok(None) => {
+            // SAFETY: No Virtio controller claimed the writable-volume role.
+            match unsafe { DataDisk::open_vfs() } {
+                Ok(mut disk) => match disk.capacity() {
+                    Ok(capacity) => match discover_volume(serial, &mut disk, capacity) {
+                        Ok(extent) => VfsController::Ata(disk, extent),
+                        Err(status) => VfsController::Failed(status),
+                    },
+                    Err(error) => VfsController::Failed(report_media_error(serial, error.into())),
+                },
+                Err(BlockError::Absent) => VfsController::Absent,
+                Err(error) => VfsController::Failed(report_media_error(serial, error.into())),
+            }
+        }
+        Err(error) => {
+            writeln!(serial, "VFS disk: Virtio-blk unavailable ({error:?}).").unwrap();
+            VfsController::Failed(TASK_DISK_IO_ERROR)
+        }
+    };
+    // SAFETY: No task or previous controller owner is live during initialization.
+    unsafe { (&raw mut VFS_CONTROLLER).write(controller) };
+}
+
+fn discover_volume(
+    serial: &mut Serial,
+    disk: &mut impl BlockDevice,
+    capacity: u64,
+) -> Result<Extent, u64> {
+    let layout =
+        media::discover(disk, capacity).map_err(|error| report_media_error(serial, error))?;
+    if let Some(tables) = layout.tables {
+        let source = match tables {
+            Tables::Both => "both tables",
+            Tables::Primary => "primary table",
+            Tables::Backup => "backup table",
+        };
+        writeln!(
+            serial,
+            "VFS volume: GPT LBAs {}-{} ({source}).",
+            layout.extent.first(),
+            layout.extent.last(),
+        )
+        .unwrap();
+    }
+    Ok(layout.extent)
+}
+
+fn report_media_error(serial: &mut Serial, error: media::Error) -> u64 {
+    writeln!(serial, "VFS volume rejected: {error:?}.").unwrap();
+    match error {
+        media::Error::Block(_) => TASK_DISK_IO_ERROR,
+        _ => TASK_DISK_INVALID,
+    }
+}
+
+pub type VolumeDisk<'a> = Slice<WritableDisk<'a>>;
+
+pub enum WritableDisk<'a> {
+    Ata(&'a mut DataDisk),
+    Virtio(&'a mut virtio_blk::Disk),
+}
+
+impl BlockDevice for WritableDisk<'_> {
+    fn read(&mut self, sector: u32) -> Result<Sector, BlockError> {
+        match self {
+            Self::Ata(disk) => disk.read(sector),
+            Self::Virtio(disk) => disk.read(sector),
+        }
+    }
+
+    fn write(&mut self, sector: u32, bytes: &Sector) -> Result<(), BlockError> {
+        match self {
+            Self::Ata(disk) => disk.write(sector, bytes),
+            Self::Virtio(disk) => disk.write(sector, bytes),
+        }
+    }
+}
+
+/// # Safety
+/// The BSP owns storage controllers with interrupts masked. The callback
+/// cannot reenter the storage backend while it holds the borrowed device.
+pub unsafe fn with_writable_disk<T>(operation: impl FnOnce(Result<VolumeDisk<'_>, u64>) -> T) -> T {
+    let controller = &raw mut VFS_CONTROLLER;
+    // SAFETY: The callback is the only controller owner for the synchronous operation.
+    match unsafe { &mut *controller } {
+        VfsController::Virtio(disk, extent) => {
+            operation(Ok(Slice::new(WritableDisk::Virtio(disk), *extent)))
+        }
+        VfsController::Ata(disk, extent) => {
+            operation(Ok(Slice::new(WritableDisk::Ata(disk), *extent)))
+        }
+        VfsController::Absent => operation(Err(TASK_NOT_FOUND)),
+        VfsController::Failed(status) => operation(Err(*status)),
+    }
+}
 
 pub struct Storage {
     transfer: Transfer,
@@ -242,11 +388,17 @@ pub unsafe fn update_saved_directory(
 /// The BSP must own the data controller with interrupts masked.
 pub unsafe fn verify_binary(name: &str) -> Result<BinaryInfo, u64> {
     // SAFETY: The caller has exclusive controller access for the verification.
-    let mut volume = unsafe { open_volume()? };
-    volume
-        .open_binary(name)
-        .map(|file| file.info())
-        .map_err(volume_error)
+    unsafe {
+        with_package_volume(|volume| match volume {
+            PackageVolume::Legacy(volume) => volume
+                .open_binary(name)
+                .map(|file| file.info())
+                .map_err(volume_error),
+            PackageVolume::Writable(volume) => Packages::open(volume)
+                .and_then(|mut packages| packages.binary_info(name))
+                .map_err(package_error),
+        })
+    }
 }
 
 // The BSP fills this scratch only during a synchronous disk launch. The
@@ -266,19 +418,25 @@ pub unsafe fn stage_package(
         return Err(TASK_INVALID_EXECUTABLE);
     }
     // SAFETY: The caller owns the controller for this operation.
-    unsafe { open_volume()? }
-        .store_binary(destination, bytes)
-        .map(|_| ())
-        .map_err(volume_error)
+    unsafe {
+        with_package_volume(|volume| match volume {
+            PackageVolume::Legacy(volume) => volume
+                .store_binary(destination, bytes)
+                .map(|_| ())
+                .map_err(volume_error),
+            PackageVolume::Writable(volume) => Packages::open(volume)
+                .and_then(|mut packages| packages.store(destination, bytes))
+                .map(|_| ())
+                .map_err(package_error),
+        })
+    }
 }
 
 /// # Safety
 /// The BSP must own the data controller with interrupts masked.
 pub unsafe fn installed_version(name: &str) -> Result<nova_abi::package::Version, u64> {
     // SAFETY: The caller owns the controller for this operation.
-    let registry = unsafe { open_volume()? }
-        .installed_packages()
-        .map_err(volume_error)?;
+    let registry = unsafe { with_package_volume(|mut volume| volume.installed())? };
     registry
         .find(name)
         .map(|entry| entry.version)
@@ -289,9 +447,14 @@ pub unsafe fn installed_version(name: &str) -> Result<nova_abi::package::Version
 /// The BSP must own the data controller with interrupts masked.
 pub unsafe fn install_repository(items: &[RepositoryPackage<'_>]) -> Result<(), u64> {
     // SAFETY: The caller owns the controller for this operation.
-    unsafe { open_volume()? }
-        .install_repository(items)
-        .map_err(volume_error)
+    unsafe {
+        with_package_volume(|volume| match volume {
+            PackageVolume::Legacy(volume) => volume.install_repository(items).map_err(volume_error),
+            PackageVolume::Writable(volume) => Packages::open(volume)
+                .and_then(|mut packages| packages.install_repository(items))
+                .map_err(package_error),
+        })
+    }
 }
 
 /// # Safety
@@ -302,10 +465,22 @@ pub unsafe fn with_binary_executable<T>(
     installed: bool,
     launch: impl FnOnce(UserElf<'_>) -> Result<T, u64>,
 ) -> Result<T, u64> {
-    // SAFETY: The caller owns the controller for the whole transfer.
-    let mut volume = unsafe { open_volume()? };
+    let scratch = &raw mut DISK_EXECUTABLE;
+    // SAFETY: The caller owns both controllers and the launch scratch for this transfer.
+    unsafe {
+        with_package_volume(|volume| launch_binary(volume, name, installed, &mut *scratch, launch))
+    }
+}
+
+fn launch_binary<T>(
+    mut volume: PackageVolume<'_, '_>,
+    name: &str,
+    installed: bool,
+    scratch: &mut [u8; MAX_BINARY_BYTES],
+    launch: impl FnOnce(UserElf<'_>) -> Result<T, u64>,
+) -> Result<T, u64> {
     let registry = if installed {
-        Some(volume.installed_packages().map_err(volume_error)?)
+        Some(volume.installed()?)
     } else {
         None
     };
@@ -321,10 +496,8 @@ pub unsafe fn with_binary_executable<T>(
     } else {
         return Err(TASK_INVALID_EXECUTABLE);
     };
-    let scratch = &raw mut DISK_EXECUTABLE;
-    // SAFETY: The caller owns the scratch for this synchronous launch.
-    let scratch = unsafe { &mut *scratch };
-    let (bytes, info) = read_binary(&mut volume, filename, scratch)?;
+    let info = volume.read_binary(filename, scratch)?;
+    let bytes = &scratch[..info.bytes];
     let executable = if packaged {
         let package = Package::parse(bytes).map_err(|_| TASK_INVALID_EXECUTABLE)?;
         let dependencies = package.dependencies();
@@ -338,10 +511,7 @@ pub unsafe fn with_binary_executable<T>(
         }
         if !installed
             && dependencies.iter().next().is_some()
-            && !volume
-                .installed_packages()
-                .map_err(volume_error)?
-                .satisfies(dependencies)
+            && !volume.installed()?.satisfies(dependencies)
         {
             return Err(TASK_PACKAGE_DEPENDENCY_UNSATISFIED);
         }
@@ -356,20 +526,6 @@ pub unsafe fn with_binary_executable<T>(
     launch(elf)
 }
 
-fn read_binary<'a>(
-    volume: &mut Volume<DataDisk>,
-    name: &str,
-    scratch: &'a mut [u8; MAX_BINARY_BYTES],
-) -> Result<(&'a [u8], BinaryInfo), u64> {
-    let mut file = volume.open_binary(name).map_err(volume_error)?;
-    let info = file.info();
-    let bytes = scratch.get_mut(..info.bytes).ok_or(TASK_DISK_INVALID)?;
-    if file.read_at(0, bytes).map_err(|_| TASK_DISK_IO_ERROR)? != bytes.len() {
-        return Err(TASK_DISK_IO_ERROR);
-    }
-    Ok((bytes, info))
-}
-
 /// # Safety
 /// The BSP must own the controller and disk scratch with interrupts masked.
 pub unsafe fn register_package(source: &str, update: bool) -> Result<(), u64> {
@@ -377,19 +533,29 @@ pub unsafe fn register_package(source: &str, update: bool) -> Result<(), u64> {
         return Err(TASK_INVALID_EXECUTABLE);
     }
     let scratch = &raw mut DISK_EXECUTABLE;
-    // SAFETY: The caller owns the controller and scratch for this operation.
-    let (mut volume, scratch) = unsafe { (open_volume()?, &mut *scratch) };
-    let (bytes, info) = read_binary(&mut volume, source, scratch)?;
-    let package = Package::parse(bytes).map_err(|_| TASK_INVALID_EXECUTABLE)?;
-    let mut registration =
-        Registration::new(package.name(), source, package.version(), info).map_err(file_error)?;
-    registration.dependencies = package.dependencies();
-    if update {
-        volume.update_package(registration).map_err(volume_error)
-    } else {
-        volume
-            .update_packages(|registry| registry.install(registration))
-            .map_err(volume_error)
+    // SAFETY: The caller owns both controllers and the scratch for this operation.
+    unsafe {
+        with_package_volume(|mut volume| {
+            let scratch = &mut *scratch;
+            let info = volume.read_binary(source, scratch)?;
+            let package =
+                Package::parse(&scratch[..info.bytes]).map_err(|_| TASK_INVALID_EXECUTABLE)?;
+            let mut registration =
+                Registration::new(package.name(), source, package.version(), info)
+                    .map_err(file_error)?;
+            registration.dependencies = package.dependencies();
+            match volume {
+                PackageVolume::Legacy(volume) if update => {
+                    volume.update_package(registration).map_err(volume_error)
+                }
+                PackageVolume::Legacy(volume) => volume
+                    .update_packages(|registry| registry.install(registration))
+                    .map_err(volume_error),
+                PackageVolume::Writable(volume) => Packages::open(volume)
+                    .and_then(|mut packages| packages.register(registration, update))
+                    .map_err(package_error),
+            }
+        })
     }
 }
 
@@ -397,16 +563,27 @@ pub unsafe fn register_package(source: &str, update: bool) -> Result<(), u64> {
 /// The BSP must own the controller with interrupts masked.
 pub unsafe fn remove_package(name: &str) -> Result<(), u64> {
     // SAFETY: The caller owns the controller for this operation.
-    unsafe { open_volume()? }
-        .update_packages(|registry| registry.remove(name))
-        .map_err(|error| match error {
-            Error::PackageDependencyUnsatisfied => TASK_PACKAGE_REQUIRED,
-            _ => volume_error(error),
+    let removed = unsafe {
+        with_package_volume(|volume| match volume {
+            PackageVolume::Legacy(volume) => volume
+                .update_packages(|registry| registry.remove(name))
+                .map_err(volume_error),
+            PackageVolume::Writable(volume) => Packages::open(volume)
+                .and_then(|mut packages| packages.remove(name))
+                .map_err(package_error),
         })
+    };
+    removed.map_err(|error| {
+        if error == TASK_PACKAGE_DEPENDENCY_UNSATISFIED {
+            TASK_PACKAGE_REQUIRED
+        } else {
+            error
+        }
+    })
 }
 
 struct PackageListing<'a> {
-    bytes: &'a mut [u8; MAX_LIST_BYTES],
+    bytes: &'a mut [u8],
     length: usize,
 }
 
@@ -422,20 +599,81 @@ impl Write for PackageListing<'_> {
 
 /// # Safety
 /// The BSP must own the controller with interrupts masked.
-pub unsafe fn list_packages(output: &mut [u8; MAX_LIST_BYTES]) -> Result<usize, u64> {
+pub unsafe fn list_packages(output: &mut [u8]) -> Result<usize, u64> {
     // SAFETY: The caller owns the controller while the registry is read.
-    let registry = unsafe { open_volume()? }
-        .installed_packages()
-        .map_err(volume_error)?;
+    let registry = unsafe { with_package_volume(|mut volume| volume.installed())? };
     let mut listing = PackageListing {
         bytes: output,
         length: 0,
     };
     for entry in registry.entries() {
-        writeln!(listing, "{} {}", entry.name(), entry.version).map_err(|_| TASK_DISK_INVALID)?;
+        writeln!(listing, "{} {}", entry.name(), entry.version)
+            .map_err(|_| TASK_BUFFER_TOO_SMALL)?;
     }
-    listing.bytes[listing.length] = 0;
+    *listing
+        .bytes
+        .get_mut(listing.length)
+        .ok_or(TASK_BUFFER_TOO_SMALL)? = 0;
     Ok(listing.length)
+}
+
+enum PackageVolume<'a, 'disk> {
+    Legacy(&'a mut Volume<DataDisk>),
+    Writable(&'a mut data::Volume<VolumeDisk<'disk>>),
+}
+
+impl PackageVolume<'_, '_> {
+    fn installed(&mut self) -> Result<Installed, u64> {
+        match self {
+            Self::Legacy(volume) => volume
+                .installed_packages()
+                .map(|registry| vfs_packages::expand(&registry))
+                .map_err(volume_error),
+            Self::Writable(volume) => Packages::open(volume)
+                .and_then(|mut packages| packages.installed())
+                .map_err(package_error),
+        }
+    }
+
+    fn read_binary(
+        &mut self,
+        name: &str,
+        scratch: &mut [u8; MAX_BINARY_BYTES],
+    ) -> Result<BinaryInfo, u64> {
+        match self {
+            Self::Legacy(volume) => {
+                let mut file = volume.open_binary(name).map_err(volume_error)?;
+                let info = file.info();
+                let bytes = scratch.get_mut(..info.bytes).ok_or(TASK_DISK_INVALID)?;
+                if file.read_at(0, bytes).map_err(|_| TASK_DISK_IO_ERROR)? != bytes.len() {
+                    return Err(TASK_DISK_IO_ERROR);
+                }
+                Ok(info)
+            }
+            Self::Writable(volume) => Packages::open(volume)
+                .and_then(|mut packages| packages.read_binary(name, scratch))
+                .map_err(package_error),
+        }
+    }
+}
+
+unsafe fn with_package_volume<T>(
+    operation: impl FnOnce(PackageVolume<'_, '_>) -> Result<T, u64>,
+) -> Result<T, u64> {
+    // SAFETY: The caller owns both polled disk controllers on the BSP.
+    unsafe {
+        with_writable_disk(|disk| match disk {
+            Ok(disk) => {
+                let mut volume = data::Volume::open(disk).map_err(data_status)?;
+                operation(PackageVolume::Writable(&mut volume))
+            }
+            Err(TASK_NOT_FOUND) => {
+                let mut volume = open_volume()?;
+                operation(PackageVolume::Legacy(&mut volume))
+            }
+            Err(status) => Err(status),
+        })
+    }
 }
 
 unsafe fn open_volume() -> Result<Volume<DataDisk>, u64> {
@@ -469,5 +707,30 @@ fn volume_error(error: Error) -> u64 {
         Error::PackageDependencyUnsatisfied => TASK_PACKAGE_DEPENDENCY_UNSATISFIED,
         Error::PackageDependencyCycle => TASK_PACKAGE_DEPENDENCY_CYCLE,
         Error::File(error) => file_error(error),
+    }
+}
+
+fn package_error(error: vfs_packages::Error) -> u64 {
+    match error {
+        vfs_packages::Error::Data(data::Error::NotFound) => TASK_DISK_INVALID,
+        vfs_packages::Error::Data(error) => data_status(error),
+        vfs_packages::Error::Package(error) => volume_error(error),
+    }
+}
+
+pub fn data_status(error: data::Error) -> u64 {
+    match error {
+        data::Error::Block(BlockError::Absent) | data::Error::NotFound => TASK_NOT_FOUND,
+        data::Error::Block(_) => TASK_DISK_IO_ERROR,
+        data::Error::Invalid | data::Error::Unformatted => TASK_DISK_INVALID,
+        data::Error::NotDirectory => TASK_VFS_NOT_DIRECTORY,
+        data::Error::IsDirectory => TASK_VFS_IS_DIRECTORY,
+        data::Error::InvalidName => TASK_INVALID_FILE_NAME,
+        data::Error::InvalidOffset => TASK_INVALID_FILE_OFFSET,
+        data::Error::Exists => TASK_FILE_EXISTS,
+        data::Error::NotEmpty => TASK_VFS_NOT_EMPTY,
+        data::Error::Full => TASK_DIRECTORY_FULL,
+        data::Error::TooLong => TASK_FILE_TOO_LONG,
+        data::Error::BufferTooSmall => TASK_BUFFER_TOO_SMALL,
     }
 }

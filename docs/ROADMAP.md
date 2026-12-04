@@ -1,5 +1,7 @@
 # Roadmap
 
+See the [NovaOS 0.2.0 Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) for planned work and release acceptance criteria.
+
 | Milestone | Scope and evidence |
 | --- | --- |
 | 001 Genesis | Reproducible ELF boot, serial identity, checked memory report and terminal panic path under QEMU. See the acceptance record. |
@@ -68,6 +70,10 @@
 | 064 Verified HTTPS client | Validate a TLS 1.3 certificate chain, name and validity before fetching and hashing a bounded HTTP response in an application. |
 | 065 Guest signed repository | Fetch a selected native package inside NovaOS over HTTPS, validate the signed index and package, and stage it to the writable data disk for installation. |
 | 066 Repository dependencies | Resolve minimum-version requirements against the installed registry and a signed repository. Authenticate the full set and publish its installs and updates in one registry transaction. |
+| 067 Boot VFS | Expose read-only boot files and directories through task-owned handles. Freeze and test a recoverable Milestone 066 disk fixture and define the writable volume, import and package publication contracts. See the [acceptance record](milestones/067-boot-vfs.md). |
+| 068 Writable data VFS | Mount persistent hierarchical storage, import the Milestone 066 format, and move native packages to a recoverable registry with 16 entries. See the [acceptance record](milestones/068-writable-data-vfs.md). |
+| 069 Virtio block device | Use Virtio-blk for the writable data volume and preserve ATA compatibility. Exercise cache-flush errors, retry, read-only media and recovery. See the [acceptance record](milestones/069-virtio-block.md). |
+| 070 GPT data partition | Discover the NovaOS data partition, validate mirrored tables and bound every filesystem request to the selected extent. See the [acceptance record](milestones/070-gpt-data-partition.md). |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
@@ -85,5 +91,6 @@ SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF l
 8. Bring up guest networking. Milestones 057 to 063 cover adapter discovery, Ethernet queues, DHCP/IPv4, application UDP, the IPv4 default route, DNS and outgoing TCP streams.
 9. Completed in 064 and 065. Verify HTTPS in a guest application and use it to retrieve and stage a selected package from a signed repository.
 10. Completed in 066. Retrieve required packages automatically using the signed index and local dependency rules.
+11. Completed in 068. Use the writable VFS for staged binaries and a 16-entry registry with two recoverable generations. Verify migration and install five signed and local packages in one guest.
 
 Native packages follow the NovaOS application ABI. Compatibility with programs built for other systems is a separate track.

@@ -1,9 +1,14 @@
 pub mod binary;
 pub mod block;
 mod catalog;
+pub mod data;
 pub mod files;
+pub mod gpt;
 pub mod installed;
 pub mod listing;
+pub mod media;
+pub mod vfs_packages;
+pub mod virtio;
 pub mod volume;
 
 pub use catalog::CATALOG_SECTORS;

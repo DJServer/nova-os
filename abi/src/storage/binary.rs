@@ -117,6 +117,39 @@ enum Location {
 }
 
 impl<D: BlockDevice> Volume<D> {
+    /// Enumerate one occupied legacy slot without changing the disk.
+    pub fn binary_name<'a>(
+        &mut self,
+        slot: usize,
+        output: &'a mut [u8; MAX_NAME],
+    ) -> Result<Option<&'a str>, Error> {
+        if slot >= MAX_BINARY_FILES {
+            return Err(Error::Invalid);
+        }
+        let sectors = [
+            self.disk.read(header_sector(slot, 0))?,
+            self.disk.read(header_sector(slot, 1))?,
+        ];
+        let headers = sectors.each_ref().map(Header::decode);
+        if let [Some(first), Some(second)] = &headers
+            && first.name != second.name
+        {
+            return Err(Error::Invalid);
+        }
+        let Some(header) = headers.iter().flatten().next() else {
+            return if sectors == [[0; SECTOR_BYTES]; 2] {
+                Ok(None)
+            } else {
+                Err(Error::Invalid)
+            };
+        };
+        let output = &mut output[..header.name.len()];
+        output.copy_from_slice(header.name.as_bytes());
+        Ok(Some(
+            core::str::from_utf8(output).expect("validated binary name"),
+        ))
+    }
+
     pub fn open_binary(&mut self, name: &str) -> Result<BinaryFile<'_, D>, Error> {
         let Location::Existing(slot, snapshots) = self.find_binary(name)? else {
             return Err(Error::File(FileError::Missing));

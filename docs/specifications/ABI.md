@@ -35,6 +35,29 @@ Secure random (operation 31) returns a 64-bit RDRAND word in RDX and has no fall
 Repository spawn (operation 33) uses the TCP spawn register and stack layout and also grants package staging to the selected RAM filesystem executable. The shell uses `run-repo` for this grant. Package staging (operation 34) takes a stack buffer pointer in RDI, a byte count in RSI and a suboperation in RDX. Begin (0) expects ASCII `DEST.npkg NAME VERSION SIZE`. Write (1) appends consecutive chunks of 1 to 512 bytes. Commit (2) takes no buffer and validates the complete native package, including the selected name and version, before publishing it through the storage volume. Query (3) reads a package name and returns its installed version in RDX, with major, minor and patch in bits 47–32, 31–16 and 15–0 respectively. Status 21 indicates absence. Queue (4) takes a 55-byte output buffer and validates the completed package against its declared name and version. It writes a one-byte dependency count followed by zero-padded 27-byte records in the native package dependency format. Apply (5) takes no buffer and publishes the queued installs and updates in one registry transaction. One task may own staging at a time, with up to four queued packages. Exit, fault and cancellation discard pending data. The granted task authenticates the repository and artifacts before requesting commit or apply.
 
 
+The shell and its children can open the boot VFS and the optional writable data volume. Operations 35–37 take a pointer in RDI to a byte span on the caller's private stack, and its length in RSI. Close ignores RDI and RSI. All operations return zero in RAX on success and zero in RDX on error. The Rust wrapper is `nova_user::vfs::Handle`.
+
+| Operation | Input in RDX | Successful RDX result |
+| --- | --- | --- |
+| VFS open (35) | Rights bits. Read is 1 for a file, traversal is 2 for a directory, and write is 4 for a writable file. Open takes 1–128 path bytes without NUL. | Task-local handle |
+| VFS read (36) | File handle, with output capacity 0–256 | Bytes copied and added to the file offset. Zero means EOF or an empty output buffer. |
+| VFS next (37) | Directory handle, with output capacity 0–24 | Basename bytes copied without a NUL. Zero means end of directory. |
+| VFS close (38) | File or directory handle | Zero |
+
+Errors include denied (1), missing path (2), invalid stack packet (12), invalid path (15), short directory buffer (17), read-only mount (31), invalid or foreign handle (32), not a directory (33), is a directory (34) and handle limit (35). Ranges outside the private stack and invalid lengths are rejected before the kernel changes a handle or copies any output. File and directory cursors are per handle and all handles are reclaimed on task retirement. See [ADR 0067](../adr/0067-boot-vfs.md) for path and mount rules.
+
+The following operations extend VFS for `/data`. Mutation and open with write rights require a live shell writer grant. The kernel reserves system paths for package management.
+
+| Operation | Registers | Successful RDX result |
+| --- | --- | --- |
+| VFS create (39) | RDI points to path bytes. RSI is their count. RDX is 1 for file or 2 for directory. | Zero |
+| VFS write (40) | RDI points to up to 512 input bytes. RSI is their count. RDX is a write handle. | Bytes committed and added to the cursor |
+| VFS seek (41) | RDI is the absolute byte offset, at most 516096. RDX is a `/data` file handle. | New byte offset |
+| VFS rename (42) | RDI points to the old and new paths consecutively. RSI and RDX are their respective lengths, each from 1 to 128. | Zero |
+| VFS remove (43) | RDI points to path bytes. RSI is their count. | Zero |
+
+Additional errors include busy (3) for removal of an open node, disk I/O failure (9), invalid disk (11), full catalog or allocation space (14), file too long (16), existing destination (18), invalid offset (19), cross-mount move (36) and nonempty directory (37). A seek past EOF is allowed within the length limit. A write cannot start after EOF. See the [writable volume specification](VFS-DATA.md) for publication and recovery.
+
 For wait, RDI selects the parent's child ID. RDX returns exited (0) or faulted (1). A successful wait consumes the result. A worker pending its first request returns busy. Child IDs are unique within the parent invocation. Yield is available to `init` and its children and returns the ID of the task it scheduled, or zero when the caller remains the only runnable task.
 
 For grant IPC, `init` passes the pending worker's child ID in RDI. The gate returns the new handle base in RDX. The four endpoint handles for vector 0x81 are base + 0 for parent request send, base + 1 for parent reply receive, base + 2 for worker request receive and base + 3 for worker reply send.
@@ -67,7 +90,7 @@ Disk spawn (operation 19) is available only to the parent shell. RDI points to a
 
 Installed-package spawn (operation 20) uses the operation 19 stack packet. It selects the registered package by name, checks its recorded source, and supplies the package name as `argv[0]`.
 
-Package control (operation 21) is available to the parent shell while no child is live. RDI selects list (0), install (1), remove (2) or update (3). RSI points to the caller's stack packet and RDX gives its length. List requires a 157-byte output buffer. It returns LF-separated `NAME VERSION` records followed by NUL and reports the length excluding NUL in RDX. Install and update take the staged filename. Remove takes the registered package name. Each input is 1–24 bytes without a terminator. Update rejects an equal or older version with status 20 and a manifest name that is not installed with status 21. Mutations return a zero byte count. Package operations can report an unsatisfied dependency (22), dependency cycle (23), or a package required by another installed package (24).
+Package control (operation 21) is available to the parent shell while no child is live. RDI selects list (0), install (1), remove (2) or update (3). RSI points to the caller's stack packet and RDX gives its length. List accepts a 625-byte output buffer or the legacy 157-byte capacity. It returns LF-separated `NAME VERSION` records followed by NUL and reports the length excluding NUL in RDX. A listing that exceeds the supplied capacity returns status 17 and preserves the buffer. Install and update take the staged filename. Remove takes the registered package name. Each input is 1–24 bytes without a terminator. Update rejects an equal or older version with status 20 and a manifest name that is not installed with status 21. Mutations return a zero byte count. Package operations can report an unsatisfied dependency (22), dependency cycle (23), or a package required by another installed package (24).
 
 Task-control operation 6 accesses the note on the separate data disk. Only the parent shell may call it while no child is live. RDI selects begin save (0), append byte (1), commit (2), load (3) or read byte (4). RSI holds the byte count, appended ASCII byte or read offset when required. Load returns the saved length in RDX, and read byte returns the requested byte. Commit succeeds after the full declared length has been staged and the device has completed its flush. Storage-specific status values in RAX are disk unavailable (8), disk I/O failure (9), empty disk (10), invalid header or record set (11) and invalid transfer argument (12).
 

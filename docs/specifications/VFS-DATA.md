@@ -1,0 +1,32 @@
+# Writable data volume
+
+Create an empty volume with `cargo xtask vfs-create VOLUME.img`. Import an offline Milestone 066 image with `cargo xtask vfs-import LEGACY.img VOLUME.img`. Pass `--volume VOLUME.img` to mount it at `/data` over Virtio-blk, or pass `--volume-ata VOLUME.img` to use dedicated ATA. The independent `--disk LEGACY.img` option continues to provide the note and flat text-file interfaces. Without a writable volume, the legacy disk also provides binary execution and package state.
+
+The version-one filesystem occupies exactly 16 MiB with 512-byte logical sectors. Its sectors are relative to the selected volume extent. The catalog has 64 records shared by paths, including system files and directories. The root is implicit, with identity zero. File data draws from shared free blocks. A file can address 516,096 bytes (504 KiB). An allocation must leave enough blocks for the copy-on-write data and metadata while the current generation is live. A full disk, full catalog, and oversized file return an error before the requested transaction begins.
+
+## GPT container
+
+Append `--gpt` to the create or import command to place the filesystem in a fresh 20 MiB GPT image. The formatter uses LBAs 2048–34815 for the data partition and writes mirrored GPT tables. The console and host package tools discover either layout automatically. A typed partition on an existing GPT image must contain a valid volume header and at least 16 MiB. The filesystem uses only its first 32768 sectors. See [ADR 0070](../adr/0070-gpt-data-partition.md) for accepted GPT geometry and error handling.
+
+## Filesystem layout
+
+| Sector | Layout |
+| --- | --- |
+| 0 | Sealed volume header. Bytes 0–7 are `NOVA-V01`, bytes 8–15 are version 1, and bytes 16–17 record 32,768 sectors. |
+| 1 and 26 | Sealed root records with magic `NOVA-VRT`, generation, next inode identity and a checksum of the following 24 sectors. |
+| 2–25 and 27–50 | Catalog bodies. The first 16 sectors contain 64 fixed 128-byte records. The following eight sectors are the bitmap indexed by absolute sector number. |
+| 51–32767 | Sector maps and data. The allocator shares this space across all files. |
+
+All integers are little-endian. A seal is the existing 32-bit FNV-1a checksum of the first 508 bytes at bytes 508–511. In a catalog record, the 64-bit inode and parent identities are followed by a 32-bit file length, one-byte kind (1 file or 2 directory), one-byte basename length, a 24-byte zero-padded name and sixteen 16-bit sector-map pointers. The rest is zero. An unused record is all zero. The root stores the next available identity at bytes 16–23 and the catalog checksum at bytes 24–27.
+
+A sector map starts with `NOVA-VMP` and its 64-bit inode identity. Byte 16 is the logical map index. Starting at byte 17, 63 entries store a two-byte physical sector and four-byte data checksum. Entries beyond EOF are zero. The map is sealed. Catalogs with inconsistent trees, maps or allocation bitmaps are rejected on open and an older valid generation can be selected. Read operations verify data block checksums before returning bytes to the calling application. The block interface acknowledges a sector write only after its cache flush. [ADR 0069](../adr/0069-virtio-block.md) specifies the Virtio write, flush and device-error behavior. After publication, the prior catalog remains available for recovery until the next transaction.
+
+## Package state
+
+`/data/system/sources` holds immutable packages and raw executables. New staging accepts an existing name only for identical bytes, or to resume an empty file left by a failed stage. `/data/system/registry` holds two independent 2048-byte records. Each begins with `NOVA-VPK`, a 64-bit generation and a one-byte entry count. From byte 24, each entry uses the 60-byte legacy registration followed by its 55-byte dependency record. The final four bytes seal the preceding bytes. One update publishes a single record with up to 16 registered packages. It makes all changed entries visible together. A corrupted or incomplete record falls back to the other complete generation. Every referenced binary must match the registry length and checksum. An ordinary application can read system paths. Only the package service and offline tools have write access to those paths.
+
+Use `cargo xtask binary-put VOLUME.img NAME INPUT` to stage a named binary. The existing `repo-stage` and `repo-fetch` commands also accept the writable volume. In the guest, use the existing `pkg install`, `pkg update`, `pkg list`, `pkg run`, `pkg remove` and `run-disk` commands. `cargo xtask binary-remove VOLUME.img NAME` reclaims an unreferenced source and refuses sources held by either registry generation. Repository authentication and the four-changed-package limit per guest transaction are documented in [the package specification](PACKAGES.md).
+
+## Imported archive
+
+The importer creates `legacy/note.txt` when a note exists and copies saved text and named binaries into `legacy/files` and `legacy/binaries`. It keeps readable current and previous package metadata in `legacy/registry`, including the version, source length and checksum, and the minimum version of each dependency. The current and previous registries are also activated under `system` on the new image. A 1 MiB pre-binary source carries only the note and text data. The `legacy/source-id` file holds the 32-byte SHA-256 hash of the entire original image. A retry verifies the archived contents and leaves any subsequent live package changes in place.

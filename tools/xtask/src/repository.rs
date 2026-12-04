@@ -346,7 +346,7 @@ fn verify(scratch: &Scratch, index: &Path, signature: &[u8], public: &[u8]) -> R
     Ok(())
 }
 
-fn sha256(bytes: &[u8]) -> Result<[u8; 32]> {
+pub(crate) fn sha256(bytes: &[u8]) -> Result<[u8; 32]> {
     openssl_input(["dgst", "-sha256", "-binary"], bytes)?
         .try_into()
         .map_err(|_| "expected a 32-byte SHA-256 digest".into())

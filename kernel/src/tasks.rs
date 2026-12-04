@@ -18,6 +18,8 @@ use crate::{
 
 #[cfg(feature = "serial-console")]
 mod children;
+#[cfg(feature = "serial-console")]
+mod vfs;
 
 pub const SERVICE_COUNT: usize = 2;
 pub const TASK_COUNT: usize = 2 * SERVICE_COUNT;
@@ -138,6 +140,8 @@ struct Runtime {
     children: children::Children,
     #[cfg(feature = "serial-console")]
     storage: crate::storage::Storage,
+    #[cfg(feature = "serial-console")]
+    vfs: nova_abi::vfs::Handles<'static, TASK_COUNT>,
     tasks: [Option<TaskAddressSpace>; TASK_COUNT],
     runnable: [Option<x86::UserContext>; TASK_COUNT],
     waiting_ipc: [Option<IpcWait>; TASK_COUNT],
@@ -263,6 +267,8 @@ pub unsafe fn start(
             children: children::Children::new(),
             #[cfg(feature = "serial-console")]
             storage: crate::storage::Storage::new(),
+            #[cfg(feature = "serial-console")]
+            vfs: nova_abi::vfs::Handles::new(),
             tasks: spaces,
             runnable,
             waiting_ipc: [const { None }; TASK_COUNT],
@@ -438,6 +444,26 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
             context.first_argument(),
             context.value(),
         )),
+        #[cfg(feature = "serial-console")]
+        nova_abi::user::TASK_VFS_OPEN
+        | nova_abi::user::TASK_VFS_READ
+        | nova_abi::user::TASK_VFS_NEXT
+        | nova_abi::user::TASK_VFS_CLOSE
+        | nova_abi::user::TASK_VFS_CREATE
+        | nova_abi::user::TASK_VFS_WRITE
+        | nova_abi::user::TASK_VFS_SEEK
+        | nova_abi::user::TASK_VFS_RENAME
+        | nova_abi::user::TASK_VFS_REMOVE => {
+            let (packet, length) = context.arguments();
+            Some(vfs::control(
+                index,
+                root,
+                operation,
+                packet,
+                length,
+                context.value(),
+            ))
+        }
         _ => None,
     };
     if let Some(result) = result {
@@ -764,6 +790,8 @@ fn reclaim(serial: &mut Serial, index: usize) {
     // SAFETY: This is the only mutable borrow in this serialized retire path.
     let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
     let task = runtime.tasks[index].take().expect("task already retired");
+    #[cfg(feature = "serial-console")]
+    runtime.vfs.retire(index);
     runtime.runnable[index] = None;
     if let Some(wait) = runtime.waiting_ipc[index].take() {
         writeln!(

@@ -1,16 +1,12 @@
 use core::{fmt::Write, mem::MaybeUninit};
 
-use nova_abi::{
-    FrameAllocator,
-    elf::UserElf,
-    ramfs::{Archive, MAX_FILES},
-};
+use nova_abi::{FrameAllocator, elf::UserElf, ramfs::MAX_FILES, vfs::BootMount};
 use nova_hal::Serial;
 
 use crate::paging::{FrameWindow, KernelPageTables, TaskTemplate};
 
 pub struct RamPrograms {
-    archive: Archive<'static>,
+    mount: BootMount<'static>,
     templates: [Option<TaskTemplate<'static>>; MAX_FILES],
 }
 
@@ -26,8 +22,8 @@ impl RamPrograms {
         window: &mut FrameWindow,
         serial: &mut Serial,
     ) -> Option<&'static Self> {
-        let archive = match Archive::parse(bytes) {
-            Ok(archive) if archive.file(0).is_some_and(|file| file.name == "shell.elf") => archive,
+        let mount = match BootMount::parse(bytes) {
+            Ok(mount) if mount.file(0).is_some_and(|file| file.name == "shell.elf") => mount,
             Ok(_) => {
                 writeln!(serial, "RAM filesystem rejected: missing shell entry").unwrap();
                 return None;
@@ -38,7 +34,7 @@ impl RamPrograms {
             }
         };
         let mut templates = [const { None }; MAX_FILES];
-        for (index, file) in archive.files().enumerate() {
+        for (index, file) in mount.files().enumerate() {
             match UserElf::parse(file.bytes)
                 .and_then(|elf| tables.load_user(window, allocator, elf))
             {
@@ -50,7 +46,7 @@ impl RamPrograms {
         // SAFETY: This private loader is called once on the BSP before tasks
         // start. The slot is in the mapped kernel image and is never written again.
         Some(unsafe {
-            slot.write(Self { archive, templates });
+            slot.write(Self { mount, templates });
             &*slot
         })
     }
@@ -59,11 +55,15 @@ impl RamPrograms {
         self.templates[0].as_ref()
     }
 
+    pub fn mount(&self) -> &BootMount<'static> {
+        &self.mount
+    }
+
     pub fn executable_name(&self, index: usize) -> Option<&'static str> {
         if index == 0 {
             return None;
         }
-        self.archive.file(index).map(|file| file.name)
+        self.mount.file(index).map(|file| file.name)
     }
 
     pub fn executable(&self, index: usize) -> Result<&TaskTemplate<'static>, u64> {

@@ -1,0 +1,79 @@
+# NovaOS 0.2.0 — Desktop Preview roadmap
+
+Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53697805c` (Milestone 066). The [milestone record](ROADMAP.md) tracks earlier work. This document proposes the scope and acceptance criteria for 0.2.0.
+
+## Starting point
+
+- NovaOS boots on x86_64 UEFI in QEMU. It has isolated user address spaces, timer preemption on the bootstrap CPU, capability-checked IPC, service supervision, and a Rust user runtime for native ELF applications. [Architecture](ARCHITECTURE.md) · [ABI](specifications/ABI.md)
+- Milestones 046–048 give the desktop track a framebuffer, keyboard input, and an on-screen console with scrollback. The current console and COM1 provide fallback access for bring-up. [Framebuffer](adr/0046-bootstrap-framebuffer.md) · [Window console](adr/0047-window-console.md) · [Scrollback](adr/0048-console-scrollback.md)
+- Milestone 066 resolves direct and transitive dependencies against a signed repository over verified HTTPS. It stages up to four changed packages in one task-owned buffer and publishes the resulting installs and updates in one registry transaction. The data disk has four binary slots shared by staged, installed, and retained sources. The registry also has four entries. Text storage is a flat catalog of up to 16 files with at most 4096 bytes per file and a shared space limit. [Storage specification](specifications/STORAGE.md) · [Native packages](specifications/PACKAGES.md) · [ADR 0066](adr/0066-repository-dependencies.md)
+- The baseline documents 59 headless UEFI scenarios, host tests, and a reproducible release ZIP check. [Testing](TESTING.md)
+
+## Delivery order
+
+1. **Milestone 067 — Boot VFS and storage design.** The read-only boot mount and task-owned handles are available to shell applications. The Milestone 066 disk fixture covers readable contents, dependencies and recovery. [ADR 0067](adr/0067-boot-vfs.md) specifies the durable package publication and legacy import contracts. See the [acceptance record](milestones/067-boot-vfs.md).
+2. **Milestone 068 — Writable data VFS.** Add persistent hierarchical files, verified legacy import, and a recoverable package registry on `/data`. The package suite installs five packages on one volume and replays a signed transaction after recovery. See the [acceptance record](milestones/068-writable-data-vfs.md).
+3. **Milestone 069 — Virtio block device.** Use Virtio-blk for the QEMU writable volume, and retain ATA for the same raw image and the legacy disk. See the [acceptance record](milestones/069-virtio-block.md).
+4. **Milestone 070 — GPT data partition.** Discover a typed data partition over Virtio or ATA, recover from one invalid GPT copy, and confine filesystem I/O to its selected extent. See the [acceptance record](milestones/070-gpt-data-partition.md).
+5. **Build the foundation in parallel.** Develop block caching and automatic package-source reclamation on top of the writable volume. Kernel work starts with CPU ownership and memory/IPC contracts. Desktop prototypes use today's framebuffer and keyboard. Hardware work starts with UEFI boot and serial diagnostics on a reference machine. QA supplies fixtures and repeatable acceptance runs from the first change.
+6. **Integrate one end-to-end preview.** Move desktop file access onto the writable VFS. Run the user-space desktop on the SMP kernel, package its applications with the SDK, and exercise the same desktop on QEMU and the reference PC. Complete the install and recovery workflow before tagging 0.2.0.
+
+Assign later milestone numbers when their scoped acceptance tests are agreed. GUI bring-up can start before writable storage or SMP lands. The integrated desktop depends on revocable shared buffers and input rights. Physical installation depends on durable storage and a supported disk controller.
+
+## Storage and VFS
+
+- Introduce task-owned file and directory handles with explicit read, write, and traversal rights. Specify path resolution, mount boundaries, file offsets, EOF and errors, rename semantics, and handle cleanup on exit or fault. Mount the boot RAMFS read-only and bring up a writable hierarchical data volume.
+- Evolve the existing [block device contract](adr/0044-block-device-contract.md) to cover flush ordering and device errors. Use Virtio-blk for QEMU, retain ATA for legacy acceptance, and validate GPT partition bounds. Keep FAT32 as the EFI System Partition format. Choose the writable data-volume format and block-cache policy in an ADR, with cache ownership, writeback ordering, and recovery tests.
+- Add large binary and text files, directory mutations, and space reclamation. Document byte, inode and handle quotas and the behavior on full disks. Provide an idempotent import from a legacy disk into a new volume. Import notes, text files, binaries and the installed registry with dependency metadata. Verify source and destination contents before activation and retain the source image for recovery.
+- Move package staging and the registry to the writable volume. Stream authenticated payloads into bounded staging, preflight space for the current and retained versions, and publish one registry generation only after the selected sources are durable. Keep the exact root version, transitive validation, retry semantics, and recovery to a complete previous generation. Reclaim unreferenced staging and old sources after they are no longer needed for recovery.
+
+## Kernel and SMP
+
+- Use ACPI topology and APIC interrupts to start application processors. Give each CPU its own guarded kernel/exception stacks, TSS, timer and scheduler state. Retain one-CPU boot and establish interrupt and lock ordering before concurrent kernel entry.
+- Enable scheduling on multiple CPUs after establishing frame and page-table ownership, cross-CPU TLB invalidation before reuse, and FPU/SIMD save and restore across switches. Exercise preemption and cross-CPU wakeups before adding broader thread and scheduling APIs.
+- Define shared-memory mappings and IPC grants together. Track ownership, access rights, mapping lifetime and revocation through exit, fault and service restart. Specify a scoped grant mechanism for desktop buffers and input. Stage more general capability transfer and resource-management improvements behind documented ABI changes.
+
+## Nova Desktop
+
+- Start with a software-rendered framebuffer prototype using the existing keyboard and console. Add pointer input, a cursor, bitmap text, two movable windows, and a small event loop while storage and SMP progress.
+- Put the display server and compositor in user space. Give the server bounded framebuffer and input access. Define a versioned IPC protocol for surface creation, shared buffers, presentation and focus. Use double buffering and route keyboard and pointer events only to the focused client. Use `init` to supervise the server and return to the console if the desktop cannot restart.
+- Ship a minimal widget toolkit, a launcher or panel, a graphical terminal, and a file browser backed by the VFS. Persist a basic setting and verify launcher, file I/O, focus and recovery in the normal boot path. Defer GPU acceleration, animation, themes and advanced scaling.
+
+## Bare metal and installation
+
+- Boot the x86_64 UEFI live image on one named reference PC and record its firmware version, CPU, RAM, and PCI device IDs. Validate framebuffer output, memory-map ownership, interrupt routing and diagnostics. Add USB HID keyboard/pointer support through xHCI where required by the reference PC.
+- Bring up the storage controller used by that PC, NVMe or AHCI. Start the other controller and physical Ethernet drivers as hardware coverage work. Document which devices and firmware settings the preview supports. Use QEMU Virtio networking to gate the signed package flow while physical networking coverage grows.
+- Provide a Live USB and an installer that explicitly identifies the target and preserves disks outside that target. Support booting the installed system with the media removed. Validate a signed system update with a recoverable previous boot entry or image. Keep user data available after interruption or rollback and document how to recover from the live media.
+
+## Nova SDK and compatibility
+
+- Publish the versioned preview ABI, Rust target and runtime, build and packaging commands, and minimal file, IPC and window examples. Verify a clean build of an out-of-tree Rust app into a native ELF and signed `.npkg`. Define compatible changes and the refusal behavior for unsupported ABI versions.
+- Stage C and C++ toolchain work, a scoped libc/POSIX layer, and dynamic ELF loading as follow-up milestones. Grow package tooling and the repository catalog as the native SDK matures.
+- Prefer source ports against a documented POSIX subset and evaluate an isolated WebAssembly runtime with explicit host capabilities. Research Linux binary compatibility against a named test application and a recorded syscall, loader and runtime matrix. Treat PE/COFF, Win32 and virtualization as later research. Keep foreign-binary compatibility outside the 0.2.0 acceptance gate.
+
+## Parallel development and QA
+
+| Track | First deliverable | Interfaces to review together |
+| --- | --- | --- |
+| Storage | VFS and legacy migration fixture | Block flush, file rights, durable package publication |
+| Kernel | Per-CPU ownership and safe AP bring-up | Interrupt and lock ordering, shared memory, grant revocation, ABI |
+| Desktop | Two interactive windows on the baseline framebuffer | Input routing, display buffer lifetime, IPC, SDK |
+| Hardware | Reference-PC boot and device inventory | HAL and boot boundaries, block devices, input, installer |
+| QA and security | Baseline CI and a release evidence checklist | Reproducible fixtures, negative tests, recovery and audit evidence |
+
+Use separate branches or worktrees for parallel implementation. Review shared contracts in ADRs before interface changes land, keep specifications and fixtures aligned with the contract, and integrate small increments through CI. Run `cargo xtask check` and `cargo xtask test` for kernel and boot changes. Exercise `cargo xtask image` and the ordinary run path for packaging changes. Keep the existing tests and extend them for one-CPU and SMP boots, legacy import, disk-full and interrupted commits, input focus, service restarts, and signed installation and update.
+
+Review kernel memory, IPC and capability lifetimes, disk parsing and recovery, ELF loading, network parsing, and TLS and repository trust handling before release. Fuzz host-testable parsers for disk metadata, ELF, package and repository records, and network messages. Test malformed inputs, stale handles, ungranted operations, invalid trust material and expired signatures. Record serial markers and exit codes in QEMU, and retain the reproducible release comparison and artifact hashes.
+
+## NovaOS 0.2.0 acceptance criteria
+
+Complete each gate on the same release candidate commit and attach the result and relevant logs or artifacts to its acceptance record.
+
+| Gate | Required evidence |
+| --- | --- |
+| Persistent VFS and packages | Import a Milestone 066 image and verify every readable item and registered dependency after reboot. Create nested directories and persist a file larger than 4 KiB. From verified guest HTTPS, install a signed application and its dependencies while keeping at least five packages registered. Update one dependency with its previous source retained. After a simulated write interruption, reboot into a complete old or new registry and retry successfully. |
+| Kernel and isolation | Boot with one and at least two vCPUs. On the SMP boot, show concurrent execution, cross-CPU wakeups and preserved FPU/SIMD state under preemption. Exercise revocation and stale mappings after a client or service fault, with reclaimed frames safe for reuse and unrelated services still running. |
+| Desktop workflow | Boot to the desktop, open a terminal and file browser, move windows, and verify pointer and keyboard focus. Create or rename a file and change a setting, then verify both after reboot. Restart the display server after a forced service failure and demonstrate usable console fallback if restart fails. |
+| Physical boot and installation | Boot the Live USB on the documented UEFI reference PC, use keyboard and pointer, install to the selected test disk, and boot the installed desktop without the media. Verify other disks are unchanged, apply a signed system update, and recover the previous bootable state and user data after an interrupted update. |
+| Native SDK | From a clean external project, package a Rust desktop app using the published instructions. Install and launch it with the documented preview ABI. An application requesting an unsupported ABI gets a clear error. |
+| QA and security | Pass the expanded host and UEFI suites, release smoke tests and reproducibility comparison. Record the hardware run, audit findings and their disposition, and close any release-blocking findings in security, boot, installation or data integrity. Publish the checked image, hashes, SDK instructions and supported hardware matrix. |

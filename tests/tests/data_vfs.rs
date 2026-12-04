@@ -1,0 +1,311 @@
+use nova_abi::storage::{
+    SECTOR_BYTES, Sector,
+    block::{BlockDevice, Error as BlockError},
+    data::{Error, HEADER_SECTORS, IMAGE_BYTES, Kind, MAX_FILE_BYTES, Volume},
+};
+
+#[derive(Clone)]
+struct Disk {
+    bytes: Vec<Sector>,
+    writes: usize,
+    fail_at: Option<usize>,
+    acknowledge: bool,
+}
+
+impl Disk {
+    fn new() -> Self {
+        Self {
+            bytes: vec![[0; SECTOR_BYTES]; IMAGE_BYTES as usize / SECTOR_BYTES],
+            writes: 0,
+            fail_at: None,
+            acknowledge: true,
+        }
+    }
+}
+
+impl BlockDevice for &mut Disk {
+    fn read(&mut self, sector: u32) -> Result<Sector, BlockError> {
+        self.bytes
+            .get(sector as usize)
+            .copied()
+            .ok_or(BlockError::Device)
+    }
+
+    fn write(&mut self, sector: u32, data: &Sector) -> Result<(), BlockError> {
+        let fail = self.fail_at == Some(self.writes);
+        if fail && self.acknowledge {
+            return Err(BlockError::Device);
+        }
+        *self
+            .bytes
+            .get_mut(sector as usize)
+            .ok_or(BlockError::Device)? = *data;
+        self.writes += 1;
+        if fail {
+            Err(BlockError::Device)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn hierarchy_survives_reopen_and_renames_keep_open_object_identity() {
+    let mut disk = Disk::new();
+    let mut volume = Volume::format(&mut disk).unwrap();
+    let first = volume.create(0, "first", Kind::Directory).unwrap();
+    let second = volume.create(first, "second", Kind::Directory).unwrap();
+    let file = volume.create(second, "app.elf", Kind::File).unwrap();
+    assert_eq!(
+        volume.create(second, "app.elf", Kind::File),
+        Err(Error::Exists)
+    );
+    assert_eq!(
+        volume.rename(first, second, "cycle"),
+        Err(Error::InvalidName)
+    );
+    assert_eq!(volume.remove(first), Err(Error::NotEmpty));
+    assert_eq!(volume.write_at(file, 1, b"gap"), Err(Error::InvalidOffset));
+    let mut data: Vec<_> = (0..75_413).map(|index| (index % 251) as u8).collect();
+    assert_eq!(volume.write_at(file, 0, &data), Ok(data.len()));
+    let offset = 63 * SECTOR_BYTES - 3;
+    data[offset..offset + 6].copy_from_slice(b"patch!");
+    assert_eq!(volume.write_at(file, offset as u64, b"patch!"), Ok(6));
+    volume.rename(file, 0, "moved.elf").unwrap();
+
+    let mut volume = Volume::open(&mut disk).unwrap();
+    assert_eq!(
+        volume.lookup(["first", "second", "app.elf"]),
+        Err(Error::NotFound)
+    );
+    assert_eq!(volume.lookup(["moved.elf"]).unwrap().id, file);
+    assert_eq!(
+        volume.lookup(["moved.elf", "child"]),
+        Err(Error::NotDirectory)
+    );
+    let mut output = vec![0xa5; data.len() + 1];
+    assert_eq!(volume.read_at(file, 0, &mut output), Ok(data.len()));
+    assert_eq!(&output[..data.len()], &data);
+    assert_eq!(output[data.len()], 0xa5);
+    assert_eq!(volume.read_at(file, u64::MAX, &mut output), Ok(0));
+    let mut name = [0xa5; 24];
+    assert_eq!(
+        volume.next(0, 0, &mut name[..2]),
+        Err(Error::BufferTooSmall)
+    );
+    assert_eq!(volume.next(0, 0, &mut name), Ok(Some((first, 5))));
+    assert_eq!(&name[..5], b"first");
+    assert_eq!(volume.next(0, first, &mut name), Ok(Some((file, 9))));
+    assert_eq!(&name[..9], b"moved.elf");
+    assert_eq!(volume.next(0, file, &mut name), Ok(None));
+    volume.remove(file).unwrap();
+    let new_file = volume.create(0, "moved.elf", Kind::File).unwrap();
+    assert!(new_file > file);
+    assert_eq!(volume.read_at(file, 0, &mut output), Err(Error::NotFound));
+}
+
+#[test]
+fn interrupted_range_writes_leave_a_complete_previous_snapshot_and_allow_retry() {
+    let mut baseline = Disk::new();
+    let mut volume = Volume::format(&mut baseline).unwrap();
+    let file = volume.create(0, "document", Kind::File).unwrap();
+    let initial = [0xa5; 2 * SECTOR_BYTES];
+    volume.write_at(file, 0, &initial).unwrap();
+    let offset = SECTOR_BYTES - 2;
+    let update = [0x78; 8];
+    let mut success = baseline.clone();
+    Volume::open(&mut success)
+        .unwrap()
+        .write_at(file, offset as u64, &update)
+        .unwrap();
+    let attempt_writes = success.writes - baseline.writes;
+    for step in 0..attempt_writes {
+        let mut disk = baseline.clone();
+        disk.fail_at = Some(disk.writes + step);
+        let mut volume = Volume::open(&mut disk).unwrap();
+        assert_eq!(
+            volume.write_at(file, offset as u64, &update),
+            Err(Error::Block(BlockError::Device))
+        );
+        assert_eq!(
+            volume.create(0, "unsafe-retry", Kind::File),
+            Err(Error::Invalid)
+        );
+
+        let mut volume = Volume::open(&mut disk).unwrap();
+        let mut actual = [0; 2 * SECTOR_BYTES];
+        assert_eq!(volume.read_at(file, 0, &mut actual), Ok(initial.len()));
+        assert_eq!(actual, initial, "write {step}");
+
+        disk.fail_at = None;
+        let mut volume = Volume::open(&mut disk).unwrap();
+        volume.write_at(file, offset as u64, &update).unwrap();
+        let mut reopened = Volume::open(&mut disk).unwrap();
+        assert_eq!(reopened.read_at(file, 0, &mut actual), Ok(initial.len()));
+        let mut expected = initial;
+        expected[offset..offset + update.len()].copy_from_slice(&update);
+        assert_eq!(actual, expected);
+    }
+
+    // A device can durably publish the root and still fail its acknowledgement.
+    let mut disk = baseline.clone();
+    disk.fail_at = Some(disk.writes + attempt_writes - 1);
+    disk.acknowledge = false;
+    let mut volume = Volume::open(&mut disk).unwrap();
+    assert_eq!(
+        volume.write_at(file, offset as u64, &update),
+        Err(Error::Block(BlockError::Device))
+    );
+    assert_eq!(
+        volume.create(0, "unsafe-retry", Kind::File),
+        Err(Error::Invalid)
+    );
+    let mut reopened = Volume::open(&mut disk).unwrap();
+    let mut actual = [0; 8];
+    assert_eq!(reopened.read_at(file, offset as u64, &mut actual), Ok(8));
+    assert_eq!(actual, update);
+}
+
+#[test]
+fn capacity_is_shared_by_many_binary_files_and_reclaimed_after_removal() {
+    let mut disk = Disk::new();
+    let mut volume = Volume::format(&mut disk).unwrap();
+    let payload = vec![0x55; MAX_FILE_BYTES];
+    let mut files = Vec::new();
+    let missing_space = loop {
+        let name = format!("package-{}.npkg", files.len());
+        let id = volume.create(0, &name, Kind::File).unwrap();
+        match volume.write_at(id, 0, &payload) {
+            Ok(length) => {
+                assert_eq!(length, MAX_FILE_BYTES);
+                files.push(id);
+            }
+            Err(Error::Full) => break id,
+            other => panic!("unexpected write result: {other:?}"),
+        }
+    };
+    assert!(files.len() > 24);
+    assert_eq!(volume.read_at(missing_space, 0, &mut [0]), Ok(0));
+    assert_eq!(
+        volume.write_at(files[0], MAX_FILE_BYTES as u64, b"x"),
+        Err(Error::TooLong)
+    );
+    volume.remove(files[0]).unwrap();
+    assert_eq!(
+        volume.write_at(missing_space, 0, &payload),
+        Ok(MAX_FILE_BYTES)
+    );
+    let mut reopened = Volume::open(&mut disk).unwrap();
+    let mut last = [0; 3];
+    assert_eq!(
+        reopened.read_at(missing_space, MAX_FILE_BYTES as u64 - 3, &mut last),
+        Ok(3)
+    );
+    assert_eq!(last, [0x55; 3]);
+}
+
+#[test]
+fn damaged_latest_root_falls_back_and_damaged_data_is_never_returned() {
+    let mut disk = Disk::new();
+    let mut volume = Volume::format(&mut disk).unwrap();
+    let file = volume.create(0, "binary", Kind::File).unwrap();
+    volume.write_at(file, 0, b"first").unwrap();
+    volume.write_at(file, 0, b"lapse").unwrap();
+
+    let mut corrupt = disk.clone();
+    let sector = corrupt
+        .bytes
+        .iter()
+        .position(|bytes| bytes.starts_with(b"lapse"))
+        .unwrap();
+    corrupt.bytes[sector][0] ^= 1;
+    let mut mounted = Volume::open(&mut corrupt).unwrap();
+    assert_eq!(mounted.read_at(file, 0, &mut [0; 5]), Err(Error::Invalid));
+
+    // Generation four was written into slot one.
+    disk.bytes[HEADER_SECTORS[1] as usize][0] ^= 1;
+    let mut mounted = Volume::open(&mut disk).unwrap();
+    let mut bytes = [0; 5];
+    assert_eq!(mounted.read_at(file, 0, &mut bytes), Ok(5));
+    assert_eq!(&bytes, b"first");
+}
+
+#[path = "support/package.rs"]
+mod package_fixture;
+
+#[test]
+fn interrupted_batch_keeps_the_old_registry_and_reuses_durable_sources() {
+    use nova_abi::{
+        package::{Dependencies, Dependency, Package, Version},
+        storage::{installed::RepositoryPackage, vfs_packages},
+    };
+
+    let mut baseline = Disk::new();
+    let mut volume = Volume::format(&mut baseline).unwrap();
+    vfs_packages::initialize(&mut volume).unwrap();
+    let mut packages = vfs_packages::Packages::open(&mut volume).unwrap();
+
+    let elf = package_fixture::elf();
+    let base1 = package_fixture::encode(&Package::new("base", Version(1, 0, 0), &elf).unwrap());
+    let base2 = package_fixture::encode(&Package::new("base", Version(2, 0, 0), &elf).unwrap());
+    let needs =
+        Dependencies::new("app", [Dependency::new("base", Version(2, 0, 0)).unwrap()]).unwrap();
+    let app = package_fixture::encode(
+        &Package::new("app", Version(1, 0, 0), &elf)
+            .unwrap()
+            .with_dependencies(needs)
+            .unwrap(),
+    );
+    packages
+        .install_repository(&[RepositoryPackage {
+            source: "base-v1.npkg",
+            bytes: &base1,
+        }])
+        .unwrap();
+    let batch = [
+        RepositoryPackage {
+            source: "base-v2.npkg",
+            bytes: &base2,
+        },
+        RepositoryPackage {
+            source: "app.npkg",
+            bytes: &app,
+        },
+    ];
+
+    let mut complete = baseline.clone();
+    let mut volume = Volume::open(&mut complete).unwrap();
+    vfs_packages::Packages::open(&mut volume)
+        .unwrap()
+        .install_repository(&batch)
+        .unwrap();
+    let writes = complete.writes - baseline.writes;
+
+    for cut in [0, 26, writes / 2, writes - 1] {
+        let mut disk = baseline.clone();
+        disk.fail_at = Some(disk.writes + cut);
+        let mut volume = Volume::open(&mut disk).unwrap();
+        let mut packages = vfs_packages::Packages::open(&mut volume).unwrap();
+        assert_eq!(
+            packages.install_repository(&batch),
+            Err(vfs_packages::Error::Data(Error::Block(BlockError::Device)))
+        );
+        let mut volume = Volume::open(&mut disk).unwrap();
+        let mut packages = vfs_packages::Packages::open(&mut volume).unwrap();
+        let registry = packages.installed().unwrap();
+        assert_eq!(registry.find("base").unwrap().version, Version(1, 0, 0));
+        assert!(registry.find("app").is_none());
+
+        disk.fail_at = None;
+        let mut volume = Volume::open(&mut disk).unwrap();
+        let mut packages = vfs_packages::Packages::open(&mut volume).unwrap();
+        packages.install_repository(&batch).unwrap();
+        let registry = packages.installed().unwrap();
+        assert_eq!(registry.find("base").unwrap().version, Version(2, 0, 0));
+        assert_eq!(registry.find("app").unwrap().dependencies, needs);
+        assert!(packages.remove_source("base-v1.npkg").is_err());
+        assert!(packages.remove("base").is_err());
+        packages.remove("app").unwrap();
+        packages.remove_source("base-v1.npkg").unwrap();
+    }
+}
