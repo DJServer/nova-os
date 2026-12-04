@@ -1,17 +1,14 @@
 use core::{
     fmt::{self, Write},
     net::{Ipv4Addr, SocketAddrV4},
-    sync::atomic::{AtomicU16, Ordering},
 };
 
 use nova_abi::net::dns::{self, MAX_PACKET, Name};
+use nova_hal::x86;
 
 use super::{ipv4, udp};
 
 const DNS_PORT: u16 = 53;
-
-// The synchronous BSP console allocates one query ID per lookup.
-static NEXT_ID: AtomicU16 = AtomicU16::new(1);
 
 pub(in crate::console) fn lookup_command(terminal: &mut impl Write, input: &str) -> fmt::Result {
     if let Some(address) = lookup(terminal, input)? {
@@ -60,7 +57,8 @@ fn lookup(terminal: &mut impl Write, input: &str) -> Result<Option<Ipv4Addr>, fm
         return Ok(None);
     };
 
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    // An off-path sender must guess the query ID as well as the source port.
+    let id = x86::connection_nonce() as u16;
     let mut request = [0; MAX_PACKET];
     let query = dns::query(name, id, &mut request);
     let mut reply = [0; MAX_PACKET];
@@ -75,6 +73,7 @@ fn lookup(terminal: &mut impl Write, input: &str) -> Result<Option<Ipv4Addr>, fm
             SocketAddrV4::new(server, DNS_PORT),
             query,
             &mut reply,
+            |packet| dns::responds_to(packet, name, id),
         )
     });
     match result {

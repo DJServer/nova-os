@@ -72,6 +72,19 @@ pub fn query(name: Name, id: u16, packet: &mut [u8; MAX_PACKET]) -> &[u8] {
     packet
 }
 
+/// Report whether a datagram is a response to the query for `name` with
+/// `id`. A resolver keeps waiting past datagrams that fail this check, so a
+/// forged or stray reply cannot end the lookup.
+pub fn responds_to(packet: &[u8], name: Name, id: u16) -> bool {
+    let mut cursor = HEADER;
+    (HEADER..=MAX_PACKET).contains(&packet.len())
+        && packet[..2] == id.to_be_bytes()
+        && packet[2] & 0x80 != 0
+        && packet[4..6] == [0, 1]
+        && read_name(packet, &mut cursor).is_some_and(|question| question.same(&name))
+        && packet.get(cursor..cursor + 4) == Some(&QUESTION[..])
+}
+
 pub fn answer(packet: &[u8], name: Name, id: u16) -> Option<Ipv4Addr> {
     if !(HEADER..=MAX_PACKET).contains(&packet.len())
         || packet[..2] != id.to_be_bytes()
@@ -188,6 +201,22 @@ mod tests {
             Some(Ipv4Addr::new(203, 0, 113, 7))
         );
         assert!(answer(&packet[..length], name, 16).is_none());
+        assert!(responds_to(&packet[..length], name, 17));
+        assert!(!responds_to(&packet[..length], name, 16), "foreign id");
+        let other = Name::parse("other.nova.test").unwrap();
+        assert!(
+            !responds_to(&packet[..length], other, 17),
+            "foreign question"
+        );
+        assert!(!responds_to(&packet[..HEADER], name, 17), "truncated");
+        let mut oversized = [0; MAX_PACKET + 1];
+        oversized[..length].copy_from_slice(&packet[..length]);
+        assert!(!responds_to(&oversized, name, 17), "oversized");
+        let mut request = [0; MAX_PACKET];
+        assert!(
+            !responds_to(query(name, 17, &mut request), name, 17),
+            "query"
+        );
         assert!(answer(&packet[..length - 1], name, 17).is_none());
         packet[end + 1] = end as u8;
         assert!(answer(&packet[..length], name, 17).is_none());

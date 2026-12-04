@@ -496,7 +496,9 @@ pub fn secure_random() -> Option<u64> {
     None
 }
 
-/// Supply variation for short-lived TCP connection sequence numbers.
+/// Supply variation for short-lived network identifiers: TCP initial
+/// sequence numbers, UDP source ports and DNS query IDs. RDRAND is preferred;
+/// the TSC fallback is unpredictable only to an observer without timing data.
 pub fn connection_nonce() -> u32 {
     use core::arch::x86_64::{__cpuid, _rdtsc};
     if let Some(value) = secure_random() {
