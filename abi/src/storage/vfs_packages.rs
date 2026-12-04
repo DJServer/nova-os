@@ -321,7 +321,9 @@ impl<'a, D: BlockDevice> Packages<'a, D> {
         } else {
             [1, 0]
         };
-        let virgin = valid.iter().any(|(blank, _)| *blank);
+        // Only a registry that was never published is empty. A blank slot next
+        // to a rejected generation means corruption, not "nothing installed".
+        let virgin = valid.iter().all(|(blank, _)| *blank);
         for slot in order {
             if let Some((generation, registry)) = valid[slot].1.take() {
                 match self.verify_sources(&registry) {

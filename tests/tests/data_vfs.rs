@@ -309,3 +309,40 @@ fn interrupted_batch_keeps_the_old_registry_and_reuses_durable_sources() {
         packages.remove_source("base-v1.npkg").unwrap();
     }
 }
+
+#[test]
+fn damaged_source_of_the_only_registry_generation_is_reported() {
+    use nova_abi::{
+        package::{Package, Version},
+        storage::{installed::RepositoryPackage, vfs_packages},
+    };
+
+    let mut disk = Disk::new();
+    let mut volume = Volume::format(&mut disk).unwrap();
+    vfs_packages::initialize(&mut volume).unwrap();
+    let elf = package_fixture::elf();
+    let base = package_fixture::encode(&Package::new("base", Version(1, 0, 0), &elf).unwrap());
+    vfs_packages::Packages::open(&mut volume)
+        .unwrap()
+        .install_repository(&[RepositoryPackage {
+            source: "base.npkg",
+            bytes: &base,
+        }])
+        .unwrap();
+
+    // Registry slot zero holds generation one and slot one is still blank.
+    let sector = disk
+        .bytes
+        .iter()
+        .position(|bytes| bytes.starts_with(&base[..64]))
+        .unwrap();
+    disk.bytes[sector][0] ^= 1;
+    let mut volume = Volume::open(&mut disk).unwrap();
+    let mut packages = vfs_packages::Packages::open(&mut volume).unwrap();
+    assert_eq!(
+        packages
+            .installed()
+            .map(|registry| registry.entries().count()),
+        Err(vfs_packages::Error::Data(Error::Invalid))
+    );
+}
