@@ -6,6 +6,7 @@ use crate::{
 };
 
 const MAGIC: [u8; 8] = *b"NOVA-PK1";
+const DEPENDENCY_MAGIC: [u8; 8] = *b"NOVA-PK2";
 const ABI_VERSION: u16 = 1;
 const HEADER_SIZE: usize = 22;
 pub const MAX_NAME: usize = MAX_BOOT_NAME - ".elf".len();
@@ -55,11 +56,101 @@ pub fn valid_name(name: &str) -> bool {
             .all(|byte| identifier(byte) || byte == b'-')
 }
 
+pub const MAX_DEPENDENCIES: usize = 2;
+pub const DEPENDENCY_BYTES: usize = 1 + 6 + MAX_NAME;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Dependency {
+    name: [u8; MAX_NAME],
+    len: u8,
+    pub minimum: Version,
+}
+
+impl Dependency {
+    pub fn new(name: &str, minimum: Version) -> Result<Self, &'static str> {
+        if !valid_name(name) {
+            return Err("invalid dependency name");
+        }
+        let mut bytes = [0; MAX_NAME];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Ok(Self {
+            name: bytes,
+            len: name.len() as u8,
+            minimum,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..usize::from(self.len)]).expect("validated dependency")
+    }
+
+    pub fn encode(self) -> [u8; DEPENDENCY_BYTES] {
+        let mut bytes = [0; DEPENDENCY_BYTES];
+        bytes[0] = self.len;
+        bytes[1..3].copy_from_slice(&self.minimum.0.to_le_bytes());
+        bytes[3..5].copy_from_slice(&self.minimum.1.to_le_bytes());
+        bytes[5..7].copy_from_slice(&self.minimum.2.to_le_bytes());
+        bytes[7..].copy_from_slice(&self.name);
+        bytes
+    }
+
+    fn decode(bytes: &[u8; DEPENDENCY_BYTES]) -> Result<Self, &'static str> {
+        let name = bytes[7..]
+            .get(..usize::from(bytes[0]))
+            .ok_or("invalid dependency name length")?;
+        let name = core::str::from_utf8(name).map_err(|_| "invalid dependency name")?;
+        Self::new(
+            name,
+            Version(u16_at(bytes, 1), u16_at(bytes, 3), u16_at(bytes, 5)),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Dependencies([Option<Dependency>; MAX_DEPENDENCIES]);
+
+impl Dependencies {
+    pub fn new(
+        owner: &str,
+        dependencies: impl IntoIterator<Item = Dependency>,
+    ) -> Result<Self, &'static str> {
+        let mut result = Self::default();
+        for (index, dependency) in dependencies.into_iter().enumerate() {
+            if index == MAX_DEPENDENCIES
+                || dependency.name() == owner
+                || result.iter().any(|prior| prior.name() == dependency.name())
+            {
+                return Err("too many, duplicate or self-referencing dependencies");
+            }
+            result.0[index] = Some(dependency);
+        }
+        Ok(result)
+    }
+
+    pub fn decode(owner: &str, count: usize, bytes: &[u8]) -> Result<Self, &'static str> {
+        let (records, _) = bytes.as_chunks::<DEPENDENCY_BYTES>();
+        let records = records
+            .get(..count)
+            .filter(|records| records.len() <= MAX_DEPENDENCIES)
+            .ok_or("invalid dependency count")?;
+        let mut dependencies = [None; MAX_DEPENDENCIES];
+        for (slot, record) in dependencies.iter_mut().zip(records) {
+            *slot = Some(Dependency::decode(record)?);
+        }
+        Self::new(owner, dependencies.into_iter().flatten())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Dependency> {
+        self.0.iter().flatten()
+    }
+}
+
 #[derive(Debug)]
 pub struct Package<'a> {
     name: &'a str,
     version: Version,
     executable: &'a [u8],
+    dependencies: Dependencies,
 }
 
 impl<'a> Package<'a> {
@@ -79,6 +170,7 @@ impl<'a> Package<'a> {
             name,
             version,
             executable,
+            dependencies: Dependencies::default(),
         })
     }
 
@@ -86,13 +178,27 @@ impl<'a> Package<'a> {
         let (header, payload) = bytes
             .split_first_chunk::<HEADER_SIZE>()
             .ok_or("truncated package header")?;
-        if header[..8] != MAGIC || header[11] != 0 || u16_at(header, 8) != ABI_VERSION {
+        let count = match &header[..8] {
+            magic if magic == MAGIC && header[11] == 0 => 0,
+            magic
+                if magic == DEPENDENCY_MAGIC
+                    && (1..=MAX_DEPENDENCIES).contains(&usize::from(header[11])) =>
+            {
+                usize::from(header[11])
+            }
+            _ => return Err("unsupported package format or ABI"),
+        };
+        if u16_at(header, 8) != ABI_VERSION || bytes.len() > MAX_PACKAGE_SIZE {
             return Err("unsupported package format or ABI");
         }
-        let (name, executable) = payload
+        let (name, payload) = payload
             .split_at_checked(usize::from(header[10]))
             .ok_or("truncated package name")?;
         let name = core::str::from_utf8(name).map_err(|_| "invalid package name")?;
+        let (dependencies, executable) = payload
+            .split_at_checked(count * DEPENDENCY_BYTES)
+            .ok_or("truncated dependencies")?;
+        let dependencies = Dependencies::decode(name, count, dependencies)?;
         let length = u32::from_le_bytes(header[18..22].try_into().expect("fixed header"));
         if usize::try_from(length).ok() != Some(executable.len()) {
             return Err("package executable length does not match the file");
@@ -101,7 +207,26 @@ impl<'a> Package<'a> {
             name,
             Version(u16_at(header, 12), u16_at(header, 14), u16_at(header, 16)),
             executable,
-        )
+        )?
+        .with_dependencies(dependencies)
+    }
+
+    pub fn with_dependencies(mut self, dependencies: Dependencies) -> Result<Self, &'static str> {
+        let dependencies = Dependencies::new(self.name, dependencies.iter().copied())?;
+        if HEADER_SIZE
+            + self.name.len()
+            + dependencies.iter().count() * DEPENDENCY_BYTES
+            + self.executable.len()
+            > MAX_PACKAGE_SIZE
+        {
+            return Err("package exceeds the binary slot size");
+        }
+        self.dependencies = dependencies;
+        Ok(self)
+    }
+
+    pub fn dependencies(&self) -> Dependencies {
+        self.dependencies
     }
 
     pub fn name(&self) -> &'a str {
@@ -118,7 +243,13 @@ impl<'a> Package<'a> {
 
     pub fn header(&self) -> [u8; HEADER_SIZE] {
         let mut header = [0; HEADER_SIZE];
-        header[..8].copy_from_slice(&MAGIC);
+        let count = self.dependencies.iter().count();
+        header[..8].copy_from_slice(if count == 0 {
+            &MAGIC
+        } else {
+            &DEPENDENCY_MAGIC
+        });
+        header[11] = count as u8;
         header[8..10].copy_from_slice(&ABI_VERSION.to_le_bytes());
         header[10] = self.name.len() as u8;
         header[12..14].copy_from_slice(&self.version.0.to_le_bytes());
@@ -129,6 +260,6 @@ impl<'a> Package<'a> {
     }
 }
 
-fn u16_at(header: &[u8; HEADER_SIZE], offset: usize) -> u16 {
+fn u16_at(header: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([header[offset], header[offset + 1]])
 }

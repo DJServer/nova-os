@@ -1,5 +1,5 @@
 use crate::{
-    package::{MAX_NAME, Version, valid_name},
+    package::{DEPENDENCY_BYTES, Dependencies, MAX_DEPENDENCIES, MAX_NAME, Version, valid_name},
     ramfs::{MAX_NAME as MAX_SOURCE, valid_name as valid_source},
 };
 
@@ -15,8 +15,12 @@ use super::{
 pub const REGISTRY_SECTORS: [u32; 2] = [END_SECTOR, END_SECTOR + 1];
 pub const MAX_LIST_BYTES: usize = MAX_BINARY_FILES * (MAX_NAME + 1 + 17 + 1) + 1;
 const MAGIC: &[u8; 8] = b"NOVA-PKG";
+const DEPENDENCY_MAGIC: &[u8; 8] = b"NOVA-PR2";
 const RECORD_SIZE: usize = 16 + MAX_NAME + MAX_SOURCE;
-const _: () = assert!(17 + MAX_BINARY_FILES * RECORD_SIZE <= SECTOR_BYTES - 4);
+const DEPENDENCIES_START: usize = 17 + MAX_BINARY_FILES * RECORD_SIZE;
+const DEPENDENCIES_SIZE: usize = 1 + MAX_DEPENDENCIES * DEPENDENCY_BYTES;
+const _: () =
+    assert!(DEPENDENCIES_START + MAX_BINARY_FILES * DEPENDENCIES_SIZE <= SECTOR_BYTES - 4);
 const _: () = assert!((REGISTRY_SECTORS[1] as u64 + 1) * SECTOR_BYTES as u64 <= DISK_BYTES);
 
 #[derive(Clone, Copy)]
@@ -27,6 +31,7 @@ pub struct Registration {
     source_len: u8,
     pub version: Version,
     pub binary: BinaryInfo,
+    pub dependencies: Dependencies,
 }
 
 impl Registration {
@@ -49,6 +54,7 @@ impl Registration {
             source_len: source.len() as u8,
             version,
             binary,
+            dependencies: Dependencies::default(),
         };
         entry.name[..name.len()].copy_from_slice(name.as_bytes());
         entry.source[..source.len()].copy_from_slice(source.as_bytes());
@@ -115,6 +121,45 @@ impl Registry {
         self.entries().find(|entry| entry.name() == name)
     }
 
+    pub fn satisfies(&self, dependencies: Dependencies) -> bool {
+        dependencies.iter().all(|dependency| {
+            self.find(dependency.name())
+                .is_some_and(|entry| entry.version >= dependency.minimum)
+        })
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        let mut edges = [0_u8; MAX_BINARY_FILES];
+        for (index, entry) in self.entries().enumerate() {
+            for dependency in entry.dependencies.iter() {
+                let target = self
+                    .entries()
+                    .position(|candidate| {
+                        candidate.name() == dependency.name()
+                            && candidate.version >= dependency.minimum
+                    })
+                    .ok_or(Error::PackageDependencyUnsatisfied)?;
+                edges[index] |= 1 << target;
+            }
+        }
+        for index in 0..MAX_BINARY_FILES {
+            let outgoing = edges[index];
+            for edge in &mut edges {
+                if *edge & (1 << index) != 0 {
+                    *edge |= outgoing;
+                }
+            }
+        }
+        if edges
+            .iter()
+            .enumerate()
+            .any(|(index, edge)| edge & (1 << index) != 0)
+        {
+            return Err(Error::PackageDependencyCycle);
+        }
+        Ok(())
+    }
+
     pub fn install(&mut self, entry: Registration) -> Result<(), FileError> {
         if self.find(entry.name()).is_some() {
             return Err(FileError::Exists);
@@ -159,7 +204,17 @@ impl Registry {
     }
 
     fn encode(&self, generation: u64) -> Sector {
-        let mut sector = record_sector(MAGIC, generation);
+        let has_dependencies = self
+            .entries()
+            .any(|entry| entry.dependencies.iter().next().is_some());
+        let mut sector = record_sector(
+            if has_dependencies {
+                DEPENDENCY_MAGIC
+            } else {
+                MAGIC
+            },
+            generation,
+        );
         sector[16] = self.entries().count() as u8;
         for (entry, bytes) in self
             .entries()
@@ -167,19 +222,48 @@ impl Registry {
         {
             entry.encode(bytes);
         }
+        for (entry, output) in self.entries().zip(
+            sector[DEPENDENCIES_START..]
+                .as_chunks_mut::<DEPENDENCIES_SIZE>()
+                .0,
+        ) {
+            output[0] = entry.dependencies.iter().count() as u8;
+            for (dependency, record) in entry
+                .dependencies
+                .iter()
+                .zip(output[1..].as_chunks_mut::<DEPENDENCY_BYTES>().0)
+            {
+                *record = dependency.encode();
+            }
+        }
         seal(sector)
     }
 
     fn decode(sector: &Sector) -> Option<(u64, Self)> {
-        let generation = record_generation(sector, MAGIC)?;
+        let dependent = sector.starts_with(DEPENDENCY_MAGIC);
+        let generation =
+            record_generation(sector, if dependent { DEPENDENCY_MAGIC } else { MAGIC })?;
         let count = usize::from(sector[16]);
         if count > MAX_BINARY_FILES {
             return None;
         }
         let mut registry = Self::new();
-        for bytes in &sector[17..].as_chunks::<RECORD_SIZE>().0[..count] {
-            registry.install(Registration::decode(bytes)?).ok()?;
+        for (index, bytes) in sector[17..].as_chunks::<RECORD_SIZE>().0[..count]
+            .iter()
+            .enumerate()
+        {
+            let mut entry = Registration::decode(bytes)?;
+            if dependent {
+                let record = &sector[DEPENDENCIES_START..]
+                    .as_chunks::<DEPENDENCIES_SIZE>()
+                    .0[index];
+                entry.dependencies =
+                    Dependencies::decode(entry.name(), usize::from(record[0]), &record[1..])
+                        .ok()?;
+            }
+            registry.install(entry).ok()?;
         }
+        registry.validate().ok()?;
         Some((generation, registry))
     }
 }
@@ -226,6 +310,7 @@ impl<D: BlockDevice> Volume<D> {
         previous: Option<(usize, u64)>,
         registry: &Registry,
     ) -> Result<(), Error> {
+        registry.validate()?;
         let (target, generation) = match previous {
             Some((index, generation)) => (1 - index, next_generation(generation)?),
             None => (0, 1),

@@ -22,7 +22,8 @@ use nova_abi::{
         TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DIRECTORY_FULL, TASK_DISK_EMPTY, TASK_DISK_INVALID,
         TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE, TASK_FILE_EXISTS, TASK_FILE_MISSING,
         TASK_FILE_TOO_LONG, TASK_INVALID_EXECUTABLE, TASK_INVALID_FILE_NAME,
-        TASK_INVALID_FILE_OFFSET, TASK_INVALID_OPERATION, TASK_PACKAGE_NOT_INSTALLED,
+        TASK_INVALID_FILE_OFFSET, TASK_INVALID_OPERATION, TASK_PACKAGE_DEPENDENCY_CYCLE,
+        TASK_PACKAGE_DEPENDENCY_UNSATISFIED, TASK_PACKAGE_NOT_INSTALLED, TASK_PACKAGE_REQUIRED,
         TASK_PACKAGE_VERSION_NOT_NEWER,
     },
 };
@@ -285,12 +286,23 @@ pub unsafe fn with_binary_executable<T>(
     let (bytes, info) = read_binary(&mut volume, filename, scratch)?;
     let executable = if packaged {
         let package = Package::parse(bytes).map_err(|_| TASK_INVALID_EXECUTABLE)?;
+        let dependencies = package.dependencies();
         if entry.is_some_and(|entry| {
             entry.binary != info
                 || entry.name() != package.name()
                 || entry.version != package.version()
+                || entry.dependencies != dependencies
         }) {
             return Err(TASK_INVALID_EXECUTABLE);
+        }
+        if !installed
+            && dependencies.iter().next().is_some()
+            && !volume
+                .installed_packages()
+                .map_err(volume_error)?
+                .satisfies(dependencies)
+        {
+            return Err(TASK_PACKAGE_DEPENDENCY_UNSATISFIED);
         }
         package.executable()
     } else {
@@ -328,8 +340,9 @@ pub unsafe fn register_package(source: &str, update: bool) -> Result<(), u64> {
     let (mut volume, scratch) = unsafe { (open_volume()?, &mut *scratch) };
     let (bytes, info) = read_binary(&mut volume, source, scratch)?;
     let package = Package::parse(bytes).map_err(|_| TASK_INVALID_EXECUTABLE)?;
-    let registration =
+    let mut registration =
         Registration::new(package.name(), source, package.version(), info).map_err(file_error)?;
+    registration.dependencies = package.dependencies();
     if update {
         volume.update_package(registration).map_err(volume_error)
     } else {
@@ -345,7 +358,10 @@ pub unsafe fn remove_package(name: &str) -> Result<(), u64> {
     // SAFETY: The caller owns the controller for this operation.
     unsafe { open_volume()? }
         .update_packages(|registry| registry.remove(name))
-        .map_err(volume_error)
+        .map_err(|error| match error {
+            Error::PackageDependencyUnsatisfied => TASK_PACKAGE_REQUIRED,
+            _ => volume_error(error),
+        })
 }
 
 struct PackageListing<'a> {
@@ -409,6 +425,8 @@ fn volume_error(error: Error) -> u64 {
         Error::BinaryInUse => TASK_BUSY,
         Error::PackageNotInstalled => TASK_PACKAGE_NOT_INSTALLED,
         Error::PackageVersionNotNewer => TASK_PACKAGE_VERSION_NOT_NEWER,
+        Error::PackageDependencyUnsatisfied => TASK_PACKAGE_DEPENDENCY_UNSATISFIED,
+        Error::PackageDependencyCycle => TASK_PACKAGE_DEPENDENCY_CYCLE,
         Error::File(error) => file_error(error),
     }
 }

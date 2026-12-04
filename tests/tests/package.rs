@@ -1,6 +1,6 @@
 use nova_abi::{
     elf::MAX_FILE_SIZE,
-    package::{MAX_NAME, MAX_PACKAGE_SIZE, Package, Version},
+    package::{Dependencies, Dependency, MAX_NAME, MAX_PACKAGE_SIZE, Package, Version},
     user::TEXT_BASE,
 };
 
@@ -29,6 +29,9 @@ fn elf() -> Vec<u8> {
 fn encode(package: &Package<'_>) -> Vec<u8> {
     let mut bytes = package.header().to_vec();
     bytes.extend_from_slice(package.name().as_bytes());
+    for dependency in package.dependencies().iter() {
+        bytes.extend_from_slice(&dependency.encode());
+    }
     bytes.extend_from_slice(package.executable());
     bytes
 }
@@ -114,4 +117,29 @@ fn bounds_names_executables_and_version_components() {
     assert!(Package::new(&("a".repeat(MAX_NAME + 1)), Version(0, 0, 0), &elf).is_err());
     elf.push(0);
     assert!(Package::new(&name, Version(0, 0, 0), &elf).is_err());
+}
+
+#[test]
+fn round_trips_dependencies_and_rejects_duplicate_or_invalid_records() {
+    use nova_abi::package::DEPENDENCY_BYTES;
+
+    let elf = elf();
+    let dependency = Dependency::new("base", Version(1, 10, 0)).unwrap();
+    let second = Dependency::new("other", Version(2, 0, 0)).unwrap();
+    let dependencies = Dependencies::new("demo", [dependency, second]).unwrap();
+    let package = Package::new("demo", Version(1, 0, 0), &elf)
+        .unwrap()
+        .with_dependencies(dependencies)
+        .unwrap();
+    let bytes = encode(&package);
+    assert_eq!(&bytes[..8], b"NOVA-PK2");
+    assert_eq!(Package::parse(&bytes).unwrap().dependencies(), dependencies);
+
+    let mut duplicate = bytes.clone();
+    duplicate[26 + DEPENDENCY_BYTES..26 + 2 * DEPENDENCY_BYTES]
+        .copy_from_slice(&dependency.encode());
+    assert!(Package::parse(&duplicate).is_err());
+    assert!(Package::parse(&bytes[..26 + DEPENDENCY_BYTES]).is_err());
+    assert!(Dependencies::new("base", [dependency]).is_err());
+    assert!(Dependencies::new("demo", [dependency, second, dependency]).is_err());
 }

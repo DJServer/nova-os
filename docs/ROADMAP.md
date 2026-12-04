@@ -55,6 +55,7 @@
 | 051 Launch applications from disk | Start verified raw ELFs and native packages from the shell using private, reclaimable executable mappings. |
 | 052 Local package management | Install, list, run and remove native packages using a persistent registry. Keep their staged source pinned while installed. |
 | 053 Local package updates | Replace a registered package with a newer staged version. Preserve the preceding executable while its registry snapshot is recoverable. |
+| 054 Local package dependencies | Validate required package names and minimum versions across installation, updates and removal. Preserve the dependency graph across reboot. |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
@@ -66,6 +67,7 @@ SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF l
 2. Completed in 051. Load validated executables from persistent storage and expose them to the shell.
 3. Completed in 052. Add local `pkg install`, `pkg list`, `pkg run` and `pkg remove` with an installed-package registry. Verify installation and removal across reboot and recover a consistent previous registry after an interrupted or damaged write.
 4. Completed in 053. Add atomic local updates with numerical version comparison and recovery of the preceding executable.
-5. Add dependency metadata and resolution, then a signed repository and network retrieval.
+5. Completed in 054. Add local dependency metadata and minimum-version validation.
+6. Add a signed repository and network retrieval so required packages can be fetched automatically.
 
 Native packages follow the NovaOS application ABI. Compatibility with programs built for other systems is a separate track.

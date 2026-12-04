@@ -265,6 +265,8 @@ _start:
     cmp eax, {disk_invalid}
     je .Ldisk_bad_data
 .Lspawn_reply:
+    cmp eax, {package_dependency_unsatisfied}
+    je .Lpackage_unmet
     cmp eax, {bad_argument}
     je .Linvalid_arguments
     cmp eax, {invalid_executable}
@@ -376,6 +378,12 @@ _start:
     je .Lpackage_missing
     cmp eax, {package_version_not_newer}
     je .Lpackage_stale
+    cmp eax, {package_dependency_unsatisfied}
+    je .Lpackage_unmet
+    cmp eax, {package_dependency_cycle}
+    je .Lpackage_cycle
+    cmp eax, {package_required}
+    je .Lpackage_required
     cmp eax, {file_missing}
     jne .Lpackage_mutation_status
     cmp ebp, {package_remove}
@@ -402,6 +410,16 @@ _start:
     jmp .Lmessage
 .Lpackage_stale:
     lea rbx, [rip + .Lpackage_stale_text]
+    jmp .Lmessage
+
+.Lpackage_unmet:
+    lea rbx, [rip + .Lpackage_unmet_text]
+    jmp .Lmessage
+.Lpackage_cycle:
+    lea rbx, [rip + .Lpackage_cycle_text]
+    jmp .Lmessage
+.Lpackage_required:
+    lea rbx, [rip + .Lpackage_required_text]
     jmp .Lmessage
 
 .Lsave:
@@ -718,6 +736,9 @@ _start:
 .Lpackage_installed_text: .asciz "Package installed.\n"
 .Lpackage_updated_text: .asciz "Package updated.\n"
 .Lpackage_stale_text: .asciz "Package version is not newer.\n"
+.Lpackage_unmet_text: .asciz "Package dependency missing or too old.\n"
+.Lpackage_cycle_text: .asciz "Package dependency cycle.\n"
+.Lpackage_required_text: .asciz "Package is required by another package.\n"
 .Lpackage_removed_text: .asciz "Package removed.\n"
 .Lpackage_missing_text: .asciz "Package not found.\n"
 .Lpackage_exists_text: .asciz "Package already installed.\n"

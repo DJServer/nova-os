@@ -16,7 +16,7 @@ use nova_abi::{
         files::{LEGACY_DIRECTORY_SECTORS, MAX_FILE_WRITE_CHUNK, MAX_SAVED_FILE_TEXT},
         installed::REGISTRY_SECTORS,
     },
-    user::{CHILD_IPC_BASE, CHILD_IPC_STRIDE, HELLO_EXIT_MARKER, TEXT_BASE},
+    user::{CHILD_IPC_BASE, CHILD_IPC_STRIDE, EXTENDED_TEXT_BASE, HELLO_EXIT_MARKER, TEXT_BASE},
 };
 
 use crate::{
@@ -407,7 +407,7 @@ fn test_shell(disk: &Path) -> Result<()> {
     let root = release::bootstrap_root(&guest.prompt(1)?)?;
     guest.send(b"run shell\r\n")?;
     let starting = guest.prompt_text(SHELL_PROMPT, 1)?;
-    let shell = verify_task_launch_at(&starting, 1, TEXT_BASE)?;
+    let shell = verify_task_launch_at(&starting, 1, EXTENDED_TEXT_BASE)?;
     if !starting.contains("NovaOS user shell.") {
         return Err("shell missed its user-mode startup".into());
     }
@@ -1300,6 +1300,82 @@ pub fn test_package_update(disk: &Path, echo: &Path, ls: &Path) -> Result<()> {
                 b"pkg run tool old executable\r",
                 "old executable\r\nProgram exited.\r\n",
             ),
+        ],
+    )?;
+    fs::remove_file(backing)?;
+    Ok(())
+}
+
+pub fn test_package_dependencies(disk: &Path, echo: &Path) -> Result<()> {
+    use nova_abi::package::{Dependencies, Dependency};
+
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let path = disk.with_extension(format!("dependencies-{}-{nonce}.img", std::process::id()));
+    let backing = storage::prepare(&path)?;
+    for (source, name, version, required) in [
+        ("base-old.npkg", "base", "1.0.0", None),
+        ("base-new.npkg", "base", "1.1.0", None),
+        ("app.npkg", "app", "1.0.0", Some(("base", "1.1.0"))),
+        ("cycle.npkg", "base", "2.0.0", Some(("app", "1.0.0"))),
+    ] {
+        let dependencies = match required {
+            Some((dependency, minimum)) => {
+                Dependencies::new(name, [Dependency::new(dependency, minimum.parse()?)?])?
+            }
+            None => Dependencies::default(),
+        };
+        let package =
+            crate::package::encode_with_dependencies(echo, name, version.parse()?, dependencies)?;
+        storage::store_binary(&backing, source, &package)?;
+    }
+
+    check_package_commands(
+        disk,
+        &backing,
+        "package-dependencies",
+        &[
+            (
+                b"run-disk app.npkg\r",
+                "Package dependency missing or too old.\r\n",
+            ),
+            (
+                b"pkg install app.npkg\r",
+                "Package dependency missing or too old.\r\n",
+            ),
+            (b"pkg install base-old.npkg\r", "Package installed.\r\n"),
+            (
+                b"pkg install app.npkg\r",
+                "Package dependency missing or too old.\r\n",
+            ),
+            (b"pkg update base-new.npkg\r", "Package updated.\r\n"),
+            (b"pkg install app.npkg\r", "Package installed.\r\n"),
+            (b"pkg update cycle.npkg\r", "Package dependency cycle.\r\n"),
+            (
+                b"pkg remove base\r",
+                "Package is required by another package.\r\n",
+            ),
+            (b"pkg list\r", "base 1.1.0\r\napp 1.0.0\r\n"),
+        ],
+    )?;
+    check_package_commands(
+        disk,
+        &backing,
+        "package-dependencies-reboot",
+        &[
+            (b"pkg list\r", "base 1.1.0\r\napp 1.0.0\r\n"),
+            (
+                b"pkg run app dependencies ready\r",
+                "dependencies ready\r\nProgram exited.\r\n",
+            ),
+            (
+                b"pkg remove base\r",
+                "Package is required by another package.\r\n",
+            ),
+            (b"pkg remove app\r", "Package removed.\r\n"),
+            (b"pkg remove base\r", "Package removed.\r\n"),
+            (b"pkg list\r", "No installed packages.\r\n"),
         ],
     )?;
     fs::remove_file(backing)?;

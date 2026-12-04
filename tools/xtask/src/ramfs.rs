@@ -31,6 +31,13 @@ pub fn image(user_feature: Option<&str>, applications: &[PathBuf], probe: bool) 
             if path.extension().and_then(|suffix| suffix.to_str()) == Some("npkg") {
                 let data = read_regular(path, MAX_PACKAGE_SIZE)?;
                 let package = package::parse(path, &data)?;
+                if package.dependencies().iter().next().is_some() {
+                    return Err(format!(
+                        "{} has dependencies and must be staged on a data disk",
+                        path.display()
+                    )
+                    .into());
+                }
                 append(
                     &mut bytes,
                     &format!("{}.elf", package.name()),

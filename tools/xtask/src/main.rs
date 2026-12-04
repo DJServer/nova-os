@@ -1274,6 +1274,7 @@ fn main() -> Result<()> {
                 )?;
                 console::test_package_install(&console_image, &artifact("nova-echo", None))?;
                 console::test_package_update(&console_image, &artifact("nova-echo", None), &artifact("nova-ls", None))?;
+                console::test_package_dependencies(&console_image, &artifact("nova-echo", None))?;
                 let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
@@ -1285,11 +1286,12 @@ fn main() -> Result<()> {
             name,
             &invoked_from.join(input),
         ),
-        [task, name, version, input, output] if task == "package" => package::build(
+        [task, name, version, input, output, options @ ..] if task == "package" => package::build(
             &invoked_from.join(input),
             &invoked_from.join(output),
             name,
             version.parse()?,
+            options,
         ),
         [task, path] if task == "package-info" => package::inspect(&invoked_from.join(path)),
         [task, flag] if task == "run" && flag == "--display" => run_image("default"),
@@ -1312,7 +1314,7 @@ fn main() -> Result<()> {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg|package-info PATH|binary-put DISK NAME INPUT|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|binary-put DISK NAME INPUT|check|test|release>".into()),
     }
 }
 

@@ -19,6 +19,8 @@ pub enum Error {
     BinaryInUse,
     PackageNotInstalled,
     PackageVersionNotNewer,
+    PackageDependencyUnsatisfied,
+    PackageDependencyCycle,
     File(FileError),
 }
 
