@@ -48,9 +48,29 @@ fn checked(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
+/// Variables that make Cargo ignore `[target.x86_64-unknown-none].rustflags`.
+/// Those flags select the kernel code model and the software crypto backends
+/// that user tasks need while they run without SIMD state (ADR 0064).
+const RUSTFLAGS_OVERRIDES: [&str; 3] = [
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
+];
+
 fn cargo() -> Command {
+    static WARN: std::sync::Once = std::sync::Once::new();
     let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cmd.env("CARGO_TARGET_DIR", "target");
+    for var in RUSTFLAGS_OVERRIDES {
+        if env::var_os(var).is_some() {
+            WARN.call_once(|| {
+                eprintln!(
+                    "Ignoring RUSTFLAGS overrides; .cargo/config.toml selects the target flags"
+                )
+            });
+            cmd.env_remove(var);
+        }
+    }
     cmd
 }
 
