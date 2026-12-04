@@ -5,7 +5,7 @@ use core::{
     ops::Range,
 };
 
-use nova_hal::virtio_net::{self, DmaMemory, FRAME_CAPACITY, QueueError, Queues};
+use nova_hal::virtio_net::{self, DmaMemory, FRAME_CAPACITY, QueueError, QueueSession, Queues};
 
 mod dns;
 mod ipv4;
@@ -13,6 +13,7 @@ mod tcp;
 mod udp;
 
 pub(super) use dns::{lookup_command, peer_command};
+pub(crate) use tcp::Stream;
 pub(super) use tcp::exchange as tcp_exchange;
 pub(super) use udp::exchange;
 
@@ -114,20 +115,39 @@ impl SessionError {
     }
 }
 
-fn with_adapter<T>(
-    physical: Option<u64>,
-    run: impl FnOnce(&mut Queues, [u8; 6]) -> Result<T, QueueError>,
-) -> Result<T, SessionError> {
-    // SAFETY: Only the synchronous boot console or granted UDP trap calls
-    // this on the BSP with interrupts masked and exclusive PC I/O and DMA.
+fn open_adapter(physical: Option<u64>) -> Result<(QueueSession, [u8; 6]), SessionError> {
+    // SAFETY: The BSP owns adapter access during console commands and network
+    // traps. Interrupts are masked. A live stream excludes another session.
     let adapter = unsafe { virtio_net::probe() }
         .map_err(SessionError::Probe)?
         .ok_or(SessionError::NoAdapter)?;
     let physical = physical.ok_or(SessionError::NoDma)?;
     // SAFETY: The kernel mapping validated the same contiguous reserved region.
-    // Only this synchronous console command can use it.
-    unsafe { adapter.with_queues(&raw mut DMA, physical, |queues| run(queues, adapter.mac)) }
-        .map_err(SessionError::Queue)
+    // The invoking path owns the adapter until it closes the polling session.
+    let session =
+        unsafe { adapter.open_queues(&raw mut DMA, physical) }.map_err(SessionError::Queue)?;
+    Ok((session, adapter.mac))
+}
+
+fn with_adapter<T>(
+    physical: Option<u64>,
+    run: impl FnOnce(&mut Queues, [u8; 6]) -> Result<T, QueueError>,
+) -> Result<T, SessionError> {
+    let (mut session, mac) = open_adapter(physical)?;
+    let result = run(session.queues(), mac);
+    session.close().map_err(SessionError::Queue)?;
+    result.map_err(SessionError::Queue)
+}
+
+fn peer_config(config: Config) -> Result<(ipv4::Lease, SocketAddrV4), u64> {
+    let lease = config
+        .lease
+        .ok_or(nova_abi::user::TASK_NETWORK_UNAVAILABLE)?;
+    let peer = config
+        .peer
+        .filter(|peer| lease.next_hop(*peer.ip()).is_some())
+        .ok_or(nova_abi::user::TASK_NETWORK_UNAVAILABLE)?;
+    Ok((lease, peer))
 }
 
 fn with_peer(
@@ -142,11 +162,7 @@ fn with_peer(
 ) -> Result<usize, u64> {
     use nova_abi::user::{TASK_NETWORK_ERROR, TASK_NETWORK_UNAVAILABLE};
 
-    let lease = config.lease.ok_or(TASK_NETWORK_UNAVAILABLE)?;
-    let peer = config
-        .peer
-        .filter(|peer| lease.next_hop(*peer.ip()).is_some())
-        .ok_or(TASK_NETWORK_UNAVAILABLE)?;
+    let (lease, peer) = peer_config(config)?;
     with_adapter(physical, |queues, mac| {
         if ipv4::acquire(queues, mac)?.ok() != Some(lease) {
             return Ok(Err(TASK_NETWORK_UNAVAILABLE));

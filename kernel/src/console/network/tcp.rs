@@ -23,6 +23,10 @@ use super::{
     ipv4::{self, Lease},
 };
 
+mod stream;
+
+pub(crate) use stream::Stream;
+
 const ETHERNET: usize = 14;
 const ATTEMPTS: usize = 3;
 const EVENTS_PER_ATTEMPT: usize = 24;
@@ -50,26 +54,15 @@ fn conversation(
     input: &[u8],
     output: &mut [u8],
 ) -> Result<Result<usize, u64>, QueueError> {
-    let Some(hop) = lease.next_hop(*peer.ip()) else {
-        return Ok(Err(TASK_NETWORK_UNAVAILABLE));
+    let connected = match connect(queues, mac, lease, peer)? {
+        Ok(connected) => connected,
+        Err(status) => return Ok(Err(status)),
     };
-    let Some(peer_mac) = super::resolve(queues, mac, lease.address, hop)? else {
-        return Ok(Err(TASK_NETWORK_TIMEOUT));
-    };
-    let id = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
-    let link = Link {
-        local: SocketAddrV4::new(lease.address, 49152 | (id as u16 & 0x3fff)),
-        peer,
-        mac,
-        peer_mac,
-    };
-    let initial = x86::connection_nonce().wrapping_add(id.rotate_left(16));
-    let Some(reply) = link.open(queues, initial)? else {
-        return Ok(Err(TASK_NETWORK_TIMEOUT));
-    };
-    if reply.flags & RST != 0 {
-        return Ok(Err(TASK_CONNECTION_RESET));
-    }
+    let Handshake {
+        link,
+        initial,
+        reply,
+    } = connected;
     let mut state = Connection {
         link,
         start: initial.wrapping_add(1),
@@ -98,6 +91,45 @@ fn conversation(
         );
     }
     result
+}
+
+struct Handshake {
+    link: Link,
+    initial: u32,
+    reply: Header,
+}
+
+fn connect(
+    queues: &mut Queues,
+    mac: [u8; 6],
+    lease: Lease,
+    peer: SocketAddrV4,
+) -> Result<Result<Handshake, u64>, QueueError> {
+    let Some(hop) = lease.next_hop(*peer.ip()) else {
+        return Ok(Err(TASK_NETWORK_UNAVAILABLE));
+    };
+    let Some(peer_mac) = super::resolve(queues, mac, lease.address, hop)? else {
+        return Ok(Err(TASK_NETWORK_TIMEOUT));
+    };
+    let id = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+    let link = Link {
+        local: SocketAddrV4::new(lease.address, 49152 | (id as u16 & 0x3fff)),
+        peer,
+        mac,
+        peer_mac,
+    };
+    let initial = x86::connection_nonce().wrapping_add(id.rotate_left(16));
+    let Some(reply) = link.open(queues, initial)? else {
+        return Ok(Err(TASK_NETWORK_TIMEOUT));
+    };
+    if reply.flags & RST != 0 {
+        return Ok(Err(TASK_CONNECTION_RESET));
+    }
+    Ok(Ok(Handshake {
+        link,
+        initial,
+        reply,
+    }))
 }
 
 struct Connection {

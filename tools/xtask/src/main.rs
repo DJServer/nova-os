@@ -127,7 +127,8 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
             "serial-console-invalid-hello-probe"
             | "serial-console-storage-probe"
             | "serial-console-udp-probe"
-            | "serial-console-tcp-probe",
+            | "serial-console-tcp-probe"
+            | "serial-console-tcp-stream-probe",
         ) => (Some("serial-console-probe"), None),
         Some("serial-console-launch-fault-probe") => {
             (Some("serial-console-probe"), Some("launch-fault-probe"))
@@ -1302,6 +1303,10 @@ fn main() -> Result<()> {
                 fs::copy(artifact("nova-tcp", None), &tcp)?;
                 let tcp_image = image_with_apps(Some("serial-console-tcp-probe"), &[tcp])?;
                 console::test_tcp(&tcp_image)?;
+                let stream = Path::new(OUTPUT).join("stream.elf");
+                fs::copy(artifact("nova-tcp-stream", None), &stream)?;
+                let stream_image = image_with_apps(Some("serial-console-tcp-stream-probe"), &[stream])?;
+                console::test_tcp_stream(&stream_image)?;
                 let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)

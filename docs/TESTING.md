@@ -1,6 +1,6 @@
 # Testing NovaOS
 
-Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 53 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
+Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 54 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
@@ -56,6 +56,7 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Application UDP, 128 MiB | Configure a local peer and exchange bytes with a host loopback UDP socket. Verify denial before and after the granted launch, rejection of a broadcast peer and configuration retained after shell exit. | 59 |
 | Routed UDP and DNS, 128 MiB | Learn the gateway and an off-link DNS server over DHCP from an isolated Ethernet fixture. Resolve a name and exchange bytes with an off-link UDP peer through that gateway. The fixture requires the gateway MAC on both IPv4 exchanges. | 59 |
 | Application TCP, 128 MiB | Exchange bytes with a host-loopback TCP listener. The host reads through guest FIN, writes a split reply and sends FIN. Verify the complete reply, rejection on a closed port and denial with a UDP grant or after the TCP child exits. | 59 |
+| Application TCP stream, 128 MiB | Verify release of a live connection on user fault and ordinary exit. Open another stream and check all 4096 request bytes at the host and the checksum of an 8192-byte response in NovaOS. | 59 |
 | Ordinary boot without VGA, 128 MiB | Boot with QEMU `-vga none`, observe `Framebuffer: unavailable` over COM1, and verify the usual four tasks, service replies and halted CPU state. The monitor quits the emulator. | 0 |
 
 The user-mode probes also require each retired task to return all its frames under the bootstrap root. The kernel allocates those exact frames again and reads all words before applying the normal first-map clear, then returns them to the pool. The permission probes must also reclaim the unstarted service.

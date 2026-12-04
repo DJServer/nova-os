@@ -1,7 +1,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
-    net::{Ipv4Addr, Shutdown, TcpListener, UdpSocket},
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -1068,17 +1068,7 @@ pub fn test_tcp(disk: &Path) -> Result<()> {
         return Err(format!("UDP grant allowed TCP: {denied:?}").into());
     }
     guest.send(b"run-tcp tcp.elf nova\r")?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(format!("did not accept guest TCP: {error}").into()),
-        }
-    };
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut stream = accept_tcp(&listener)?;
     stream.set_nodelay(true)?;
     let mut request = Vec::new();
     (&mut stream).take(513).read_to_end(&mut request)?;
@@ -1101,6 +1091,96 @@ pub fn test_tcp(disk: &Path) -> Result<()> {
     let denied = guest.command_at_prompt(SHELL_PROMPT, b"run tcp.elf denied\r", 4)?;
     if !denied.contains("TCP access denied.\r\n") {
         return Err(format!("TCP grant outlived the child: {denied:?}").into());
+    }
+    guest.send(b"exit\r")?;
+    guest.prompt(4)?;
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
+fn accept_tcp(listener: &TcpListener) -> Result<TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("did not accept guest TCP: {error}").into()),
+        }
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    Ok(stream)
+}
+
+pub fn test_tcp_stream(disk: &Path) -> Result<()> {
+    const SEND_BYTES: usize = 4096;
+    const REPLY_BYTES: usize = 8192;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let mut command = qemu(disk, 128)?;
+    crate::attach_network(&mut command, crate::HOST_NETWORK);
+    let mut guest = Guest::start_configured(command, disk, "tcp-stream", false)?;
+    guest.prompt(1)?;
+    let configured = guest.command(b"net ipv4\r", 1)?;
+    if !configured.ends_with("IPv4: ICMP echo reply from 10.0.2.2.\r\n") {
+        return Err(format!("stream network setup failed: {configured:?}").into());
+    }
+    guest.command(format!("net peer 10.0.2.2:{port}\r").as_bytes(), 2)?;
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    for (command, expected, prompts) in [
+        (
+            b"run-tcp stream.elf fault\r".as_slice(),
+            "Program faulted.",
+            2,
+        ),
+        (
+            b"run-tcp stream.elf exit-open\r".as_slice(),
+            "Program exited.",
+            3,
+        ),
+    ] {
+        guest.send(command)?;
+        let mut stream = accept_tcp(&listener)?;
+        let trace = guest.prompt_text(SHELL_PROMPT, prompts)?;
+        if !trace.contains(expected) {
+            return Err(format!("unexpected stream owner retirement: {trace:?}").into());
+        }
+        match stream.read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+            other => return Err(format!("retired task kept the TCP stream open: {other:?}").into()),
+        }
+    }
+    guest.send(format!("run-tcp stream.elf {SEND_BYTES}\r").as_bytes())?;
+    let mut stream = accept_tcp(&listener)?;
+    let mut request = Vec::new();
+    (&mut stream)
+        .take((SEND_BYTES + 1) as u64)
+        .read_to_end(&mut request)?;
+    let expected: Vec<_> = (0..SEND_BYTES).map(|i| b'a' + (i % 26) as u8).collect();
+    if request != expected {
+        return Err(format!(
+            "large guest TCP request differed at length {}",
+            request.len()
+        )
+        .into());
+    }
+    let reply: Vec<_> = (0..REPLY_BYTES).map(|i| b'A' + (i % 26) as u8).collect();
+    let checksum = reply.iter().fold(0x811c9dc5u32, |hash, byte| {
+        (hash ^ u32::from(*byte)).wrapping_mul(0x1000193)
+    });
+    stream.write_all(&reply)?;
+    stream.shutdown(Shutdown::Write)?;
+    let trace = guest.prompt_text(SHELL_PROMPT, 4)?;
+    let expected = format!(
+        "TCP stream sent {SEND_BYTES} bytes, received {REPLY_BYTES} bytes, checksum {checksum:08x}.\r\n"
+    );
+    if !trace.contains(&expected) {
+        return Err(format!("large TCP reply did not match: {trace:?}").into());
     }
     guest.send(b"exit\r")?;
     guest.prompt(4)?;

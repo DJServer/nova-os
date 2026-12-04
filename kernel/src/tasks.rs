@@ -395,6 +395,22 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
             ))
         }
         #[cfg(feature = "serial-console")]
+        nova_abi::user::TASK_TCP_OPEN
+        | nova_abi::user::TASK_TCP_CLOSE
+        | nova_abi::user::TASK_TCP_FINISH
+        | nova_abi::user::TASK_TCP_READ
+        | nova_abi::user::TASK_TCP_WRITE => {
+            let (packet, length) = context.arguments();
+            Some(children::tcp_stream(
+                operation,
+                index,
+                root,
+                packet,
+                length,
+                context.value(),
+            ))
+        }
+        #[cfg(feature = "serial-console")]
         nova_abi::user::TASK_LIST_FILES => Some(children::list_files(
             index,
             root,

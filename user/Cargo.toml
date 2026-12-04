@@ -97,3 +97,9 @@ name = "nova-tcp"
 path = "src/tcp.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "nova-tcp-stream"
+path = "src/tcp_stream.rs"
+test = false
+bench = false

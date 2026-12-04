@@ -6,7 +6,10 @@ use core::{
 };
 
 use super::Adapter;
-use crate::{input, output, pci::RootBus};
+use crate::{
+    input, output,
+    pci::{Function, RootBus},
+};
 
 const PAGE: usize = 4096;
 const MAX_QUEUE: u16 = 256;
@@ -74,6 +77,25 @@ impl Adapter {
         physical: u64,
         operation: impl FnOnce(&mut Queues) -> Result<T, QueueError>,
     ) -> Result<T, QueueError> {
+        // SAFETY: The caller provides the exclusive polling and DMA ownership.
+        let mut session = unsafe { self.open_queues(memory, physical) }?;
+        let result = operation(session.queues());
+        session.close()?;
+        result
+    }
+
+    /// Open a polling session whose rings can survive between trap calls.
+    ///
+    /// # Safety
+    /// The DMA memory is exclusively reserved, coherent and mapped at both
+    /// addresses for the life of the kernel. The caller holds exclusive use of
+    /// the adapter until the session closes. Access and teardown run only on the
+    /// BSP with interrupts masked. Virtio interrupts remain disabled between calls.
+    pub unsafe fn open_queues(
+        &self,
+        memory: *mut DmaMemory,
+        physical: u64,
+    ) -> Result<QueueSession, QueueError> {
         if physical == 0
             || physical & (PAGE as u64 - 1) != 0
             || physical > (1 << 44) - DMA_BYTES as u64
@@ -93,32 +115,69 @@ impl Adapter {
         }
         let quiescent = (command | DISABLE_INTX) & !BUS_MASTER;
         bus.set_command(self.address, quiescent);
-        let session = Device { base: self.base };
-        session.reset()?;
+        let device = Device { base: self.base };
+        device.reset()?;
         // SAFETY: The aligned region is valid and exclusively ours. Reset and
         // disabled bus mastering make all its bytes CPU-owned.
         unsafe { memory.cast::<u8>().write_bytes(0, DMA_BYTES) };
-        // SAFETY: Reset has disabled both queues and the DMA region is exclusive.
-        let result =
-            unsafe { Queues::start(&session, memory.cast(), physical) }.and_then(|mut queues| {
-                bus.set_command(self.address, quiescent | BUS_MASTER);
-                output(
-                    self.base + STATUS,
-                    DEVICE_ACKNOWLEDGE | DEVICE_DRIVER | DRIVER_OK,
-                );
-                if input(self.base + STATUS) != (DEVICE_ACKNOWLEDGE | DEVICE_DRIVER | DRIVER_OK) {
-                    return Err(QueueError::DeviceStart);
-                }
-                session.notify(RX_QUEUE);
-                operation(&mut queues)
-            });
-        // Stop DMA before restoring firmware's command register or handing
-        // the reservation back to the console. Leave bus mastering disabled
-        // if reset cannot be confirmed.
-        bus.set_command(self.address, quiescent);
-        session.reset()?;
+        // SAFETY: Reset disabled both queues and the DMA region is exclusive.
+        let queues = match unsafe { Queues::start(&device, memory.cast(), physical) } {
+            Ok(queues) => queues,
+            Err(error) => {
+                device.reset()?;
+                bus.set_command(self.address, command);
+                return Err(error);
+            }
+        };
+        let session = QueueSession {
+            queues,
+            address: self.address,
+            command: Some(command),
+        };
+        bus.set_command(self.address, quiescent | BUS_MASTER);
+        output(
+            self.base + STATUS,
+            DEVICE_ACKNOWLEDGE | DEVICE_DRIVER | DRIVER_OK,
+        );
+        if input(self.base + STATUS) != DEVICE_ACKNOWLEDGE | DEVICE_DRIVER | DRIVER_OK {
+            return Err(QueueError::DeviceStart);
+        }
+        device.notify(RX_QUEUE);
+        Ok(session)
+    }
+}
+
+pub struct QueueSession {
+    queues: Queues,
+    address: Function,
+    command: Option<u16>,
+}
+
+impl QueueSession {
+    pub fn queues(&mut self) -> &mut Queues {
+        &mut self.queues
+    }
+
+    pub fn close(mut self) -> Result<(), QueueError> {
+        self.shutdown()
+    }
+
+    fn shutdown(&mut self) -> Result<(), QueueError> {
+        let Some(command) = self.command.take() else {
+            return Ok(());
+        };
+        // SAFETY: The session owns the BSP configuration ports during teardown.
+        let bus = unsafe { RootBus::open() };
+        bus.set_command(self.address, (command | DISABLE_INTX) & !BUS_MASTER);
+        self.queues.device.reset()?;
         bus.set_command(self.address, command);
-        result
+        Ok(())
+    }
+}
+
+impl Drop for QueueSession {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
     }
 }
 

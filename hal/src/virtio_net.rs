@@ -7,7 +7,7 @@ use crate::{
 
 mod queues;
 
-pub use queues::{DmaMemory, FRAME_CAPACITY, QueueError, Queues};
+pub use queues::{DmaMemory, FRAME_CAPACITY, QueueError, QueueSession, Queues};
 
 const TRANSITIONAL_NET_ID: u32 = 0x1000_1af4;
 const ETHERNET_CLASS: u32 = 0x0200;

@@ -15,12 +15,13 @@ use nova_abi::{
         TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED,
         TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME,
         TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
-        TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE, TASK_READ_CONSOLE, TASK_READ_FILE,
-        TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_SPAWN, TASK_SPAWN_ARGS,
-        TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE, TASK_SPAWN_TCP,
-        TASK_SPAWN_UDP, TASK_STORAGE, TASK_TCP_EXCHANGE, TASK_WAIT, TASK_WAIT_DETAIL,
-        TASK_WRITE_FILE, TASK_WRITE_FILE_AT, TCP_MAX_PAYLOAD, UDP_MAX_PAYLOAD, WORKER_SERVICE_MODE,
-        stack_offset,
+        TASK_NETWORK_TIMEOUT, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE,
+        TASK_READ_CONSOLE, TASK_READ_FILE, TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE,
+        TASK_SPAWN, TASK_SPAWN_ARGS, TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE,
+        TASK_SPAWN_TCP, TASK_SPAWN_UDP, TASK_STORAGE, TASK_TCP_CLOSE, TASK_TCP_CLOSED,
+        TASK_TCP_EXCHANGE, TASK_TCP_FINISH, TASK_TCP_OPEN, TASK_TCP_READ, TASK_TCP_WRITE,
+        TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE, TASK_WRITE_FILE_AT, TCP_MAX_PAYLOAD,
+        UDP_MAX_PAYLOAD, WORKER_SERVICE_MODE, stack_offset,
     },
 };
 use nova_hal::{Serial, x86};
@@ -43,6 +44,14 @@ pub(super) struct Children {
     states: [State; CHILD_CAPACITY],
     grants: [Option<Grant>; CHILD_CAPACITY],
     waiter: Option<Waiter>,
+    stream: Option<OwnedStream>,
+    next_stream: u64,
+}
+
+struct OwnedStream {
+    slot: usize,
+    handle: u64,
+    data: crate::console::TcpStream,
 }
 
 enum State {
@@ -99,6 +108,8 @@ impl Children {
             states: [const { State::Empty }; CHILD_CAPACITY],
             grants: [const { None }; CHILD_CAPACITY],
             waiter: None,
+            stream: None,
+            next_stream: 1,
         }
     }
 }
@@ -327,6 +338,19 @@ fn check_file_access(index: usize, writing: bool) -> Result<(), u64> {
     })
 }
 
+fn check_network_access(index: usize, access: Access) -> Result<(), u64> {
+    let child = index.checked_sub(FIRST_CHILD_SLOT).ok_or(TASK_DENIED)?;
+    with_runtime(|runtime| {
+        (runtime.program == Program::Shell
+            && matches!(
+                runtime.children.states.get(child),
+                Some(State::Running { access: grant, .. }) if *grant == access
+            ))
+        .then_some(())
+        .ok_or(TASK_DENIED)
+    })
+}
+
 pub(super) fn network_exchange(
     operation: u64,
     index: usize,
@@ -340,16 +364,9 @@ pub(super) fn network_exchange(
     } else {
         (Access::Udp, UDP_MAX_PAYLOAD)
     };
-    let child = index.checked_sub(FIRST_CHILD_SLOT).ok_or(TASK_DENIED)?;
-    let allowed = with_runtime(|runtime| {
-        runtime.program == Program::Shell
-            && matches!(
-                runtime.children.states.get(child),
-                Some(State::Running { access: grant, .. }) if *grant == access
-            )
-    });
-    if !allowed {
-        return Err(TASK_DENIED);
+    check_network_access(index, access)?;
+    if with_runtime(|runtime| runtime.children.stream.is_some()) {
+        return Err(TASK_BUSY);
     }
     let extent = length.max(capacity);
     if extent > limit as u64 {
@@ -375,6 +392,106 @@ pub(super) fn network_exchange(
             .map_err(|_| TASK_BAD_ARGUMENT)?;
         Ok(count as u64)
     })
+}
+
+pub(super) fn tcp_stream(
+    operation: u64,
+    index: usize,
+    caller_root: u64,
+    packet: u64,
+    length: u64,
+    handle: u64,
+) -> Result<u64, u64> {
+    check_network_access(index, Access::Tcp)?;
+    if operation == TASK_TCP_OPEN {
+        let handle = with_runtime(|runtime| {
+            let children = &runtime.children;
+            if children.stream.is_some() || children.next_stream == u64::MAX {
+                return Err(TASK_BUSY);
+            }
+            Ok(children.next_stream)
+        })?;
+        let data = crate::console::open_tcp_stream()?;
+        with_runtime_mut(|runtime| {
+            let children = &mut runtime.children;
+            children.stream = Some(OwnedStream {
+                slot: index,
+                handle,
+                data,
+            });
+            children.next_stream += 1;
+        });
+        return Ok(handle);
+    }
+    if operation == TASK_TCP_CLOSE {
+        let stream =
+            with_runtime_mut(|runtime| take_stream(&mut runtime.children, index, Some(handle)))
+                .ok_or(TASK_TCP_CLOSED)?;
+        stream.close()?;
+        return Ok(0);
+    }
+
+    let transfer = matches!(operation, TASK_TCP_READ | TASK_TCP_WRITE);
+    let length = usize::try_from(length).map_err(|_| TASK_BAD_ARGUMENT)?;
+    let offset = if transfer {
+        if !(1..=TCP_MAX_PAYLOAD).contains(&length) {
+            return Err(TASK_BAD_ARGUMENT);
+        }
+        stack_offset(packet, length).ok_or(TASK_BAD_ARGUMENT)?
+    } else {
+        0
+    };
+    let mut bytes = [0; TCP_MAX_PAYLOAD];
+    if operation == TASK_TCP_WRITE {
+        with_user_stack(index, caller_root, |page| {
+            page.read_bytes(offset, &mut bytes[..length])
+                .map_err(|_| TASK_BAD_ARGUMENT)?;
+            Ok(0)
+        })?;
+    }
+    let result = with_runtime_mut(|runtime| {
+        let stream = &mut runtime
+            .children
+            .stream
+            .as_mut()
+            .filter(|stream| stream.slot == index && stream.handle == handle)
+            .ok_or(TASK_TCP_CLOSED)?
+            .data;
+        match operation {
+            TASK_TCP_WRITE => stream.write(&bytes[..length]),
+            TASK_TCP_READ => stream.read(&mut bytes[..length]),
+            TASK_TCP_FINISH => stream.finish().map(|()| 0),
+            _ => Err(TASK_INVALID_OPERATION),
+        }
+    });
+    if let Err(status) = result
+        && status != TASK_TCP_CLOSED
+        && !(status == TASK_NETWORK_TIMEOUT && operation == TASK_TCP_READ)
+        && let Some(stream) =
+            with_runtime_mut(|runtime| take_stream(&mut runtime.children, index, Some(handle)))
+    {
+        let _ = stream.close();
+    }
+    let count = result?;
+    if operation == TASK_TCP_READ {
+        with_user_stack(index, caller_root, |page| {
+            page.write_bytes(offset, &bytes[..count])
+                .map_err(|_| TASK_BAD_ARGUMENT)?;
+            Ok(0)
+        })?;
+    }
+    Ok(count as u64)
+}
+
+fn take_stream(
+    children: &mut Children,
+    slot: usize,
+    handle: Option<u64>,
+) -> Option<crate::console::TcpStream> {
+    children
+        .stream
+        .take_if(|stream| stream.slot == slot && handle.is_none_or(|id| stream.handle == id))
+        .map(|stream| stream.data)
 }
 
 fn with_user_stack(
@@ -748,6 +865,10 @@ pub(super) fn ipc(task: usize, context: &mut x86::UserContext) {
 }
 
 pub(super) fn finish_channel(serial: &mut Serial, slot: usize, clean: bool) {
+    if let Some(stream) = with_runtime_mut(|runtime| take_stream(&mut runtime.children, slot, None))
+    {
+        let _ = stream.close();
+    }
     let revoked = with_runtime_mut(|runtime| {
         let grant = &mut runtime.children.grants[slot - FIRST_CHILD_SLOT];
         if clean {
@@ -855,6 +976,9 @@ pub(super) fn complete(serial: &mut Serial, slot: usize, completion: Completion)
 }
 
 pub(super) fn cancel_all(serial: &mut Serial) {
+    if let Some(stream) = with_runtime_mut(|runtime| runtime.children.stream.take()) {
+        let _ = stream.data.close();
+    }
     for child in 0..CHILD_CAPACITY {
         let (state, grant) = with_runtime_mut(|runtime| {
             assert!(runtime.children.waiter.is_none());

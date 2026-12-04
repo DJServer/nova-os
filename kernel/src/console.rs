@@ -15,6 +15,7 @@ use crate::{
 
 mod network;
 
+pub(crate) use network::Stream as TcpStream;
 pub use network::dma_physical as network_dma;
 
 const LINE_LIMIT: usize = 64;
@@ -187,6 +188,11 @@ pub(crate) fn udp_exchange(input: &[u8], output: &mut [u8]) -> Result<usize, u64
 pub(crate) fn tcp_exchange(input: &[u8], output: &mut [u8]) -> Result<usize, u64> {
     let (config, physical) = devices(|devices| (devices.network, devices.network_dma));
     network::tcp_exchange(config, physical, input, output)
+}
+
+pub(crate) fn open_tcp_stream() -> Result<TcpStream, u64> {
+    let (config, physical) = devices(|devices| (devices.network, devices.network_dma));
+    TcpStream::open(config, physical)
 }
 
 fn report_network(terminal: &mut Terminal<'_>) -> fmt::Result {

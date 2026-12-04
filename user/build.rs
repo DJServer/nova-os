@@ -15,6 +15,7 @@ fn main() {
         "nova-fs",
         "nova-udp",
         "nova-tcp",
+        "nova-tcp-stream",
     ] {
         let layout = if bin == "nova-shell" {
             "link-extended.ld"
@@ -28,6 +29,7 @@ fn main() {
                 | "nova-fs"
                 | "nova-udp"
                 | "nova-tcp"
+                | "nova-tcp-stream"
         ) || (bin == "nova-app" && cfg!(feature = "shell-app-fault-probe"))
         {
             "link-general.ld"
