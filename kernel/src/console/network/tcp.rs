@@ -1,5 +1,5 @@
 use core::{
-    net::{Ipv4Addr, SocketAddrV4},
+    net::SocketAddrV4,
     sync::atomic::{AtomicU32, Ordering},
 };
 
