@@ -12,6 +12,7 @@ use std::{
 };
 
 mod console;
+mod https;
 mod package;
 mod ramfs;
 mod release;
@@ -128,7 +129,8 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
             | "serial-console-storage-probe"
             | "serial-console-udp-probe"
             | "serial-console-tcp-probe"
-            | "serial-console-tcp-stream-probe",
+            | "serial-console-tcp-stream-probe"
+            | "serial-console-https-probe",
         ) => (Some("serial-console-probe"), None),
         Some("serial-console-launch-fault-probe") => {
             (Some("serial-console-probe"), Some("launch-fault-probe"))
@@ -286,6 +288,8 @@ const HOST_NETWORK: &str = "user,id=nova-net,restrict=off";
 
 fn attach_network(command: &mut Command, backend: &str) {
     command.args([
+        "-cpu",
+        "qemu64,+rdrand",
         "-netdev",
         backend,
         "-device",
@@ -1230,6 +1234,7 @@ fn main() -> Result<()> {
                 ] {
                     freestanding("clippy", "nova-user", feature)?;
                 }
+                freestanding("clippy", "nova-user", Some("https"))?;
                 Ok(())
             }
             "test" => {
@@ -1307,12 +1312,16 @@ fn main() -> Result<()> {
                 fs::copy(artifact("nova-tcp-stream", None), &stream)?;
                 let stream_image = image_with_apps(Some("serial-console-tcp-stream-probe"), &[stream])?;
                 console::test_tcp_stream(&stream_image)?;
+                console::test_https()?;
                 let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
             _ => Err("expected build, image, run, console, console-image, check, test, release, package or package-info".into()),
         },
+        [task, root, output] if task == "https-client" => {
+            https::build(&invoked_from.join(root), &invoked_from.join(output))
+        }
         [task, directory, key, inputs @ ..] if task == "repo-build" => {
             let (validity, inputs) = match inputs {
                 [flag, from, until, packages @ ..] if flag == "--validity" => {
@@ -1382,7 +1391,7 @@ fn main() -> Result<()> {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net|--net-host] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net|--net-host] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|https-client ROOT.der OUTPUT.elf|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|check|test|release>".into()),
     }
 }
 

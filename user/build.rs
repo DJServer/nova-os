@@ -2,6 +2,24 @@ fn main() {
     println!("cargo:rerun-if-changed=link.ld");
     println!("cargo:rerun-if-changed=link-general.ld");
     println!("cargo:rerun-if-changed=link-extended.ld");
+    println!("cargo:rerun-if-env-changed=NOVA_HTTPS_CA");
+    if std::env::var_os("CARGO_FEATURE_HTTPS").is_some() {
+        let certificate = match std::env::var_os("NOVA_HTTPS_CA") {
+            Some(path) => {
+                let path = std::path::PathBuf::from(path);
+                println!("cargo:rerun-if-changed={}", path.display());
+                let bytes = std::fs::read(path).expect("read configured HTTPS root");
+                assert!(
+                    (1..=2048).contains(&bytes.len()),
+                    "invalid HTTPS root length"
+                );
+                bytes
+            }
+            None => Vec::new(),
+        };
+        let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+        std::fs::write(output.join("https-ca.der"), certificate).expect("write HTTPS root");
+    }
     for bin in [
         "nova-user",
         "nova-hello",
@@ -16,6 +34,7 @@ fn main() {
         "nova-udp",
         "nova-tcp",
         "nova-tcp-stream",
+        "nova-https",
     ] {
         let layout = if bin == "nova-shell" {
             "link-extended.ld"
@@ -30,6 +49,7 @@ fn main() {
                 | "nova-udp"
                 | "nova-tcp"
                 | "nova-tcp-stream"
+                | "nova-https"
         ) || (bin == "nova-app" && cfg!(feature = "shell-app-fault-probe"))
         {
             "link-general.ld"

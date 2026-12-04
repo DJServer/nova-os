@@ -1189,6 +1189,66 @@ pub fn test_tcp_stream(disk: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn test_https() -> Result<()> {
+    let fixture = crate::https::Fixture::start()?;
+    fs::create_dir_all(crate::OUTPUT)?;
+    let executable = Path::new(crate::OUTPUT).join("https.elf");
+    crate::https::build(&fixture.root(), &executable)?;
+    let disk = crate::image_with_apps(Some("serial-console-https-probe"), &[executable])?;
+    let mut command = qemu(&disk, 128)?;
+    crate::attach_network(&mut command, crate::HOST_NETWORK);
+    let mut guest = Guest::start_configured(command, &disk, "https", false)?;
+    guest.prompt(1)?;
+    let trace = guest.command(b"net ipv4\r", 1)?;
+    if !trace.ends_with("IPv4: ICMP echo reply from 10.0.2.2.\r\n") {
+        return Err(format!("HTTPS network setup: {trace:?}").into());
+    }
+    guest.command(
+        format!("net peer 10.0.2.2:{}\r", fixture.trusted_port).as_bytes(),
+        2,
+    )?;
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    let rejected = guest.command_at_prompt(
+        SHELL_PROMPT,
+        b"run-tcp https.elf other.nova.test /package\r",
+        1,
+    )?;
+    if !rejected.contains("HTTPS: server certificate rejected.\r\n") {
+        return Err(format!("wrong certificate name was not rejected: {rejected:?}").into());
+    }
+    let trusted = guest.command_at_prompt(
+        SHELL_PROMPT,
+        b"run-tcp https.elf packages.nova.test /package\r",
+        2,
+    )?;
+    if !trusted.contains("HTTPS: 7000 bytes, SHA-256 b52fc47c3e3876dd7e7d7ec3f8b52d678782a6342011e53462231b36864c8174\r\n")
+    {
+        return Err(format!("trusted HTTPS transfer failed: {trusted:?}").into());
+    }
+    guest.send(b"exit\r")?;
+    guest.prompt(4)?;
+    guest.command(
+        format!("net peer 10.0.2.2:{}\r", fixture.rogue_port).as_bytes(),
+        4,
+    )?;
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 4)?;
+    let rejected = guest.command_at_prompt(
+        SHELL_PROMPT,
+        b"run-tcp https.elf packages.nova.test /package\r",
+        4,
+    )?;
+    if !rejected.contains("HTTPS: server certificate rejected.\r\n") {
+        return Err(format!("untrusted HTTPS root was not rejected: {rejected:?}").into());
+    }
+    guest.send(b"exit\r")?;
+    guest.prompt(6)?;
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
 pub fn test_keyboard(disk: &Path) -> Result<()> {
     let mut guest = Guest::start_with_io(disk, "keyboard", None, true)?;
     let screen = disk.with_extension("keyboard.ppm");

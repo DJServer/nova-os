@@ -119,7 +119,7 @@ impl TcpStream {
         let mut packet = [0; TCP_MAX_PAYLOAD];
         let count = input.len().min(packet.len());
         packet[..count].copy_from_slice(&input[..count]);
-        let sent = stream_call(TASK_TCP_WRITE, self.handle, &mut packet[..count])? as usize;
+        let sent = self.write_packet(&mut packet[..count])?;
         if sent == 0 || sent > count {
             return Err(TcpError::Exchange(NetworkError::InvalidRequest));
         }
@@ -134,12 +134,24 @@ impl TcpStream {
         }
         let mut packet = [0; TCP_MAX_PAYLOAD];
         let capacity = output.len().min(packet.len());
-        let received = stream_call(TASK_TCP_READ, self.handle, &mut packet[..capacity])? as usize;
+        let received = self.read_packet(&mut packet[..capacity])?;
         if received > capacity {
             return Err(TcpError::Exchange(NetworkError::InvalidRequest));
         }
         output[..received].copy_from_slice(&packet[..received]);
         Ok(received)
+    }
+
+    /// Write directly from a nonempty buffer on the ABI stack.
+    /// A caller running on a private application stack can use a reserved
+    /// buffer in the initial ABI stack for this copy.
+    pub fn write_packet(&mut self, packet: &mut [u8]) -> Result<usize, TcpError> {
+        stream_call(TASK_TCP_WRITE, self.handle, packet).map(|count| count as usize)
+    }
+
+    /// Read directly into a nonempty buffer on the ABI stack.
+    pub fn read_packet(&mut self, packet: &mut [u8]) -> Result<usize, TcpError> {
+        stream_call(TASK_TCP_READ, self.handle, packet).map(|count| count as usize)
     }
 
     /// Send TCP FIN without closing the read direction.

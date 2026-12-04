@@ -364,6 +364,16 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
         nova_abi::user::TASK_HEAP_GROW | nova_abi::user::TASK_HEAP_SHRINK => Some(
             change_user_heap(index, root, operation, context.first_argument()),
         ),
+        nova_abi::user::TASK_SECURE_RANDOM => {
+            Some(x86::secure_random().ok_or(nova_abi::user::TASK_PLATFORM_UNAVAILABLE))
+        }
+        nova_abi::user::TASK_UNIX_TIME => {
+            // SAFETY: The BSP owns the RTC selector within this interrupt gate.
+            Some(
+                unsafe { nova_hal::rtc::unix_seconds() }
+                    .ok_or(nova_abi::user::TASK_PLATFORM_UNAVAILABLE),
+            )
+        }
         #[cfg(feature = "serial-console")]
         nova_abi::user::TASK_READ_FILE
         | nova_abi::user::TASK_READ_FILE_AT

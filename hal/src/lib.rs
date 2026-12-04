@@ -5,6 +5,7 @@ pub mod ata;
 pub mod framebuffer;
 pub mod keyboard;
 mod pci;
+pub mod rtc;
 pub mod virtio_net;
 pub mod x86;
 
