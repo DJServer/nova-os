@@ -1,6 +1,6 @@
 # Testing NovaOS
 
-Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 49 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
+Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 50 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
@@ -28,7 +28,7 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Two service pairs, 128 MiB | Four distinct roots and private stacks and data. The first service faults and returns after restart with reply 100. The second finishes its in-flight request 59 with reply 118 on generation 1. Cross-pair handles are denied. | 55 |
 | Console run, 128 MiB | Reject invalid input. Run hello, both demo pairs and three increment requests. Verify launcher waits and frame reuse. Run `init` and verify directional IPC grants, unrelated caller denial, revocation of a faulted worker's pending reply, fresh handles and reply 42 after replacement. Check that the original health service continues across the restart. End with `halt`. | 59 |
 | Console recovery, 128 MiB | Inject two user-mode page faults per demo. Both runs retire all four tasks and return to the prompt. The second demo reuses 24 frames. An increment client fault also retires its unstarted service and returns to the prompt. End with `halt`. | 59 |
-| Console halt, 128 MiB | Run `net` and `net probe` without a Virtio adapter and confirm that the prompt returns. Explicit `halt` stops the guest before any task starts. | 59 |
+| Console halt, 128 MiB | Run `net`, `net probe` and `net ipv4` without a Virtio adapter and confirm that the prompt returns. Explicit `halt` stops the guest before any task starts. | 59 |
 | Virtio network probe, 128 MiB | Boot with the isolated QEMU backend. Read the root-bus PCI address, configured MAC and link up. Run `net probe` twice. Each invocation sends two ARP requests and checks the replies from the gateway. Halt from the same prompt. | 59 |
 | Console rejects hello, 128 MiB | A malformed second module is unavailable to the direct command and launcher. The demo and `init` use their validated ELF and return to the same prompt. End with `halt`. | 59 |
 | Launcher child fault, 128 MiB | Both children take vector 6 in user mode. The launcher verifies two fault results and exits normally. The console returns and `halt` stops the guest. | 59 |
@@ -52,6 +52,7 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Package update recovery, 128 MiB | Damage the newer registry sector. Reboot, list the previous version and verify the previous executable still runs. | 59 |
 | Local package dependencies, 128 MiB | Reject a missing or outdated requirement, update the provider, install the dependent package, and reject both a cycle and removal of the provider. | 59 |
 | Package dependency reboot, 128 MiB | Verify both records survive reboot and the dependent application runs. Remove the dependent, then remove its provider. | 59 |
+| DHCP and IPv4, 128 MiB | Use a restricted QEMU backend on `192.0.2.0/27`. Run `net ipv4` twice. Each invocation must obtain `192.0.2.9/27` and receive an ICMP echo from `192.0.2.2`. | 59 |
 | Ordinary boot without VGA, 128 MiB | Boot with QEMU `-vga none`, observe `Framebuffer: unavailable` over COM1, and verify the usual four tasks, service replies and halted CPU state. The monitor quits the emulator. | 0 |
 
 The user-mode probes also require each retired task to return all its frames under the bootstrap root. The kernel allocates those exact frames again and reads all words before applying the normal first-map clear, then returns them to the pool. The permission probes must also reclaim the unstarted service.

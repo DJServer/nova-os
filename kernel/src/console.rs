@@ -225,6 +225,7 @@ fn read_commands(
                  binary <name>  Verify a saved binary\r\n\
                  net      Inspect the Virtio network adapter\r\n\
                  net probe  Exchange ARP frames with the QEMU gateway\r\n\
+                 net ipv4   Request an IPv4 address and ping the DHCP server\r\n\
                  halt     Stop the guest CPU\r\n",
             )?,
             "version" => write!(
@@ -238,6 +239,10 @@ fn read_commands(
                 map.usable_bytes, map.entries
             )?,
             "net" => report_network(terminal)?,
+            "net ipv4" => {
+                let physical = devices(|devices| devices.network_dma);
+                network::ipv4(terminal, physical)?;
+            }
             "net probe" => {
                 let physical = devices(|devices| devices.network_dma);
                 network::probe(terminal, physical)?;

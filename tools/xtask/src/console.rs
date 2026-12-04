@@ -49,6 +49,10 @@ pub fn test(disk: &Path, faulty: &Path, invalid_hello: &Path, faulting_child: &P
     if !probe.ends_with("Virtio net: adapter not found.\r\n") {
         return Err(format!("unexpected Ethernet probe without an adapter: {probe:?}").into());
     }
+    let ipv4 = guest.command(b"net ipv4\r", 3)?;
+    if !ipv4.ends_with("Virtio net: adapter not found.\r\n") {
+        return Err(format!("unexpected IPv4 probe without an adapter: {ipv4:?}").into());
+    }
     guest.send(b"halt\r")?;
     let trace = guest.exit(59)?;
     if !trace.contains("nova> halt\r\nHalting NovaOS.\r\n") || task_demo_started(&trace) {
@@ -886,7 +890,7 @@ fn test_storage_migration(disk: &Path) -> Result<()> {
 
 pub fn test_network(disk: &Path) -> Result<()> {
     let mut command = qemu(disk, 128)?;
-    crate::attach_network(&mut command);
+    crate::attach_network(&mut command, crate::DEFAULT_NETWORK);
     let mut guest = Guest::start_configured(command, disk, "network", false)?;
     guest.prompt(1)?;
     let trace = guest.command(b"net\r", 1)?;
@@ -898,6 +902,27 @@ pub fn test_network(disk: &Path) -> Result<()> {
         let trace = guest.command(b"net probe\r", prompt)?;
         if !trace.ends_with("Virtio net: two ARP replies from 10.0.2.2 at 52:55:0a:00:02:02.\r\n") {
             return Err(format!("unexpected Ethernet probe: {trace:?}").into());
+        }
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
+pub fn test_ipv4(disk: &Path) -> Result<()> {
+    let mut command = qemu(disk, 128)?;
+    crate::attach_network(
+        &mut command,
+        "user,id=nova-net,restrict=on,net=192.0.2.0/27,host=192.0.2.2,dhcpstart=192.0.2.9",
+    );
+    let mut guest = Guest::start_configured(command, disk, "ipv4", false)?;
+    guest.prompt(1)?;
+    for prompt in 1..=2 {
+        let trace = guest.command(b"net ipv4\r", prompt)?;
+        if !trace.ends_with(
+            "IPv4: 192.0.2.9/27 from DHCP server 192.0.2.2.\r\nIPv4: ICMP echo reply from 192.0.2.2.\r\n",
+        ) {
+            return Err(format!("unexpected DHCP or ICMP exchange: {trace:?}").into());
         }
     }
     guest.send(b"halt\r")?;

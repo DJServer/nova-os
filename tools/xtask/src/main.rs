@@ -277,10 +277,12 @@ fn qemu_with_display(img: &Path, ram: u32, display: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-fn attach_network(command: &mut Command) {
+const DEFAULT_NETWORK: &str = "user,id=nova-net,restrict=on";
+
+fn attach_network(command: &mut Command, backend: &str) {
     command.args([
         "-netdev",
-        "user,id=nova-net,restrict=on",
+        backend,
         "-device",
         "virtio-net-pci,netdev=nova-net,disable-modern=on,disable-legacy=off,vectors=0,mac=52:54:00:12:34:57",
     ]);
@@ -1268,6 +1270,7 @@ fn main() -> Result<()> {
                 )?;
                 console::test_keyboard(&console_image)?;
                 console::test_network(&console_image)?;
+                console::test_ipv4(&console_image)?;
                 console::test_binary_storage(&console_image)?;
                 let writer_feature = Some("shell-app-fault-probe");
                 let writer = Path::new(OUTPUT).join("storage-writer.elf");
@@ -1378,7 +1381,7 @@ fn run_console(
         storage::attach(&mut command, &backing)?;
     }
     if network {
-        attach_network(&mut command);
+        attach_network(&mut command, DEFAULT_NETWORK);
     }
     checked(command.args(["-serial", "mon:stdio"]))
 }
