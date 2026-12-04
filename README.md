@@ -15,7 +15,7 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask console [--display] [--disk PATH] [APP ...]` | Boot to `nova>`. Enter `run shell` to run programs and use an optional data disk. |
 | `cargo xtask console-image [APP ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
-| `cargo xtask test` | Host unit and integration tests plus 32 headless UEFI boots |
+| `cargo xtask test` | Host unit and integration tests plus 48 headless UEFI scenarios |
 | `cargo xtask release` | Checked production boot and deterministic ZIP with SHA-256 manifests. Uses Python 3. |
 
 For a custom firmware location, set both `OVMF_CODE` and `OVMF_VARS`. The runner copies the variable store before boot and uses a snapshot overlay for the boot disk. Once the Rust toolchain is available, these commands work offline. The UEFI loader and its license ship under `boot/vendor/limine`.
@@ -71,3 +71,15 @@ cargo xtask repo-stage target/nova-repo repo-public.pem target/nova-data.img ech
 ```
 
 The last command verifies the index and package before writing to the offline data disk. Use a trusted public key obtained separately. Boot with the disk attached and run `pkg install echo.npkg` in the user shell.
+
+For an HTTPS repository, sign a time-limited index and publish the resulting directory on an HTTPS server. Keep the signing key outside the published directory. Run the fetch command on the host with QEMU stopped. It uses curl and checks the signed time window against the host clock.
+
+```sh
+now=$(date +%s)
+cargo xtask repo-build target/nova-web repo-key.pem --validity "$now" "$((now + 86400))" target/echo.npkg
+# Publish the contents of target/nova-web at your repository URL.
+cargo xtask repo-fetch https://packages.example.org/nova repo-public.pem target/nova-data.img echo 1.0.0 echo.npkg
+cargo xtask console --display --disk target/nova-data.img
+```
+
+Run `run shell` and then `pkg install echo.npkg` in NovaOS. Publish a newly signed index before the existing one expires. See the [repository specification](docs/specifications/PACKAGES.md#signed-repositories).

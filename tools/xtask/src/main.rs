@@ -1283,11 +1283,25 @@ fn main() -> Result<()> {
             _ => Err("expected build, image, run, console, console-image, check, test, release, package or package-info".into()),
         },
         [task, directory, key, inputs @ ..] if task == "repo-build" => {
+            let (validity, inputs) = match inputs {
+                [flag, from, until, packages @ ..] if flag == "--validity" => {
+                    (Some(repository::Validity::parse(from, until)?), packages)
+                }
+                [flag, ..] if flag == "--validity" => return Err("expected --validity FROM UNTIL".into()),
+                packages => (None, packages),
+            };
             let inputs: Vec<_> = inputs.iter().map(|path| invoked_from.join(path)).collect();
-            repository::build(&invoked_from.join(directory), &invoked_from.join(key), &inputs)
+            repository::build(&invoked_from.join(directory), &invoked_from.join(key), &inputs, validity)
         }
         [task, directory, key, disk, name, version, destination] if task == "repo-stage" => repository::stage(
             &invoked_from.join(directory),
+            &invoked_from.join(key),
+            &invoked_from.join(disk),
+            name,
+            version.parse()?,
+            destination,
+        ),
+        [task, url, key, disk, name, version, destination] if task == "repo-fetch" => repository::HttpsRepository::new(url)?.fetch(
             &invoked_from.join(key),
             &invoked_from.join(disk),
             name,
@@ -1327,7 +1341,7 @@ fn main() -> Result<()> {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|repo-build DIR PRIVATE_KEY NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|check|test|release>".into()),
     }
 }
 

@@ -1,11 +1,12 @@
 use std::{
     fmt::Write as _,
     fs,
-    io::Write as _,
+    io::{BufRead as _, BufReader, Read as _, Write as _},
     os::unix::fs::DirBuilderExt as _,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use nova_abi::package::{MAX_PACKAGE_SIZE, Version, valid_name};
@@ -13,6 +14,8 @@ use nova_abi::package::{MAX_PACKAGE_SIZE, Version, valid_name};
 use crate::{Result, package, read_regular, storage};
 
 const MAGIC: &str = "NOVA-REPO-1\n";
+const TIMED_MAGIC: &str = "NOVA-REPO-2\n";
+const MAX_VALIDITY_SECONDS: u64 = 7 * 24 * 60 * 60;
 const INDEX: &str = "index.nri";
 const SIGNATURE_BYTES: usize = 64;
 const MAX_ENTRIES: usize = 16;
@@ -32,7 +35,46 @@ impl Entry<'_> {
     }
 }
 
-pub fn build(directory: &Path, key: &Path, inputs: &[PathBuf]) -> Result<()> {
+#[derive(Clone, Copy)]
+pub struct Validity {
+    from: u64,
+    until: u64,
+}
+
+impl Validity {
+    pub fn parse(from: &str, until: &str) -> Result<Self> {
+        let from = from.parse::<u64>()?;
+        let until = until.parse::<u64>()?;
+        if !until
+            .checked_sub(from)
+            .is_some_and(|span| (1..=MAX_VALIDITY_SECONDS).contains(&span))
+        {
+            return Err("repository validity must span between one second and seven days".into());
+        }
+        Ok(Self { from, until })
+    }
+
+    fn check(self, now: u64) -> Result<()> {
+        if now < self.from {
+            return Err("repository index is not yet valid".into());
+        }
+        if now >= self.until {
+            return Err("repository index has expired".into());
+        }
+        Ok(())
+    }
+}
+
+fn unix_time() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+pub fn build(
+    directory: &Path,
+    key: &Path,
+    inputs: &[PathBuf],
+    validity: Option<Validity>,
+) -> Result<()> {
     if !(1..=MAX_ENTRIES).contains(&inputs.len()) {
         return Err("expected 1 to 16 repository packages".into());
     }
@@ -62,7 +104,14 @@ pub fn build(directory: &Path, key: &Path, inputs: &[PathBuf]) -> Result<()> {
         return Err("duplicate repository name and version".into());
     }
 
-    let mut index = String::from(MAGIC);
+    let mut index = String::from(if validity.is_some() {
+        TIMED_MAGIC
+    } else {
+        MAGIC
+    });
+    if let Some(validity) = validity {
+        writeln!(index, "{} {}", validity.from, validity.until)?;
+    }
     for (entry, _) in &entries {
         writeln!(
             index,
@@ -119,25 +168,138 @@ pub fn stage(
     version: Version,
     destination: &str,
 ) -> Result<()> {
+    validate_selection(name, destination)?;
+    let bytes = verified_package(trusted_key, name, version, false, |file, limit| {
+        read_regular(&directory.join(file), limit)
+    })?;
+    store(disk, name, version, destination, &bytes)
+}
+
+pub struct HttpsRepository<'a> {
+    base: &'a str,
+    test_ca: Option<&'a Path>,
+}
+
+impl<'a> HttpsRepository<'a> {
+    pub fn new(url: &'a str) -> Result<Self> {
+        let address = url
+            .strip_prefix("https://")
+            .ok_or("repository URL must use HTTPS")?;
+        let authority = address.split('/').next().unwrap_or_default();
+        if authority.is_empty()
+            || authority.contains('@')
+            || url.contains(['?', '#', '\\'])
+            || url
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        {
+            return Err(
+                "expected an HTTPS directory URL without credentials, query, or fragment".into(),
+            );
+        }
+        Ok(Self {
+            base: url.trim_end_matches('/'),
+            test_ca: None,
+        })
+    }
+
+    pub fn fetch(
+        &self,
+        trusted_key: &Path,
+        disk: &Path,
+        name: &str,
+        version: Version,
+        destination: &str,
+    ) -> Result<()> {
+        validate_selection(name, destination)?;
+        let bytes = verified_package(trusted_key, name, version, true, |file, limit| {
+            self.download(file, limit)
+        })?;
+        store(disk, name, version, destination, &bytes)
+    }
+
+    fn download(&self, file: &str, limit: usize) -> Result<Vec<u8>> {
+        let mut command = Command::new("curl");
+        command
+            .args([
+                "--disable",
+                "--proto",
+                "=https",
+                "--globoff",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "30",
+                "--write-out",
+                "%{http_code}",
+                "--max-filesize",
+            ])
+            .arg(limit.to_string());
+        if let Some(ca) = self.test_ca {
+            command.arg("--cacert").arg(ca).args(["--noproxy", "*"]);
+        }
+        let mut child = command
+            .arg("--url")
+            .arg(format!("{}/{file}", self.base))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        // Bound the response even with older curl versions and an unknown content length.
+        const STATUS_LEN: usize = 3;
+        let bound = limit + STATUS_LEN;
+        let mut bytes = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .expect("piped curl output")
+            .take((bound + 1) as u64)
+            .read_to_end(&mut bytes);
+        if read.is_err() || bytes.len() > bound {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        read?;
+        if bytes.len() > bound {
+            return Err(format!("repository download {file} exceeds {limit} bytes").into());
+        }
+        if !status.success() {
+            return Err(format!("HTTPS download of {file} failed with {status}").into());
+        }
+        if !bytes.ends_with(b"200") {
+            return Err(format!("repository download {file} requires HTTP 200").into());
+        }
+        bytes.truncate(bytes.len() - STATUS_LEN);
+        Ok(bytes)
+    }
+}
+
+fn validate_selection(name: &str, destination: &str) -> Result<()> {
     if !valid_name(name)
         || !nova_abi::ramfs::valid_name(destination)
         || !destination.ends_with(".npkg")
     {
         return Err("expected a package name and a valid .npkg destination".into());
     }
-    let bytes = verified_package(directory, trusted_key, name, version)?;
-    storage::store_binary(disk, destination, &bytes)?;
+    Ok(())
+}
+
+fn store(disk: &Path, name: &str, version: Version, destination: &str, bytes: &[u8]) -> Result<()> {
+    storage::store_binary(disk, destination, bytes)?;
     println!("Verified and staged {name} {version} as {destination}");
     Ok(())
 }
 
 fn verified_package(
-    directory: &Path,
     trusted_key: &Path,
     name: &str,
     version: Version,
+    require_validity: bool,
+    mut load: impl FnMut(&str, usize) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
-    let signed = read_regular(&directory.join(INDEX), SIGNATURE_BYTES + MAX_INDEX_BYTES)?;
+    let signed = load(INDEX, SIGNATURE_BYTES + MAX_INDEX_BYTES)?;
     let (signature, index) = signed
         .split_at_checked(SIGNATURE_BYTES)
         .ok_or("truncated signed index")?;
@@ -152,26 +314,49 @@ fn verified_package(
     let scratch = Scratch::new()?;
     let index_path = scratch.write("index", index)?;
     verify(&scratch, &index_path, signature, &public)?;
-    let entry = parse_index(index)?
+    let (validity, entries) = parse_index(index)?;
+    if require_validity && validity.is_none() {
+        return Err("network repository requires a signed validity window".into());
+    }
+    if let Some(validity) = validity {
+        validity.check(unix_time()?)?;
+    }
+    let entry = entries
         .into_iter()
         .find(|entry| entry.name == name && entry.version == version)
         .ok_or("package and version absent from the signed repository")?;
-    let path = directory.join(entry.filename());
-    let bytes = read_regular(&path, MAX_PACKAGE_SIZE)?;
+    let filename = entry.filename();
+    let bytes = load(&filename, entry.size)?;
     if bytes.len() != entry.size || sha256(&bytes)? != entry.digest {
         return Err("repository package does not match its signed SHA-256 and length".into());
     }
-    let package = package::parse(&path, &bytes)?;
+    let package = package::parse(Path::new(&filename), &bytes)?;
     if package.name() != name || package.version() != version {
         return Err("repository entry does not match its package manifest".into());
+    }
+    if let Some(validity) = validity {
+        validity.check(unix_time()?)?;
     }
     Ok(bytes)
 }
 
-fn parse_index(bytes: &[u8]) -> Result<Vec<Entry<'_>>> {
-    let index = std::str::from_utf8(bytes)?
-        .strip_prefix(MAGIC)
-        .ok_or("invalid repository index header")?;
+fn parse_index(bytes: &[u8]) -> Result<(Option<Validity>, Vec<Entry<'_>>)> {
+    let text = std::str::from_utf8(bytes)?;
+    let (validity, index) = if let Some(index) = text.strip_prefix(TIMED_MAGIC) {
+        let (window, rows) = index
+            .split_once('\n')
+            .ok_or("missing repository validity")?;
+        let (from, until) = window
+            .split_once(' ')
+            .ok_or("invalid repository validity")?;
+        (Some(Validity::parse(from, until)?), rows)
+    } else {
+        (
+            None,
+            text.strip_prefix(MAGIC)
+                .ok_or("invalid repository index header")?,
+        )
+    };
     let rows = index
         .strip_suffix('\n')
         .ok_or("incomplete repository index")?;
@@ -201,7 +386,7 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<Entry<'_>>> {
             digest,
         });
     }
-    Ok(entries)
+    Ok((validity, entries))
 }
 
 fn decode_digest(value: &str) -> Result<[u8; 32]> {
@@ -326,8 +511,8 @@ pub(super) fn test_and_stage(disk: &Path, bytes: &[u8]) -> Result<()> {
     let package_file = scratch.write("input.npkg", bytes)?;
     let directory = scratch.0.join("repository");
     let copy = scratch.0.join("copy");
-    build(&directory, &key, std::slice::from_ref(&package_file))?;
-    build(&copy, &key, &[package_file])?;
+    build(&directory, &key, std::slice::from_ref(&package_file), None)?;
+    build(&copy, &key, std::slice::from_ref(&package_file), None)?;
     let index_path = directory.join(INDEX);
     let index = fs::read(&index_path)?;
     if index != fs::read(copy.join(INDEX))? {
@@ -361,7 +546,158 @@ pub(super) fn test_and_stage(disk: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(&payload, changed)?;
     expect_failure(&public, "signed SHA-256 and length")?;
     fs::write(&payload, bytes)?;
-    stage(&directory, &public, disk, name, version, "inbox.npkg")
+    let local_disk = scratch.0.join("local.img");
+    stage(
+        &directory,
+        &public,
+        &local_disk,
+        name,
+        version,
+        "inbox.npkg",
+    )?;
+    test_fetch(
+        &scratch,
+        &key,
+        &public,
+        &package_file,
+        (name, version),
+        disk,
+    )
+}
+
+struct FixtureServer(Child);
+
+impl Drop for FixtureServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn test_fetch(
+    scratch: &Scratch,
+    key: &Path,
+    public: &Path,
+    input: &Path,
+    (name, version): (&str, Version),
+    disk: &Path,
+) -> Result<()> {
+    let now = unix_time()?;
+    let web_root = scratch.0.join("public");
+    fs::create_dir(&web_root)?;
+    fs::rename(scratch.0.join("repository"), web_root.join("repository"))?;
+    for (directory, validity) in [
+        (
+            "fresh",
+            Validity {
+                from: now - 60,
+                until: now + 600,
+            },
+        ),
+        (
+            "expired",
+            Validity {
+                from: now - 120,
+                until: now - 60,
+            },
+        ),
+        (
+            "future",
+            Validity {
+                from: now + 600,
+                until: now + 1200,
+            },
+        ),
+    ] {
+        build(
+            &web_root.join(directory),
+            key,
+            &[input.to_path_buf()],
+            Some(validity),
+        )?;
+    }
+    let cert = scratch.0.join("tls.pem");
+    let cert_key = scratch.0.join("tls-key.pem");
+    openssl(
+        Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+                "-addext",
+                "extendedKeyUsage=serverAuth",
+                "-out",
+            ])
+            .arg(&cert)
+            .arg("-keyout")
+            .arg(&cert_key)
+            .stdin(Stdio::null())
+            .output()?,
+    )?;
+    let requests = scratch.0.join("requests.log");
+    let mut server = FixtureServer(
+        Command::new("python3")
+            .args(["-u", "-c", include_str!("repository_fixture.py")])
+            .arg(&web_root)
+            .arg(&cert)
+            .arg(&cert_key)
+            .arg(&requests)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let stdout = server.0.stdout.take().ok_or("missing TLS fixture output")?;
+    let mut port = String::new();
+    BufReader::new(stdout).read_line(&mut port)?;
+    let base = format!("https://127.0.0.1:{}", port.trim().parse::<u16>()?);
+
+    let fetch = |directory: &str, disk: &Path| -> Result<()> {
+        let url = format!("{base}/{directory}");
+        let mut repo = HttpsRepository::new(&url)?;
+        repo.test_ca = Some(&cert);
+        repo.fetch(public, disk, name, version, "inbox.npkg")
+    };
+    let rejected = scratch.0.join("rejected-fetch.img");
+    for (directory, error_text) in [
+        ("repository", "requires a signed validity window"),
+        ("expired", "has expired"),
+        ("future", "is not yet valid"),
+    ] {
+        fs::write(&requests, "")?;
+        match fetch(directory, &rejected) {
+            Err(error) if error.to_string().contains(error_text) && !rejected.exists() => {}
+            result => {
+                return Err(format!("invalid network repository {directory}: {result:?}").into());
+            }
+        }
+        if fs::read_to_string(&requests)? != format!("/{directory}/{INDEX}\n") {
+            return Err("index rejection did not stop the package download".into());
+        }
+    }
+    let payload = web_root
+        .join("fresh")
+        .join(format!("{name}-{version}.npkg"));
+    let bytes = fs::read(&payload)?;
+    let mut altered = bytes.clone();
+    *altered.last_mut().ok_or("empty test package")? ^= 1;
+    fs::write(&payload, altered)?;
+    match fetch("fresh", &rejected) {
+        Err(error)
+            if error.to_string().contains("signed SHA-256 and length") && !rejected.exists() => {}
+        result => {
+            return Err(format!("network accepted altered package content: {result:?}").into());
+        }
+    }
+    fs::write(&payload, bytes)?;
+    fetch("fresh", disk)
 }
 
 fn test_key(scratch: &Scratch, filename: &str) -> Result<PathBuf> {
@@ -390,11 +726,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signed_validity_has_exact_boundaries() {
+        let max = (123 + MAX_VALIDITY_SECONDS).to_string();
+        assert!(Validity::parse("123", &max).is_ok());
+        assert!(Validity::parse("122", &max).is_err());
+        assert!(Validity::parse("123", "123").is_err());
+        assert!(Validity::parse("124", "123").is_err());
+        let window = Validity::parse("123", "125").unwrap();
+        assert!(window.check(122).is_err());
+        assert!(window.check(123).is_ok());
+        assert!(window.check(124).is_ok());
+        assert!(window.check(125).is_err());
+    }
+
+    #[test]
+    fn repository_requires_a_plain_https_directory_url() {
+        assert!(HttpsRepository::new("https://example.org/packages/").is_ok());
+        for invalid in [
+            "http://example.org/",
+            "https:///packages",
+            "https://user:secret@example.org/packages",
+            "https://example.org/packages?key=value",
+            "https://example.org/packages#fragment",
+        ] {
+            assert!(HttpsRepository::new(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn index_is_sorted_and_contains_no_embedded_paths() {
         let digest = "ab".repeat(32);
         let row = |name: &str, version: &str| format!("{name} {version} 123 {digest}\n");
         let good = format!("{MAGIC}{}{}", row("tool", "1.9.0"), row("tool", "1.10.0"));
-        let entries = parse_index(good.as_bytes()).unwrap();
+        let (validity, entries) = parse_index(good.as_bytes()).unwrap();
+        assert!(validity.is_none());
         assert_eq!(entries[1].filename(), "tool-1.10.0.npkg");
         for bad in [
             format!("{MAGIC}{}", row("../tool", "1.9.0")),
