@@ -277,6 +277,15 @@ fn qemu_with_display(img: &Path, ram: u32, display: &str) -> Result<Command> {
     Ok(cmd)
 }
 
+fn attach_network(command: &mut Command) {
+    command.args([
+        "-netdev",
+        "user,id=nova-net,restrict=on",
+        "-device",
+        "virtio-net-pci,netdev=nova-net,disable-modern=on,disable-legacy=off,vectors=0,mac=52:54:00:12:34:57",
+    ]);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Probe {
     Frames,
@@ -1161,7 +1170,7 @@ fn main() -> Result<()> {
             }
             "image" => image(None).map(|_| ()),
             "run" => run_image("none"),
-            "console" => run_console(&[], None, "none"),
+            "console" => run_console(&[], None, "none", false),
             "console-image" => image(Some("serial-console")).map(|_| ()),
             "release" => release::build(),
             "check" => {
@@ -1258,6 +1267,7 @@ fn main() -> Result<()> {
                     &image(Some("serial-console-launch-fault-probe"))?,
                 )?;
                 console::test_keyboard(&console_image)?;
+                console::test_network(&console_image)?;
                 console::test_binary_storage(&console_image)?;
                 let writer_feature = Some("shell-app-fault-probe");
                 let writer = Path::new(OUTPUT).join("storage-writer.elf");
@@ -1328,6 +1338,8 @@ fn main() -> Result<()> {
             } else {
                 ("none", apps)
             };
+            let network = task == "console" && apps.first().is_some_and(|arg| arg == "--net");
+            let apps = if network { &apps[1..] } else { apps };
             let (data_disk, apps) = if task == "console" && apps.first().is_some_and(|arg| arg == "--disk") {
                 let (path, rest) = apps[1..].split_first().ok_or("expected a path after --disk")?;
                 (Some(invoked_from.join(path)), rest)
@@ -1336,12 +1348,12 @@ fn main() -> Result<()> {
             };
             let apps: Vec<_> = apps.iter().map(|path| invoked_from.join(path)).collect();
             if task == "console" {
-                run_console(&apps, data_disk.as_deref(), display)
+                run_console(&apps, data_disk.as_deref(), display, network)
             } else {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|check|test|release>".into()),
     }
 }
 
@@ -1349,7 +1361,12 @@ fn run_image(display: &str) -> Result<()> {
     checked(qemu_with_display(&image(None)?, 128, display)?.args(["-serial", "mon:stdio"]))
 }
 
-fn run_console(apps: &[PathBuf], data_disk: Option<&Path>, display: &str) -> Result<()> {
+fn run_console(
+    apps: &[PathBuf],
+    data_disk: Option<&Path>,
+    display: &str,
+    network: bool,
+) -> Result<()> {
     let backing = data_disk.map(storage::prepare).transpose()?;
     let _disk_lock = backing.as_deref().map(storage::lock_disk).transpose()?;
     let mut command = qemu_with_display(
@@ -1359,6 +1376,9 @@ fn run_console(apps: &[PathBuf], data_disk: Option<&Path>, display: &str) -> Res
     )?;
     if let Some(backing) = backing {
         storage::attach(&mut command, &backing)?;
+    }
+    if network {
+        attach_network(&mut command);
     }
     checked(command.args(["-serial", "mon:stdio"]))
 }

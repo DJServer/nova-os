@@ -169,6 +169,28 @@ fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
     unsafe { tasks::start(serial, programs, program, count) }
 }
 
+fn report_network(terminal: &mut Terminal<'_>) -> fmt::Result {
+    // SAFETY: The boot console has sole use of the PC I/O ports on the BSP,
+    // with all tasks retired and interrupts masked.
+    match unsafe { nova_hal::virtio_net::probe() } {
+        Ok(Some(adapter)) => {
+            let [a, b, c, d, e, f] = adapter.mac;
+            let link = match adapter.link_up {
+                Some(true) => "up",
+                Some(false) => "down",
+                None => "unknown",
+            };
+            write!(
+                terminal,
+                "Virtio net {} MAC {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}, link {link}\r\n",
+                adapter.address()
+            )
+        }
+        Ok(None) => terminal.write_str("Virtio net: adapter not found.\r\n"),
+        Err(error) => write!(terminal, "Virtio net: adapter unavailable ({error:?}).\r\n"),
+    }
+}
+
 fn read_commands(
     terminal: &mut Terminal<'_>,
     map: &Summary,
@@ -194,6 +216,7 @@ fn read_commands(
                  run shell  Open the user shell\r\n\
                  increment <number>  Ask the increment service\r\n\
                  binary <name>  Verify a saved binary\r\n\
+                 net      Inspect the Virtio network adapter\r\n\
                  halt     Stop the guest CPU\r\n",
             )?,
             "version" => write!(
@@ -206,6 +229,7 @@ fn read_commands(
                 "Usable physical memory: {} bytes in {} map entries\r\n",
                 map.usable_bytes, map.entries
             )?,
+            "net" => report_network(terminal)?,
             "run" => {
                 terminal.write_str("Starting task demo.\r\n")?;
                 return Ok(Program::Demo);

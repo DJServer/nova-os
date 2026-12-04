@@ -4,6 +4,8 @@ use core::{arch::asm, fmt};
 pub mod ata;
 pub mod framebuffer;
 pub mod keyboard;
+mod pci;
+pub mod virtio_net;
 pub mod x86;
 
 const COM1: u16 = 0x3f8;

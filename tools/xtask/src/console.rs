@@ -2,7 +2,7 @@ use std::{
     fs,
     io::{ErrorKind, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Child, Stdio},
+    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -41,6 +41,10 @@ pub fn test(disk: &Path, faulty: &Path, invalid_hello: &Path, faulting_child: &P
     guest.exit(59)?;
     let mut guest = Guest::start(disk, "halt")?;
     guest.prompt(1)?;
+    let network = guest.command(b"net\r", 1)?;
+    if !network.ends_with("Virtio net: adapter not found.\r\n") {
+        return Err(format!("unexpected result without a network adapter: {network:?}").into());
+    }
     guest.send(b"halt\r")?;
     let trace = guest.exit(59)?;
     if !trace.contains("nova> halt\r\nHalting NovaOS.\r\n") || task_demo_started(&trace) {
@@ -876,6 +880,21 @@ fn test_storage_migration(disk: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn test_network(disk: &Path) -> Result<()> {
+    let mut command = qemu(disk, 128)?;
+    crate::attach_network(&mut command);
+    let mut guest = Guest::start_configured(command, disk, "network", false)?;
+    guest.prompt(1)?;
+    let trace = guest.command(b"net\r", 1)?;
+    let adapter = serial_value(&trace, "Virtio net ")?;
+    if !adapter.starts_with("00:") || !adapter.ends_with(" MAC 52:54:00:12:34:57, link up") {
+        return Err(format!("unexpected network adapter: {trace:?}").into());
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
 pub fn test_keyboard(disk: &Path) -> Result<()> {
     let mut guest = Guest::start_with_io(disk, "keyboard", None, true)?;
     let screen = disk.with_extension("keyboard.ppm");
@@ -1524,12 +1543,21 @@ impl Guest {
         backing: Option<&Path>,
         monitor: bool,
     ) -> Result<Self> {
-        let log = disk.with_extension(format!("{case}.serial"));
-        fs::File::create(&log)?;
         let mut command = qemu(disk, 128)?;
         if let Some(backing) = backing {
             storage::attach(&mut command, backing)?;
         }
+        Self::start_configured(command, disk, case, monitor)
+    }
+
+    fn start_configured(
+        mut command: Command,
+        disk: &Path,
+        case: &str,
+        monitor: bool,
+    ) -> Result<Self> {
+        let log = disk.with_extension(format!("{case}.serial"));
+        fs::File::create(&log)?;
         if monitor {
             command.args([
                 "-serial",

@@ -12,15 +12,17 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask image` | Bootable 16 MiB FAT disk at `target/genesis/novaos.img` containing `kernel.elf` and `user.elf` |
 | `cargo xtask run` | Build and boot the ordinary image, with COM1 on the terminal. Press Ctrl-A then X to quit QEMU. |
 | `cargo xtask run --display` | Open the QEMU display on supported hosts and show the NovaOS start screen. Keep COM1 in the terminal. |
-| `cargo xtask console [--display] [--disk PATH] [APP ...]` | Boot to `nova>`. Enter `run shell` to run programs and use an optional data disk. |
+| `cargo xtask console [--display] [--net] [--disk PATH] [APP ...]` | Boot to `nova>`. Enter `run shell` to run programs and use an optional data disk. |
 | `cargo xtask console-image [APP ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
-| `cargo xtask test` | Host unit and integration tests plus 48 headless UEFI scenarios |
+| `cargo xtask test` | Host unit and integration tests plus 49 headless UEFI scenarios |
 | `cargo xtask release` | Checked production boot and deterministic ZIP with SHA-256 manifests. Uses Python 3. |
 
 For a custom firmware location, set both `OVMF_CODE` and `OVMF_VARS`. The runner copies the variable store before boot and uses a snapshot overlay for the boot disk. Once the Rust toolchain is available, these commands work offline. The UEFI loader and its license ship under `boot/vendor/limine`.
 
 Run `cargo xtask console --display` to type in the QEMU window. At `nova>`, try `version` or `run shell`. The window keyboard uses a US ASCII layout. Page Up and Page Down browse up to 64 earlier lines. End or typing returns to the live prompt. Boot-console and application output appear in the window and on COM1. `cargo xtask console` also works from a terminal over COM1. [Console architecture](docs/adr/0047-window-console.md)
+
+Run `cargo xtask console --net` and enter `net` at `nova>` to inspect the emulated Virtio network adapter. The command shows its PCI address, MAC address and link state. QEMU attaches the adapter to an isolated user-mode network. This stage reads device configuration. Sending and receiving packets from NovaOS requires the next driver stage.
 
 At `nova>`, enter `run shell`. At `nova$`, enter `ls`, `run hello.elf` or `exit`. Use `run-disk <name> [args]` to start a saved binary from the attached data disk. To supply an independently built application, run `cargo xtask console /path/to/myapp.elf` and then enter `run myapp.elf` in the shell. The runner packs the file into the read-only RAM filesystem without linking it into the kernel. The image accepts two extra ELFs with distinct names of at most 24 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. Run a program with arguments by entering a command such as `run myapp.elf alpha beta`. The shell accepts up to eight space-separated arguments within its 64-character command line. Applications use the [NovaOS ELF layout and register ABI](docs/specifications/ABI.md).
 

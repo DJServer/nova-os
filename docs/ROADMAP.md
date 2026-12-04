@@ -58,6 +58,7 @@
 | 054 Local package dependencies | Validate required package names and minimum versions across installation, updates and removal. Preserve the dependency graph across reboot. |
 | 055 Signed local package repository | Authenticate an Ed25519 index and each selected package before staging it on disk. Reject altered files, altered metadata and untrusted signing keys. |
 | 056 HTTPS package retrieval | Fetch an explicitly selected version from a time-limited signed repository on the host, verify it and stage it on the guest data disk. |
+| 057 Virtio network discovery | Read the PCI identity, MAC address and link state of a Virtio Ethernet adapter from the boot console. Verify the adapter-present and adapter-absent paths in QEMU. |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
@@ -72,6 +73,7 @@ SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF l
 5. Completed in 054. Add local dependency metadata and minimum-version validation.
 6. Completed in 055. Build and verify signed local repository snapshots with an explicit trust key.
 7. Completed in 056. Fetch packages using host HTTPS and enforce a signed validity window.
-8. Add network access in the guest and automatic dependency retrieval.
+8. Begin guest networking. Milestone 057 discovers the adapter and reads its configuration. Add transmit and receive queues, then Ethernet and IP.
+9. Add guest package transport, signature verification and automatic dependency retrieval.
 
 Native packages follow the NovaOS application ABI. Compatibility with programs built for other systems is a separate track.
