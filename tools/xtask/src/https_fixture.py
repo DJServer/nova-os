@@ -1,5 +1,6 @@
 """Serve one local payload over TLS 1.3 under independent P-256 roots."""
 
+from pathlib import Path
 import socket
 import ssl
 import threading
@@ -23,8 +24,18 @@ def serve(listener, context, trusted):
                     if not request:
                         continue
                     assert trusted
-                    assert request.startswith(b"GET /package HTTP/1.1\r\nHost: packages.nova.test\r\n")
-                    channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 7000\r\nConnection: close\r\n\r\n" + BODY)
+                    first, host, *_ = request.split(b"\r\n")
+                    assert host == b"Host: packages.nova.test"
+                    method, path, protocol = first.split(b" ")
+                    assert method == b"GET" and protocol == b"HTTP/1.1"
+                    if path == b"/package":
+                        body = BODY
+                    elif path in (b"/index.nri", b"/echo-1.0.0.npkg"):
+                        body = (Path("published") / path[1:].decode("ascii")).read_bytes()
+                    else:
+                        raise AssertionError(path)
+                    header = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    channel.sendall(header + body)
                     channel.unwrap()
             except (ssl.SSLError, ConnectionError, TimeoutError):
                 continue

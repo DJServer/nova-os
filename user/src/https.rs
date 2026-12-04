@@ -1,7 +1,9 @@
 #![no_std]
 #![no_main]
 
-use core::{arch::asm, fmt::Write as _, time::Duration};
+#[cfg(not(feature = "repository"))]
+use core::fmt::Write as _;
+use core::{arch::asm, time::Duration};
 
 use embedded_io::{ErrorKind, ErrorType, Read, Write};
 use embedded_tls::{
@@ -28,14 +30,25 @@ use sha2::{Digest, Sha256};
 
 const ROOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/https-ca.der"));
 const MAX_LEAF: usize = 4096;
+#[cfg(not(feature = "repository"))]
 const MAX_RESPONSE: usize = 320 * 1024;
 
+#[cfg(feature = "repository")]
+#[path = "https_repository.rs"]
+mod repository;
+
 nova_user::entry!(main);
+
+#[cfg(not(feature = "repository"))]
+const APPLICATION_STACK: usize = 64 * 1024;
+#[cfg(feature = "repository")]
+// Keep the HTTP and signature verification frames within the ELF page budget.
+const APPLICATION_STACK: usize = 80 * 1024;
 
 core::arch::global_asm!(
     ".section .bss.https_stack,\"aw\",@nobits",
     ".balign 16",
-    ".space 65536",
+    ".space {stack_bytes}",
     ".Lhttps_stack_end:",
     ".section .text.https_stack,\"ax\",@progbits",
     ".global https_on_stack",
@@ -47,6 +60,7 @@ core::arch::global_asm!(
     "mov rsp, r12",
     "pop r12",
     "ret",
+    stack_bytes = const APPLICATION_STACK,
 );
 
 unsafe extern "C" {
@@ -55,10 +69,16 @@ unsafe extern "C" {
 
 struct Request<'a> {
     host: &'a str,
+    #[cfg(not(feature = "repository"))]
     path: &'a str,
+    #[cfg(feature = "repository")]
+    selection: repository::Selection<'a>,
+    #[cfg(feature = "repository")]
+    stage: [u8; nova_abi::user::MAX_STAGE_CHUNK],
     packet: [u8; TCP_MAX_PAYLOAD],
 }
 
+#[cfg(not(feature = "repository"))]
 fn main(args: Args<'_>) -> u64 {
     let [host, path] = args.arguments() else {
         let _ = console::write("Usage: run-tcp https.elf <dns-name> </path>\n");
@@ -85,13 +105,46 @@ fn main(args: Args<'_>) -> u64 {
     unsafe { https_on_stack((&raw mut request).cast()) }
 }
 
+#[cfg(feature = "repository")]
+fn main(args: Args<'_>) -> u64 {
+    let [host, name, version, destination] = args.arguments() else {
+        let _ =
+            console::write("Usage: run-repo repo.elf <dns-name> <name> <version> <dest.npkg>\n");
+        return 1;
+    };
+    let Some(selection) = repository::Selection::new(name, version, destination)
+        .filter(|_| !ROOT.is_empty() && DnsName::try_from(*host).is_ok())
+    else {
+        let _ = console::write("Repository: invalid trust configuration or arguments.\n");
+        return 1;
+    };
+    let mut request = Request {
+        host,
+        selection,
+        stage: [0; nova_abi::user::MAX_STAGE_CHUNK],
+        packet: [0; TCP_MAX_PAYLOAD],
+    };
+    // SAFETY: The request and both syscall transfer buffers remain live on the ABI stack.
+    unsafe { https_on_stack((&raw mut request).cast()) }
+}
+
 /// # Safety
 /// The assembly trampoline supplies the exclusive application stack and the live request.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn https_request(request: *mut ()) -> u64 {
     // SAFETY: The trampoline passes the caller's live and exclusively borrowed request.
     let request = unsafe { &mut *request.cast::<Request<'_>>() };
-    match fetch(request) {
+    #[cfg(feature = "repository")]
+    return repository::run(request);
+    #[cfg(not(feature = "repository"))]
+    match fetch(
+        request.host,
+        request.path,
+        &mut request.packet,
+        MAX_RESPONSE,
+        None,
+        &mut |_| Ok(()),
+    ) {
         Ok((count, hash)) => {
             let _ = write!(Console, "HTTPS: {count} bytes, SHA-256 ");
             for byte in hash {
@@ -101,14 +154,7 @@ unsafe extern "C" fn https_request(request: *mut ()) -> u64 {
             0
         }
         Err(error) => {
-            let message = match error {
-                FetchError::Platform => "HTTPS: secure entropy or guest UTC clock unavailable.",
-                FetchError::Transport => "HTTPS: TCP connection unavailable.",
-                FetchError::Certificate => "HTTPS: server certificate rejected.",
-                FetchError::Tls => "HTTPS: TLS exchange failed.",
-                FetchError::Http => "HTTPS: invalid, incomplete or unsupported HTTP response.",
-            };
-            let _ = writeln!(Console, "{message}");
+            let _ = writeln!(Console, "HTTPS: {}.", error.message());
             1
         }
     }
@@ -120,21 +166,46 @@ enum FetchError {
     Certificate,
     Tls,
     Http,
+    #[cfg(feature = "repository")]
+    Stage,
 }
 
-fn fetch(request: &mut Request<'_>) -> Result<(usize, [u8; 32]), FetchError> {
+impl FetchError {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Platform => "secure entropy or guest UTC clock unavailable",
+            Self::Transport => "TCP connection unavailable",
+            Self::Certificate => "server certificate rejected",
+            Self::Tls => "TLS exchange failed",
+            Self::Http => "invalid, incomplete or unsupported HTTP response",
+            #[cfg(feature = "repository")]
+            Self::Stage => "package staging failed",
+        }
+    }
+}
+
+// Share the TLS frame between the index and package GETs.
+#[inline(never)]
+fn fetch(
+    host: &str,
+    path: &str,
+    packet: &mut [u8; TCP_MAX_PAYLOAD],
+    limit: usize,
+    expected: Option<usize>,
+    consume: &mut dyn FnMut(&[u8]) -> Result<(), FetchError>,
+) -> Result<(usize, [u8; 32]), FetchError> {
     let time = platform_word(TASK_UNIX_TIME).ok_or(FetchError::Platform)?;
     platform_word(TASK_SECURE_RANDOM).ok_or(FetchError::Platform)?;
     let root = CertificateDer::from(ROOT);
     let anchor = webpki::anchor_from_trusted_cert(&root).map_err(|_| FetchError::Certificate)?;
     let stream = TcpStream::connect().map_err(|_| FetchError::Transport)?;
-    let config = TlsConfig::new().with_server_name(request.host);
+    let config = TlsConfig::new().with_server_name(host);
     let mut provider = Provider {
         rng: CpuRandom,
         verifier: CertificateCheck {
             anchor,
             name: ServerName::DnsName(
-                DnsName::try_from(request.host).map_err(|_| FetchError::Certificate)?,
+                DnsName::try_from(host).map_err(|_| FetchError::Certificate)?,
             ),
             time: UnixTime::since_unix_epoch(Duration::from_secs(time)),
             leaf: [0; MAX_LEAF],
@@ -145,10 +216,7 @@ fn fetch(request: &mut Request<'_>) -> Result<(usize, [u8; 32]), FetchError> {
     };
     let mut rx = [0; 16640];
     let mut tx = [0; 2048];
-    let transport = Transport {
-        stream,
-        packet: &mut request.packet,
-    };
+    let transport = Transport { stream, packet };
     let mut tls = TlsConnection::new(transport, &mut rx, &mut tx);
     tls.open(TlsContext::new(&config, &mut provider))
         .map_err(|error| match error {
@@ -162,22 +230,27 @@ fn fetch(request: &mut Request<'_>) -> Result<(usize, [u8; 32]), FetchError> {
     }
     for bytes in [
         b"GET ".as_slice(),
-        request.path.as_bytes(),
+        path.as_bytes(),
         b" HTTP/1.1\r\nHost: ",
-        request.host.as_bytes(),
+        host.as_bytes(),
         b"\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n",
     ] {
         tls.write_all(bytes).map_err(|_| FetchError::Tls)?;
     }
     tls.flush().map_err(|_| FetchError::Tls)?;
-    let result = response(&mut tls);
+    let result = response(&mut tls, limit, expected, consume);
     if let Ok(mut transport) = tls.close() {
         let _ = transport.stream.finish();
     }
     result
 }
 
-fn response(source: &mut impl Read) -> Result<(usize, [u8; 32]), FetchError> {
+fn response(
+    source: &mut impl Read,
+    limit: usize,
+    expected: Option<usize>,
+    consume: &mut dyn FnMut(&[u8]) -> Result<(), FetchError>,
+) -> Result<(usize, [u8; 32]), FetchError> {
     let mut header = [0; 4096];
     let mut used = 0;
     let end = loop {
@@ -216,7 +289,8 @@ fn response(source: &mut impl Read) -> Result<(usize, [u8; 32]), FetchError> {
             let value = value.trim();
             let count = value.parse::<usize>().map_err(|_| FetchError::Http)?;
             if length.replace(count).is_some()
-                || count > MAX_RESPONSE
+                || count > limit
+                || expected.is_some_and(|expected| count != expected)
                 || !value.bytes().all(|byte| byte.is_ascii_digit())
             {
                 return Err(FetchError::Http);
@@ -228,6 +302,7 @@ fn response(source: &mut impl Read) -> Result<(usize, [u8; 32]), FetchError> {
     let mut remaining = length.checked_sub(buffered.len()).ok_or(FetchError::Http)?;
     let mut hash = Sha256::new();
     hash.update(buffered);
+    consume(buffered)?;
     let mut chunk = [0; 1024];
     while remaining != 0 {
         let wanted = remaining.min(chunk.len());
@@ -238,6 +313,7 @@ fn response(source: &mut impl Read) -> Result<(usize, [u8; 32]), FetchError> {
             return Err(FetchError::Http);
         }
         hash.update(&chunk[..count]);
+        consume(&chunk[..count])?;
         remaining -= count;
     }
     Ok((length, hash.finalize().into()))

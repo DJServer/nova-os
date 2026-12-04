@@ -32,6 +32,9 @@ TCP stream operations require the same TCP launch grant. Open (26) returns a fre
 
 Secure random (operation 31) returns a 64-bit RDRAND word in RDX and has no fallback. UTC clock (operation 32) returns Unix seconds from the validated PC RTC in RDX. Both take no arguments and return platform unavailable (30) when their source cannot supply a value.
 
+Repository spawn (operation 33) uses the TCP spawn register and stack layout and also grants package staging to the selected RAM filesystem executable. The shell uses `run-repo` for this grant. Package staging (operation 34) takes a stack buffer pointer in RDI, a byte count in RSI and a suboperation in RDX. Begin (0) expects ASCII `DEST.npkg NAME VERSION SIZE`. Write (1) appends consecutive chunks of 1 to 512 bytes. Commit (2) takes no buffer and validates the complete native package, including the selected name and version, before publishing it through the storage volume. One task may own a stage at a time. Exit, fault and cancellation discard pending data. The granted task is responsible for authenticating the repository and artifact before requesting commit.
+
+
 For wait, RDI selects the parent's child ID. RDX returns exited (0) or faulted (1). A successful wait consumes the result. A worker pending its first request returns busy. Child IDs are unique within the parent invocation. Yield is available to `init` and its children and returns the ID of the task it scheduled, or zero when the caller remains the only runnable task.
 
 For grant IPC, `init` passes the pending worker's child ID in RDI. The gate returns the new handle base in RDX. The four endpoint handles for vector 0x81 are base + 0 for parent request send, base + 1 for parent reply receive, base + 2 for worker request receive and base + 3 for worker reply send.

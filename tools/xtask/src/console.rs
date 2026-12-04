@@ -1249,6 +1249,123 @@ pub fn test_https() -> Result<()> {
     Ok(())
 }
 
+pub fn test_repository(echo: &Path) -> Result<()> {
+    use crate::repository::{self, Scratch, Validity};
+
+    let fixture = crate::https::Fixture::start()?;
+    let keys = Scratch::new()?;
+    let key = repository::test_key(&keys, "repo.key")?;
+    let public = repository::public_pem(&keys, &key, "repo.pem")?;
+    let package = crate::package::encode(echo, "echo", "1.0.0".parse()?)?;
+    let input = fixture.path("echo.npkg");
+    fs::write(&input, &package)?;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_secs();
+    let published = fixture.path("published");
+    repository::build(
+        &published,
+        &key,
+        core::slice::from_ref(&input),
+        Some(Validity {
+            from: now - 60,
+            until: now + 3600,
+        }),
+    )?;
+    let expired = fixture.path("expired");
+    repository::build(
+        &expired,
+        &key,
+        &[input],
+        Some(Validity {
+            from: now - 3600,
+            until: now - 60,
+        }),
+    )?;
+    let index = published.join("index.nri");
+    let valid_index = fs::read(&index)?;
+    let mut bad_index = valid_index.clone();
+    bad_index[0] ^= 1;
+    let payload = published.join("echo-1.0.0.npkg");
+    let mut bad_package = package.clone();
+    *bad_package
+        .last_mut()
+        .ok_or("empty repository fixture package")? ^= 1;
+
+    fs::create_dir_all(crate::OUTPUT)?;
+    let executable = Path::new(crate::OUTPUT).join("repo.elf");
+    crate::https::build_repository(&fixture.root(), &public, &executable)?;
+    let image = crate::image_with_apps(Some("serial-console-repository-probe"), &[executable])?;
+    let backing = storage::prepare(&fixture.path("data.img"))?;
+    let mut command = qemu(&image, 128)?;
+    storage::attach(&mut command, &backing)?;
+    crate::attach_network(&mut command, crate::HOST_NETWORK);
+    let mut guest = Guest::start_configured(command, &image, "https-repository", false)?;
+    guest.prompt(1)?;
+    let trace = guest.command(b"net ipv4\r", 1)?;
+    if !trace.ends_with("IPv4: ICMP echo reply from 10.0.2.2.\r\n") {
+        return Err(format!("repository network setup: {trace:?}").into());
+    }
+    guest.command(
+        format!("net peer 10.0.2.2:{}\r", fixture.trusted_port).as_bytes(),
+        2,
+    )?;
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+
+    let download = b"run-repo repo.elf packages.nova.test echo 1.0.0 inbox.npkg\r";
+    let mut prompt = 1;
+    let mut check = |command: &[u8], expected: &str| -> Result<()> {
+        let trace = guest.command_at_prompt(SHELL_PROMPT, command, prompt)?;
+        prompt += 1;
+        if !trace.contains(expected) {
+            return Err(format!("guest repository expected {expected:?}: {trace:?}").into());
+        }
+        Ok(())
+    };
+    check(
+        b"run-tcp repo.elf packages.nova.test echo 1.0.0 inbox.npkg\r",
+        "Repository: package staging failed.\r\n",
+    )?;
+    fs::write(&index, bad_index)?;
+    check(download, "Repository: invalid index signature.\r\n")?;
+    fs::copy(expired.join("index.nri"), &index)?;
+    check(download, "Repository: repository index has expired.\r\n")?;
+    fs::write(&index, valid_index)?;
+    fs::write(&payload, &bad_package[..bad_package.len() - 1])?;
+    check(
+        download,
+        "Repository: invalid, incomplete or unsupported HTTP response.\r\n",
+    )?;
+    fs::write(&payload, bad_package)?;
+    check(
+        download,
+        "Repository: package SHA-256 does not match the signed index.\r\n",
+    )?;
+    check(b"pkg install inbox.npkg\r", "Saved file not found.\r\n")?;
+    fs::write(&payload, package)?;
+    check(download, "Repository: staged echo 1.0.0 as inbox.npkg.\r\n")?;
+    check(b"pkg install inbox.npkg\r", "Package installed.\r\n")?;
+    let trace =
+        guest.command_at_prompt(SHELL_PROMPT, b"pkg run echo guest repository\r", prompt)?;
+    if !trace.contains("\nguest repository\r\n") || !trace.ends_with("Program exited.\r\n") {
+        return Err(format!("guest repository package launch: {trace:?}").into());
+    }
+    guest.send(b"exit\r")?;
+    guest.prompt(4)?;
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    check_package_commands(
+        &image,
+        &backing,
+        "repository-reboot",
+        &[(
+            b"pkg run echo persisted repository\r",
+            "persisted repository\r\nProgram exited.\r\n",
+        )],
+    )
+}
+
 pub fn test_keyboard(disk: &Path) -> Result<()> {
     let mut guest = Guest::start_with_io(disk, "keyboard", None, true)?;
     let screen = disk.with_extension("keyboard.ppm");

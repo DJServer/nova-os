@@ -1,0 +1,7 @@
+# 0065 Signed package retrieval in a guest task
+
+Build an optional repository ELF with one trusted DER CA and one independently trusted Ed25519 public key. The operator selects the TCP endpoint and supplies the DNS name authenticated by WebPKI. The client and the host tools share the same bounded index parser. The client requires a signed version 2 index, checks the guest UTC validity window, and selects one explicit name and version. It verifies the index with ed25519-dalek and streams the exact signed package length through the HTTPS response parser while computing SHA-256. It rechecks the clock before committing.
+
+`run-repo` grants TCP and package staging to the selected ELF. The kernel copies staging chunks into a single task-owned buffer in RAM. The scheduler discards the stage on exit, fault or cancellation. Commit checks the full native package and its manifest, then uses the existing alternating binary records to publish it. The disk keeps installed and recoverable package sources protected. Installation and dependency checks use the existing package registry commands.
+
+The package signature policy runs in the trusted client. Operators control which executable receives the staging grant. Within the signed validity window the client accepts older signed snapshots, and a selected version can only be retrieved from the configured server root. Automatic dependency retrieval and trusted key rotation remain future work.

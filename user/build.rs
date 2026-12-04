@@ -20,6 +20,21 @@ fn main() {
         let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
         std::fs::write(output.join("https-ca.der"), certificate).expect("write HTTPS root");
     }
+    println!("cargo:rerun-if-env-changed=NOVA_REPO_KEY");
+    if std::env::var_os("CARGO_FEATURE_REPOSITORY").is_some() {
+        let key = match std::env::var_os("NOVA_REPO_KEY") {
+            Some(path) => {
+                let path = std::path::PathBuf::from(path);
+                println!("cargo:rerun-if-changed={}", path.display());
+                let bytes = std::fs::read(path).expect("read configured repository public key");
+                assert_eq!(bytes.len(), 32, "invalid Ed25519 public key length");
+                bytes
+            }
+            None => Vec::new(),
+        };
+        let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+        std::fs::write(output.join("repo-key"), key).expect("write repository public key");
+    }
     for bin in [
         "nova-user",
         "nova-hello",

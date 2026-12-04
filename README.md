@@ -15,7 +15,7 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask console [--display] [--net or --net-host] [--disk PATH] [APP ...]` | Boot to `nova>`. Enter `run shell` to run programs and use an optional data disk. |
 | `cargo xtask console-image [APP ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
-| `cargo xtask test` | Host unit and integration tests plus 55 headless UEFI scenarios |
+| `cargo xtask test` | Host unit and integration tests plus 57 headless UEFI scenarios |
 | `cargo xtask release` | Checked production boot and deterministic ZIP with SHA-256 manifests. Uses Python 3. |
 
 For a custom firmware location, set both `OVMF_CODE` and `OVMF_VARS`. The runner copies the variable store before boot and uses a snapshot overlay for the boot disk. Once the Rust toolchain and locked dependencies are available, builds and the local test fixtures work offline. The UEFI loader and its license ship under `boot/vendor/limine`.
@@ -122,3 +122,21 @@ cargo xtask console --display --disk target/nova-data.img
 ```
 
 Run `run shell` and then `pkg install echo.npkg` in NovaOS. Publish a newly signed index before the existing one expires. See the [repository specification](docs/specifications/PACKAGES.md#signed-repositories).
+
+
+NovaOS can also fetch and verify packages directly. Serve the repository files at the HTTPS server root. Build the client with the server's trusted P-256 CA and the independently trusted Ed25519 repository public key, then boot with networking and a writable data disk.
+
+```sh
+cargo xtask repo-client root.der repo-public.pem target/repo.elf
+cargo xtask console --net-host --disk target/nova-data.img target/repo.elf
+```
+
+At `nova>`, run `net ipv4`, select the HTTPS endpoint with `net peer <host>:<port>` and enter `run shell`. For a server certificate covering `packages.nova.test`, run these commands in the shell.
+
+```text
+run-repo repo.elf packages.nova.test echo 1.0.0 echo.npkg
+pkg install echo.npkg
+pkg run echo hello
+```
+
+`run-repo` grants the selected ELF permission to stage packages on the disk. Grant it only to a trusted build. The client takes an explicit version and the existing install command checks local dependencies. [Guest repository design](docs/adr/0065-guest-signed-repository.md)

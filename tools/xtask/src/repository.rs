@@ -13,57 +13,15 @@ use nova_abi::package::{MAX_PACKAGE_SIZE, Version, valid_name};
 
 use crate::{Result, package, read_regular, storage};
 
-const MAGIC: &str = "NOVA-REPO-1\n";
-const TIMED_MAGIC: &str = "NOVA-REPO-2\n";
-const MAX_VALIDITY_SECONDS: u64 = 7 * 24 * 60 * 60;
+#[cfg(test)]
+use nova_abi::repository::MAX_VALIDITY_SECONDS;
+pub use nova_abi::repository::Validity;
+use nova_abi::repository::{
+    Entry, MAGIC, MAX_ENTRIES, MAX_INDEX_BYTES, SIGNATURE_BYTES, TIMED_MAGIC, parse_index,
+};
+
 const INDEX: &str = "index.nri";
-const SIGNATURE_BYTES: usize = 64;
-const MAX_ENTRIES: usize = 16;
-const MAX_INDEX_BYTES: usize = 2048;
 const ED25519_SPKI: [u8; 12] = [0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0];
-
-struct Entry<'a> {
-    name: &'a str,
-    version: Version,
-    size: usize,
-    digest: [u8; 32],
-}
-
-impl Entry<'_> {
-    fn filename(&self) -> String {
-        format!("{}-{}.npkg", self.name, self.version)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Validity {
-    from: u64,
-    until: u64,
-}
-
-impl Validity {
-    pub fn parse(from: &str, until: &str) -> Result<Self> {
-        let from = from.parse::<u64>()?;
-        let until = until.parse::<u64>()?;
-        if !until
-            .checked_sub(from)
-            .is_some_and(|span| (1..=MAX_VALIDITY_SECONDS).contains(&span))
-        {
-            return Err("repository validity must span between one second and seven days".into());
-        }
-        Ok(Self { from, until })
-    }
-
-    fn check(self, now: u64) -> Result<()> {
-        if now < self.from {
-            return Err("repository index is not yet valid".into());
-        }
-        if now >= self.until {
-            return Err("repository index has expired".into());
-        }
-        Ok(())
-    }
-}
 
 fn unix_time() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
@@ -145,7 +103,10 @@ pub fn build(
 
     fs::create_dir(directory)?;
     for (entry, bytes) in &entries {
-        fs::write(directory.join(entry.filename()), bytes)?;
+        fs::write(
+            directory.join(format!("{}-{}.npkg", entry.name, entry.version)),
+            bytes,
+        )?;
     }
     let mut published = signature;
     published.extend_from_slice(index.as_bytes());
@@ -303,29 +264,23 @@ fn verified_package(
     let (signature, index) = signed
         .split_at_checked(SIGNATURE_BYTES)
         .ok_or("truncated signed index")?;
-    let pem = read_regular(trusted_key, 4096)?;
-    let public = openssl_input(
-        [
-            "pkey", "-pubin", "-inform", "PEM", "-pubout", "-outform", "DER",
-        ],
-        &pem,
-    )?;
-    check_key(&public)?;
+    let public = public_der(trusted_key)?;
     let scratch = Scratch::new()?;
     let index_path = scratch.write("index", index)?;
     verify(&scratch, &index_path, signature, &public)?;
-    let (validity, entries) = parse_index(index)?;
+    let index = parse_index(index)?;
+    let validity = index.validity;
     if require_validity && validity.is_none() {
         return Err("network repository requires a signed validity window".into());
     }
     if let Some(validity) = validity {
         validity.check(unix_time()?)?;
     }
-    let entry = entries
-        .into_iter()
+    let entry = index
+        .entries()
         .find(|entry| entry.name == name && entry.version == version)
         .ok_or("package and version absent from the signed repository")?;
-    let filename = entry.filename();
+    let filename = format!("{}-{}.npkg", entry.name, entry.version);
     let bytes = load(&filename, entry.size)?;
     if bytes.len() != entry.size || sha256(&bytes)? != entry.digest {
         return Err("repository package does not match its signed SHA-256 and length".into());
@@ -340,72 +295,25 @@ fn verified_package(
     Ok(bytes)
 }
 
-fn parse_index(bytes: &[u8]) -> Result<(Option<Validity>, Vec<Entry<'_>>)> {
-    let text = std::str::from_utf8(bytes)?;
-    let (validity, index) = if let Some(index) = text.strip_prefix(TIMED_MAGIC) {
-        let (window, rows) = index
-            .split_once('\n')
-            .ok_or("missing repository validity")?;
-        let (from, until) = window
-            .split_once(' ')
-            .ok_or("invalid repository validity")?;
-        (Some(Validity::parse(from, until)?), rows)
-    } else {
-        (
-            None,
-            text.strip_prefix(MAGIC)
-                .ok_or("invalid repository index header")?,
-        )
-    };
-    let rows = index
-        .strip_suffix('\n')
-        .ok_or("incomplete repository index")?;
-    let mut entries: Vec<Entry<'_>> = Vec::new();
-    for row in rows.split('\n') {
-        let mut fields = row.split(' ');
-        let name = fields
-            .next()
-            .filter(|name| valid_name(name))
-            .ok_or("invalid index package name")?;
-        let version = fields.next().ok_or("missing index version")?.parse()?;
-        let size: usize = fields.next().ok_or("missing index size")?.parse()?;
-        let digest = decode_digest(fields.next().ok_or("missing index SHA-256")?)?;
-        if fields.next().is_some()
-            || !(1..=MAX_PACKAGE_SIZE).contains(&size)
-            || entries.len() == MAX_ENTRIES
-            || entries
-                .last()
-                .is_some_and(|prior| (prior.name, prior.version) >= (name, version))
-        {
-            return Err("invalid or unsorted repository index entry".into());
-        }
-        entries.push(Entry {
-            name,
-            version,
-            size,
-            digest,
-        });
-    }
-    Ok((validity, entries))
-}
-
-fn decode_digest(value: &str) -> Result<[u8; 32]> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err("invalid repository SHA-256".into());
-    }
-    let mut digest = [0; 32];
-    for (index, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[2 * index..2 * index + 2], 16)?;
-    }
-    Ok(digest)
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(super) fn public_key(path: &Path) -> Result<[u8; 32]> {
+    let public = public_der(path)?;
+    Ok(public[ED25519_SPKI.len()..].try_into()?)
+}
+
+fn public_der(trusted_key: &Path) -> Result<Vec<u8>> {
+    let pem = read_regular(trusted_key, 4096)?;
+    let public = openssl_input(
+        [
+            "pkey", "-pubin", "-inform", "PEM", "-pubout", "-outform", "DER",
+        ],
+        &pem,
+    )?;
+    check_key(&public)?;
+    Ok(public)
 }
 
 fn check_key(public: &[u8]) -> Result<()> {
@@ -472,10 +380,10 @@ fn openssl(output: Output) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let index = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -489,7 +397,7 @@ impl Scratch {
         }
     }
 
-    fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    pub(super) fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf> {
         let path = self.0.join(name);
         fs::write(&path, bytes)?;
         Ok(path)
@@ -700,7 +608,7 @@ fn test_fetch(
     fetch("fresh", disk)
 }
 
-fn test_key(scratch: &Scratch, filename: &str) -> Result<PathBuf> {
+pub(super) fn test_key(scratch: &Scratch, filename: &str) -> Result<PathBuf> {
     let key = openssl(
         Command::new("openssl")
             .args(["genpkey", "-algorithm", "ED25519"])
@@ -710,7 +618,7 @@ fn test_key(scratch: &Scratch, filename: &str) -> Result<PathBuf> {
     scratch.write(filename, &key)
 }
 
-fn public_pem(scratch: &Scratch, key: &Path, filename: &str) -> Result<PathBuf> {
+pub(super) fn public_pem(scratch: &Scratch, key: &Path, filename: &str) -> Result<PathBuf> {
     let public = openssl(
         Command::new("openssl")
             .args(["pkey", "-pubout", "-in"])
@@ -758,9 +666,14 @@ mod tests {
         let digest = "ab".repeat(32);
         let row = |name: &str, version: &str| format!("{name} {version} 123 {digest}\n");
         let good = format!("{MAGIC}{}{}", row("tool", "1.9.0"), row("tool", "1.10.0"));
-        let (validity, entries) = parse_index(good.as_bytes()).unwrap();
+        let index = parse_index(good.as_bytes()).unwrap();
+        let validity = index.validity;
+        let entry = index.entries().nth(1).unwrap();
         assert!(validity.is_none());
-        assert_eq!(entries[1].filename(), "tool-1.10.0.npkg");
+        assert_eq!(
+            format!("{}-{}.npkg", entry.name, entry.version),
+            "tool-1.10.0.npkg"
+        );
         for bad in [
             format!("{MAGIC}{}", row("../tool", "1.9.0")),
             format!("{MAGIC}{}{}", row("tool", "1.10.0"), row("tool", "1.9.0")),

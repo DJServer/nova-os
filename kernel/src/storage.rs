@@ -254,6 +254,25 @@ pub unsafe fn verify_binary(name: &str) -> Result<BinaryInfo, u64> {
 static mut DISK_EXECUTABLE: [u8; MAX_BINARY_BYTES] = [0; MAX_BINARY_BYTES];
 
 /// # Safety
+/// The BSP must own the data controller with interrupts masked.
+pub unsafe fn stage_package(
+    destination: &str,
+    name: &str,
+    version: nova_abi::package::Version,
+    bytes: &[u8],
+) -> Result<(), u64> {
+    let package = Package::parse(bytes).map_err(|_| TASK_INVALID_EXECUTABLE)?;
+    if package.name() != name || package.version() != version {
+        return Err(TASK_INVALID_EXECUTABLE);
+    }
+    // SAFETY: The caller owns the controller for this operation.
+    unsafe { open_volume()? }
+        .store_binary(destination, bytes)
+        .map(|_| ())
+        .map_err(volume_error)
+}
+
+/// # Safety
 /// The BSP has exclusive controller access, interrupts are masked and no
 /// other disk launch can use the scratch buffer during the callback.
 pub unsafe fn with_binary_executable<T>(

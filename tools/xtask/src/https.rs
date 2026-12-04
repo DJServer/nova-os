@@ -9,38 +9,55 @@ use std::{
 use crate::{Result, TARGET, artifact, build_dir, cargo, checked, read_regular};
 
 pub fn build(root: &Path, output: &Path) -> Result<()> {
+    build_client(root, None, output)
+}
+
+pub fn build_repository(root: &Path, key: &Path, output: &Path) -> Result<()> {
+    if output.exists() && fs::canonicalize(key)? == fs::canonicalize(output)? {
+        return Err("expected a public key and a separate output file".into());
+    }
+    let scratch = crate::repository::Scratch::new()?;
+    let raw_key = scratch.write("key", &crate::repository::public_key(key)?)?;
+    build_client(root, Some(&raw_key), output)
+}
+
+fn build_client(root: &Path, key: Option<&Path>, output: &Path) -> Result<()> {
     if read_regular(root, 2048)?.is_empty()
         || output.exists() && fs::canonicalize(root)? == fs::canonicalize(output)?
     {
         return Err("expected a nonempty root certificate and a separate output file".into());
     }
     let root = fs::canonicalize(root)?;
-    checked(
-        cargo()
-            .env("CARGO_TARGET_DIR", build_dir(Some("https")))
-            .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s")
-            .env("CARGO_PROFILE_RELEASE_LTO", "thin")
-            .env("NOVA_HTTPS_CA", root)
-            .args([
-                "build",
-                "--locked",
-                "--release",
-                "--target",
-                TARGET,
-                "-p",
-                "nova-user",
-                "--features",
-                "https",
-                "--bin",
-                "nova-https",
-            ]),
-    )?;
-    let binary = artifact("nova-https", Some("https"));
+    let feature = if key.is_some() { "repository" } else { "https" };
+    let mut command = cargo();
+    command
+        .env("CARGO_TARGET_DIR", build_dir(Some(feature)))
+        .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s")
+        .env("CARGO_PROFILE_RELEASE_LTO", "thin")
+        .env("NOVA_HTTPS_CA", root)
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--target",
+            TARGET,
+            "-p",
+            "nova-user",
+            "--features",
+            feature,
+            "--bin",
+            "nova-https",
+        ]);
+    if let Some(key) = key {
+        command.env("NOVA_REPO_KEY", key);
+    }
+    checked(&mut command)?;
+    let binary = artifact("nova-https", Some(feature));
     let bytes = read_regular(&binary, nova_abi::elf::MAX_FILE_SIZE)?;
     nova_abi::elf::UserElf::parse(&bytes)
         .map_err(|error| format!("HTTPS client is not a valid NovaOS ELF: {error}"))?;
     fs::write(output, bytes)?;
-    println!("HTTPS client {}", output.display());
+    println!("{feature} client {}", output.display());
     Ok(())
 }
 
@@ -90,6 +107,10 @@ impl Fixture {
 
     pub fn root(&self) -> PathBuf {
         self.directory.join("root.der")
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.directory.join(name)
     }
 
     fn certificates(&self, root: &str, leaf: &str) -> Result<()> {

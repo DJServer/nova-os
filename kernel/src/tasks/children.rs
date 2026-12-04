@@ -3,6 +3,7 @@ use core::{fmt::Write, mem};
 use nova_abi::{
     args::{InitialStack, MAX_ARGUMENT_BYTES},
     ipc::{DENIED, OK, Reply, SEND},
+    package::{self, MAX_PACKAGE_SIZE, Version},
     ramfs::{MAX_NAME, valid_name},
     storage::{
         files::{MAX_FILE_READ_CHUNK, MAX_FILE_TEXT, MAX_FILE_WRITE_CHUNK},
@@ -11,13 +12,14 @@ use nova_abi::{
     },
     user::{
         EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE,
-        PACKAGE_INSTALL, PACKAGE_LIST, PACKAGE_REMOVE, PACKAGE_UPDATE, STACK_TOP,
-        TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED,
-        TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME,
-        TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
-        TASK_NETWORK_TIMEOUT, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE,
-        TASK_READ_CONSOLE, TASK_READ_FILE, TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE,
-        TASK_SPAWN, TASK_SPAWN_ARGS, TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE,
+        MAX_STAGE_CHUNK, PACKAGE_INSTALL, PACKAGE_LIST, PACKAGE_REMOVE, PACKAGE_UPDATE, STACK_TOP,
+        STAGE_BEGIN, STAGE_COMMIT, STAGE_WRITE, TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL,
+        TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED, TASK_EXITED, TASK_FAILED, TASK_FAULTED,
+        TASK_FILE_MISSING, TASK_FILE_NAME, TASK_FILE_TOO_LONG, TASK_GRANT_IPC,
+        TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION, TASK_NETWORK_TIMEOUT, TASK_NO_MEMORY,
+        TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE, TASK_READ_CONSOLE, TASK_READ_FILE,
+        TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_SPAWN, TASK_SPAWN_ARGS,
+        TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE, TASK_SPAWN_REPOSITORY,
         TASK_SPAWN_TCP, TASK_SPAWN_UDP, TASK_STORAGE, TASK_TCP_CLOSE, TASK_TCP_CLOSED,
         TASK_TCP_EXCHANGE, TASK_TCP_FINISH, TASK_TCP_OPEN, TASK_TCP_READ, TASK_TCP_WRITE,
         TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE, TASK_WRITE_FILE_AT, TCP_MAX_PAYLOAD,
@@ -45,6 +47,7 @@ pub(super) struct Children {
     grants: [Option<Grant>; CHILD_CAPACITY],
     waiter: Option<Waiter>,
     stream: Option<OwnedStream>,
+    stage: Option<PackageStage>,
     next_stream: u64,
 }
 
@@ -53,6 +56,21 @@ struct OwnedStream {
     handle: u64,
     data: crate::console::TcpStream,
 }
+
+struct PackageStage {
+    slot: usize,
+    length: usize,
+    written: usize,
+    destination: [u8; MAX_NAME],
+    destination_length: usize,
+    name: [u8; package::MAX_NAME],
+    name_length: usize,
+    version: Version,
+}
+
+// Only the current stage owner can fill this buffer. Package stages do not
+// share disk-launch scratch because a transfer spans several interrupts.
+static mut PACKAGE_STAGE: [u8; MAX_PACKAGE_SIZE] = [0; MAX_PACKAGE_SIZE];
 
 enum State {
     Empty,
@@ -67,6 +85,7 @@ enum Access {
     FileWriter,
     Udp,
     Tcp,
+    Repository,
 }
 
 impl State {
@@ -109,6 +128,7 @@ impl Children {
             grants: [const { None }; CHILD_CAPACITY],
             waiter: None,
             stream: None,
+            stage: None,
             next_stream: 1,
         }
     }
@@ -126,7 +146,11 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
             selection,
             SpawnPayload::Legacy(argument),
         ),
-        TASK_SPAWN_ARGS | TASK_SPAWN_FILE_WRITER | TASK_SPAWN_UDP | TASK_SPAWN_TCP => spawn(
+        TASK_SPAWN_ARGS
+        | TASK_SPAWN_FILE_WRITER
+        | TASK_SPAWN_UDP
+        | TASK_SPAWN_TCP
+        | TASK_SPAWN_REPOSITORY => spawn(
             &mut serial,
             caller_root,
             selection,
@@ -137,6 +161,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
                     TASK_SPAWN_FILE_WRITER => Access::FileWriter,
                     TASK_SPAWN_UDP => Access::Udp,
                     TASK_SPAWN_TCP => Access::Tcp,
+                    TASK_SPAWN_REPOSITORY => Access::Repository,
                     _ => Access::Ordinary,
                 },
             },
@@ -344,7 +369,7 @@ fn check_network_access(index: usize, access: Access) -> Result<(), u64> {
         (runtime.program == Program::Shell
             && matches!(
                 runtime.children.states.get(child),
-                Some(State::Running { access: grant, .. }) if *grant == access
+                Some(State::Running { access: grant, .. }) if *grant == access || (*grant == Access::Repository && access == Access::Tcp)
             ))
         .then_some(())
         .ok_or(TASK_DENIED)
@@ -481,6 +506,111 @@ pub(super) fn tcp_stream(
         })?;
     }
     Ok(count as u64)
+}
+
+pub(super) fn stage_package(
+    index: usize,
+    caller_root: u64,
+    address: u64,
+    size: u64,
+    operation: u64,
+) -> Result<u64, u64> {
+    check_network_access(index, Access::Repository)?;
+    if operation == STAGE_COMMIT {
+        let stage =
+            with_runtime_mut(|runtime| runtime.children.stage.take_if(|stage| stage.slot == index))
+                .ok_or(TASK_DENIED)?;
+        if stage.written != stage.length {
+            return Err(TASK_BAD_ARGUMENT);
+        }
+        let destination = core::str::from_utf8(&stage.destination[..stage.destination_length])
+            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        let name = core::str::from_utf8(&stage.name[..stage.name_length])
+            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        // SAFETY: The gate masks interrupts and the BSP owns staging and the disk.
+        unsafe {
+            let bytes = &*(&raw const PACKAGE_STAGE);
+            crate::storage::stage_package(
+                destination,
+                name,
+                stage.version,
+                &bytes[..stage.length],
+            )?;
+        }
+        return Ok(0);
+    }
+    let size = usize::try_from(size).map_err(|_| TASK_BAD_ARGUMENT)?;
+    if !(1..=MAX_STAGE_CHUNK).contains(&size) {
+        return Err(TASK_BAD_ARGUMENT);
+    }
+    let offset = stack_offset(address, size).ok_or(TASK_BAD_ARGUMENT)?;
+    let mut packet = [0; MAX_STAGE_CHUNK];
+    let bytes = &mut packet[..size];
+    with_user_stack(index, caller_root, |page| {
+        page.read_bytes(offset, bytes)
+            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        Ok(0)
+    })?;
+    with_runtime_mut(|runtime| {
+        let stage = &mut runtime.children.stage;
+        match operation {
+            STAGE_BEGIN => {
+                if stage.is_some() {
+                    return Err(TASK_BUSY);
+                }
+                let fields = core::str::from_utf8(bytes).map_err(|_| TASK_BAD_ARGUMENT)?;
+                let mut fields = fields.split(' ');
+                let destination = fields
+                    .next()
+                    .filter(|name| valid_name(name) && name.ends_with(".npkg"))
+                    .ok_or(TASK_INVALID_FILE_NAME)?;
+                let name = fields
+                    .next()
+                    .filter(|name| package::valid_name(name))
+                    .ok_or(TASK_BAD_ARGUMENT)?;
+                let version = fields
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or(TASK_BAD_ARGUMENT)?;
+                let length = fields
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .filter(|length| {
+                        (1..=MAX_PACKAGE_SIZE).contains(length) && fields.next().is_none()
+                    })
+                    .ok_or(TASK_BAD_ARGUMENT)?;
+                let mut next = PackageStage {
+                    slot: index,
+                    length,
+                    written: 0,
+                    destination: [0; MAX_NAME],
+                    destination_length: destination.len(),
+                    name: [0; package::MAX_NAME],
+                    name_length: name.len(),
+                    version,
+                };
+                next.destination[..destination.len()].copy_from_slice(destination.as_bytes());
+                next.name[..name.len()].copy_from_slice(name.as_bytes());
+                *stage = Some(next);
+            }
+            STAGE_WRITE => {
+                let stage = stage
+                    .as_mut()
+                    .filter(|stage| stage.slot == index)
+                    .ok_or(TASK_DENIED)?;
+                let end = stage.written + size;
+                if end > stage.length {
+                    return Err(TASK_BAD_ARGUMENT);
+                }
+                // SAFETY: Interrupts are masked and this caller owns the stage.
+                let buffer = unsafe { &mut *(&raw mut PACKAGE_STAGE) };
+                buffer[stage.written..end].copy_from_slice(bytes);
+                stage.written = end;
+            }
+            _ => return Err(TASK_INVALID_OPERATION),
+        }
+        Ok(0)
+    })
 }
 
 fn take_stream(
@@ -870,6 +1000,7 @@ pub(super) fn finish_channel(serial: &mut Serial, slot: usize, clean: bool) {
         let _ = stream.close();
     }
     let revoked = with_runtime_mut(|runtime| {
+        runtime.children.stage.take_if(|stage| stage.slot == slot);
         let grant = &mut runtime.children.grants[slot - FIRST_CHILD_SLOT];
         if clean {
             if let Some(grant) = grant {
@@ -976,7 +1107,11 @@ pub(super) fn complete(serial: &mut Serial, slot: usize, completion: Completion)
 }
 
 pub(super) fn cancel_all(serial: &mut Serial) {
-    if let Some(stream) = with_runtime_mut(|runtime| runtime.children.stream.take()) {
+    let stream = with_runtime_mut(|runtime| {
+        runtime.children.stage = None;
+        runtime.children.stream.take()
+    });
+    if let Some(stream) = stream {
         let _ = stream.data.close();
     }
     for child in 0..CHILD_CAPACITY {

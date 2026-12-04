@@ -1,6 +1,6 @@
 # Testing NovaOS
 
-Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 55 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
+Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 57 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
@@ -58,6 +58,8 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Application TCP, 128 MiB | Exchange bytes with a host-loopback TCP listener. The host reads through guest FIN, writes a split reply and sends FIN. Verify the complete reply, rejection on a closed port and denial with a UDP grant or after the TCP child exits. | 59 |
 | Application TCP stream, 128 MiB | Verify release of a live connection on user fault and ordinary exit. Open another stream and check all 4096 request bytes at the host and the checksum of an 8192-byte response in NovaOS. | 59 |
 | Verified HTTPS, 128 MiB | Generate independent P-256 roots with OpenSSL and serve a 7000-byte body over TLS 1.3 on loopback. The guest checks the body digest with the trusted root and rejects a hostname mismatch and a server signed by the other root. | 59 |
+| Guest signed repository, 128 MiB | Serve a timed index and native package over trusted TLS. Deny staging under a TCP-only grant, reject a corrupted signature, expired index, wrong package length and altered package, then stage, install and run the valid package. | 59 |
+| Guest repository reboot, 128 MiB | Boot with the same data disk and run the installed package. | 59 |
 | Ordinary boot without VGA, 128 MiB | Boot with QEMU `-vga none`, observe `Framebuffer: unavailable` over COM1, and verify the usual four tasks, service replies and halted CPU state. The monitor quits the emulator. | 0 |
 
 The user-mode probes also require each retired task to return all its frames under the bootstrap root. The kernel allocates those exact frames again and reads all words before applying the normal first-map clear, then returns them to the pool. The permission probes must also reclaim the unstarted service.

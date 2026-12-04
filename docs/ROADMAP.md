@@ -66,6 +66,7 @@
 | 062 Bounded TCP client | Connect to a selected peer from an explicitly granted application, send one request, receive a bounded reply across TCP segments and close the connection. |
 | 063 TCP streams | Keep a client connection across syscalls, send and receive chunks, and close it on explicit shutdown or task retirement. Verify a transfer larger than the one-shot ABI in both directions. |
 | 064 Verified HTTPS client | Validate a TLS 1.3 certificate chain, name and validity before fetching and hashing a bounded HTTP response in an application. |
+| 065 Guest signed repository | Fetch a selected native package inside NovaOS over HTTPS, validate the signed index and package, and stage it to the writable data disk for installation. |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
@@ -81,6 +82,7 @@ SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF l
 6. Completed in 055. Build and verify signed local repository snapshots with an explicit trust key.
 7. Completed in 056. Fetch packages using host HTTPS and enforce a signed validity window.
 8. Bring up guest networking. Milestones 057 to 063 cover adapter discovery, Ethernet queues, DHCP/IPv4, application UDP, the IPv4 default route, DNS and outgoing TCP streams.
-9. Milestone 064 verifies HTTPS and reads a bounded response in a guest application. Connect the response to signed index verification, package staging and automatic dependency retrieval.
+9. Completed in 064 and 065. Verify HTTPS in a guest application and use it to retrieve and stage a selected package from a signed repository.
+10. Retrieve required packages automatically using the signed index and local dependency rules.
 
 Native packages follow the NovaOS application ABI. Compatibility with programs built for other systems is a separate track.

@@ -421,6 +421,17 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
             ))
         }
         #[cfg(feature = "serial-console")]
+        nova_abi::user::TASK_STAGE_PACKAGE => {
+            let (packet, length) = context.arguments();
+            Some(children::stage_package(
+                index,
+                root,
+                packet,
+                length,
+                context.value(),
+            ))
+        }
+        #[cfg(feature = "serial-console")]
         nova_abi::user::TASK_LIST_FILES => Some(children::list_files(
             index,
             root,

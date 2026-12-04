@@ -14,6 +14,7 @@ test = false
 bench = false
 
 [dependencies]
+ed25519-dalek = { version = "=2.2.0", default-features = false, optional = true }
 nova-abi = { path = "../abi" }
 embedded-io = { version = "0.7.1", default-features = false, optional = true }
 embedded-tls = { version = "=0.19.0", default-features = false, optional = true }
@@ -42,6 +43,7 @@ test = false
 bench = false
 
 [features]
+repository = ["https", "dep:ed25519-dalek"]
 https = ["dep:embedded-io", "dep:embedded-tls", "dep:p256", "dep:rand_core", "dep:rustls-pki-types", "dep:webpki", "dep:sha2"]
 user-kernel-read-probe = []
 service-fault-probe = []
