@@ -126,7 +126,8 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         Some(
             "serial-console-invalid-hello-probe"
             | "serial-console-storage-probe"
-            | "serial-console-udp-probe",
+            | "serial-console-udp-probe"
+            | "serial-console-tcp-probe",
         ) => (Some("serial-console-probe"), None),
         Some("serial-console-launch-fault-probe") => {
             (Some("serial-console-probe"), Some("launch-fault-probe"))
@@ -1297,6 +1298,10 @@ fn main() -> Result<()> {
                 let udp_image = image_with_apps(Some("serial-console-udp-probe"), &[udp])?;
                 console::test_udp(&udp_image)?;
                 console::test_routed_udp(&udp_image)?;
+                let tcp = Path::new(OUTPUT).join("tcp.elf");
+                fs::copy(artifact("nova-tcp", None), &tcp)?;
+                let tcp_image = image_with_apps(Some("serial-console-tcp-probe"), &[tcp])?;
+                console::test_tcp(&tcp_image)?;
                 let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)

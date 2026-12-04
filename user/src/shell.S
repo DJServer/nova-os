@@ -126,6 +126,9 @@ _start:
     lea rdi, [rip + .Lrun_net]
     call .Lsame
     je .Lrun_file_with_udp
+    lea rdi, [rip + .Lrun_tcp]
+    call .Lsame
+    je .Lrun_file_with_tcp
     lea rdi, [rip + .Lwrite_command]
     call .Lsame
     je .Lwrite_file
@@ -163,6 +166,9 @@ _start:
     jmp .Lrun_common
 .Lrun_file_with_udp:
     mov ebp, {spawn_udp}
+    jmp .Lrun_common
+.Lrun_file_with_tcp:
+    mov ebp, {spawn_tcp}
     jmp .Lrun_common
 .Lrun_disk_file:
     mov ebp, {spawn_disk}
@@ -649,6 +655,9 @@ _start:
     lea rbx, [rip + .Lrun_net_usage_text]
     cmp ebp, {spawn_udp}
     je .Lmessage
+    lea rbx, [rip + .Lrun_tcp_usage_text]
+    cmp ebp, {spawn_tcp}
+    je .Lmessage
     lea rbx, [rip + .Lrun_write_usage_text]
     jmp .Lmessage
 .Linvalid_disk_name:
@@ -735,6 +744,7 @@ _start:
 .Lrun: .asciz "run"
 .Lrun_write: .asciz "run-write"
 .Lrun_net: .asciz "run-net"
+.Lrun_tcp: .asciz "run-tcp"
 .Lrun_disk: .asciz "run-disk"
 .Lpkg: .asciz "pkg"
 .Lpkg_list: .asciz "list"
@@ -761,10 +771,11 @@ _start:
 .Lrm_command: .asciz "rm"
 .Lbanner: .asciz "NovaOS user shell. Type help for commands.\n"
 .Lprompt_text: .asciz "nova$ "
-.Lhelp_text: .asciz "ls          List executables\nrun <name> [args]  Run an ELF file\nrun-disk <name> [args]  Run a disk ELF or package\npkg         Manage local packages\nrun-write <name> [args]  Run with file write access\nrun-net <name> [args]  Run with UDP access to the configured peer\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\nappend <name> <text> Add a line to a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
+.Lhelp_text: .asciz "ls          List executables\nrun <name> [args]  Run an ELF file\nrun-disk <name> [args]  Run a disk ELF or package\npkg         Manage local packages\nrun-write <name> [args]  Run with file write access\nrun-net <name> [args]  Run with UDP access to the configured peer\nrun-tcp <name> [args]  Run with TCP access to the configured peer\nsave <text> Save a note to the data disk\nload        Display the saved note\nfiles       List saved files\nwrite <name> <text>  Write a text file\nappend <name> <text> Add a line to a text file\ncat <name>  Display a text file\nrm <name>   Remove a text file\nexit        Return to the boot console\n"
 .Lusage_text: .asciz "Usage: run <name> [args]\n"
 .Lrun_write_usage_text: .asciz "Usage: run-write <name> [args]\n"
 .Lrun_net_usage_text: .asciz "Usage: run-net <name> [args]\n"
+.Lrun_tcp_usage_text: .asciz "Usage: run-tcp <name> [args]\n"
 .Lrun_disk_usage_text: .asciz "Usage: run-disk <name> [args]\n"
 .Lsave_usage_text: .asciz "Usage: save <text>\n"
 .Lsaved_text: .asciz "Saved.\n"

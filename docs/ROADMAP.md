@@ -63,6 +63,7 @@
 | 059 DHCP and IPv4 echo | Acquire an address and mask from DHCP, resolve the directly attached DHCP server through ARP and validate an IPv4 ICMP echo reply. |
 | 060 Saved IPv4 configuration and application UDP | Remember DHCP configuration across console commands, revalidate it at use, and exchange bounded UDP datagrams with one on-link peer from an explicitly granted application. |
 | 061 IPv4 default route and DNS | Learn the gateway and DNS server from DHCP, resolve names to IPv4 addresses and send application UDP through the gateway to an off-link peer. |
+| 062 Bounded TCP client | Connect to a selected peer from an explicitly granted application, send one request, receive a bounded reply across TCP segments and close the connection. |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
@@ -77,7 +78,7 @@ SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF l
 5. Completed in 054. Add local dependency metadata and minimum-version validation.
 6. Completed in 055. Build and verify signed local repository snapshots with an explicit trust key.
 7. Completed in 056. Fetch packages using host HTTPS and enforce a signed validity window.
-8. Bring up guest networking. Milestones 057 to 061 cover adapter discovery, Ethernet queues, DHCP/IPv4, bounded application UDP, the IPv4 default route and DNS. Add reliable transport next.
+8. Bring up guest networking. Milestones 057 to 062 cover adapter discovery, Ethernet queues, DHCP/IPv4, application UDP, the IPv4 default route, DNS and a bounded TCP exchange. Add streaming TCP for larger transfers.
 9. Add guest package transport, signature verification and automatic dependency retrieval.
 
 Native packages follow the NovaOS application ABI. Compatibility with programs built for other systems is a separate track.

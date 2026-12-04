@@ -17,9 +17,10 @@ use nova_abi::{
         TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
         TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE, TASK_READ_CONSOLE, TASK_READ_FILE,
         TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_SPAWN, TASK_SPAWN_ARGS,
-        TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE, TASK_SPAWN_UDP, TASK_STORAGE,
-        TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE, TASK_WRITE_FILE_AT, UDP_MAX_PAYLOAD,
-        WORKER_SERVICE_MODE, stack_offset,
+        TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE, TASK_SPAWN_TCP,
+        TASK_SPAWN_UDP, TASK_STORAGE, TASK_TCP_EXCHANGE, TASK_WAIT, TASK_WAIT_DETAIL,
+        TASK_WRITE_FILE, TASK_WRITE_FILE_AT, TCP_MAX_PAYLOAD, UDP_MAX_PAYLOAD, WORKER_SERVICE_MODE,
+        stack_offset,
     },
 };
 use nova_hal::{Serial, x86};
@@ -46,19 +47,17 @@ pub(super) struct Children {
 
 enum State {
     Empty,
-    Pending {
-        id: u64,
-        context: x86::UserContext,
-    },
-    Running {
-        id: u64,
-        write_files: bool,
-        udp: bool,
-    },
-    Finished {
-        id: u64,
-        completion: Completion,
-    },
+    Pending { id: u64, context: x86::UserContext },
+    Running { id: u64, access: Access },
+    Finished { id: u64, completion: Completion },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Ordinary,
+    FileWriter,
+    Udp,
+    Tcp,
 }
 
 impl State {
@@ -116,15 +115,19 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
             selection,
             SpawnPayload::Legacy(argument),
         ),
-        TASK_SPAWN_ARGS | TASK_SPAWN_FILE_WRITER | TASK_SPAWN_UDP => spawn(
+        TASK_SPAWN_ARGS | TASK_SPAWN_FILE_WRITER | TASK_SPAWN_UDP | TASK_SPAWN_TCP => spawn(
             &mut serial,
             caller_root,
             selection,
             SpawnPayload::Arguments {
                 address: argument,
                 length: context.value(),
-                write_files: operation == TASK_SPAWN_FILE_WRITER,
-                udp: operation == TASK_SPAWN_UDP,
+                access: match operation {
+                    TASK_SPAWN_FILE_WRITER => Access::FileWriter,
+                    TASK_SPAWN_UDP => Access::Udp,
+                    TASK_SPAWN_TCP => Access::Tcp,
+                    _ => Access::Ordinary,
+                },
             },
         ),
         TASK_SPAWN_DISK | TASK_SPAWN_PACKAGE => spawn(
@@ -317,45 +320,56 @@ fn check_file_access(index: usize, writing: bool) -> Result<(), u64> {
         (runtime.program == Program::Shell
             && matches!(
                 runtime.children.states.get(child),
-                Some(State::Running { write_files, .. }) if !writing || *write_files
+                Some(State::Running { access, .. }) if !writing || *access == Access::FileWriter
             ))
         .then_some(())
         .ok_or(TASK_DENIED)
     })
 }
 
-pub(super) fn udp_exchange(
+pub(super) fn network_exchange(
+    operation: u64,
     index: usize,
     caller_root: u64,
     packet: u64,
     length: u64,
     capacity: u64,
 ) -> Result<u64, u64> {
+    let (access, limit) = if operation == TASK_TCP_EXCHANGE {
+        (Access::Tcp, TCP_MAX_PAYLOAD)
+    } else {
+        (Access::Udp, UDP_MAX_PAYLOAD)
+    };
     let child = index.checked_sub(FIRST_CHILD_SLOT).ok_or(TASK_DENIED)?;
     let allowed = with_runtime(|runtime| {
         runtime.program == Program::Shell
             && matches!(
                 runtime.children.states.get(child),
-                Some(State::Running { udp: true, .. })
+                Some(State::Running { access: grant, .. }) if *grant == access
             )
     });
     if !allowed {
         return Err(TASK_DENIED);
     }
     let extent = length.max(capacity);
-    if extent > UDP_MAX_PAYLOAD as u64 {
+    if extent > limit as u64 {
         return Err(TASK_BAD_ARGUMENT);
     }
     let offset = stack_offset(packet, extent as usize).ok_or(TASK_BAD_ARGUMENT)?;
-    let mut input = [0; UDP_MAX_PAYLOAD];
+    let mut input = [0; TCP_MAX_PAYLOAD];
     let input = &mut input[..length as usize];
     with_user_stack(index, caller_root, |page| {
         page.read_bytes(offset, input)
             .map_err(|_| TASK_BAD_ARGUMENT)?;
         Ok(0)
     })?;
-    let mut output = [0; UDP_MAX_PAYLOAD];
-    let count = crate::console::udp_exchange(input, &mut output[..capacity as usize])?;
+    let mut output = [0; TCP_MAX_PAYLOAD];
+    let destination = &mut output[..capacity as usize];
+    let count = match access {
+        Access::Tcp => crate::console::tcp_exchange(input, destination),
+        Access::Udp => crate::console::udp_exchange(input, destination),
+        _ => unreachable!(),
+    }?;
     with_user_stack(index, caller_root, |page| {
         page.write_bytes(offset, &output[..count])
             .map_err(|_| TASK_BAD_ARGUMENT)?;
@@ -458,8 +472,7 @@ enum SpawnPayload {
     Arguments {
         address: u64,
         length: u64,
-        write_files: bool,
-        udp: bool,
+        access: Access,
     },
     Disk {
         address: u64,
@@ -620,14 +633,10 @@ fn spawn(
                 runtime.runnable[slot] = Some(context);
                 State::Running {
                     id,
-                    write_files: matches!(
-                        payload,
-                        SpawnPayload::Arguments {
-                            write_files: true,
-                            ..
-                        }
-                    ),
-                    udp: matches!(payload, SpawnPayload::Arguments { udp: true, .. }),
+                    access: match payload {
+                        SpawnPayload::Arguments { access, .. } => access,
+                        _ => Access::Ordinary,
+                    },
                 }
             };
         runtime.children.next_id += 1;
@@ -711,8 +720,7 @@ pub(super) fn ipc(task: usize, context: &mut x86::UserContext) {
             runtime.runnable[slot] = Some(context);
             runtime.children.states[child] = State::Running {
                 id,
-                write_files: false,
-                udp: false,
+                access: Access::Ordinary,
             };
         }
         let revoked = if grant.drained(parent, handle, reply) {

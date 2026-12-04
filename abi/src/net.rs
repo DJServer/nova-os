@@ -2,6 +2,7 @@ use core::net::Ipv4Addr;
 
 pub mod dhcp;
 pub mod dns;
+pub mod tcp;
 
 pub const IPV4_HEADER: usize = 20;
 pub const UDP_HEADER: usize = 8;
@@ -87,11 +88,20 @@ pub fn checksum(bytes: &[u8]) -> u16 {
 }
 
 pub fn udp_checksum(source: Ipv4Addr, destination: Ipv4Addr, segment: &[u8]) -> Option<u16> {
+    transport_checksum(source, destination, UDP, segment)
+}
+
+fn transport_checksum(
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+    protocol: u8,
+    segment: &[u8],
+) -> Option<u16> {
     let length = u16::try_from(segment.len()).ok()?;
     Some(finish_sum(
         sum_words(&source.octets())
             + sum_words(&destination.octets())
-            + u32::from(UDP)
+            + u32::from(protocol)
             + u32::from(length)
             + sum_words(segment),
     ))

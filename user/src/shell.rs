@@ -51,6 +51,7 @@ core::arch::global_asm!(
     disk_packet_bytes = const (args::MAX_ARGUMENT_BYTES + ramfs::MAX_NAME),
     spawn_writer = const user::TASK_SPAWN_FILE_WRITER,
     spawn_udp = const user::TASK_SPAWN_UDP,
+    spawn_tcp = const user::TASK_SPAWN_TCP,
     argument_bytes = const args::MAX_ARGUMENT_BYTES,
     wait = const user::TASK_WAIT_DETAIL,
     exited = const user::TASK_EXITED,

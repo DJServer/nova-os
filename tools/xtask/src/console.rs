@@ -1,7 +1,7 @@
 use std::{
     fs,
-    io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write},
-    net::{Ipv4Addr, UdpSocket},
+    io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
+    net::{Ipv4Addr, Shutdown, TcpListener, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -1043,6 +1043,67 @@ pub fn test_routed_udp(disk: &Path) -> Result<()> {
     }
     guest.send(b"exit\r")?;
     guest.prompt(5)?;
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
+pub fn test_tcp(disk: &Path) -> Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let mut command = qemu(disk, 128)?;
+    crate::attach_network(&mut command, crate::HOST_NETWORK);
+    let mut guest = Guest::start_configured(command, disk, "tcp", false)?;
+    guest.prompt(1)?;
+    let trace = guest.command(b"net ipv4\r", 1)?;
+    if !trace.ends_with("IPv4: ICMP echo reply from 10.0.2.2.\r\n") {
+        return Err(format!("unexpected initial TCP network configuration: {trace:?}").into());
+    }
+    guest.command(format!("net peer 10.0.2.2:{port}\r").as_bytes(), 2)?;
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    let denied = guest.command_at_prompt(SHELL_PROMPT, b"run-net tcp.elf denied\r", 1)?;
+    if !denied.contains("TCP access denied.\r\n") {
+        return Err(format!("UDP grant allowed TCP: {denied:?}").into());
+    }
+    guest.send(b"run-tcp tcp.elf nova\r")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("did not accept guest TCP: {error}").into()),
+        }
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_nodelay(true)?;
+    let mut request = Vec::new();
+    (&mut stream).take(513).read_to_end(&mut request)?;
+    if request != b"nova" {
+        return Err(format!("unexpected TCP request: {request:?}").into());
+    }
+    stream.write_all(b"from ")?;
+    thread::sleep(Duration::from_millis(30));
+    stream.write_all(b"host")?;
+    stream.shutdown(Shutdown::Write)?;
+    let trace = guest.prompt_text(SHELL_PROMPT, 3)?;
+    if !trace.contains("TCP reply: from host\r\n") {
+        return Err(format!("guest did not receive the complete TCP reply: {trace:?}").into());
+    }
+    drop(listener);
+    let reset = guest.command_at_prompt(SHELL_PROMPT, b"run-tcp tcp.elf again\r", 3)?;
+    if !reset.contains("TCP connection reset.\r\n") {
+        return Err(format!("closed port did not return TCP reset: {reset:?}").into());
+    }
+    let denied = guest.command_at_prompt(SHELL_PROMPT, b"run tcp.elf denied\r", 4)?;
+    if !denied.contains("TCP access denied.\r\n") {
+        return Err(format!("TCP grant outlived the child: {denied:?}").into());
+    }
+    guest.send(b"exit\r")?;
+    guest.prompt(4)?;
     guest.send(b"halt\r")?;
     guest.exit(59)?;
     Ok(())

@@ -184,6 +184,11 @@ pub(crate) fn udp_exchange(input: &[u8], output: &mut [u8]) -> Result<usize, u64
     network::exchange(config, physical, input, output)
 }
 
+pub(crate) fn tcp_exchange(input: &[u8], output: &mut [u8]) -> Result<usize, u64> {
+    let (config, physical) = devices(|devices| (devices.network, devices.network_dma));
+    network::tcp_exchange(config, physical, input, output)
+}
+
 fn report_network(terminal: &mut Terminal<'_>) -> fmt::Result {
     // SAFETY: The boot console has sole use of the PC I/O ports on the BSP,
     // with all tasks retired and interrupts masked.

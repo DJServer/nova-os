@@ -15,7 +15,7 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask console [--display] [--net or --net-host] [--disk PATH] [APP ...]` | Boot to `nova>`. Enter `run shell` to run programs and use an optional data disk. |
 | `cargo xtask console-image [APP ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
-| `cargo xtask test` | Host unit and integration tests plus 52 headless UEFI scenarios |
+| `cargo xtask test` | Host unit and integration tests plus 53 headless UEFI scenarios |
 | `cargo xtask release` | Checked production boot and deterministic ZIP with SHA-256 manifests. Uses Python 3. |
 
 For a custom firmware location, set both `OVMF_CODE` and `OVMF_VARS`. The runner copies the variable store before boot and uses a snapshot overlay for the boot disk. Once the Rust toolchain is available, these commands work offline. The UEFI loader and its license ship under `boot/vendor/limine`.
@@ -46,6 +46,16 @@ cargo xtask console --net-host target/udp.elf
 ```
 
 At `nova>`, enter `net ipv4`, `net peer 10.0.2.2:9900` and `run shell`. At `nova$`, enter `run-net udp.elf hello`. It prints `UDP reply: hello`. `run-net` grants the named child access to the selected UDP endpoint for its lifetime. `net peer <name>:<port>` resolves a DNS name once and uses the resulting address until you change the peer. Traffic outside the guest subnet uses the gateway supplied by DHCP. Each call checks the DHCP binding again. QEMU's `--net` mode remains isolated, while `--net-host` enables the user-network backend's host access.
+
+For a TCP exchange, build the example and start the console with the application included.
+
+```sh
+cargo xtask build
+cp target/x86_64-unknown-none/release/nova-tcp target/tcp.elf
+cargo xtask console --net-host target/tcp.elf
+```
+
+Point `net peer <host>:<port>` at a TCP service after running `net ipv4`. Then enter `run shell` and run `run-tcp tcp.elf hello`. Use a service that accepts the request up to EOF, sends its reply and closes its write direction. The client sends at most 512 bytes, subject to the peer's segment size and initial window, then reads at most 512 reply bytes across multiple segments. The QEMU test uses a host-loopback TCP service with this behavior. [TCP design](docs/adr/0062-tcp-client.md)
 
 At `nova>`, enter `run shell`. At `nova$`, enter `ls`, `run hello.elf` or `exit`. Use `run-disk <name> [args]` to start a saved binary from the attached data disk. To supply an independently built application, run `cargo xtask console /path/to/myapp.elf` and then enter `run myapp.elf` in the shell. The runner packs the file into the read-only RAM filesystem without linking it into the kernel. The image accepts two extra ELFs with distinct names of at most 24 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. Run a program with arguments by entering a command such as `run myapp.elf alpha beta`. The shell accepts up to eight space-separated arguments within its 64-character command line. Applications use the [NovaOS ELF layout and register ABI](docs/specifications/ABI.md).
 

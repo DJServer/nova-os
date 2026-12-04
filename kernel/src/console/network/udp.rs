@@ -5,9 +5,7 @@ use core::{
 
 use nova_abi::{
     net::{self, IPV4_HEADER, Ipv4, UDP, UDP_HEADER, dns},
-    user::{
-        TASK_BUFFER_TOO_SMALL, TASK_NETWORK_ERROR, TASK_NETWORK_TIMEOUT, TASK_NETWORK_UNAVAILABLE,
-    },
+    user::{TASK_BUFFER_TOO_SMALL, TASK_NETWORK_TIMEOUT, TASK_NETWORK_UNAVAILABLE},
 };
 use nova_hal::virtio_net::{QueueError, Queues};
 
@@ -29,20 +27,9 @@ pub(in crate::console) fn exchange(
     input: &[u8],
     output: &mut [u8],
 ) -> Result<usize, u64> {
-    let lease = config.lease.ok_or(TASK_NETWORK_UNAVAILABLE)?;
-    let peer = config
-        .peer
-        .filter(|peer| lease.next_hop(*peer.ip()).is_some())
-        .ok_or(TASK_NETWORK_UNAVAILABLE)?;
-    super::with_adapter(physical, |queues, mac| {
-        // An old displayed lease is never enough to send UDP. Reacquire and
-        // require the same binding before using the saved configuration.
-        if ipv4::acquire(queues, mac)?.ok() != Some(lease) {
-            return Ok(Err(TASK_NETWORK_UNAVAILABLE));
-        }
+    super::with_peer(config, physical, |queues, mac, lease, peer| {
         datagram(queues, mac, lease, peer, input, output)
     })
-    .map_err(|_| TASK_NETWORK_ERROR)?
 }
 
 pub(super) fn datagram(

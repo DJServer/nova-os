@@ -479,3 +479,25 @@ pub unsafe fn probe_double_fault(unmapped_stack_top: u64) -> ! {
     // SAFETY: The caller supplies the guard boundary of the test address space.
     unsafe { nova_probe_double_fault(unmapped_stack_top) }
 }
+
+/// Supply variation for short-lived TCP connection sequence numbers.
+pub fn connection_nonce() -> u32 {
+    use core::arch::x86_64::{__cpuid, _rdrand32_step, _rdtsc};
+
+    let features = __cpuid(1);
+    if features.ecx & (1 << 30) != 0 {
+        let mut value = 0;
+        for _ in 0..8 {
+            // SAFETY: CPUID verified RDRAND and value is an exclusive local.
+            if unsafe { _rdrand32_step(&mut value) } != 0 {
+                return value;
+            }
+        }
+    }
+    if features.edx & (1 << 4) != 0 {
+        // SAFETY: CPUID verified TSC and the kernel is at ring zero.
+        let timestamp = unsafe { _rdtsc() };
+        return (timestamp as u32).rotate_left(11) ^ (timestamp >> 32) as u32;
+    }
+    0
+}

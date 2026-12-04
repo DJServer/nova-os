@@ -9,9 +9,11 @@ use nova_hal::virtio_net::{self, DmaMemory, FRAME_CAPACITY, QueueError, Queues};
 
 mod dns;
 mod ipv4;
+mod tcp;
 mod udp;
 
 pub(super) use dns::{lookup_command, peer_command};
+pub(super) use tcp::exchange as tcp_exchange;
 pub(super) use udp::exchange;
 
 pub(super) use ipv4::diagnose as ipv4;
@@ -126,6 +128,32 @@ fn with_adapter<T>(
     // Only this synchronous console command can use it.
     unsafe { adapter.with_queues(&raw mut DMA, physical, |queues| run(queues, adapter.mac)) }
         .map_err(SessionError::Queue)
+}
+
+fn with_peer(
+    config: Config,
+    physical: Option<u64>,
+    operation: impl FnOnce(
+        &mut Queues,
+        [u8; 6],
+        ipv4::Lease,
+        SocketAddrV4,
+    ) -> Result<Result<usize, u64>, QueueError>,
+) -> Result<usize, u64> {
+    use nova_abi::user::{TASK_NETWORK_ERROR, TASK_NETWORK_UNAVAILABLE};
+
+    let lease = config.lease.ok_or(TASK_NETWORK_UNAVAILABLE)?;
+    let peer = config
+        .peer
+        .filter(|peer| lease.next_hop(*peer.ip()).is_some())
+        .ok_or(TASK_NETWORK_UNAVAILABLE)?;
+    with_adapter(physical, |queues, mac| {
+        if ipv4::acquire(queues, mac)?.ok() != Some(lease) {
+            return Ok(Err(TASK_NETWORK_UNAVAILABLE));
+        }
+        operation(queues, mac, lease, peer)
+    })
+    .map_err(|_| TASK_NETWORK_ERROR)?
 }
 
 pub(super) fn probe(terminal: &mut impl Write, physical: Option<u64>) -> fmt::Result {

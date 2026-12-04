@@ -91,3 +91,9 @@ name = "nova-udp"
 path = "src/udp.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "nova-tcp"
+path = "src/tcp.rs"
+test = false
+bench = false

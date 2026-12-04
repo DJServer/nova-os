@@ -383,9 +383,10 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
             ))
         }
         #[cfg(feature = "serial-console")]
-        nova_abi::user::TASK_UDP_EXCHANGE => {
+        nova_abi::user::TASK_UDP_EXCHANGE | nova_abi::user::TASK_TCP_EXCHANGE => {
             let (packet, length) = context.arguments();
-            Some(children::udp_exchange(
+            Some(children::network_exchange(
+                operation,
                 index,
                 root,
                 packet,
