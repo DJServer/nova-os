@@ -77,6 +77,17 @@ pub enum Operation {
     Flush,
 }
 
+impl Operation {
+    /// Bytes the device must report writing into the device-writable buffers
+    /// of a completed request: the sector for a read, plus the status byte.
+    pub fn written_bytes(self) -> u32 {
+        match self {
+            Self::Read(_) => SECTOR_BYTES as u32 + 1,
+            Self::Write(_) | Self::Flush => 1,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Descriptor {

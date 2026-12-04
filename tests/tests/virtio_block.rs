@@ -13,6 +13,9 @@ fn writable_devices_require_flush_and_only_supported_features_are_negotiated() {
     assert_eq!(features(FLUSH | (1 << 28)), Ok(FLUSH));
     assert_eq!(features(READ_ONLY | (1 << 28)), Ok(READ_ONLY));
     assert_eq!(features(u32::MAX), Ok(READ_ONLY | FLUSH));
+    assert_eq!(Operation::Read(0).written_bytes(), 513);
+    assert_eq!(Operation::Write(0).written_bytes(), 1);
+    assert_eq!(Operation::Flush.written_bytes(), 1);
 }
 
 #[test]

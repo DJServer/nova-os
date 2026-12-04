@@ -230,27 +230,27 @@ impl Disk {
             };
             match virtio::completion_pending(self.consumed, used) {
                 Ok(true) => spin_loop(),
-                Ok(false) => return self.finish(used),
+                Ok(false) => return self.finish(operation, used),
                 Err(error) => return self.stop(error),
             }
         }
         self.stop(Error::Timeout)
     }
 
-    fn finish(&mut self, used: u16) -> Result<(), Error> {
+    fn finish(&mut self, operation: Operation, used: u16) -> Result<(), Error> {
         fence(Ordering::Acquire);
         // SAFETY: The device just released this used slot and its status byte.
-        // The layout constrains the slot even if the reported head is invalid.
-        let (id, status) = unsafe {
-            let id = self
-                .memory
-                .add(self.layout.used_slot(self.consumed))
-                .cast::<u32>()
-                .read_volatile();
+        // The layout constrains the slot even if the reported head is invalid,
+        // and each aligned eight-byte element holds the head id and length.
+        let (id, written, status) = unsafe {
+            let element = self.memory.add(self.layout.used_slot(self.consumed));
+            let id = element.cast::<u32>().read_volatile();
+            let written = element.add(4).cast::<u32>().read_volatile();
             let status = self.memory.add(virtio::STATUS).read_volatile();
-            (id, status)
+            (id, written, status)
         };
-        if id != 0 || status > 2 {
+        // A short completion would return the zeroed bounce sector as data.
+        if id != 0 || status > 2 || written < operation.written_bytes() {
             return self.stop(Error::Device);
         }
         self.consumed = used;
