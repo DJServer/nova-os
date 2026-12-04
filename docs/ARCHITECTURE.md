@@ -49,3 +49,19 @@ The console runner can attach a separate writable virtual ATA disk. The HAL move
 The same storage gate manages a small flat directory of named files. The kernel commits each directory update as an alternate checksummed sector and keeps the legacy note records at their original addresses. See [ADR 0027](adr/0027-persistent-named-files.md).
 
 The packed directory stores only the bytes used by file names and text, including line separators. The kernel accepts a legacy snapshot beside a packed copy and selects the newest valid generation. See [ADR 0028](adr/0028-packed-multiline-files.md).
+
+## Later milestones
+
+The sections above stop at the packed file format. The following summary groups ADR 0029 through 0070; each ADR remains the authoritative decision record.
+
+**User processes.** Shell children report exit status or exception vector through a completion record ([ADR 0029](adr/0029-child-completion-details.md)). User ELFs load one to eight page-aligned segments in the lower 4 GiB under a 64-page budget, with writable pages always NX ([ADR 0030](adr/0030-multi-page-user-elf.md), [ADR 0031](adr/0031-elf-segment-placement.md)). Tasks grow and shrink a heap of up to 16 pages through task-control operations, and the user library builds a bitmap `GlobalAlloc`, argument vectors and Rust startup on top ([ADR 0032](adr/0032-user-heap-growth.md) through [ADR 0036](adr/0036-rust-process-startup.md)).
+
+**Files and block storage.** Shell children read, write, list, rename and remove saved files and byte ranges through bounded stack packets, with writes behind an explicit launch grant ([ADR 0037](adr/0037-user-file-reads.md) through [ADR 0043](adr/0043-file-range-writes.md)). Volumes own their sectors through a 512-byte block contract whose writes include the flush, and the packed directory moved to alternating catalogs with separate data sectors ([ADR 0044](adr/0044-block-device-contract.md), [ADR 0045](adr/0045-separate-catalog-and-data.md)).
+
+**Display and input.** The kernel copies the Limine framebuffer before switching CR3, draws a window console with a 64-line scrollback, and polls a PS/2 keyboard alongside COM1 ([ADR 0046](adr/0046-bootstrap-framebuffer.md) through [ADR 0048](adr/0048-console-scrollback.md)).
+
+**Packages.** A bounded native package carries a name, numeric version, ABI identifier and one validated ELF. The data disk stores binaries in checksummed slots, launches them, and keeps an atomically published registry with updates and minimum-version dependencies. Repository indexes are Ed25519-signed and bind each package by length and SHA-256 ([ADR 0049](adr/0049-native-packages.md) through [ADR 0056](adr/0056-https-package-retrieval.md)).
+
+**Networking.** HAL drives a transitional Virtio Ethernet adapter with polled split queues. The BSP console acquires a DHCP lease, routes through the default gateway, resolves names over DNS and serves granted children with UDP datagrams and task-owned TCP streams ([ADR 0057](adr/0057-virtio-network-discovery.md) through [ADR 0063](adr/0063-tcp-streams.md)). An opt-in user executable speaks TLS 1.3 with WebPKI verification against one pinned root, and the guest repository client installs signed packages and their dependencies over it ([ADR 0064](adr/0064-verified-https.md) through [ADR 0066](adr/0066-repository-dependencies.md)).
+
+**Virtual file system.** Tasks open task-owned handles in one namespace. The boot RAM filesystem is mounted read-only at `/boot` ([ADR 0067](adr/0067-boot-vfs.md)). A writable 16 MiB copy-on-write volume is mounted at `/data`, with `/data/system` reserved for the package service ([ADR 0068](adr/0068-writable-data-vfs.md)). The volume is reached over Virtio-blk or a dedicated ATA controller, either as a whole disk or as a GPT data partition ([ADR 0069](adr/0069-virtio-block.md), [ADR 0070](adr/0070-gpt-data-partition.md)).

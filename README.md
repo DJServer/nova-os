@@ -15,7 +15,7 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask console [--display] [--net or --net-host] [--disk PATH] [--volume PATH or --volume-ata PATH] [APP ...]` | Boot to `nova>`. Enter `run shell` to run programs. Mount the same writable volume over Virtio-blk or ATA. |
 | `cargo xtask console-image [APP ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
-| `cargo xtask test` | Host unit and integration tests plus 59 headless UEFI scenarios |
+| `cargo xtask test` | Host unit and integration tests plus 73 headless UEFI scenarios |
 | `cargo xtask release` | Checked production boot and deterministic ZIP with SHA-256 manifests. Uses Python 3. |
 
 For a custom firmware location, set both `OVMF_CODE` and `OVMF_VARS`. The runner copies the variable store before boot and uses a snapshot overlay for the boot disk. Once the Rust toolchain and locked dependencies are available, builds and the local test fixtures work offline. The UEFI loader and its license ship under `boot/vendor/limine`.
