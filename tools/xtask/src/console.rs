@@ -1178,7 +1178,7 @@ pub fn test_package_install(disk: &Path, echo: &Path) -> Result<()> {
     let path = disk.with_extension(format!("packages-{}-{nonce}.img", std::process::id()));
     let backing = storage::prepare(&path)?;
     let package = crate::package::encode(echo, "echo", "1.2.3".parse()?)?;
-    storage::store_binary(&backing, "inbox.npkg", &package)?;
+    crate::repository::test_and_stage(&backing, &package)?;
     storage::store_binary(&backing, "broken.npkg", b"invalid package")?;
 
     let commands: &[(&str, &[PackageCommandCheck])] = &[

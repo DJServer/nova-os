@@ -58,3 +58,16 @@ In the guest, enter `run shell` and then `run echo.elf alpha beta`. The console 
 To update an installed package, use `binary-put` to stage the newer `.npkg` under a different filename, then run `pkg update <file>.npkg` in the guest. The manifest name must match the installed package and its version must be newer. The update needs a second binary slot while the previous version is retained.
 
 Add `--requires base=1.1.0` to the package build command to declare a minimum installed version. Dependency-bearing packages are staged with `binary-put`. Install or update their dependencies first, then install the application in the guest.
+
+### Signed package repository
+
+With OpenSSL 3 or later, create a signing key and publish a local package directory.
+
+```sh
+openssl genpkey -algorithm ED25519 -out repo-key.pem
+openssl pkey -in repo-key.pem -pubout -out repo-public.pem
+cargo xtask repo-build target/nova-repo repo-key.pem target/echo.npkg
+cargo xtask repo-stage target/nova-repo repo-public.pem target/nova-data.img echo 1.0.0 echo.npkg
+```
+
+The last command verifies the index and package before writing to the offline data disk. Use a trusted public key obtained separately. Boot with the disk attached and run `pkg install echo.npkg` in the user shell.

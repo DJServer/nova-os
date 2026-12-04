@@ -15,6 +15,7 @@ mod console;
 mod package;
 mod ramfs;
 mod release;
+mod repository;
 mod storage;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -1281,6 +1282,18 @@ fn main() -> Result<()> {
             }
             _ => Err("expected build, image, run, console, console-image, check, test, release, package or package-info".into()),
         },
+        [task, directory, key, inputs @ ..] if task == "repo-build" => {
+            let inputs: Vec<_> = inputs.iter().map(|path| invoked_from.join(path)).collect();
+            repository::build(&invoked_from.join(directory), &invoked_from.join(key), &inputs)
+        }
+        [task, directory, key, disk, name, version, destination] if task == "repo-stage" => repository::stage(
+            &invoked_from.join(directory),
+            &invoked_from.join(key),
+            &invoked_from.join(disk),
+            name,
+            version.parse()?,
+            destination,
+        ),
         [task, disk, name, input] if task == "binary-put" => storage::put_binary(
             &invoked_from.join(disk),
             name,
@@ -1314,7 +1327,7 @@ fn main() -> Result<()> {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|binary-put DISK NAME INPUT|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|repo-build DIR PRIVATE_KEY NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|check|test|release>".into()),
     }
 }
 
