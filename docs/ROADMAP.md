@@ -62,6 +62,7 @@
 | 058 Virtio Ethernet queues | Configure and reclaim polling RX and TX queues. Verify Ethernet transmission and reception with two ARP exchanges per probe and repeat the probe in the same guest. |
 | 059 DHCP and IPv4 echo | Acquire an address and mask from DHCP, resolve the directly attached DHCP server through ARP and validate an IPv4 ICMP echo reply. |
 | 060 Saved IPv4 configuration and application UDP | Remember DHCP configuration across console commands, revalidate it at use, and exchange bounded UDP datagrams with one on-link peer from an explicitly granted application. |
+| 061 IPv4 default route and DNS | Learn the gateway and DNS server from DHCP, resolve names to IPv4 addresses and send application UDP through the gateway to an off-link peer. |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
@@ -76,7 +77,7 @@ SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF l
 5. Completed in 054. Add local dependency metadata and minimum-version validation.
 6. Completed in 055. Build and verify signed local repository snapshots with an explicit trust key.
 7. Completed in 056. Fetch packages using host HTTPS and enforce a signed validity window.
-8. Bring up guest networking. Milestones 057 to 060 cover adapter discovery, Ethernet queues, DHCP/IPv4 and bounded application UDP. Extend the interface with routing, DNS and reliable transport.
+8. Bring up guest networking. Milestones 057 to 061 cover adapter discovery, Ethernet queues, DHCP/IPv4, bounded application UDP, the IPv4 default route and DNS. Add reliable transport next.
 9. Add guest package transport, signature verification and automatic dependency retrieval.
 
 Native packages follow the NovaOS application ABI. Compatibility with programs built for other systems is a separate track.

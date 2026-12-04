@@ -7,9 +7,11 @@ use core::{
 
 use nova_hal::virtio_net::{self, DmaMemory, FRAME_CAPACITY, QueueError, Queues};
 
+mod dns;
 mod ipv4;
 mod udp;
 
+pub(super) use dns::{lookup_command, peer_command};
 pub(super) use udp::exchange;
 
 pub(super) use ipv4::diagnose as ipv4;
@@ -36,6 +38,14 @@ impl Config {
         } else {
             terminal.write_str("IPv4 configuration: run net ipv4.\r\n")?;
         }
+        if let Some(lease) = self.lease {
+            if let Some(router) = lease.router {
+                write!(terminal, "IPv4 gateway: {router}.\r\n")?;
+            }
+            if let Some(dns) = lease.dns {
+                write!(terminal, "DNS server: {dns}.\r\n")?;
+            }
+        }
         if let Some(peer) = self.peer {
             write!(terminal, "UDP peer: {peer}.\r\n")
         } else {
@@ -45,12 +55,17 @@ impl Config {
 
     fn save_lease(&mut self, lease: ipv4::Lease) {
         self.lease = Some(lease);
-        self.peer = self.peer.filter(|peer| lease.on_link(*peer.ip()));
+        self.peer = self
+            .peer
+            .filter(|peer| lease.next_hop(*peer.ip()).is_some());
     }
 
-    pub fn set_peer(&mut self, input: &str) -> Result<SocketAddrV4, ()> {
-        let peer: SocketAddrV4 = input.parse().map_err(|_| ())?;
-        if peer.port() == 0 || self.lease.is_none_or(|lease| !lease.on_link(*peer.ip())) {
+    fn set_peer(&mut self, peer: SocketAddrV4) -> Result<SocketAddrV4, ()> {
+        if peer.port() == 0
+            || self
+                .lease
+                .is_none_or(|lease| !lease.next_hop(*peer.ip()).is_some())
+        {
             return Err(());
         }
         self.peer = Some(peer);

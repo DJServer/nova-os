@@ -1,6 +1,7 @@
 use core::net::Ipv4Addr;
 
 pub mod dhcp;
+pub mod dns;
 
 pub const IPV4_HEADER: usize = 20;
 pub const UDP_HEADER: usize = 8;

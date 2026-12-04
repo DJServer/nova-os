@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{ErrorKind, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write},
     net::{Ipv4Addr, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -943,9 +943,9 @@ pub fn test_udp(disk: &Path) -> Result<()> {
     if !trace.ends_with("IPv4: ICMP echo reply from 10.0.2.2.\r\n") {
         return Err(format!("unexpected initial network configuration: {trace:?}").into());
     }
-    let invalid = guest.command(format!("net peer 10.0.3.2:{port}\r").as_bytes(), 2)?;
-    if !invalid.ends_with("Choose an on-link IPv4:port after net ipv4.\r\n") {
-        return Err(format!("off-link UDP peer was accepted: {invalid:?}").into());
+    let invalid = guest.command(format!("net peer 10.0.2.255:{port}\r").as_bytes(), 2)?;
+    if !invalid.ends_with("Choose a reachable unicast peer after net ipv4.\r\n") {
+        return Err(format!("broadcast UDP peer was accepted: {invalid:?}").into());
     }
     let reply = guest.command(format!("net peer 10.0.2.2:{port}\r").as_bytes(), 3)?;
     if !reply.ends_with(&format!("UDP peer: 10.0.2.2:{port}.\r\n")) {
@@ -986,6 +986,63 @@ pub fn test_udp(disk: &Path) -> Result<()> {
     {
         return Err(format!("configuration did not survive the shell: {config:?}").into());
     }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
+struct RoutedFixture(Child);
+
+impl Drop for RoutedFixture {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn test_routed_udp(disk: &Path) -> Result<()> {
+    let mut fixture = RoutedFixture(
+        Command::new("python3")
+            .args(["-u", "-c", include_str!("routed_network_fixture.py")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let stdout = fixture
+        .0
+        .stdout
+        .take()
+        .ok_or("missing network fixture output")?;
+    let mut port = String::new();
+    BufReader::new(stdout).read_line(&mut port)?;
+    let port = port.trim().parse::<u16>()?;
+    let mut command = qemu(disk, 128)?;
+    crate::attach_network(
+        &mut command,
+        &format!("socket,id=nova-net,connect=127.0.0.1:{port}"),
+    );
+    let mut guest = Guest::start_configured(command, disk, "routed-udp", false)?;
+    guest.prompt(1)?;
+    let boot = guest.command(b"net ipv4\r", 1)?;
+    if !boot.ends_with("IPv4: ICMP echo reply from 10.0.2.2.\r\n") {
+        return Err(format!("unexpected network setup: {boot:?}").into());
+    }
+    let resolved = guest.command(b"net lookup peer.nova.test\r", 2)?;
+    if !resolved.ends_with("DNS: peer.nova.test = 203.0.113.7.\r\n") {
+        return Err(format!("unexpected DNS answer: {resolved:?}").into());
+    }
+    let peer = guest.command(b"net peer Peer.Nova.Test:9900\r", 3)?;
+    if !peer.ends_with("UDP peer: 203.0.113.7:9900.\r\n") {
+        return Err(format!("unexpected routed UDP peer: {peer:?}").into());
+    }
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    let reply = guest.command_at_prompt(SHELL_PROMPT, b"run-net udp.elf nova\r", 1)?;
+    if !reply.contains("UDP reply: via gateway\r\n") {
+        return Err(format!("off-link application exchange failed: {reply:?}").into());
+    }
+    guest.send(b"exit\r")?;
+    guest.prompt(5)?;
     guest.send(b"halt\r")?;
     guest.exit(59)?;
     Ok(())

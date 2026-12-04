@@ -1296,6 +1296,7 @@ fn main() -> Result<()> {
                 fs::copy(artifact("nova-udp", None), &udp)?;
                 let udp_image = image_with_apps(Some("serial-console-udp-probe"), &[udp])?;
                 console::test_udp(&udp_image)?;
+                console::test_routed_udp(&udp_image)?;
                 let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)

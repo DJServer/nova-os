@@ -4,10 +4,9 @@ use core::{
 };
 
 use nova_abi::{
-    net::{self, IPV4_HEADER, Ipv4, UDP, UDP_HEADER},
+    net::{self, IPV4_HEADER, Ipv4, UDP, UDP_HEADER, dns},
     user::{
         TASK_BUFFER_TOO_SMALL, TASK_NETWORK_ERROR, TASK_NETWORK_TIMEOUT, TASK_NETWORK_UNAVAILABLE,
-        UDP_MAX_PAYLOAD,
     },
 };
 use nova_hal::virtio_net::{QueueError, Queues};
@@ -33,7 +32,7 @@ pub(in crate::console) fn exchange(
     let lease = config.lease.ok_or(TASK_NETWORK_UNAVAILABLE)?;
     let peer = config
         .peer
-        .filter(|peer| lease.on_link(*peer.ip()))
+        .filter(|peer| lease.next_hop(*peer.ip()).is_some())
         .ok_or(TASK_NETWORK_UNAVAILABLE)?;
     super::with_adapter(physical, |queues, mac| {
         // An old displayed lease is never enough to send UDP. Reacquire and
@@ -46,7 +45,7 @@ pub(in crate::console) fn exchange(
     .map_err(|_| TASK_NETWORK_ERROR)?
 }
 
-fn datagram(
+pub(super) fn datagram(
     queues: &mut Queues,
     mac: [u8; 6],
     lease: Lease,
@@ -54,11 +53,14 @@ fn datagram(
     input: &[u8],
     output: &mut [u8],
 ) -> Result<Result<usize, u64>, QueueError> {
-    let Some(peer_mac) = super::resolve(queues, mac, lease.address, *peer.ip())? else {
+    let Some(next_hop) = lease.next_hop(*peer.ip()) else {
+        return Ok(Err(TASK_NETWORK_UNAVAILABLE));
+    };
+    let Some(peer_mac) = super::resolve(queues, mac, lease.address, next_hop)? else {
         return Ok(Err(TASK_NETWORK_TIMEOUT));
     };
     let source_port = EPHEMERAL_START | (NEXT_PORT.fetch_add(1, Ordering::Relaxed) & 0x3fff);
-    let mut frame = [0; ETHERNET + IPV4_HEADER + UDP_HEADER + UDP_MAX_PAYLOAD];
+    let mut frame = [0; ETHERNET + IPV4_HEADER + UDP_HEADER + dns::MAX_PACKET];
     let end = ETHERNET + IPV4_HEADER + UDP_HEADER + input.len();
     ipv4::ethernet_header(&mut frame, mac, peer_mac);
     let segment = net::ipv4_payload(&mut frame[ETHERNET..end], lease.address, *peer.ip(), UDP)

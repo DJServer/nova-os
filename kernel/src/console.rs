@@ -235,7 +235,8 @@ fn read_commands(
                  net probe  Exchange ARP frames with the QEMU gateway\r\n\
                  net ipv4   Request an IPv4 address and ping the DHCP server\r\n\
                  net config  Show the saved IPv4 configuration\r\n\
-                 net peer <IPv4:port>  Select the on-link UDP peer\r\n\
+                 net lookup <name>  Resolve an IPv4 address\r\n\
+                 net peer <host:port>  Select the UDP peer\r\n\
                  halt     Stop the guest CPU\r\n",
             )?,
             "version" => write!(
@@ -250,14 +251,11 @@ fn read_commands(
             )?,
             "net" => report_network(terminal)?,
             "net config" => devices(|devices| devices.network).show(terminal)?,
+            command if command.starts_with("net lookup ") => {
+                network::lookup_command(terminal, command[11..].trim())?;
+            }
             command if command.starts_with("net peer ") => {
-                let input = command[9..].trim();
-                match devices(|devices| devices.network.set_peer(input)) {
-                    Ok(peer) => write!(terminal, "UDP peer: {peer}.\r\n")?,
-                    Err(()) => {
-                        terminal.write_str("Choose an on-link IPv4:port after net ipv4.\r\n")?
-                    }
-                }
+                network::peer_command(terminal, command[9..].trim())?;
             }
             "net ipv4" => {
                 let physical = devices(|devices| devices.network_dma);

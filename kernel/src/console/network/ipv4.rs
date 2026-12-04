@@ -26,10 +26,23 @@ pub(super) struct Lease {
     pub address: Ipv4Addr,
     pub prefix: u32,
     pub server: Ipv4Addr,
+    pub router: Option<Ipv4Addr>,
+    pub dns: Option<Ipv4Addr>,
 }
 
 impl Lease {
-    pub fn on_link(self, peer: Ipv4Addr) -> bool {
+    pub fn next_hop(self, peer: Ipv4Addr) -> Option<Ipv4Addr> {
+        let mask = u32::MAX << (32 - self.prefix);
+        if u32::from(peer) & mask == u32::from(self.address) & mask {
+            self.on_link(peer).then_some(peer)
+        } else if net::unicast(peer) {
+            self.router
+        } else {
+            None
+        }
+    }
+
+    fn on_link(self, peer: Ipv4Addr) -> bool {
         let mask = u32::MAX << (32 - self.prefix);
         let peer_bits = u32::from(peer);
         let host = peer_bits & !mask;
@@ -66,6 +79,7 @@ pub(in crate::console) fn diagnose(
                 address,
                 prefix,
                 server,
+                ..
             } = lease;
             write!(
                 terminal,
@@ -150,11 +164,16 @@ pub(super) fn acquire(
     {
         return Ok(Err(DhcpError::InvalidLease));
     }
-    Ok(Ok(Lease {
+    let mut lease = Lease {
         address,
         prefix,
         server,
-    }))
+        router: None,
+        dns: None,
+    };
+    lease.router = ack.router.filter(|router| lease.on_link(*router));
+    lease.dns = ack.dns.filter(|dns| lease.next_hop(*dns).is_some());
+    Ok(Ok(lease))
 }
 
 pub(super) fn ethernet_header(frame: &mut [u8], source: [u8; 6], destination: [u8; 6]) {

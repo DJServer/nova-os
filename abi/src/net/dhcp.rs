@@ -28,6 +28,8 @@ pub struct Reply {
     pub server: Ipv4Addr,
     pub mask: Option<Ipv4Addr>,
     pub lease_seconds: Option<u32>,
+    pub router: Option<Ipv4Addr>,
+    pub dns: Option<Ipv4Addr>,
 }
 
 impl Transaction {
@@ -44,9 +46,9 @@ impl Transaction {
             options[5..9].copy_from_slice(&assigned.octets());
             options[9..11].copy_from_slice(&[54, 4]);
             options[11..15].copy_from_slice(&server.octets());
-            options[15..19].copy_from_slice(&[55, 1, 1, 255]);
+            options[15..21].copy_from_slice(&[55, 3, 1, 3, 6, 255]);
         } else {
-            options[..7].copy_from_slice(&[53, 1, 1, 55, 1, 1, 255]);
+            options[..9].copy_from_slice(&[53, 1, 1, 55, 3, 1, 3, 6, 255]);
         }
         payload
     }
@@ -66,6 +68,8 @@ impl Transaction {
         let mut server = None;
         let mut mask = None;
         let mut lease_seconds = None;
+        let mut router = None;
+        let mut dns = None;
         loop {
             let (&tag, remaining) = options.split_first()?;
             options = remaining;
@@ -91,7 +95,13 @@ impl Transaction {
                 51 if lease_seconds.is_none() => {
                     lease_seconds = Some(u32::from_be_bytes(value.try_into().ok()?));
                 }
-                1 | 51 | 53 | 54 => return None,
+                3 if router.is_none() && !value.is_empty() && value.len().is_multiple_of(4) => {
+                    router = Some(address(value, 0));
+                }
+                6 if dns.is_none() && !value.is_empty() && value.len().is_multiple_of(4) => {
+                    dns = Some(address(value, 0));
+                }
+                1 | 3 | 6 | 51 | 53 | 54 => return None,
                 _ => {}
             }
         }
@@ -107,6 +117,8 @@ impl Transaction {
             server,
             mask,
             lease_seconds,
+            router,
+            dns,
         })
     }
 }
