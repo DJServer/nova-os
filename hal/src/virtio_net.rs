@@ -5,6 +5,10 @@ use crate::{
     pci::{Function, RootBus},
 };
 
+mod queues;
+
+pub use queues::{DmaMemory, FRAME_CAPACITY, QueueError, Queues};
+
 const TRANSITIONAL_NET_ID: u32 = 0x1000_1af4;
 const ETHERNET_CLASS: u32 = 0x0200;
 const IO_ENABLED: u32 = 1;
@@ -14,6 +18,8 @@ const LINK_UP: u8 = 1;
 
 pub struct Adapter {
     address: Function,
+    base: u16,
+    msix: bool,
     pub mac: [u8; 6],
     pub link_up: Option<bool>,
 }
@@ -83,6 +89,8 @@ pub unsafe fn probe() -> Result<Option<Adapter>, ProbeError> {
     let link_up = (features & STATUS_FEATURE != 0).then(|| input(config + 6) & LINK_UP != 0);
     Ok(Some(Adapter {
         address,
+        base,
+        msix,
         mac,
         link_up,
     }))

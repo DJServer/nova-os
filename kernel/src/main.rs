@@ -85,6 +85,8 @@ struct PrivateState {
     module: &'static [u8],
     framebuffer: Option<BootFramebuffer>,
     #[cfg(feature = "serial-console")]
+    network_dma: Option<u64>,
+    #[cfg(feature = "serial-console")]
     hello: Option<&'static [u8]>,
     #[cfg(feature = "serial-console")]
     ramfs: Option<&'static [u8]>,
@@ -189,6 +191,8 @@ pub unsafe extern "C" fn _start() -> ! {
             module,
             framebuffer,
             #[cfg(feature = "serial-console")]
+            network_dma: console::network_dma(&boot.kernel),
+            #[cfg(feature = "serial-console")]
             hello,
             #[cfg(feature = "serial-console")]
             ramfs,
@@ -225,6 +229,8 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         tables,
         module,
         framebuffer,
+        #[cfg(feature = "serial-console")]
+        network_dma,
         #[cfg(feature = "serial-console")]
         hello,
         #[cfg(feature = "serial-console")]
@@ -395,7 +401,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         {
             // SAFETY: The BSP still owns the framebuffer and controller. No
             // console access or task interrupts are live before initialization.
-            unsafe { console::initialize(screen) };
+            unsafe { console::initialize(screen, network_dma) };
             console::enter(&mut serial, programs);
         }
         #[cfg(not(feature = "serial-console"))]

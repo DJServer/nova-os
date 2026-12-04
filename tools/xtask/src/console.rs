@@ -45,6 +45,10 @@ pub fn test(disk: &Path, faulty: &Path, invalid_hello: &Path, faulting_child: &P
     if !network.ends_with("Virtio net: adapter not found.\r\n") {
         return Err(format!("unexpected result without a network adapter: {network:?}").into());
     }
+    let probe = guest.command(b"net probe\r", 2)?;
+    if !probe.ends_with("Virtio net: adapter not found.\r\n") {
+        return Err(format!("unexpected Ethernet probe without an adapter: {probe:?}").into());
+    }
     guest.send(b"halt\r")?;
     let trace = guest.exit(59)?;
     if !trace.contains("nova> halt\r\nHalting NovaOS.\r\n") || task_demo_started(&trace) {
@@ -889,6 +893,12 @@ pub fn test_network(disk: &Path) -> Result<()> {
     let adapter = serial_value(&trace, "Virtio net ")?;
     if !adapter.starts_with("00:") || !adapter.ends_with(" MAC 52:54:00:12:34:57, link up") {
         return Err(format!("unexpected network adapter: {trace:?}").into());
+    }
+    for prompt in 2..=3 {
+        let trace = guest.command(b"net probe\r", prompt)?;
+        if !trace.ends_with("Virtio net: two ARP replies from 10.0.2.2 at 52:55:0a:00:02:02.\r\n") {
+            return Err(format!("unexpected Ethernet probe: {trace:?}").into());
+        }
     }
     guest.send(b"halt\r")?;
     guest.exit(59)?;

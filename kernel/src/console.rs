@@ -13,11 +13,16 @@ use crate::{
     tasks::{self, Program, Programs},
 };
 
+mod network;
+
+pub use network::dma_physical as network_dma;
+
 const LINE_LIMIT: usize = 64;
 
 struct Devices {
     screen: Option<ScreenConsole>,
     keyboard: Option<Ps2Keyboard>,
+    network_dma: Option<u64>,
 }
 
 // One owner at a time. Only the BSP's boot console and synchronous user
@@ -25,11 +30,12 @@ struct Devices {
 static mut DEVICES: Devices = Devices {
     screen: None,
     keyboard: None,
+    network_dma: None,
 };
 
 /// # Safety
 /// Call once on the BSP before exposing the console, with interrupts masked.
-pub unsafe fn initialize(screen: Option<Framebuffer>) {
+pub unsafe fn initialize(screen: Option<Framebuffer>, network_dma: Option<u64>) {
     // SAFETY: At this point the BSP owns the PC keyboard controller.
     let keyboard = unsafe { Ps2Keyboard::init() };
     let devices = &raw mut DEVICES;
@@ -38,6 +44,7 @@ pub unsafe fn initialize(screen: Option<Framebuffer>) {
         devices.write(Devices {
             screen: screen.and_then(ScreenConsole::new),
             keyboard,
+            network_dma,
         })
     };
 }
@@ -217,6 +224,7 @@ fn read_commands(
                  increment <number>  Ask the increment service\r\n\
                  binary <name>  Verify a saved binary\r\n\
                  net      Inspect the Virtio network adapter\r\n\
+                 net probe  Exchange ARP frames with the QEMU gateway\r\n\
                  halt     Stop the guest CPU\r\n",
             )?,
             "version" => write!(
@@ -230,6 +238,11 @@ fn read_commands(
                 map.usable_bytes, map.entries
             )?,
             "net" => report_network(terminal)?,
+            "net probe" => {
+                let physical = devices(|devices| devices.network_dma);
+                network::probe(terminal, physical)?;
+            }
+
             "run" => {
                 terminal.write_str("Starting task demo.\r\n")?;
                 return Ok(Program::Demo);

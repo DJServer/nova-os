@@ -53,10 +53,7 @@ impl RootBus {
     }
 
     pub(crate) fn read(&self, address: Function, offset: u8) -> u32 {
-        let selector = CONFIG_ENABLE
-            | u32::from(address.device) << 11
-            | u32::from(address.function) << 8
-            | u32::from(offset & !3);
+        let selector = configuration_address(address, offset);
         let value;
         // SAFETY: The RootBus owner serializes mechanism 1 accesses. The
         // address selects one aligned configuration dword on bus zero.
@@ -72,6 +69,25 @@ impl RootBus {
             );
         }
         value
+    }
+
+    pub(crate) fn set_command(&self, address: Function, command: u16) {
+        let selector = configuration_address(address, 4);
+        // SAFETY: The RootBus owner serializes mechanism 1 accesses. A 16-bit
+        // write updates COMMAND without rewriting the adjacent W1C STATUS.
+        unsafe {
+            asm!(
+                "out dx, eax",
+                "mov dx, {data}",
+                "mov ax, cx",
+                "out dx, ax",
+                data = const CONFIG_DATA,
+                inout("dx") CONFIG_ADDRESS => _,
+                inout("eax") selector => _,
+                in("cx") command,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
     }
 
     pub(crate) fn msix_enabled(&self, address: Function, command_status: u32) -> Option<bool> {
@@ -97,4 +113,11 @@ impl RootBus {
         }
         (offset == 0).then_some(false)
     }
+}
+
+fn configuration_address(address: Function, offset: u8) -> u32 {
+    CONFIG_ENABLE
+        | u32::from(address.device) << 11
+        | u32::from(address.function) << 8
+        | u32::from(offset & !3)
 }

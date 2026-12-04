@@ -1,0 +1,7 @@
+# 0058 Virtio Ethernet queues
+
+The boot console opens a polling session on the transitional Virtio Ethernet adapter. HAL resets the adapter, configures separate legacy split queues for RX and TX, and suppresses PCI INTx. It accepts queue sizes from 2 to 256 entries, with one two-descriptor chain outstanding per queue. Each chain has the legacy 10-byte network header and a separate Ethernet frame buffer. The driver negotiates no offloads or mergeable buffers. It bounds packet lengths and validates the completion index and descriptor ID before reusing a buffer. [Virtio 1.2, split queues and network device](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
+
+Serial-console builds reserve seven aligned pages in kernel data. The boot handoff translates the mapped virtual range into its contiguous physical range. The pages are coherent and remain reserved for the life of the guest. The BSP owns the session with interrupts masked. HAL enables bus mastering for the exchange, disables it before teardown and restores the original PCI command after reset. If reset times out, bus mastering stays disabled. The queue storage is inaccessible to user tasks.
+
+The `net probe` diagnostic runs two bounded exchanges with the gateway of QEMU's restricted user network. It sends Ethernet ARP frames from `10.0.2.15` to resolve `10.0.2.2` and checks both replies. The command resets the device so the next invocation starts with fresh rings. IPv4 packets, interface configuration and guest package retrieval are later stages.

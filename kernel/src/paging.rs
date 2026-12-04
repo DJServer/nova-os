@@ -52,6 +52,18 @@ pub fn double_fault_stack() -> Range<u64> {
     bottom..top
 }
 
+#[cfg(feature = "serial-console")]
+pub fn kernel_data_physical(kernel: &Range<u64>, address: u64, size: usize) -> Option<u64> {
+    let start = (&raw const __nova_kernel_start).addr() as u64;
+    let data = (&raw const __nova_data_start).addr() as u64;
+    let guard = double_fault_stack().start.checked_sub(FRAME_SIZE)?;
+    if address < data || address.checked_add(size as u64)? > guard {
+        return None;
+    }
+    let physical = kernel.start.checked_add(address.checked_sub(start)?)?;
+    (physical.checked_add(size as u64)? <= kernel.end).then_some(physical)
+}
+
 pub struct KernelPageTables {
     root: u64,
     upper: [u64; 256],
