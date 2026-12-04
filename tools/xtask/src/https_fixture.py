@@ -1,6 +1,7 @@
-"""Serve one local payload over TLS 1.3 under independent P-256 roots."""
+"""Serve repository fixtures and a local payload over TLS 1.3 under independent P-256 roots."""
 
 from pathlib import Path
+import re
 import socket
 import ssl
 import threading
@@ -30,7 +31,7 @@ def serve(listener, context, trusted):
                     assert method == b"GET" and protocol == b"HTTP/1.1"
                     if path == b"/package":
                         body = BODY
-                    elif path in (b"/index.nri", b"/echo-1.0.0.npkg"):
+                    elif path == b"/index.nri" or re.fullmatch(rb"/[a-z0-9-]+-[0-9]+\.[0-9]+\.[0-9]+\.npkg", path):
                         body = (Path("published") / path[1:].decode("ascii")).read_bytes()
                     else:
                         raise AssertionError(path)

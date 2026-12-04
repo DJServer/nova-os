@@ -58,6 +58,11 @@ pub const TASK_STAGE_PACKAGE: u64 = 34;
 pub const STAGE_BEGIN: u64 = 0;
 pub const STAGE_WRITE: u64 = 1;
 pub const STAGE_COMMIT: u64 = 2;
+pub const STAGE_QUERY: u64 = 3;
+pub const STAGE_QUEUE: u64 = 4;
+pub const STAGE_APPLY: u64 = 5;
+pub const STAGE_REQUIREMENTS_BYTES: usize =
+    1 + crate::package::MAX_DEPENDENCIES * crate::package::DEPENDENCY_BYTES;
 pub const MAX_STAGE_CHUNK: usize = 512;
 pub const TCP_MAX_PAYLOAD: usize = 512;
 pub const UDP_MAX_PAYLOAD: usize = 256;

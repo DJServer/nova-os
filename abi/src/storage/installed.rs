@@ -1,5 +1,7 @@
 use crate::{
-    package::{DEPENDENCY_BYTES, Dependencies, MAX_DEPENDENCIES, MAX_NAME, Version, valid_name},
+    package::{
+        DEPENDENCY_BYTES, Dependencies, MAX_DEPENDENCIES, MAX_NAME, Package, Version, valid_name,
+    },
     ramfs::{MAX_NAME as MAX_SOURCE, valid_name as valid_source},
 };
 
@@ -7,6 +9,7 @@ use super::{
     DISK_BYTES, SECTOR_BYTES, Sector,
     binary::{BinaryInfo, END_SECTOR, MAX_BINARY_BYTES, MAX_BINARY_FILES},
     block::BlockDevice,
+    checksum,
     files::FileError,
     latest_record, record_generation, record_sector, seal,
     volume::{Error, Volume, next_generation},
@@ -100,6 +103,11 @@ impl Registration {
         )
         .ok()
     }
+}
+
+pub struct RepositoryPackage<'a> {
+    pub source: &'a str,
+    pub bytes: &'a [u8],
 }
 
 pub struct Registry {
@@ -285,6 +293,70 @@ impl<D: BlockDevice> Volume<D> {
     pub fn update_package(&mut self, entry: Registration) -> Result<(), Error> {
         let (previous, mut registry) = self.open_registry()?;
         registry.update(entry)?;
+        self.commit_registry(previous, &registry)
+    }
+
+    /// Publish a complete resolved set in one registry write. A disk failure
+    /// may leave verified sources available for the same transaction to retry.
+    pub fn install_repository(&mut self, packages: &[RepositoryPackage<'_>]) -> Result<(), Error> {
+        if !(1..=MAX_BINARY_FILES).contains(&packages.len()) {
+            return Err(Error::File(FileError::Full));
+        }
+        let (previous, mut registry) = self.open_registry()?;
+        let mut new_sources = [false; MAX_BINARY_FILES];
+        let mut names = [""; MAX_BINARY_FILES];
+        for (index, package) in packages.iter().enumerate() {
+            let native = Package::parse(package.bytes).map_err(|_| Error::Invalid)?;
+            if names[..index].contains(&native.name())
+                || packages[..index]
+                    .iter()
+                    .any(|other| other.source == package.source)
+            {
+                return Err(Error::File(FileError::Exists));
+            }
+            names[index] = native.name();
+            let info = BinaryInfo {
+                bytes: package.bytes.len(),
+                checksum: checksum(package.bytes),
+            };
+            let mut entry =
+                Registration::new(native.name(), package.source, native.version(), info)
+                    .map_err(Error::File)?;
+            entry.dependencies = native.dependencies();
+            if registry.find(entry.name()).is_some() {
+                registry.update(entry)?;
+            } else {
+                registry.install(entry).map_err(Error::File)?;
+            }
+            new_sources[index] = match self.open_binary(package.source) {
+                Ok(mut file) => {
+                    if file.info() != info {
+                        return Err(Error::File(FileError::Exists));
+                    }
+                    let mut block = [0; SECTOR_BYTES];
+                    for (index, expected) in package.bytes.chunks(SECTOR_BYTES).enumerate() {
+                        let bytes = &mut block[..expected.len()];
+                        if file.read_at((index * SECTOR_BYTES) as u64, bytes)? != bytes.len()
+                            || bytes != expected
+                        {
+                            return Err(Error::File(FileError::Exists));
+                        }
+                    }
+                    false
+                }
+                Err(Error::File(FileError::Missing)) => true,
+                Err(error) => return Err(error),
+            };
+        }
+        registry.validate()?;
+        if new_sources.iter().filter(|is_new| **is_new).count() > self.vacant_binary_slots()? {
+            return Err(Error::File(FileError::Full));
+        }
+        for (package, is_new) in packages.iter().zip(new_sources) {
+            if is_new {
+                self.store_binary(package.source, package.bytes)?;
+            }
+        }
         self.commit_registry(previous, &registry)
     }
 

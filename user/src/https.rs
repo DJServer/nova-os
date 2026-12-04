@@ -107,13 +107,18 @@ fn main(args: Args<'_>) -> u64 {
 
 #[cfg(feature = "repository")]
 fn main(args: Args<'_>) -> u64 {
-    let [host, name, version, destination] = args.arguments() else {
-        let _ =
-            console::write("Usage: run-repo repo.elf <dns-name> <name> <version> <dest.npkg>\n");
-        return 1;
+    let (host, name, version, destination) = match args.arguments() {
+        [host, name, version] => (*host, *name, *version, None),
+        [host, name, version, destination] => (*host, *name, *version, Some(*destination)),
+        _ => {
+            let _ = console::write(
+                "Usage: run-repo repo.elf <dns-name> <name> <version> [dest.npkg]\n",
+            );
+            return 1;
+        }
     };
     let Some(selection) = repository::Selection::new(name, version, destination)
-        .filter(|_| !ROOT.is_empty() && DnsName::try_from(*host).is_ok())
+        .filter(|_| !ROOT.is_empty() && DnsName::try_from(host).is_ok())
     else {
         let _ = console::write("Repository: invalid trust configuration or arguments.\n");
         return 1;

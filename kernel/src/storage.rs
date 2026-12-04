@@ -12,7 +12,7 @@ use nova_abi::{
         binary::{BinaryInfo, MAX_BINARY_BYTES},
         block::Error as BlockError,
         files::{FileError, MAX_SAVED_FILE_TEXT, SavedDirectory},
-        installed::{MAX_LIST_BYTES, Registration},
+        installed::{MAX_LIST_BYTES, Registration, RepositoryPackage},
         printable,
         volume::{Error, Volume},
     },
@@ -269,6 +269,28 @@ pub unsafe fn stage_package(
     unsafe { open_volume()? }
         .store_binary(destination, bytes)
         .map(|_| ())
+        .map_err(volume_error)
+}
+
+/// # Safety
+/// The BSP must own the data controller with interrupts masked.
+pub unsafe fn installed_version(name: &str) -> Result<nova_abi::package::Version, u64> {
+    // SAFETY: The caller owns the controller for this operation.
+    let registry = unsafe { open_volume()? }
+        .installed_packages()
+        .map_err(volume_error)?;
+    registry
+        .find(name)
+        .map(|entry| entry.version)
+        .ok_or(TASK_PACKAGE_NOT_INSTALLED)
+}
+
+/// # Safety
+/// The BSP must own the data controller with interrupts masked.
+pub unsafe fn install_repository(items: &[RepositoryPackage<'_>]) -> Result<(), u64> {
+    // SAFETY: The caller owns the controller for this operation.
+    unsafe { open_volume()? }
+        .install_repository(items)
         .map_err(volume_error)
 }
 

@@ -1316,6 +1316,7 @@ fn main() -> Result<()> {
                 console::test_tcp_stream(&stream_image)?;
                 console::test_https()?;
                 console::test_repository(&artifact("nova-echo", None))?;
+                console::test_repository_dependencies(&artifact("nova-echo", None))?;
                 let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)

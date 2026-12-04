@@ -38,6 +38,16 @@ impl FromStr for Version {
     }
 }
 
+impl Version {
+    pub const fn to_word(self) -> u64 {
+        (self.0 as u64) << 32 | (self.1 as u64) << 16 | self.2 as u64
+    }
+
+    pub const fn from_word(word: u64) -> Self {
+        Self((word >> 32) as u16, (word >> 16) as u16, word as u16)
+    }
+}
+
 impl fmt::Display for Version {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(output, "{}.{}.{}", self.0, self.1, self.2)

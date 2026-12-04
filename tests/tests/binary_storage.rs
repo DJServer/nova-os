@@ -4,7 +4,7 @@ use nova_abi::storage::{
     block::{BlockDevice, Error as BlockError},
     files::FileError,
     header,
-    installed::{REGISTRY_SECTORS, Registration},
+    installed::{REGISTRY_SECTORS, Registration, RepositoryPackage},
     volume::{Error, Volume},
 };
 
@@ -266,4 +266,68 @@ fn package_update_uses_numeric_versions_and_preserves_the_recoverable_source() {
     volume
         .store_binary("old.npkg", b"released staging slot")
         .unwrap();
+}
+
+#[path = "support/package.rs"]
+mod package_fixture;
+
+#[test]
+fn interrupted_repository_batch_preserves_registry_and_can_retry() {
+    use nova_abi::package::{Dependencies, Dependency, Package, Version};
+
+    let elf = package_fixture::elf();
+    let old = package_fixture::encode(&Package::new("base", Version(1, 0, 0), &elf).unwrap());
+    let upgraded = package_fixture::encode(&Package::new("base", Version(1, 10, 0), &elf).unwrap());
+    let requires =
+        Dependencies::new("app", [Dependency::new("base", Version(1, 1, 0)).unwrap()]).unwrap();
+    let app = package_fixture::encode(
+        &Package::new("app", Version(1, 0, 0), &elf)
+            .unwrap()
+            .with_dependencies(requires)
+            .unwrap(),
+    );
+    let batch = [
+        RepositoryPackage {
+            source: "app.npkg",
+            bytes: &app,
+        },
+        RepositoryPackage {
+            source: "base-new.npkg",
+            bytes: &upgraded,
+        },
+    ];
+    let source_writes: usize = batch
+        .iter()
+        .map(|package| 2 + package.bytes.len().div_ceil(SECTOR_BYTES))
+        .sum();
+    for writes_left in 0..=source_writes {
+        let mut disk = Disk::new();
+        let mut volume = Volume::open(&mut disk).unwrap();
+        let info = volume.store_binary("base-old.npkg", &old).unwrap();
+        let base = Registration::new("base", "base-old.npkg", Version(1, 0, 0), info).unwrap();
+        volume
+            .update_packages(|registry| registry.install(base))
+            .unwrap();
+
+        disk.writes_left = Some(writes_left);
+        let mut volume = Volume::open(&mut disk).unwrap();
+        assert_eq!(
+            volume.install_repository(&batch),
+            Err(Error::Block(BlockError::Device))
+        );
+        let registry = volume.installed_packages().unwrap();
+        assert_eq!(registry.find("base").unwrap().version, Version(1, 0, 0));
+        assert!(registry.find("app").is_none());
+
+        disk.writes_left = None;
+        let mut volume = Volume::open(&mut disk).unwrap();
+        volume.install_repository(&batch).unwrap();
+        let registry = volume.installed_packages().unwrap();
+        assert_eq!(registry.find("base").unwrap().version, Version(1, 10, 0));
+        assert_eq!(registry.find("app").unwrap().dependencies, requires);
+        assert_eq!(
+            volume.store_binary("base-old.npkg", &app),
+            Err(Error::BinaryInUse)
+        );
+    }
 }

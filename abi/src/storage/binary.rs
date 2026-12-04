@@ -169,6 +169,16 @@ impl<D: BlockDevice> Volume<D> {
         Ok(info)
     }
 
+    pub(super) fn vacant_binary_slots(&mut self) -> Result<usize, Error> {
+        let mut count = 0;
+        for slot in 0..MAX_BINARY_FILES {
+            let first = self.disk.read(header_sector(slot, 0))?;
+            let second = self.disk.read(header_sector(slot, 1))?;
+            count += usize::from(first == [0; SECTOR_BYTES] && second == [0; SECTOR_BYTES]);
+        }
+        Ok(count)
+    }
+
     fn find_binary(&mut self, name: &str) -> Result<Location, Error> {
         if !valid_name(name) {
             return Err(Error::File(FileError::InvalidName));

@@ -1297,21 +1297,8 @@ pub fn test_repository(echo: &Path) -> Result<()> {
     crate::https::build_repository(&fixture.root(), &public, &executable)?;
     let image = crate::image_with_apps(Some("serial-console-repository-probe"), &[executable])?;
     let backing = storage::prepare(&fixture.path("data.img"))?;
-    let mut command = qemu(&image, 128)?;
-    storage::attach(&mut command, &backing)?;
-    crate::attach_network(&mut command, crate::HOST_NETWORK);
-    let mut guest = Guest::start_configured(command, &image, "https-repository", false)?;
-    guest.prompt(1)?;
-    let trace = guest.command(b"net ipv4\r", 1)?;
-    if !trace.ends_with("IPv4: ICMP echo reply from 10.0.2.2.\r\n") {
-        return Err(format!("repository network setup: {trace:?}").into());
-    }
-    guest.command(
-        format!("net peer 10.0.2.2:{}\r", fixture.trusted_port).as_bytes(),
-        2,
-    )?;
-    guest.send(b"run shell\r")?;
-    guest.prompt_text(SHELL_PROMPT, 1)?;
+    let mut guest =
+        open_repository_shell(&image, "https-repository", &backing, fixture.trusted_port)?;
 
     let download = b"run-repo repo.elf packages.nova.test echo 1.0.0 inbox.npkg\r";
     let mut prompt = 1;
@@ -1362,6 +1349,143 @@ pub fn test_repository(echo: &Path) -> Result<()> {
         &[(
             b"pkg run echo persisted repository\r",
             "persisted repository\r\nProgram exited.\r\n",
+        )],
+    )
+}
+
+fn open_repository_shell(image: &Path, case: &str, backing: &Path, port: u16) -> Result<Guest> {
+    let mut command = qemu(image, 128)?;
+    storage::attach(&mut command, backing)?;
+    crate::attach_network(&mut command, crate::HOST_NETWORK);
+    let mut guest = Guest::start_configured(command, image, case, false)?;
+    guest.prompt(1)?;
+    let trace = guest.command(b"net ipv4\r", 1)?;
+    if !trace.ends_with("IPv4: ICMP echo reply from 10.0.2.2.\r\n") {
+        return Err(format!("repository network setup: {trace:?}").into());
+    }
+    guest.command(format!("net peer 10.0.2.2:{}\r", port).as_bytes(), 2)?;
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+
+    Ok(guest)
+}
+
+pub fn test_repository_dependencies(echo: &Path) -> Result<()> {
+    use crate::repository::{self, Scratch, Validity};
+    use nova_abi::package::{Dependencies, Dependency};
+
+    let fixture = crate::https::Fixture::start()?;
+    let keys = Scratch::new()?;
+    let key = repository::test_key(&keys, "repo.key")?;
+    let public = repository::public_pem(&keys, &key, "repo.pem")?;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_secs();
+    let validity = Some(Validity {
+        from: now - 60,
+        until: now + 3600,
+    });
+    let encode = |input: &str, name: &str, version: &str, needs: &[(&str, &str)]| -> Result<_> {
+        let needs = needs
+            .iter()
+            .map(|(name, version)| Dependency::new(name, version.parse()?).map_err(Into::into))
+            .collect::<Result<Vec<_>>>()?;
+        let path = fixture.path(input);
+        fs::write(
+            &path,
+            crate::package::encode_with_dependencies(
+                echo,
+                name,
+                version.parse()?,
+                Dependencies::new(name, needs)?,
+            )?,
+        )?;
+        Ok(path)
+    };
+    let app = encode(
+        "app.npkg",
+        "app",
+        "1.0.0",
+        &[("helper", "1.0.0"), ("base", "1.0.0")],
+    )?;
+    let helper = encode("helper.npkg", "helper", "1.0.0", &[("base", "1.1.0")])?;
+    let cycle = encode("cycle-helper.npkg", "helper", "1.0.0", &[("app", "1.0.0")])?;
+    let older = encode("older.npkg", "base", "1.0.0", &[])?;
+    let candidate = encode("candidate.npkg", "base", "1.1.0", &[])?;
+    let latest = encode("latest.npkg", "base", "1.10.0", &[])?;
+    let published = fixture.path("published");
+    let missing = fixture.path("missing");
+    let cyclic = fixture.path("cyclic");
+    let valid = fixture.path("valid");
+    repository::build(&missing, &key, core::slice::from_ref(&app), validity)?;
+    repository::build(&cyclic, &key, &[app.clone(), cycle], validity)?;
+    repository::build(&valid, &key, &[app, helper, candidate, latest], validity)?;
+    fs::rename(&missing, &published)?;
+
+    fs::create_dir_all(crate::OUTPUT)?;
+    let executable = Path::new(crate::OUTPUT).join("repo.elf");
+    crate::https::build_repository(&fixture.root(), &public, &executable)?;
+    let image = crate::image_with_apps(Some("serial-console-repository-probe"), &[executable])?;
+    let backing = storage::prepare(&fixture.path("data.img"))?;
+    storage::store_binary(&backing, "base-old.npkg", &fs::read(older)?)?;
+    let mut guest = open_repository_shell(
+        &image,
+        "repository-dependencies",
+        &backing,
+        fixture.trusted_port,
+    )?;
+
+    let install = b"run-repo repo.elf packages.nova.test app 1.0.0\r";
+    let mut prompt = 1;
+    let mut check = |command: &[u8], expected: &str| -> Result<()> {
+        let trace = guest.command_at_prompt(SHELL_PROMPT, command, prompt)?;
+        prompt += 1;
+        if !trace.contains(expected) {
+            return Err(format!("repository dependencies expected {expected:?}: {trace:?}").into());
+        }
+        Ok(())
+    };
+    check(b"pkg install base-old.npkg\r", "Package installed.\r\n")?;
+    check(
+        install,
+        "Repository: required package or minimum version absent from the signed repository.\r\n",
+    )?;
+    check(b"pkg list\r", "pkg list\r\nbase 1.0.0\r\n")?;
+    fs::rename(&published, &missing)?;
+    fs::rename(&cyclic, &published)?;
+    check(install, "Repository: package dependency cycle.\r\n")?;
+    check(b"pkg list\r", "pkg list\r\nbase 1.0.0\r\n")?;
+
+    fs::rename(&published, &cyclic)?;
+    fs::rename(&valid, &published)?;
+    let dependency = published.join("base-1.10.0.npkg");
+    let bytes = fs::read(&dependency)?;
+    let mut bad = bytes.clone();
+    *bad.last_mut().ok_or("empty dependency fixture package")? ^= 1;
+    fs::write(&dependency, bad)?;
+    check(
+        install,
+        "Repository: package SHA-256 does not match the signed index.\r\n",
+    )?;
+    check(b"pkg list\r", "pkg list\r\nbase 1.0.0\r\n")?;
+    fs::write(&dependency, bytes)?;
+    check(install, "Repository: installed app 1.0.0.\r\n")?;
+    check(
+        b"pkg list\r",
+        "base 1.10.0\r\napp 1.0.0\r\nhelper 1.0.0\r\n",
+    )?;
+    check(install, "Repository: app 1.0.0 already installed.\r\n")?;
+    guest.send(b"exit\r")?;
+    guest.prompt(4)?;
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    check_package_commands(
+        &image,
+        &backing,
+        "repository-dependencies-reboot",
+        &[(
+            b"pkg run app dependencies ready\r",
+            "dependencies ready\r\nProgram exited.\r\n",
         )],
     )
 }
