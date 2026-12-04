@@ -23,14 +23,16 @@ struct Devices {
     screen: Option<ScreenConsole>,
     keyboard: Option<Ps2Keyboard>,
     network_dma: Option<u64>,
+    network: network::Config,
 }
 
 // One owner at a time. Only the BSP's boot console and synchronous user
-// console gates use this state, with interrupts masked and no nested access.
+// console and network gates use this state, with interrupts masked and no nested access.
 static mut DEVICES: Devices = Devices {
     screen: None,
     keyboard: None,
     network_dma: None,
+    network: network::Config::EMPTY,
 };
 
 /// # Safety
@@ -45,6 +47,7 @@ pub unsafe fn initialize(screen: Option<Framebuffer>, network_dma: Option<u64>) 
             screen: screen.and_then(ScreenConsole::new),
             keyboard,
             network_dma,
+            network: network::Config::EMPTY,
         })
     };
 }
@@ -176,6 +179,11 @@ fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
     unsafe { tasks::start(serial, programs, program, count) }
 }
 
+pub(crate) fn udp_exchange(input: &[u8], output: &mut [u8]) -> Result<usize, u64> {
+    let (config, physical) = devices(|devices| (devices.network, devices.network_dma));
+    network::exchange(config, physical, input, output)
+}
+
 fn report_network(terminal: &mut Terminal<'_>) -> fmt::Result {
     // SAFETY: The boot console has sole use of the PC I/O ports on the BSP,
     // with all tasks retired and interrupts masked.
@@ -226,6 +234,8 @@ fn read_commands(
                  net      Inspect the Virtio network adapter\r\n\
                  net probe  Exchange ARP frames with the QEMU gateway\r\n\
                  net ipv4   Request an IPv4 address and ping the DHCP server\r\n\
+                 net config  Show the saved IPv4 configuration\r\n\
+                 net peer <IPv4:port>  Select the on-link UDP peer\r\n\
                  halt     Stop the guest CPU\r\n",
             )?,
             "version" => write!(
@@ -239,6 +249,16 @@ fn read_commands(
                 map.usable_bytes, map.entries
             )?,
             "net" => report_network(terminal)?,
+            "net config" => devices(|devices| devices.network).show(terminal)?,
+            command if command.starts_with("net peer ") => {
+                let input = command[9..].trim();
+                match devices(|devices| devices.network.set_peer(input)) {
+                    Ok(peer) => write!(terminal, "UDP peer: {peer}.\r\n")?,
+                    Err(()) => {
+                        terminal.write_str("Choose an on-link IPv4:port after net ipv4.\r\n")?
+                    }
+                }
+            }
             "net ipv4" => {
                 let physical = devices(|devices| devices.network_dma);
                 network::ipv4(terminal, physical)?;

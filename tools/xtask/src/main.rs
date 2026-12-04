@@ -278,6 +278,7 @@ fn qemu_with_display(img: &Path, ram: u32, display: &str) -> Result<Command> {
 }
 
 const DEFAULT_NETWORK: &str = "user,id=nova-net,restrict=on";
+const HOST_NETWORK: &str = "user,id=nova-net,restrict=off";
 
 fn attach_network(command: &mut Command, backend: &str) {
     command.args([
@@ -1172,7 +1173,7 @@ fn main() -> Result<()> {
             }
             "image" => image(None).map(|_| ()),
             "run" => run_image("none"),
-            "console" => run_console(&[], None, "none", false),
+            "console" => run_console(&[], None, "none", None),
             "console-image" => image(Some("serial-console")).map(|_| ()),
             "release" => release::build(),
             "check" => {
@@ -1289,6 +1290,10 @@ fn main() -> Result<()> {
                 console::test_package_install(&console_image, &artifact("nova-echo", None))?;
                 console::test_package_update(&console_image, &artifact("nova-echo", None), &artifact("nova-ls", None))?;
                 console::test_package_dependencies(&console_image, &artifact("nova-echo", None))?;
+                let udp = Path::new(OUTPUT).join("udp.elf");
+                fs::copy(artifact("nova-udp", None), &udp)?;
+                let udp_image = image_with_apps(Some("serial-console-probe"), &[udp])?;
+                console::test_udp(&udp_image)?;
                 let storage_image = image_with_apps(Some("serial-console-storage-probe"), &[writer, reader])?;
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
@@ -1341,8 +1346,16 @@ fn main() -> Result<()> {
             } else {
                 ("none", apps)
             };
-            let network = task == "console" && apps.first().is_some_and(|arg| arg == "--net");
-            let apps = if network { &apps[1..] } else { apps };
+            let network = if task == "console" {
+                match apps.first().map(String::as_str) {
+                    Some("--net") => Some(DEFAULT_NETWORK),
+                    Some("--net-host") => Some(HOST_NETWORK),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let apps = if network.is_some() { &apps[1..] } else { apps };
             let (data_disk, apps) = if task == "console" && apps.first().is_some_and(|arg| arg == "--disk") {
                 let (path, rest) = apps[1..].split_first().ok_or("expected a path after --disk")?;
                 (Some(invoked_from.join(path)), rest)
@@ -1356,7 +1369,7 @@ fn main() -> Result<()> {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net|--net-host] [--disk PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|check|test|release>".into()),
     }
 }
 
@@ -1368,7 +1381,7 @@ fn run_console(
     apps: &[PathBuf],
     data_disk: Option<&Path>,
     display: &str,
-    network: bool,
+    network: Option<&str>,
 ) -> Result<()> {
     let backing = data_disk.map(storage::prepare).transpose()?;
     let _disk_lock = backing.as_deref().map(storage::lock_disk).transpose()?;
@@ -1380,8 +1393,8 @@ fn run_console(
     if let Some(backing) = backing {
         storage::attach(&mut command, &backing)?;
     }
-    if network {
-        attach_network(&mut command, DEFAULT_NETWORK);
+    if let Some(backend) = network {
+        attach_network(&mut command, backend);
     }
     checked(command.args(["-serial", "mon:stdio"]))
 }

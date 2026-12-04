@@ -13,12 +13,19 @@ fn main() {
         "nova-write",
         "nova-ls",
         "nova-fs",
+        "nova-udp",
     ] {
         let layout = if bin == "nova-shell" {
             "link-extended.ld"
         } else if matches!(
             bin,
-            "nova-heap" | "nova-echo" | "nova-cat" | "nova-write" | "nova-ls" | "nova-fs"
+            "nova-heap"
+                | "nova-echo"
+                | "nova-cat"
+                | "nova-write"
+                | "nova-ls"
+                | "nova-fs"
+                | "nova-udp"
         ) || (bin == "nova-app" && cfg!(feature = "shell-app-fault-probe"))
         {
             "link-general.ld"

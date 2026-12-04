@@ -1,15 +1,62 @@
 use core::{
     fmt::{self, Write},
     hint::spin_loop,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddrV4},
     ops::Range,
 };
 
 use nova_hal::virtio_net::{self, DmaMemory, FRAME_CAPACITY, QueueError, Queues};
 
 mod ipv4;
+mod udp;
+
+pub(super) use udp::exchange;
 
 pub(super) use ipv4::diagnose as ipv4;
+
+#[derive(Clone, Copy)]
+pub(super) struct Config {
+    lease: Option<ipv4::Lease>,
+    peer: Option<SocketAddrV4>,
+}
+
+impl Config {
+    pub const EMPTY: Self = Self {
+        lease: None,
+        peer: None,
+    };
+
+    pub fn show(self, terminal: &mut impl Write) -> fmt::Result {
+        if let Some(lease) = self.lease {
+            write!(
+                terminal,
+                "IPv4 configuration: {}/{} via DHCP server {}.\r\n",
+                lease.address, lease.prefix, lease.server
+            )?;
+        } else {
+            terminal.write_str("IPv4 configuration: run net ipv4.\r\n")?;
+        }
+        if let Some(peer) = self.peer {
+            write!(terminal, "UDP peer: {peer}.\r\n")
+        } else {
+            terminal.write_str("UDP peer: unset.\r\n")
+        }
+    }
+
+    fn save_lease(&mut self, lease: ipv4::Lease) {
+        self.lease = Some(lease);
+        self.peer = self.peer.filter(|peer| lease.on_link(*peer.ip()));
+    }
+
+    pub fn set_peer(&mut self, input: &str) -> Result<SocketAddrV4, ()> {
+        let peer: SocketAddrV4 = input.parse().map_err(|_| ())?;
+        if peer.port() == 0 || self.lease.is_none_or(|lease| !lease.on_link(*peer.ip())) {
+            return Err(());
+        }
+        self.peer = Some(peer);
+        Ok(peer)
+    }
+}
 
 const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
@@ -54,8 +101,8 @@ fn with_adapter<T>(
     physical: Option<u64>,
     run: impl FnOnce(&mut Queues, [u8; 6]) -> Result<T, QueueError>,
 ) -> Result<T, SessionError> {
-    // SAFETY: This is the boot console on the BSP. It exclusively owns PC I/O
-    // and DMA, with all tasks retired and interrupts masked.
+    // SAFETY: Only the synchronous boot console or granted UDP trap calls
+    // this on the BSP with interrupts masked and exclusive PC I/O and DMA.
     let adapter = unsafe { virtio_net::probe() }
         .map_err(SessionError::Probe)?
         .ok_or(SessionError::NoAdapter)?;

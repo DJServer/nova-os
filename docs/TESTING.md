@@ -1,6 +1,6 @@
 # Testing NovaOS
 
-Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 50 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
+Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on host targets and all freestanding configurations. Run `cargo xtask test` to exercise map validation, allocation, mailbox behavior, ELF, RAM filesystem parsing and disk record recovery on the host, then boot 51 times with fresh firmware variables. Each guest enters the bootstrap paging root, installs the kernel TSS and verifies its scratch mapping. The smoke build also exhausts the allocator after accounting for paging and scratch frames.
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
@@ -53,6 +53,7 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | Local package dependencies, 128 MiB | Reject a missing or outdated requirement, update the provider, install the dependent package, and reject both a cycle and removal of the provider. | 59 |
 | Package dependency reboot, 128 MiB | Verify both records survive reboot and the dependent application runs. Remove the dependent, then remove its provider. | 59 |
 | DHCP and IPv4, 128 MiB | Use a restricted QEMU backend on `192.0.2.0/27`. Run `net ipv4` twice. Each invocation must obtain `192.0.2.9/27` and receive an ICMP echo from `192.0.2.2`. | 59 |
+| Application UDP, 128 MiB | Configure a local peer and exchange bytes with a host loopback UDP socket. Verify denial before and after the granted launch, rejection of an off-link peer and configuration retained after shell exit. | 59 |
 | Ordinary boot without VGA, 128 MiB | Boot with QEMU `-vga none`, observe `Framebuffer: unavailable` over COM1, and verify the usual four tasks, service replies and halted CPU state. The monitor quits the emulator. | 0 |
 
 The user-mode probes also require each retired task to return all its frames under the bootstrap root. The kernel allocates those exact frames again and reads all words before applying the normal first-map clear, then returns them to the pool. The permission probes must also reclaim the unstarted service.

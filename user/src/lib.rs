@@ -8,4 +8,6 @@ pub mod heap;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod console;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod net;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod process;

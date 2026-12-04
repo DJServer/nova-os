@@ -17,8 +17,9 @@ use nova_abi::{
         TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
         TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE, TASK_READ_CONSOLE, TASK_READ_FILE,
         TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_SPAWN, TASK_SPAWN_ARGS,
-        TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE, TASK_STORAGE, TASK_WAIT,
-        TASK_WAIT_DETAIL, TASK_WRITE_FILE, TASK_WRITE_FILE_AT, WORKER_SERVICE_MODE, stack_offset,
+        TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE, TASK_SPAWN_UDP, TASK_STORAGE,
+        TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE, TASK_WRITE_FILE_AT, UDP_MAX_PAYLOAD,
+        WORKER_SERVICE_MODE, stack_offset,
     },
 };
 use nova_hal::{Serial, x86};
@@ -45,9 +46,19 @@ pub(super) struct Children {
 
 enum State {
     Empty,
-    Pending { id: u64, context: x86::UserContext },
-    Running { id: u64, write_files: bool },
-    Finished { id: u64, completion: Completion },
+    Pending {
+        id: u64,
+        context: x86::UserContext,
+    },
+    Running {
+        id: u64,
+        write_files: bool,
+        udp: bool,
+    },
+    Finished {
+        id: u64,
+        completion: Completion,
+    },
 }
 
 impl State {
@@ -105,7 +116,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
             selection,
             SpawnPayload::Legacy(argument),
         ),
-        TASK_SPAWN_ARGS | TASK_SPAWN_FILE_WRITER => spawn(
+        TASK_SPAWN_ARGS | TASK_SPAWN_FILE_WRITER | TASK_SPAWN_UDP => spawn(
             &mut serial,
             caller_root,
             selection,
@@ -113,6 +124,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
                 address: argument,
                 length: context.value(),
                 write_files: operation == TASK_SPAWN_FILE_WRITER,
+                udp: operation == TASK_SPAWN_UDP,
             },
         ),
         TASK_SPAWN_DISK | TASK_SPAWN_PACKAGE => spawn(
@@ -218,7 +230,7 @@ pub(super) fn transfer_file(
     let capacity = capacity as usize;
     let offset = stack_offset(packet, name_length + capacity).ok_or(TASK_BAD_ARGUMENT)?;
 
-    with_file_stack(index, caller_root, |page| {
+    with_user_stack(index, caller_root, |page| {
         let mut name = [0; MAX_NAME];
         let name = &mut name[..name_length];
         page.read_bytes(offset, name)
@@ -285,7 +297,7 @@ pub(super) fn list_files(
     }
     let capacity = capacity as usize;
     let offset = stack_offset(packet, capacity).ok_or(TASK_BAD_ARGUMENT)?;
-    with_file_stack(index, caller_root, |page| {
+    with_user_stack(index, caller_root, |page| {
         // SAFETY: This is the only CPU, the shell is suspended, and IF is clear.
         let directory = unsafe { crate::storage::read_directory()? };
         let listing = Listing::from_directory(&directory);
@@ -312,7 +324,46 @@ fn check_file_access(index: usize, writing: bool) -> Result<(), u64> {
     })
 }
 
-fn with_file_stack(
+pub(super) fn udp_exchange(
+    index: usize,
+    caller_root: u64,
+    packet: u64,
+    length: u64,
+    capacity: u64,
+) -> Result<u64, u64> {
+    let child = index.checked_sub(FIRST_CHILD_SLOT).ok_or(TASK_DENIED)?;
+    let allowed = with_runtime(|runtime| {
+        runtime.program == Program::Shell
+            && matches!(
+                runtime.children.states.get(child),
+                Some(State::Running { udp: true, .. })
+            )
+    });
+    if !allowed {
+        return Err(TASK_DENIED);
+    }
+    let extent = length.max(capacity);
+    if extent > UDP_MAX_PAYLOAD as u64 {
+        return Err(TASK_BAD_ARGUMENT);
+    }
+    let offset = stack_offset(packet, extent as usize).ok_or(TASK_BAD_ARGUMENT)?;
+    let mut input = [0; UDP_MAX_PAYLOAD];
+    let input = &mut input[..length as usize];
+    with_user_stack(index, caller_root, |page| {
+        page.read_bytes(offset, input)
+            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        Ok(0)
+    })?;
+    let mut output = [0; UDP_MAX_PAYLOAD];
+    let count = crate::console::udp_exchange(input, &mut output[..capacity as usize])?;
+    with_user_stack(index, caller_root, |page| {
+        page.write_bytes(offset, &output[..count])
+            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        Ok(count as u64)
+    })
+}
+
+fn with_user_stack(
     index: usize,
     caller_root: u64,
     operation: impl FnOnce(&mut crate::paging::MappedFrame<'_>) -> Result<u64, u64>,
@@ -321,7 +372,7 @@ fn with_file_stack(
     let result = with_runtime_mut(|runtime| {
         let task = runtime.tasks[index]
             .as_mut()
-            .expect("file caller must be live");
+            .expect("stack caller must be live");
         task.with_stack(&mut runtime.programs.window, operation)
     });
     // SAFETY: Both roots map the kernel stack and the caller remains live.
@@ -408,6 +459,7 @@ enum SpawnPayload {
         address: u64,
         length: u64,
         write_files: bool,
+        udp: bool,
     },
     Disk {
         address: u64,
@@ -575,6 +627,7 @@ fn spawn(
                             ..
                         }
                     ),
+                    udp: matches!(payload, SpawnPayload::Arguments { udp: true, .. }),
                 }
             };
         runtime.children.next_id += 1;
@@ -659,6 +712,7 @@ pub(super) fn ipc(task: usize, context: &mut x86::UserContext) {
             runtime.children.states[child] = State::Running {
                 id,
                 write_files: false,
+                udp: false,
             };
         }
         let revoked = if grant.drained(parent, handle, reply) {

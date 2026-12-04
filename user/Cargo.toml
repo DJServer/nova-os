@@ -85,3 +85,9 @@ name = "nova-fs"
 path = "src/fs.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "nova-udp"
+path = "src/udp.rs"
+test = false
+bench = false

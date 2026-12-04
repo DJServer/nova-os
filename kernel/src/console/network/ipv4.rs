@@ -14,17 +14,31 @@ const PAYLOAD: &[u8; 18] = b"NovaOS IPv4 probe!";
 // console entries. Relaxed ordering suffices because the ID publishes no data.
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-enum Outcome {
+pub(super) enum DhcpError {
     NoOffer,
     NoAck,
     Rejected,
     InvalidLease,
-    Configured {
-        address: Ipv4Addr,
-        prefix: u32,
-        server: Ipv4Addr,
-        ping: Ping,
-    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Lease {
+    pub address: Ipv4Addr,
+    pub prefix: u32,
+    pub server: Ipv4Addr,
+}
+
+impl Lease {
+    pub fn on_link(self, peer: Ipv4Addr) -> bool {
+        let mask = u32::MAX << (32 - self.prefix);
+        let peer_bits = u32::from(peer);
+        let host = peer_bits & !mask;
+        net::unicast(peer)
+            && self.address != peer
+            && host != 0
+            && host != !mask
+            && u32::from(self.address) & mask == peer_bits & mask
+    }
 }
 
 enum Ping {
@@ -37,13 +51,22 @@ pub(in crate::console) fn diagnose(
     terminal: &mut impl Write,
     physical: Option<u64>,
 ) -> fmt::Result {
-    match super::with_adapter(physical, exchange) {
-        Ok(Outcome::Configured {
-            address,
-            prefix,
-            server,
-            ping,
-        }) => {
+    let result = super::with_adapter(physical, |queues, mac| {
+        let lease = match acquire(queues, mac)? {
+            Ok(lease) => lease,
+            Err(error) => return Ok(Err(error)),
+        };
+        let ping = echo(queues, mac, (lease.address, lease.server), next_id(mac))?;
+        Ok(Ok((lease, ping)))
+    });
+    match result {
+        Ok(Ok((lease, ping))) => {
+            super::super::devices(|devices| devices.network.save_lease(lease));
+            let Lease {
+                address,
+                prefix,
+                server,
+            } = lease;
             write!(
                 terminal,
                 "IPv4: {address}/{prefix} from DHCP server {server}.\r\n"
@@ -56,27 +79,36 @@ pub(in crate::console) fn diagnose(
                 }
             }
         }
-        Ok(Outcome::NoOffer) => terminal.write_str("IPv4: DHCP offer timed out.\r\n"),
-        Ok(Outcome::NoAck) => terminal.write_str("IPv4: DHCP acknowledgement timed out.\r\n"),
-        Ok(Outcome::Rejected) => terminal.write_str("IPv4: DHCP server rejected the request.\r\n"),
-        Ok(Outcome::InvalidLease) => {
-            terminal.write_str("IPv4: invalid or off-link DHCP lease.\r\n")
-        }
+        Ok(Err(error)) => terminal.write_str(match error {
+            DhcpError::NoOffer => "IPv4: DHCP offer timed out.\r\n",
+            DhcpError::NoAck => "IPv4: DHCP acknowledgement timed out.\r\n",
+            DhcpError::Rejected => "IPv4: DHCP server rejected the request.\r\n",
+            DhcpError::InvalidLease => "IPv4: invalid or off-link DHCP lease.\r\n",
+        }),
         Err(error) => error.report(terminal),
     }
 }
 
-fn exchange(queues: &mut Queues, mac: [u8; 6]) -> Result<Outcome, QueueError> {
-    let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let id = (sequence ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]])).to_be_bytes();
-    let transaction = dhcp::Transaction { id, mac };
+fn next_id(mac: [u8; 6]) -> [u8; 4] {
+    (NEXT_ID.fetch_add(1, Ordering::Relaxed) ^ u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]))
+        .to_be_bytes()
+}
+
+pub(super) fn acquire(
+    queues: &mut Queues,
+    mac: [u8; 6],
+) -> Result<Result<Lease, DhcpError>, QueueError> {
+    let transaction = dhcp::Transaction {
+        id: next_id(mac),
+        mac,
+    };
 
     queues.transmit(&dhcp_frame(transaction, None))?;
     let Some(offer) = super::wait_for(queues, |frame| {
         reply(frame, transaction).filter(|offer| offer.kind == dhcp::Kind::Offer)
     })?
     else {
-        return Ok(Outcome::NoOffer);
+        return Ok(Err(DhcpError::NoOffer));
     };
 
     queues.transmit(&dhcp_frame(
@@ -91,19 +123,19 @@ fn exchange(queues: &mut Queues, mac: [u8; 6]) -> Result<Outcome, QueueError> {
         })
     })?
     else {
-        return Ok(Outcome::NoAck);
+        return Ok(Err(DhcpError::NoAck));
     };
 
     if ack.kind == dhcp::Kind::Nak {
-        return Ok(Outcome::Rejected);
+        return Ok(Err(DhcpError::Rejected));
     }
     let address = ack.assigned;
     let server = ack.server;
     let Some(mask) = ack.mask else {
-        return Ok(Outcome::InvalidLease);
+        return Ok(Err(DhcpError::InvalidLease));
     };
     let Some(prefix) = dhcp::prefix_len(mask) else {
-        return Ok(Outcome::InvalidLease);
+        return Ok(Err(DhcpError::InvalidLease));
     };
     let mask = u32::from_be_bytes(mask.octets());
     let addr_bits = u32::from_be_bytes(address.octets());
@@ -116,18 +148,16 @@ fn exchange(queues: &mut Queues, mac: [u8; 6]) -> Result<Outcome, QueueError> {
         || addr_bits & mask != server_bits & mask
         || ack.lease_seconds.is_none_or(|lease| lease == 0)
     {
-        return Ok(Outcome::InvalidLease);
+        return Ok(Err(DhcpError::InvalidLease));
     }
-    let ping = echo(queues, mac, (address, server), id)?;
-    Ok(Outcome::Configured {
+    Ok(Ok(Lease {
         address,
         prefix,
         server,
-        ping,
-    })
+    }))
 }
 
-fn ethernet_header(frame: &mut [u8], source: [u8; 6], destination: [u8; 6]) {
+pub(super) fn ethernet_header(frame: &mut [u8], source: [u8; 6], destination: [u8; 6]) {
     frame[..6].copy_from_slice(&destination);
     frame[6..12].copy_from_slice(&source);
     frame[12..14].copy_from_slice(&[8, 0]);

@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{ErrorKind, Seek, SeekFrom, Write},
+    net::{Ipv4Addr, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -924,6 +925,66 @@ pub fn test_ipv4(disk: &Path) -> Result<()> {
         ) {
             return Err(format!("unexpected DHCP or ICMP exchange: {trace:?}").into());
         }
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
+pub fn test_udp(disk: &Path) -> Result<()> {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let port = socket.local_addr()?.port();
+    let mut command = qemu(disk, 128)?;
+    crate::attach_network(&mut command, crate::HOST_NETWORK);
+    let mut guest = Guest::start_configured(command, disk, "udp", false)?;
+    guest.prompt(1)?;
+    let trace = guest.command(b"net ipv4\r", 1)?;
+    if !trace.ends_with("IPv4: ICMP echo reply from 10.0.2.2.\r\n") {
+        return Err(format!("unexpected initial network configuration: {trace:?}").into());
+    }
+    let invalid = guest.command(format!("net peer 10.0.3.2:{port}\r").as_bytes(), 2)?;
+    if !invalid.ends_with("Choose an on-link IPv4:port after net ipv4.\r\n") {
+        return Err(format!("off-link UDP peer was accepted: {invalid:?}").into());
+    }
+    let reply = guest.command(format!("net peer 10.0.2.2:{port}\r").as_bytes(), 3)?;
+    if !reply.ends_with(&format!("UDP peer: 10.0.2.2:{port}.\r\n")) {
+        return Err(format!("unexpected UDP peer: {reply:?}").into());
+    }
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    let before = guest.command_at_prompt(SHELL_PROMPT, b"run udp.elf first-denied\r", 1)?;
+    if !before.contains("UDP access denied.\r\n") {
+        return Err(format!("UDP access before grant: {before:?}").into());
+    }
+    guest.send(b"run-net udp.elf nova\r")?;
+    let mut data = [0; 512];
+    let (length, source) = socket.recv_from(&mut data)?;
+    if &data[..length] != b"nova" {
+        return Err(format!("unexpected guest datagram: {:?}", &data[..length]).into());
+    }
+    socket.send_to(b"from host", source)?;
+    let reply = guest.prompt_text(SHELL_PROMPT, 3)?;
+    if !reply.contains("UDP reply: from host\r\n") {
+        return Err(format!("guest did not receive UDP reply: {reply:?}").into());
+    }
+    let after = guest.command_at_prompt(SHELL_PROMPT, b"run udp.elf second-denied\r", 3)?;
+    if !after.contains("UDP access denied.\r\n") {
+        return Err(format!("UDP access after grant: {after:?}").into());
+    }
+    socket.set_nonblocking(true)?;
+    let mut unexpected = [0; 512];
+    if !matches!(socket.recv_from(&mut unexpected), Err(error) if error.kind() == ErrorKind::WouldBlock)
+    {
+        return Err("an ungranted task sent an extra datagram".into());
+    }
+    guest.send(b"exit\r")?;
+    guest.prompt(5)?;
+    let config = guest.command(b"net config\r", 5)?;
+    if !config.contains("IPv4 configuration: 10.0.2.15/24 via DHCP server 10.0.2.2.\r\n")
+        || !config.ends_with(&format!("UDP peer: 10.0.2.2:{port}.\r\n"))
+    {
+        return Err(format!("configuration did not survive the shell: {config:?}").into());
     }
     guest.send(b"halt\r")?;
     guest.exit(59)?;
