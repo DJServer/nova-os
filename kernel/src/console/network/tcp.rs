@@ -312,15 +312,15 @@ impl Link {
                 || ip.destination != *self.local.ip()
                 || header.source != self.peer.port()
                 || header.destination != self.local.port()
+                || payload.len() > TCP_MAX_PAYLOAD
                 || !accept(header, payload.len())
             {
+                // A segment above the advertised MSS is dropped unacknowledged.
                 return None;
             }
             let length = payload.len();
             let mut bytes = [0; TCP_MAX_PAYLOAD];
-            if length <= bytes.len() {
-                bytes[..length].copy_from_slice(payload);
-            }
+            bytes[..length].copy_from_slice(payload);
             Some(Incoming {
                 header,
                 bytes,
