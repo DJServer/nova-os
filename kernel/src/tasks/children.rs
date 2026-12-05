@@ -568,12 +568,17 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
                     page.read_bytes(offset, name).map_err(|_| TASK_BAD_ARGUMENT)
                 })?;
                 let name = validated_file_name(name)?;
+                let source_open = |id| runtime.vfs.keeps_data_node(id);
                 // SAFETY: The shell is alone on the BSP and the gate masks interrupts.
                 unsafe {
                     if operation == PACKAGE_REMOVE {
-                        crate::storage::remove_package(name)?;
+                        crate::storage::remove_package(name, &source_open)?;
                     } else {
-                        crate::storage::register_package(name, operation == PACKAGE_UPDATE)?;
+                        crate::storage::register_package(
+                            name,
+                            operation == PACKAGE_UPDATE,
+                            &source_open,
+                        )?;
                     }
                 }
                 Ok(0)

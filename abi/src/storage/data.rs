@@ -219,9 +219,16 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     pub fn remove(&mut self, id: u64) -> Result<(), Error> {
-        let entry = self.current.entry(id)?;
-        if self
-            .current
+        let mut updated = self.current.clone();
+        self.remove_from(&mut updated, id)?;
+        let generation = self.begin()?;
+        self.finish(generation, updated)
+    }
+
+    fn remove_from(&mut self, updated: &mut Catalog, id: u64) -> Result<(), Error> {
+        let index = updated.index(id)?;
+        let entry = updated.records[index].expect("located entry");
+        if updated
             .records
             .iter()
             .flatten()
@@ -229,7 +236,6 @@ impl<D: BlockDevice> Volume<D> {
         {
             return Err(Error::NotEmpty);
         }
-        let mut updated = self.current.clone();
         for group in 0..entry.extent_count().div_ceil(BLOCKS_PER_MAP) {
             let map = read_map(&mut self.disk, &self.current.used, entry, group)?;
             for block in map.iter().take(group_blocks(entry, group)) {
@@ -237,9 +243,8 @@ impl<D: BlockDevice> Volume<D> {
             }
             updated.used.set(entry.maps[group], false);
         }
-        updated.records[self.current.index(id)?] = None;
-        let generation = self.begin()?;
-        self.finish(generation, updated)
+        updated.records[index] = None;
+        Ok(())
     }
 
     pub fn free_nodes(&self) -> usize {
@@ -286,6 +291,21 @@ impl<D: BlockDevice> Volume<D> {
     /// Replace a range or extend at EOF. Sector data and its maps are written
     /// copy-on-write before the single catalog publication sector.
     pub fn write_at(&mut self, id: u64, offset: u64, input: &[u8]) -> Result<usize, Error> {
+        self.write_and_remove(id, offset, input, &[])
+    }
+
+    /// Publish a range write and removal of other files under the same root.
+    /// Allocate the new data only from the still-live catalog's free space.
+    pub(super) fn write_and_remove(
+        &mut self,
+        id: u64,
+        offset: u64,
+        input: &[u8],
+        removed: &[u64],
+    ) -> Result<usize, Error> {
+        if removed.contains(&id) || (input.is_empty() && !removed.is_empty()) {
+            return Err(Error::Invalid);
+        }
         let entry = self.file(id)?;
         if offset > entry.len as u64 {
             return Err(Error::InvalidOffset);
@@ -306,6 +326,10 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::Full);
         }
         let mut updated = self.current.clone();
+        for &retired in removed {
+            self.file(retired)?;
+            self.remove_from(&mut updated, retired)?;
+        }
         let mut updated_entry = entry;
         updated_entry.len = entry.len.max(end);
         let generation = self.begin()?;

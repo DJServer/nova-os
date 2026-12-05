@@ -72,6 +72,14 @@ pub struct Packages<'a, D> {
     volume: &'a mut Volume<D>,
     registry: u64,
     sources: u64,
+    source_open: &'a dyn Fn(u64) -> bool,
+}
+
+struct Publication {
+    slot: usize,
+    generation: u64,
+    retired: [u64; PACKAGE_LIMIT],
+    count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -95,7 +103,13 @@ impl<'a, D: BlockDevice> Packages<'a, D> {
             volume,
             registry: registry.id,
             sources: sources.id,
+            source_open: &|_| false,
         })
+    }
+
+    pub fn with_source_guard(mut self, source_open: &'a dyn Fn(u64) -> bool) -> Self {
+        self.source_open = source_open;
+        self
     }
 
     pub fn installed(&mut self) -> Result<Installed, Error> {
@@ -120,6 +134,10 @@ impl<'a, D: BlockDevice> Packages<'a, D> {
 
     pub fn binary_info(&mut self, name: &str) -> Result<BinaryInfo, Error> {
         let node = self.source(name)?;
+        self.source_info(node)
+    }
+
+    fn source_info(&mut self, node: Node) -> Result<BinaryInfo, Error> {
         let mut workspace = [0; 4096];
         let mut offset = 0;
         let mut hash = checksum(&[]);
@@ -157,13 +175,15 @@ impl<'a, D: BlockDevice> Packages<'a, D> {
         } else {
             registry.install(entry)?;
         }
-        self.publish(previous, &registry)
+        let publication = self.prepare_publication(previous, &registry)?;
+        self.publish(publication, &registry)
     }
 
     pub fn remove(&mut self, name: &str) -> Result<(), Error> {
         let (previous, mut registry) = self.snapshot()?;
         registry.remove(name)?;
-        self.publish(previous, &registry)
+        let publication = self.prepare_publication(previous, &registry)?;
+        self.publish(publication, &registry)
     }
 
     pub fn remove_source(&mut self, name: &str) -> Result<(), Error> {
@@ -237,14 +257,14 @@ impl<'a, D: BlockDevice> Packages<'a, D> {
                 free_nodes += usize::from(matches!(stages[index], Stage::Create));
             }
         }
-        registry.validate()?;
+        let publication = self.prepare_publication(previous, &registry)?;
         if self.volume.free_blocks() < blocks || self.volume.free_nodes() < free_nodes {
             return Err(FileError::Full.into());
         }
         for (package, stage) in packages.iter().zip(stages) {
             self.write_stage(stage, package.source, package.bytes)?;
         }
-        self.publish(previous, &registry)
+        self.publish(publication, &registry)
     }
 
     fn source(&self, name: &str) -> Result<Node, Error> {
@@ -368,11 +388,11 @@ impl<'a, D: BlockDevice> Packages<'a, D> {
         Ok(())
     }
 
-    fn publish(
+    fn prepare_publication(
         &mut self,
         previous: Option<(usize, u64)>,
         registry: &Installed,
-    ) -> Result<(), Error> {
+    ) -> Result<Publication, Error> {
         registry.validate()?;
         let (slot, generation) = match previous {
             Some((slot, generation)) => (
@@ -381,10 +401,58 @@ impl<'a, D: BlockDevice> Packages<'a, D> {
             ),
             None => (0, 1),
         };
-        self.volume.write_at(
+        let mut publication = Publication {
+            slot,
+            generation,
+            retired: [0; PACKAGE_LIMIT],
+            count: 0,
+        };
+        if let Some((_, displaced)) = snapshot_result(self.read_snapshot(slot))?.1 {
+            let (_, retained) = self.read_snapshot(1 - slot)?.ok_or(data::Error::Invalid)?;
+            for entry in displaced.entries() {
+                let name = entry.source();
+                if registry
+                    .entries()
+                    .chain(retained.entries())
+                    .any(|live| live.source() == name)
+                {
+                    continue;
+                }
+                if let Some(id) = self.retired_source(entry)?
+                    && !publication.retired[..publication.count].contains(&id)
+                {
+                    if (self.source_open)(id) {
+                        return Err(volume::Error::BinaryInUse.into());
+                    }
+                    publication.retired[publication.count] = id;
+                    publication.count += 1;
+                }
+            }
+        }
+        Ok(publication)
+    }
+
+    fn retired_source(&mut self, entry: &Registration) -> Result<Option<u64>, Error> {
+        let node = match self.source(entry.source()) {
+            Ok(node) if node.len == entry.binary.bytes => node,
+            Ok(_)
+            | Err(Error::Data(data::Error::Invalid))
+            | Err(Error::Package(volume::Error::File(FileError::Missing))) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match self.source_info(node) {
+            Ok(info) => Ok((info == entry.binary).then_some(node.id)),
+            Err(Error::Data(data::Error::Invalid)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn publish(&mut self, publication: Publication, registry: &Installed) -> Result<(), Error> {
+        self.volume.write_and_remove(
             self.registry,
-            (slot * SLOT_BYTES) as u64,
-            &encode(generation, registry),
+            (publication.slot * SLOT_BYTES) as u64,
+            &encode(publication.generation, registry),
+            &publication.retired[..publication.count],
         )?;
         Ok(())
     }

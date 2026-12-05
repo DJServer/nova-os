@@ -10,7 +10,7 @@ use nova_abi::{
     },
 };
 
-use super::{with_runtime_mut, with_user_stack};
+use super::{with_runtime, with_runtime_mut, with_user_stack};
 
 pub(super) struct Staging {
     owner: Option<usize>,
@@ -261,8 +261,11 @@ fn publish(slot: usize, operation: u64) -> Result<u64, u64> {
                 bytes: &buffers[index][..stage.length],
             };
         }
-        // SAFETY: The gate masks interrupts and the BSP owns the disk.
-        unsafe { crate::storage::install_repository(&items[..staging.count]) }?;
+        with_runtime(|runtime| {
+            let source_open = |id| runtime.vfs.keeps_data_node(id);
+            // SAFETY: The gate masks interrupts and the BSP owns the disk and handle table.
+            unsafe { crate::storage::install_repository(&items[..staging.count], &source_open) }
+        })?;
     }
     Ok(0)
 }

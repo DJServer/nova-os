@@ -463,13 +463,20 @@ pub unsafe fn installed_version(name: &str) -> Result<nova_abi::package::Version
 
 /// # Safety
 /// The BSP must own the data controller with interrupts masked.
-pub unsafe fn install_repository(items: &[RepositoryPackage<'_>]) -> Result<(), u64> {
+pub unsafe fn install_repository(
+    items: &[RepositoryPackage<'_>],
+    source_open: &dyn Fn(u64) -> bool,
+) -> Result<(), u64> {
     // SAFETY: The caller owns the controller for this operation.
     unsafe {
         with_package_volume(|volume| match volume {
             PackageVolume::Legacy(volume) => volume.install_repository(items).map_err(volume_error),
             PackageVolume::Writable(volume) => Packages::open(volume)
-                .and_then(|mut packages| packages.install_repository(items))
+                .and_then(|packages| {
+                    packages
+                        .with_source_guard(source_open)
+                        .install_repository(items)
+                })
                 .map_err(package_error),
         })
     }
@@ -546,7 +553,11 @@ fn launch_binary<T>(
 
 /// # Safety
 /// The BSP must own the controller and disk scratch with interrupts masked.
-pub unsafe fn register_package(source: &str, update: bool) -> Result<(), u64> {
+pub unsafe fn register_package(
+    source: &str,
+    update: bool,
+    source_open: &dyn Fn(u64) -> bool,
+) -> Result<(), u64> {
     if !source.ends_with(".npkg") {
         return Err(TASK_INVALID_EXECUTABLE);
     }
@@ -570,7 +581,11 @@ pub unsafe fn register_package(source: &str, update: bool) -> Result<(), u64> {
                     .update_packages(|registry| registry.install(registration))
                     .map_err(volume_error),
                 PackageVolume::Writable(volume) => Packages::open(volume)
-                    .and_then(|mut packages| packages.register(registration, update))
+                    .and_then(|packages| {
+                        packages
+                            .with_source_guard(source_open)
+                            .register(registration, update)
+                    })
                     .map_err(package_error),
             }
         })
@@ -579,7 +594,7 @@ pub unsafe fn register_package(source: &str, update: bool) -> Result<(), u64> {
 
 /// # Safety
 /// The BSP must own the controller with interrupts masked.
-pub unsafe fn remove_package(name: &str) -> Result<(), u64> {
+pub unsafe fn remove_package(name: &str, source_open: &dyn Fn(u64) -> bool) -> Result<(), u64> {
     // SAFETY: The caller owns the controller for this operation.
     let removed = unsafe {
         with_package_volume(|volume| match volume {
@@ -587,7 +602,7 @@ pub unsafe fn remove_package(name: &str) -> Result<(), u64> {
                 .update_packages(|registry| registry.remove(name))
                 .map_err(volume_error),
             PackageVolume::Writable(volume) => Packages::open(volume)
-                .and_then(|mut packages| packages.remove(name))
+                .and_then(|packages| packages.with_source_guard(source_open).remove(name))
                 .map_err(package_error),
         })
     };

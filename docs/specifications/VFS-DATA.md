@@ -29,6 +29,8 @@ The running kernel caches up to 128 logical sectors of the selected extent. Each
 
 Use `cargo xtask binary-put VOLUME.img NAME INPUT` to stage a named binary. The existing `repo-stage` and `repo-fetch` commands also accept the writable volume. In the guest, use the existing `pkg install`, `pkg update`, `pkg list`, `pkg run`, `pkg remove` and `run-disk` commands. `cargo xtask binary-remove VOLUME.img NAME` reclaims an unreferenced source and refuses sources held by either registry generation. Repository authentication and the four-changed-package limit per guest transaction are documented in [the package specification](PACKAGES.md).
 
+Guest registry publication also reclaims verified sources referenced only by the displaced record. It keeps all sources named by the incoming or retained record. The updated registry and reclaimed sectors become visible at the same catalog commit. A busy source prevents publication until the handle is closed. An unregistered staged file remains available for manual install or removal. See [ADR 0072](../adr/0072-package-source-reclamation.md).
+
 ## Imported archive
 
 The importer creates `legacy/note.txt` when a note exists and copies saved text and named binaries into `legacy/files` and `legacy/binaries`. It keeps readable current and previous package metadata in `legacy/registry`, including the version, source length and checksum, and the minimum version of each dependency. The current and previous registries are also activated under `system` on the new image. A 1 MiB pre-binary source carries only the note and text data. The `legacy/source-id` file holds the 32-byte SHA-256 hash of the entire original image. A retry verifies the archived contents and leaves any subsequent live package changes in place.

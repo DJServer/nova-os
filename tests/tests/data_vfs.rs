@@ -337,8 +337,113 @@ fn interrupted_batch_keeps_the_old_registry_and_reuses_durable_sources() {
         assert!(packages.remove_source("base-v1.npkg").is_err());
         assert!(packages.remove("base").is_err());
         packages.remove("app").unwrap();
-        packages.remove_source("base-v1.npkg").unwrap();
+        assert!(matches!(
+            packages.binary_info("base-v1.npkg"),
+            Err(vfs_packages::Error::Package(
+                nova_abi::storage::volume::Error::File(
+                    nova_abi::storage::files::FileError::Missing
+                )
+            ))
+        ));
     }
+}
+
+#[test]
+fn source_reclamation_and_registry_publication_share_one_durable_root() {
+    use nova_abi::{
+        package::{Package, Version},
+        storage::{installed::RepositoryPackage, vfs_packages, volume},
+    };
+
+    let mut baseline = Disk::new();
+    let mut volume = Volume::format(&mut baseline).unwrap();
+    vfs_packages::initialize(&mut volume).unwrap();
+    let elf = package_fixture::elf();
+    let old = package_fixture::encode(&Package::new("base", Version(1, 0, 0), &elf).unwrap());
+    let new = package_fixture::encode(&Package::new("base", Version(2, 0, 0), &elf).unwrap());
+    let old_path = ["system", "sources", "old.npkg"];
+    let new_path = ["system", "sources", "new.npkg"];
+    let spare_path = ["system", "sources", "spare.npkg"];
+    let mut packages = vfs_packages::Packages::open(&mut volume).unwrap();
+    packages.store("spare.npkg", &old).unwrap();
+    for (source, bytes) in [("old.npkg", &old), ("new.npkg", &new)] {
+        packages
+            .install_repository(&[RepositoryPackage { source, bytes }])
+            .unwrap();
+    }
+    let old_id = volume.lookup(old_path).unwrap().id;
+    let blocks = volume.free_blocks();
+    let nodes = volume.free_nodes();
+
+    let mut complete = baseline.clone();
+    let mut volume = Volume::open(&mut complete).unwrap();
+    let source_open = |id| id == old_id;
+    assert_eq!(
+        vfs_packages::Packages::open(&mut volume)
+            .unwrap()
+            .with_source_guard(&source_open)
+            .remove("base"),
+        Err(vfs_packages::Error::Package(volume::Error::BinaryInUse))
+    );
+    assert_eq!(baseline.bytes, complete.bytes);
+    assert_eq!(baseline.writes, complete.writes);
+    let mut volume = Volume::open(&mut complete).unwrap();
+    vfs_packages::Packages::open(&mut volume)
+        .unwrap()
+        .remove("base")
+        .unwrap();
+    let writes = complete.writes - baseline.writes;
+
+    // Interrupt every sector write, then separately lose the final root
+    // acknowledgement after writing it. Both outcomes must agree after reopen.
+    for cut in 0..writes + 1 {
+        let durable = cut == writes;
+        let mut disk = baseline.clone();
+        disk.fail_at = Some(disk.writes + cut.min(writes - 1));
+        disk.acknowledge = !durable;
+        let mut volume = Volume::open(&mut disk).unwrap();
+        assert_eq!(
+            vfs_packages::Packages::open(&mut volume)
+                .unwrap()
+                .remove("base"),
+            Err(vfs_packages::Error::Data(Error::Block(BlockError::Device)))
+        );
+        let mut volume = Volume::open(&mut disk).unwrap();
+        let registry = vfs_packages::Packages::open(&mut volume)
+            .unwrap()
+            .installed()
+            .unwrap();
+        assert!(volume.lookup(new_path).is_ok());
+        assert!(volume.lookup(spare_path).is_ok());
+        if durable {
+            assert!(registry.find("base").is_none());
+            assert_eq!(volume.lookup(old_path), Err(Error::NotFound));
+            assert_eq!(volume.free_nodes(), nodes + 1);
+            assert_eq!(
+                volume.free_blocks(),
+                blocks + Volume::<&mut Disk>::blocks_for_file(old.len())
+            );
+        } else {
+            assert_eq!(registry.find("base").unwrap().version, Version(2, 0, 0));
+            assert_eq!(volume.lookup(old_path).unwrap().id, old_id);
+            assert_eq!(volume.free_nodes(), nodes);
+            assert_eq!(volume.free_blocks(), blocks);
+        }
+    }
+
+    let newest = HEADER_SECTORS
+        .into_iter()
+        .map(|sector| sector as usize)
+        .max_by_key(|&index| u64::from_le_bytes(complete.bytes[index][8..16].try_into().unwrap()))
+        .unwrap();
+    complete.bytes[newest][0] ^= 1;
+    let mut recovered = Volume::open(&mut complete).unwrap();
+    assert_eq!(recovered.lookup(old_path).unwrap().id, old_id);
+    let registry = vfs_packages::Packages::open(&mut recovered)
+        .unwrap()
+        .installed()
+        .unwrap();
+    assert_eq!(registry.find("base").unwrap().version, Version(2, 0, 0));
 }
 
 #[test]

@@ -2471,6 +2471,93 @@ fn start_data_shell(
     start_vfs_shell(disk, case, command, (!ata).then_some("flush enabled."))
 }
 
+pub fn test_package_reclamation(disk: &Path, echo: &Path) -> Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let backing = disk.with_extension(format!("reclaim-{nonce}.img"));
+    let _scratch = Scratch::new(&backing);
+    crate::vfs_disk::create(&backing, crate::vfs_disk::Format::Raw)?;
+    let mut sizes = [0; 3];
+    for ((source, version), size) in [
+        ("old.npkg", "1.0.0"),
+        ("current.npkg", "2.0.0"),
+        ("next.npkg", "3.0.0"),
+    ]
+    .into_iter()
+    .zip(&mut sizes)
+    {
+        let package = crate::package::encode(echo, "reclaim", version.parse()?)?;
+        *size = package.len();
+        storage::store_binary(&backing, source, &package)?;
+    }
+    let [old_bytes, current_bytes, _] = sizes;
+    storage::store_binary(&backing, "spare.elf", &fs::read(echo)?)?;
+    let before = crate::vfs_disk::open(&backing)?;
+    let (blocks, nodes) = (before.free_blocks(), before.free_nodes());
+    drop(before);
+    let old_size = format!("{old_bytes} bytes\r\n");
+    let retained_size = format!("{current_bytes} bytes\r\n");
+
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = start_vfs_shell(disk, "reclaim-live", command, Some("flush enabled."))?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (b"pkg install old.npkg\r", "Package installed.\r\n"),
+            (b"pkg update current.npkg\r", "Package updated.\r\n"),
+            (
+                b"run fs.elf vfs-size /data/system/sources/old.npkg\r",
+                &old_size,
+            ),
+            (b"pkg update next.npkg\r", "Package updated.\r\n"),
+            (
+                b"run fs.elf vfs-size /data/system/sources/old.npkg\r",
+                "VFS operation failed: NotFound\r\n",
+            ),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+
+    let after = crate::vfs_disk::open(&backing)?;
+    let expected_blocks =
+        nova_abi::storage::data::Volume::<storage::DiskFile>::blocks_for_file(old_bytes);
+    if after.free_blocks() != blocks + expected_blocks || after.free_nodes() != nodes + 1 {
+        return Err("unexpected free capacity after package reclamation".into());
+    }
+    println!("Package reclamation: {expected_blocks} blocks, 1 inode.");
+    drop(after);
+
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = start_vfs_shell(disk, "reclaim-reboot", command, Some("flush enabled."))?;
+    let spare_size = format!("{} bytes\r\n", fs::metadata(echo)?.len());
+    vfs_commands(
+        &mut guest,
+        &[
+            (
+                b"run fs.elf vfs-size /data/system/sources/old.npkg\r",
+                "VFS operation failed: NotFound\r\n",
+            ),
+            (
+                b"run fs.elf vfs-size /data/system/sources/current.npkg\r",
+                &retained_size,
+            ),
+            (
+                b"run fs.elf vfs-size /data/system/sources/spare.elf\r",
+                &spare_size,
+            ),
+            (b"pkg list\r", "reclaim 3.0.0\r\n"),
+            (
+                b"pkg run reclaim package preserved\r",
+                "package preserved\r\nProgram exited.\r\n",
+            ),
+        ],
+    )?;
+    halt_storage_shell(guest)
+}
+
 pub fn test_block_cache(disk: &Path) -> Result<()> {
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
