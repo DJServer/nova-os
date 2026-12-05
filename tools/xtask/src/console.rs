@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -1026,7 +1026,7 @@ impl Drop for RoutedFixture {
 pub fn test_routed_udp(disk: &Path) -> Result<()> {
     let mut fixture = RoutedFixture(
         Command::new("python3")
-            .args(["-u", "-c", include_str!("routed_network_fixture.py")])
+            .args(["-I", "-u", "-c", include_str!("routed_network_fixture.py")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()?,
@@ -1036,9 +1036,7 @@ pub fn test_routed_udp(disk: &Path) -> Result<()> {
         .stdout
         .take()
         .ok_or("missing network fixture output")?;
-    let mut port = String::new();
-    BufReader::new(stdout).read_line(&mut port)?;
-    let port = port.trim().parse::<u16>()?;
+    let port = crate::fixture_line(stdout)?.trim().parse::<u16>()?;
     let mut command = qemu(disk, 128)?;
     crate::attach_network(
         &mut command,

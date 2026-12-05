@@ -1,6 +1,5 @@
 use std::{
     fs,
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -84,7 +83,7 @@ impl Fixture {
             fixture.certificates(root, leaf)?;
         }
         let mut server = Command::new("python3")
-            .args(["-u", "-c", include_str!("https_fixture.py")])
+            .args(["-I", "-u", "-c", include_str!("https_fixture.py")])
             .current_dir(&fixture.directory)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -94,8 +93,7 @@ impl Fixture {
             .take()
             .ok_or("HTTPS fixture lost its stdout")?;
         fixture.server = Some(server);
-        let mut ports = String::new();
-        BufReader::new(stdout).read_line(&mut ports)?;
+        let ports = crate::fixture_line(stdout)?;
         let (trusted, rogue) = ports
             .trim()
             .split_once(' ')

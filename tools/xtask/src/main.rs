@@ -3,10 +3,11 @@ use std::{
     env,
     error::Error,
     fs,
-    io::Read,
+    io::{BufRead, BufReader, Read},
     ops::Range,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -1523,4 +1524,23 @@ fn run_console(
         attach_network(&mut command, backend);
     }
     checked(command.args(["-serial", "mon:stdio"]))
+}
+
+/// Read the first line a test fixture prints, such as its listening port.
+/// A fixture that never reports fails the test instead of blocking it; the
+/// caller's guard then kills the fixture, which ends the reader thread.
+pub(crate) fn fixture_line(stdout: ChildStdout) -> Result<String> {
+    const LIMIT: Duration = Duration::from_secs(30);
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+        let _ = sender.send(result);
+    });
+    match receiver.recv_timeout(LIMIT) {
+        Ok(Ok(line)) if !line.is_empty() => Ok(line),
+        Ok(Ok(_)) => Err("test fixture exited before reporting".into()),
+        Ok(Err(error)) => Err(error.into()),
+        Err(_) => Err(format!("test fixture did not report within {} s", LIMIT.as_secs()).into()),
+    }
 }

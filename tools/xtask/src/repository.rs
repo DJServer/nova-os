@@ -1,7 +1,7 @@
 use std::{
     fmt::Write as _,
     fs,
-    io::{BufRead as _, BufReader, Read as _, Write as _},
+    io::{Read as _, Write as _},
     os::unix::fs::DirBuilderExt as _,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -553,7 +553,7 @@ fn test_fetch(
     let requests = scratch.0.join("requests.log");
     let mut server = FixtureServer(
         Command::new("python3")
-            .args(["-u", "-c", include_str!("repository_fixture.py")])
+            .args(["-I", "-u", "-c", include_str!("repository_fixture.py")])
             .arg(&web_root)
             .arg(&cert)
             .arg(&cert_key)
@@ -563,8 +563,7 @@ fn test_fetch(
             .spawn()?,
     );
     let stdout = server.0.stdout.take().ok_or("missing TLS fixture output")?;
-    let mut port = String::new();
-    BufReader::new(stdout).read_line(&mut port)?;
+    let port = crate::fixture_line(stdout)?;
     let base = format!("https://127.0.0.1:{}", port.trim().parse::<u16>()?);
 
     let fetch = |directory: &str, disk: &Path| -> Result<()> {

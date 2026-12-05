@@ -17,7 +17,7 @@ pub fn build() -> Result<()> {
     verify_ordinary_boot(&disk, true)?;
     checked(
         Command::new("python3")
-            .arg("tools/pack_release.py")
+            .args(["-I", "tools/pack_release.py"])
             .arg(env!("CARGO_PKG_VERSION"))
             .arg(disk)
             .arg(artifact("nova-kernel", None))
