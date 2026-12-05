@@ -222,3 +222,36 @@ fn oversized_inventory_is_rejected_without_truncation() {
     let image = fixture(&records, true);
     assert_eq!(discover(&image, 0), Err(Error::TooManyProcessors));
 }
+
+#[test]
+fn xapic_mmio_requires_a_page_outside_named_allocations() {
+    use nova_abi::{FRAME_SIZE, Region};
+
+    let base = 0xfee0_0000;
+    let region = |address, length, kind| Region {
+        base: address,
+        length,
+        kind,
+    };
+    assert!(acpi::xapic_page_available(base, &[]));
+    assert!(acpi::xapic_page_available(
+        base,
+        &[region(base, FRAME_SIZE, 1)]
+    ));
+    for kind in [0, 2, 3, 4, 5, 6, 7] {
+        assert!(!acpi::xapic_page_available(
+            base,
+            &[region(base + FRAME_SIZE - 1, 1, kind)]
+        ));
+    }
+    assert!(acpi::xapic_page_available(
+        base,
+        &[
+            region(base - FRAME_SIZE, FRAME_SIZE, 0),
+            region(base + FRAME_SIZE, FRAME_SIZE, 7),
+        ]
+    ));
+    for address in [0, base + 1, 1 << 52, u64::MAX - FRAME_SIZE + 1] {
+        assert!(!acpi::xapic_page_available(address, &[]));
+    }
+}

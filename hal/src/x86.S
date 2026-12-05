@@ -97,6 +97,20 @@ nova_user_exit_stub:
     call \handler
 .endm
 
+.global nova_ap_wake_stub
+nova_ap_wake_stub:
+    CALL_WITH_USER_CONTEXT nova_ap_wake_handler
+    jmp .Lrestore_user_context
+
+.global nova_ap_timer_stub
+nova_ap_timer_stub:
+    CALL_WITH_USER_CONTEXT nova_ap_timer_handler
+    jmp .Lrestore_user_context
+
+.global nova_ap_spurious_stub
+nova_ap_spurious_stub:
+    iretq
+
 .global nova_timer_stub
 nova_timer_stub:
     CALL_WITH_USER_CONTEXT nova_timer_handler

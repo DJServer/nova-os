@@ -88,6 +88,7 @@ struct PrivateState {
     framebuffer: Option<BootFramebuffer>,
     rsdp: Option<u64>,
     multiprocessor: Option<nova_boot::mp::Handoff>,
+    local_apic: Option<u64>,
     #[cfg(feature = "serial-console")]
     network_dma: Option<u64>,
     #[cfg(feature = "serial-console")]
@@ -129,6 +130,14 @@ pub unsafe extern "C" fn _start() -> ! {
     let secondary_count = multiprocessor
         .as_ref()
         .map_or(0, |handoff| handoff.secondaries().count());
+    let local_apic = if secondary_count == 0 {
+        None
+    } else {
+        // SAFETY: This is the BSP at ring zero. Capture only the enabled
+        // xAPIC aperture, and exclude all described RAM and live framebuffer.
+        unsafe { x86::lapic::enabled_xapic_base() }
+            .filter(|&base| nova_abi::acpi::xapic_page_available(base, boot.regions))
+    };
     let module_storage = &raw mut USER_MODULE;
     // SAFETY: This is the BSP's only write to disjoint kernel-owned storage.
     // The trusted Limine module bytes still have their loader mapping here.
@@ -182,6 +191,7 @@ pub unsafe extern "C" fn _start() -> ! {
             boot.direct_map_offset,
             framebuffer,
             secondary_count,
+            local_apic,
         )
     }
     .expect("cannot build private page tables");
@@ -206,6 +216,7 @@ pub unsafe extern "C" fn _start() -> ! {
             framebuffer,
             rsdp,
             multiprocessor,
+            local_apic,
             #[cfg(feature = "serial-console")]
             network_dma: console::network_dma(&boot.kernel),
             #[cfg(feature = "serial-console")]
@@ -249,6 +260,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         framebuffer,
         rsdp,
         multiprocessor,
+        local_apic,
         #[cfg(feature = "serial-console")]
         network_dma,
         #[cfg(feature = "serial-console")]
@@ -271,6 +283,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
             root,
             topology.as_ref(),
             multiprocessor.as_ref(),
+            local_apic,
             &mut serial,
         )
     };

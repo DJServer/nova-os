@@ -2,6 +2,7 @@ use core::arch::asm;
 
 use super::{
     AlignedTss, DOUBLE_FAULT_IST, GDT_ENTRIES, Gate, TableRegister, TaskStateSegment, gdt_for_tss,
+    lapic::{SPURIOUS_VECTOR, TIMER_VECTOR, WAKE_VECTOR},
     nova_load_descriptor_tables,
 };
 
@@ -28,6 +29,9 @@ unsafe extern "C" {
     fn nova_ap_stop() -> !;
     fn nova_ap_guard_fault();
     fn nova_ap_probe_guard(address: u64) -> u64;
+    fn nova_ap_wake_stub();
+    fn nova_ap_timer_stub();
+    fn nova_ap_spurious_stub();
 }
 
 /// # Safety
@@ -38,6 +42,13 @@ pub unsafe fn prepare_idt() {
         [Gate::for_handler(nova_ap_stop as *const () as u64, DOUBLE_FAULT_IST, 0); VECTORS];
     gates[PAGE_FAULT] =
         Gate::for_handler(nova_ap_guard_fault as *const () as u64, DOUBLE_FAULT_IST, 0);
+    for (vector, handler) in [
+        (WAKE_VECTOR, nova_ap_wake_stub as *const ()),
+        (TIMER_VECTOR, nova_ap_timer_stub as *const ()),
+        (SPURIOUS_VECTOR, nova_ap_spurious_stub as *const ()),
+    ] {
+        gates[usize::from(vector)] = Gate::for_handler(handler as u64, DOUBLE_FAULT_IST, 0);
+    }
     // SAFETY: The BSP is the only owner until AP release.
     unsafe { (&raw mut IDT).write(gates) };
 }
@@ -87,4 +98,13 @@ pub fn interrupts_masked() -> bool {
     // SAFETY: PUSHFQ and POP read the local flags without changing them.
     unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
     flags & (1 << 9) == 0
+}
+
+/// # Safety
+/// The local APIC gates and event slot must be live. Invoke in ring zero
+/// with IF clear, and retain that state on return.
+pub unsafe fn idle_interruptible() {
+    // SAFETY: STI's interrupt shadow makes entry to HLT indivisible with
+    // respect to maskable interrupts. The caller handles pending events first.
+    unsafe { asm!("sti", "hlt", "cli", options(nostack)) };
 }

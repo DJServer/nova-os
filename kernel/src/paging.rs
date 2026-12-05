@@ -24,6 +24,7 @@ const DIRTY: u64 = 1 << 6;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const FRAMEBUFFER_ADDRESS: u64 = 0xffff_fe80_0000_0000;
+pub const LOCAL_APIC_ADDRESS: usize = 0xffff_fe00_0000_0000;
 const WINDOW_TABLE_ADDRESS: u64 = 0xffff_ff00_0000_0000;
 pub const FRAME_WINDOW_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + FRAME_SIZE;
 pub fn framebuffer_virtual(physical: u64) -> u64 {
@@ -609,6 +610,7 @@ impl KernelPageTables {
         direct_map: u64,
         framebuffer: Option<BootFramebuffer>,
         secondary_count: usize,
+        local_apic: Option<u64>,
     ) -> Result<Self, &'static str> {
         let start = (&raw const __nova_kernel_start).addr() as u64;
         let text = (&raw const __nova_text_start).addr() as u64;
@@ -674,6 +676,14 @@ impl KernelPageTables {
                     WRITE | NO_EXECUTE | UNCACHEABLE,
                 )?;
             }
+        }
+        if let Some(physical) = local_apic {
+            builder.map(
+                root,
+                LOCAL_APIC_ADDRESS as u64,
+                physical,
+                WRITE | NO_EXECUTE | UNCACHEABLE,
+            )?;
         }
         let mut upper = [0; 256];
         // SAFETY: The initialized bootstrap root has 512 words and is still directly mapped.

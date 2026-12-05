@@ -47,6 +47,12 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path) -> Result<()> {
             .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
         verify_parked_aps(&boot, count)
             .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+        if count > 1 {
+            verify_ap_interrupts(&boot, count - 1)
+                .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+        } else if boot.lines().any(|line| line.starts_with("AP interrupts:")) {
+            return Err("single-CPU boot unexpectedly ran AP interrupt probes".into());
+        }
         let result = guest.command(b"cpus\r", 1)?;
         expect_ordered_lines(&result, &lines)
             .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
@@ -74,10 +80,9 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path) -> Result<()> {
         ],
     )
     .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
-    if boot
-        .lines()
-        .any(|line| line.starts_with("AP ") && line.contains(": parked root="))
-    {
+    if boot.lines().any(|line| {
+        line.starts_with("AP ") && (line.contains(": parked root=") || line.contains("wake-ipis="))
+    }) {
         return Err("a missing ACPI handoff still released an AP".into());
     }
     let result = guest.command(b"cpus\r", 1)?;
@@ -86,6 +91,14 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path) -> Result<()> {
     guest.send(b"halt\r")?;
     guest.exit(59)?;
     Ok(())
+}
+
+fn verify_ap_interrupts(boot: &str, ap_count: u32) -> Result<()> {
+    let series = (1..=ap_count).map(|apic| format!("AP {apic}: wake-ipis=2 one-shot-ticks=2."));
+    let summary = format!("AP interrupts: {ap_count}/{ap_count} completed 2 rounds.");
+    let expected: Vec<_> = series.chain(std::iter::once(summary)).collect();
+    let lines: Vec<_> = expected.iter().map(String::as_str).collect();
+    expect_ordered_lines(boot, &lines)
 }
 
 fn verify_parked_aps(boot: &str, count: u32) -> Result<()> {

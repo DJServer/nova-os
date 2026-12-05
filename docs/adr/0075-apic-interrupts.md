@@ -1,0 +1,9 @@
+# ADR 0075 — Wake secondary processors with xAPIC
+
+Use the existing xAPIC mode of the processors started by Limine. The BSP reads the enabled local APIC aperture from its APIC base MSR and maps one supervisor-only, uncacheable, NX page in the bootstrap root. The memory map must leave that physical page reserved or unlisted. Before use, the firmware's MADT address must match the aperture and each receiver must confirm the same enabled xAPIC base. APs retain their masked-interrupt park path when this validation fails. [Intel SDM, local APIC](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=409)
+
+Each AP masks its local interrupt sources, sets task priority to zero, and installs the spurious vector before enabling maskable interrupts. Its GS base names a permanent kernel event slot. The dedicated wake and timer gates run on that AP's IST, acknowledge the local APIC and publish their counters to the BSP. The spurious gate returns without EOI. APs enter interruptible idle through `sti; hlt; cli` so pending interrupts can wake them even if they arrive just before the halt.
+
+The BSP sends fixed physical-destination IPIs to ready APs using the local ICR and a bounded delivery-status poll. It preserves its previous spurious-register configuration and owns the PIT, PIC, devices and task scheduler throughout. Each wake makes the AP arm one one-shot timer with a divisor of 16 and an initial count of 250000. Startup diagnostics exercise two rounds, with at most one wake outstanding per AP and a bounded wait for each round. Completion requires the separate wake and timer counts to agree. [Intel SDM, ICR delivery status](https://www.intel.com/content/dam/support/us/en/documents/processors/pentium4/sb/25366821.pdf#page=352)
+
+This timer count is a hardware probe. Timer calibration, x2APIC, task dispatch on secondary CPUs, and cross-CPU TLB invalidation are follow-up work.

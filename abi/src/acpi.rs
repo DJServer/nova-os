@@ -8,6 +8,23 @@ const MADT_HEADER: usize = SDT_HEADER + 8;
 const RSDP_V1: usize = 20;
 const RSDP_V2: usize = 36;
 
+/// A hardware-reported xAPIC page can occupy reserved or unlisted space.
+/// Any overlap with a separately described allocation or device rejects it.
+pub fn xapic_page_available(address: u64, regions: &[crate::Region]) -> bool {
+    const RESERVED: u64 = 1; // Limine generic reserved memory.
+    let Some(end) = address.checked_add(crate::FRAME_SIZE) else {
+        return false;
+    };
+    address != 0
+        && address.is_multiple_of(crate::FRAME_SIZE)
+        && end <= 1 << 52
+        && !regions.iter().any(|region| {
+            region.kind != RESERVED
+                && region.base < end
+                && address < region.base.saturating_add(region.length)
+        })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Unreadable,

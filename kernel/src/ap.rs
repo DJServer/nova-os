@@ -8,9 +8,9 @@ use nova_abi::{
     acpi::{MAX_PROCESSORS, Topology},
 };
 use nova_boot::mp::{self, Handoff};
-use nova_hal::x86::{self, ap};
+use nova_hal::x86::{self, ap, lapic};
 
-use crate::paging::FrameWindow;
+use crate::paging::{FrameWindow, LOCAL_APIC_ADDRESS};
 
 const MAX_SECONDARIES: usize = MAX_PROCESSORS - 1;
 const PAGE: usize = FRAME_SIZE as usize;
@@ -20,6 +20,8 @@ const STARTING: u8 = 1;
 const PARKED: u8 = 2;
 const FAILED: u8 = 3;
 const POLL_LIMIT: usize = 50_000_000;
+const INTERRUPT_ROUNDS: u32 = 2;
+const TIMER_INITIAL_COUNT: u32 = 250_000;
 
 #[derive(Clone, Copy)]
 #[repr(C, align(4096))]
@@ -61,6 +63,7 @@ struct Launch {
     root: u64,
     apic_id: u32,
     base: u64,
+    local_apic: Option<u64>,
 }
 
 impl Launch {
@@ -78,6 +81,7 @@ struct Observation {
     rsp: u64,
     stack_guard_ist: u64,
     emergency_guard_ist: u64,
+    interruptible: bool,
 }
 
 struct Slot {
@@ -85,6 +89,7 @@ struct Slot {
     result: Observation,
     state: AtomicU8,
     descriptors: ap::Descriptors,
+    events: lapic::Events,
 }
 
 impl Slot {
@@ -94,14 +99,17 @@ impl Slot {
                 root: 0,
                 apic_id: 0,
                 base: 0,
+                local_apic: None,
             },
             result: Observation {
                 rsp: 0,
                 stack_guard_ist: 0,
                 emergency_guard_ist: 0,
+                interruptible: false,
             },
             state: AtomicU8::new(0),
             descriptors: ap::Descriptors::EMPTY,
+            events: lapic::Events::new(),
         }
     }
 }
@@ -119,6 +127,7 @@ pub unsafe fn launch(
     root: u64,
     topology: Option<&Topology>,
     handoff: Option<&Handoff>,
+    local_apic: Option<u64>,
     output: &mut impl Write,
 ) {
     let (Some(topology), Some(handoff)) = (topology, handoff) else {
@@ -141,6 +150,7 @@ pub unsafe fn launch(
         return;
     }
     let count = handoff.secondaries().count();
+    let local_apic = local_apic.filter(|&base| base == topology.local_apic_address);
     if count != 0 {
         // SAFETY: No AP has been released and the shared AP-only IDT is immutable afterward.
         unsafe { ap::prepare_idt() };
@@ -154,6 +164,7 @@ pub unsafe fn launch(
             root,
             apic_id: cpu.processor.apic_id,
             base,
+            local_apic,
         };
         // SAFETY: The BSP owns the slot until its release flag is published.
         unsafe { (&raw mut (*slot).launch).write(launch) };
@@ -183,6 +194,7 @@ pub unsafe fn launch(
         core::hint::spin_loop();
     }
     let mut parked = 0;
+    let mut receivers = 0_u64;
     for (index, cpu) in handoff.secondaries().enumerate() {
         // SAFETY: This slot is in bounds. PARKED publishes the AP's entire result.
         let slot = unsafe { slots.add(index) };
@@ -200,12 +212,95 @@ pub unsafe fn launch(
                 )
                 .unwrap();
                 parked += 1;
+                if result.interruptible {
+                    receivers |= 1 << index;
+                }
             }
             FAILED => writeln!(output, "AP {apic}: startup rejected.").unwrap(),
             _ => writeln!(output, "AP {apic}: startup timed out.").unwrap(),
         }
     }
     writeln!(output, "AP startup: {parked}/{count} parked.").unwrap();
+    if local_apic.is_some() && receivers != 0 {
+        // SAFETY: The BSP's enabled xAPIC base agrees with ACPI, the private
+        // root maps it uncacheable, and interrupts remain masked here.
+        let lapic = unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) };
+        // SAFETY: Only this BSP issues IPIs and the receiver mask names APs
+        // that have already published their interrupt readiness.
+        unsafe {
+            lapic.with_sender(|sender| probe_interrupts(sender, handoff, receivers, output));
+        }
+    } else if count != 0 {
+        writeln!(
+            output,
+            "AP interrupts: skipped (xAPIC or receivers unavailable)."
+        )
+        .unwrap();
+    }
+}
+
+fn probe_interrupts(
+    sender: &lapic::Sender<'_>,
+    handoff: &Handoff,
+    receivers: u64,
+    output: &mut impl Write,
+) {
+    let mut eligible = receivers;
+    for round in 1..=INTERRUPT_ROUNDS {
+        let mut pending = 0_u64;
+        for (index, cpu) in handoff.secondaries().enumerate() {
+            let bit = 1 << index;
+            if eligible & bit != 0 && sender.wake(cpu.processor.apic_id) {
+                pending |= bit;
+            }
+        }
+        eligible = pending;
+        for _ in 0..POLL_LIMIT {
+            let mut remaining = pending;
+            while remaining != 0 {
+                let index = remaining.trailing_zeros() as usize;
+                let bit = 1 << index;
+                if events(index).ticks() >= round {
+                    pending &= !bit;
+                }
+                remaining &= !bit;
+            }
+            if pending == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        eligible &= !pending;
+    }
+    let mut complete = 0;
+    for (index, cpu) in handoff.secondaries().enumerate() {
+        if receivers & (1 << index) == 0 {
+            continue;
+        }
+        let (wakes, ticks) = (events(index).wakes(), events(index).ticks());
+        if eligible & (1 << index) != 0 && wakes == INTERRUPT_ROUNDS && ticks == INTERRUPT_ROUNDS {
+            complete += 1;
+        }
+        writeln!(
+            output,
+            "AP {}: wake-ipis={wakes} one-shot-ticks={ticks}.",
+            cpu.processor.apic_id
+        )
+        .unwrap();
+    }
+    writeln!(
+        output,
+        "AP interrupts: {complete}/{} completed {INTERRUPT_ROUNDS} rounds.",
+        handoff.secondaries().count()
+    )
+    .unwrap();
+}
+
+fn events(index: usize) -> &'static lapic::Events {
+    assert!(index < MAX_SECONDARIES);
+    let slots = (&raw const SLOTS).cast::<Slot>();
+    // SAFETY: All event slots are permanently reserved and use atomic fields.
+    unsafe { &(*slots.add(index)).events }
 }
 
 unsafe extern "C" fn loader_entry(entry: *const mp::Entry) -> ! {
@@ -261,20 +356,48 @@ extern "C" fn private_entry(expected_root: u64, slot: *mut ()) -> ! {
             ap::probe_guard(emergency.start - FRAME_SIZE),
         )
     };
-    let status = if emergency.contains(&stack_guard_ist) && emergency.contains(&emergency_guard_ist)
-    {
-        PARKED
+    if !emergency.contains(&stack_guard_ist) || !emergency.contains(&emergency_guard_ist) {
+        // SAFETY: The slot state lives through the boot and is always atomic.
+        unsafe { (*slot).state.store(FAILED, Ordering::Release) };
+        nova_hal::halt();
+    }
+    // SAFETY: This AP is in ring zero and still has interrupts masked.
+    let physical_apic = unsafe { lapic::enabled_xapic_base() };
+    let lapic = if launch.local_apic.is_some() && physical_apic == launch.local_apic {
+        // SAFETY: Both CPUs confirmed the same enabled xAPIC aperture and the
+        // private root maps it uncacheable and supervisor-only.
+        Some(unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) })
     } else {
-        FAILED
+        None
     };
+    // SAFETY: The AP owns this persistent event slot. The BSP only reads counters.
+    let events = unsafe { &(*slot).events };
+    if let Some(lapic) = &lapic {
+        // SAFETY: The AP's IDT is active, GS is local, and IF is still clear.
+        unsafe { lapic.enable_receiver(events) };
+    }
     // SAFETY: This AP alone writes its result and publishes it to the BSP.
     unsafe {
         (&raw mut (*slot).result).write(Observation {
             rsp,
             stack_guard_ist,
             emergency_guard_ist,
+            interruptible: lapic.is_some(),
         });
-        (*slot).state.store(status, Ordering::Release);
+        (*slot).state.store(PARKED, Ordering::Release);
+    }
+    if let Some(lapic) = &lapic {
+        let mut seen = 0;
+        loop {
+            let wakes = events.wakes();
+            if wakes != seen {
+                seen = wakes;
+                lapic.arm_one_shot(TIMER_INITIAL_COUNT);
+            }
+            // SAFETY: IF is clear outside this window and the AP handlers
+            // only access its live local APIC and event counters.
+            unsafe { ap::idle_interruptible() };
+        }
     }
     nova_hal::halt();
 }
