@@ -96,6 +96,18 @@ impl TaskAddressSpace {
         frame_address(&self.frames, 0)
     }
 
+    pub(crate) fn claim_execution(&self, cpu: usize) -> bool {
+        self.residency.claim_execution(cpu)
+    }
+
+    pub(crate) fn release_execution(&self, cpu: usize) -> bool {
+        self.residency.release_execution(cpu)
+    }
+
+    pub(crate) fn execution_cpu(&self) -> Option<usize> {
+        self.residency.execution_cpu()
+    }
+
     pub(crate) fn pin_on(&self, cpu: usize) -> bool {
         self.residency.pin(cpu)
     }
@@ -111,6 +123,7 @@ impl TaskAddressSpace {
         self.residency.cpus()
     }
 
+    /// Permanently close this root after its execution owner and pins leave.
     pub(crate) fn retire(&self) -> bool {
         self.residency.retire()
     }

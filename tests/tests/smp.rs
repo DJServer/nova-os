@@ -100,3 +100,65 @@ fn concurrent_cpu_pins_keep_the_root_live() {
     assert_eq!(root.cpus(), 0);
     assert!(root.retire());
 }
+
+#[test]
+fn execution_ownership_survives_temporary_unpin_and_heap_edits() {
+    let root = Residency::new();
+    assert!(!root.claim_execution(64));
+    assert!(root.claim_execution(0));
+    assert!(!root.claim_execution(0));
+    assert!(!root.release_execution(64));
+    assert!(!root.release_execution(1));
+    assert!(root.pin(0));
+    assert!(root.unpin(0));
+    assert_eq!(root.cpus(), 0);
+    assert_eq!(root.execution_cpu(), Some(0));
+    assert!(!root.retire());
+    {
+        let _edit = root.edit().unwrap();
+        assert!(!root.pin(0));
+        assert!(!root.claim_execution(63));
+        assert!(!root.retire());
+    }
+    assert_eq!(root.execution_cpu(), Some(0));
+    assert!(root.release_execution(0));
+    assert!(root.claim_execution(63));
+    assert_eq!(root.execution_cpu(), Some(63));
+    assert!(!root.release_execution(0));
+    assert!(root.release_execution(63));
+    assert!(root.retire());
+    assert!(!root.claim_execution(0));
+    assert_eq!(root.execution_cpu(), None);
+}
+
+#[test]
+fn concurrent_dispatchers_can_claim_a_task_only_once() {
+    use std::{sync::Barrier, thread};
+
+    let root = Residency::new();
+    let start = Barrier::new(3);
+    let attempted = Barrier::new(3);
+    thread::scope(|scope| {
+        let claim = |cpu| {
+            let (root, start, attempted) = (&root, &start, &attempted);
+            scope.spawn(move || {
+                start.wait();
+                let owned = root.claim_execution(cpu);
+                attempted.wait();
+                owned
+            })
+        };
+        let bsp = claim(0);
+        let ap = claim(63);
+        start.wait();
+        attempted.wait();
+        let bsp_claimed = bsp.join().unwrap();
+        let ap_claimed = ap.join().unwrap();
+        assert_ne!(bsp_claimed, ap_claimed);
+        let owner = if bsp_claimed { 0 } else { 63 };
+        assert_eq!(root.execution_cpu(), Some(owner));
+        assert!(!root.retire());
+        assert!(root.release_execution(owner));
+    });
+    assert!(root.retire());
+}

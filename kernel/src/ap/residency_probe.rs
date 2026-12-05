@@ -3,11 +3,15 @@ use nova_abi::FrameAllocator;
 use nova_hal::x86::{self, lapic};
 
 use super::{POLL_LIMIT, ReadyAp, samples};
-use crate::paging::{FrameWindow, LOCAL_APIC_ADDRESS, TaskAddressSpace, TaskTemplate};
+use crate::{
+    paging::{FrameWindow, LOCAL_APIC_ADDRESS, TaskAddressSpace, TaskTemplate},
+    tasks::BOOTSTRAP_CPU_SLOT,
+};
 
 const ENTER: u64 = 1;
 const LEAVE: u64 = 2;
 const REJECTED: u64 = u64::MAX;
+const OWNED: u64 = u64::MAX - 1;
 
 // The BSP publishes this disposable space once. An incomplete handoff keeps
 // it and its frames here until shutdown, even if an AP still uses its root.
@@ -65,6 +69,12 @@ pub(crate) fn verify(
     assert_eq!(recycled + frames, allocator.recycled_frames());
     writeln!(
         output,
+        "Task ownership: BSP and AP {} excluded each other; BSP -> AP -> BSP verified.",
+        ap.id
+    )
+    .unwrap();
+    writeln!(
+        output,
         "Task residency: AP {} held root 0x{root:x}, retirement blocked, {frames} frames reclaimed after departure.",
         ap.id
     ).unwrap();
@@ -76,16 +86,38 @@ fn exercise(
     sender: &lapic::Sender<'_>,
     kernel_root: u64,
 ) -> Result<(), &'static str> {
+    if !space.claim_execution(BOOTSTRAP_CPU_SLOT) {
+        return Err("BSP could not claim the disposable task");
+    }
+    if request(ap, sender, ENTER)? != OWNED
+        || space.execution_cpu() != Some(BOOTSTRAP_CPU_SLOT)
+        || space.resident_cpus() != 0
+        || space.retire()
+    {
+        return Err("BSP ownership did not exclude the AP or retirement");
+    }
+    if !space.release_execution(BOOTSTRAP_CPU_SLOT) {
+        return Err("BSP could not release the task");
+    }
+
+    let ap_cpu = ap.index + 1;
     let loaded = request(ap, sender, ENTER)?;
-    if loaded != space.root() || space.resident_cpus() != 1 << (ap.index + 1) {
-        return Err("AP did not hold the disposable root");
+    if loaded != space.root()
+        || space.execution_cpu() != Some(ap_cpu)
+        || space.resident_cpus() != 1 << ap_cpu
+        || space.claim_execution(BOOTSTRAP_CPU_SLOT)
+    {
+        return Err("AP did not hold the disposable root exclusively");
     }
     if space.retire() {
         return Err("retirement accepted a pinned root");
     }
     let departed = request(ap, sender, LEAVE)?;
-    if departed != kernel_root || space.resident_cpus() != 0 {
+    if departed != kernel_root || space.resident_cpus() != 0 || space.execution_cpu().is_some() {
         return Err("AP did not leave the disposable root");
+    }
+    if !space.claim_execution(BOOTSTRAP_CPU_SLOT) || !space.release_execution(BOOTSTRAP_CPU_SLOT) {
+        return Err("BSP could not retake the task after the AP left");
     }
     Ok(())
 }
@@ -114,11 +146,18 @@ pub(super) unsafe fn command(operation: u64, cpu: usize, kernel_root: u64) -> u6
     // SAFETY: PCID is disabled and the AP is executing in ring zero.
     let previous = unsafe { x86::active_root() };
     match operation {
-        ENTER if previous == kernel_root && space.pin_on(cpu) => {
+        ENTER if previous == kernel_root => {
+            if !space.claim_execution(cpu) {
+                return OWNED;
+            }
+            if !space.pin_on(cpu) {
+                assert!(space.release_execution(cpu));
+                return REJECTED;
+            }
             // SAFETY: The disposable root preserves all AP supervisor mappings.
             unsafe { x86::switch_root(space.root()) };
         }
-        LEAVE if previous == space.root() => {
+        LEAVE if previous == space.root() && space.execution_cpu() == Some(cpu) => {
             // SAFETY: The AP returns to the original bootstrap root before
             // ending the pin, which flushes its task translations.
             unsafe {
@@ -126,6 +165,9 @@ pub(super) unsafe fn command(operation: u64, cpu: usize, kernel_root: u64) -> u6
                 if !space.unpin_after_switch(cpu) {
                     return REJECTED;
                 }
+            }
+            if !space.release_execution(cpu) {
+                return REJECTED;
             }
         }
         _ => return REJECTED,

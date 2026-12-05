@@ -24,7 +24,7 @@ mod vfs;
 pub const SERVICE_COUNT: usize = 2;
 pub const TASK_COUNT: usize = 2 * SERVICE_COUNT;
 const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642, 0x4e4f5643, 0x4e4f5644];
-const BOOTSTRAP_CPU_SLOT: usize = 0;
+pub(crate) const BOOTSTRAP_CPU_SLOT: usize = 0;
 
 const _: () = assert!(RECYCLED_FRAME_CAPACITY >= TASK_COUNT * MAX_TASK_FRAMES);
 
@@ -144,6 +144,7 @@ struct Runtime {
     #[cfg(feature = "serial-console")]
     vfs: nova_abi::vfs::Handles<'static, TASK_COUNT>,
     tasks: [Option<TaskAddressSpace>; TASK_COUNT],
+    current: Option<usize>,
     runnable: [Option<x86::UserContext>; TASK_COUNT],
     waiting_ipc: [Option<IpcWait>; TASK_COUNT],
     services: [ServiceState; SERVICE_COUNT],
@@ -171,17 +172,23 @@ struct IpcWait {
 }
 
 impl Runtime {
-    fn address_space(&self, root: u64) -> Option<&TaskAddressSpace> {
-        if root == self.programs.kernel_root {
-            return None;
+    fn index_for_root(&self, root: u64) -> usize {
+        self.tasks
+            .iter()
+            .position(|task| task.as_ref().is_some_and(|task| task.root() == root))
+            .expect("unknown task root")
+    }
+
+    fn task(&self, index: usize) -> &TaskAddressSpace {
+        self.tasks[index].as_ref().expect("missing live task")
+    }
+
+    fn release_current(&mut self) {
+        if let Some(index) = self.current.take() {
+            let task = self.task(index);
+            assert_eq!(task.resident_cpus() & (1 << BOOTSTRAP_CPU_SLOT), 0);
+            assert!(task.release_execution(BOOTSTRAP_CPU_SLOT));
         }
-        Some(
-            self.tasks
-                .iter()
-                .flatten()
-                .find(|task| task.root() == root)
-                .expect("unknown task root"),
-        )
     }
 
     fn take_runnable(&mut self, index: usize) -> Option<(u64, x86::UserContext)> {
@@ -288,6 +295,7 @@ pub unsafe fn start(
             #[cfg(feature = "serial-console")]
             vfs: nova_abi::vfs::Handles::new(),
             tasks: spaces,
+            current: None,
             runnable,
             waiting_ipc: [const { None }; TASK_COUNT],
             services: [const { ServiceState::Ready }; SERVICE_COUNT],
@@ -583,40 +591,73 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
 
 fn switch_user_frame(context: &mut x86::UserContext, root: u64, next: x86::UserContext) {
     *context = next;
-    switch_tracked_root(root);
+    schedule_root(root);
 }
 
 fn resume_task(root: u64, context: &x86::UserContext) -> ! {
-    switch_tracked_root(root);
+    schedule_root(root);
     // SAFETY: The context belongs to this live task. The tracked switch
     // already loaded its root, with the kernel stack preserved and IF masked.
     unsafe { x86::resume_user(context) }
 }
 
+fn schedule_root(root: u64) {
+    with_runtime_mut(|runtime| {
+        let index = runtime.index_for_root(root);
+        let incoming = runtime.task(index);
+        if runtime.current == Some(index) {
+            load_tracked_root(runtime, Some(incoming));
+            return;
+        }
+        assert!(
+            incoming.claim_execution(BOOTSTRAP_CPU_SLOT),
+            "task execution already owned"
+        );
+        load_tracked_root(runtime, Some(incoming));
+        runtime.release_current();
+        runtime.current = Some(index);
+    });
+}
+
 fn switch_tracked_root(root: u64) {
+    with_runtime(|runtime| {
+        let incoming = (root != runtime.programs.kernel_root).then(|| {
+            let task = runtime.task(runtime.current.expect("no current task"));
+            assert_eq!(task.root(), root);
+            task
+        });
+        load_tracked_root(runtime, incoming);
+    });
+}
+
+fn load_tracked_root(runtime: &Runtime, incoming: Option<&TaskAddressSpace>) {
     // SAFETY: The BSP runs these transitions in ring zero with IF masked.
     let previous = unsafe { x86::active_root() };
-    with_runtime(|runtime| {
-        let incoming = runtime.address_space(root);
-        let outgoing = runtime.address_space(previous);
-        if previous != root
-            && let Some(task) = incoming
-        {
+    let kernel_root = runtime.programs.kernel_root;
+    let root = incoming.map_or(kernel_root, TaskAddressSpace::root);
+    let outgoing = (previous != kernel_root).then(|| {
+        let task = runtime.task(runtime.current.expect("no current task"));
+        assert_eq!(task.root(), previous);
+        task
+    });
+    if let Some(task) = incoming {
+        assert_eq!(task.execution_cpu(), Some(BOOTSTRAP_CPU_SLOT));
+        if previous != root {
             assert!(
                 task.pin_on(BOOTSTRAP_CPU_SLOT),
                 "task root cannot be entered"
             );
         }
-        // SAFETY: Both known roots preserve the supervisor stack and PCID and
-        // global pages are disabled. The outgoing pin stays set through MOV CR3.
-        unsafe { x86::switch_root(root) };
-        if previous != root
-            && let Some(task) = outgoing
-        {
-            // SAFETY: CR3 now names the new root and has flushed this CPU.
-            assert!(unsafe { task.unpin_after_switch(BOOTSTRAP_CPU_SLOT) });
-        }
-    });
+    }
+    // SAFETY: Both known roots preserve the supervisor stack and PCID and
+    // global pages are disabled. The outgoing pin stays set through MOV CR3.
+    unsafe { x86::switch_root(root) };
+    if previous != root
+        && let Some(task) = outgoing
+    {
+        // SAFETY: CR3 now names the new root and has flushed this CPU.
+        assert!(unsafe { task.unpin_after_switch(BOOTSTRAP_CPU_SLOT) });
+    }
 }
 
 pub fn block_for_ipc(
@@ -830,13 +871,10 @@ fn reclaim(serial: &mut Serial, index: usize) {
     let slot = &raw mut RUNTIME;
     // SAFETY: This is the only mutable borrow in this serialized retire path.
     let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
-    assert!(
-        runtime.tasks[index]
-            .as_ref()
-            .expect("task already retired")
-            .retire(),
-        "cannot retire a resident task root"
-    );
+    if runtime.current == Some(index) {
+        runtime.release_current();
+    }
+    assert!(runtime.task(index).retire(), "task root still in use");
     let task = runtime.tasks[index].take().expect("task already retired");
     #[cfg(feature = "serial-console")]
     runtime.vfs.retire(index);
@@ -1053,12 +1091,12 @@ pub fn current_task(frame_rsp: u64) -> (usize, u64) {
     // SAFETY: The ring-zero trap handler runs with PCID disabled.
     let root = unsafe { x86::active_root() };
     let index = with_runtime(|runtime| {
-        runtime.tasks.iter().position(|task| {
-            task.as_ref().is_some_and(|task| {
-                task.root() == root && task.resident_cpus() & (1 << BOOTSTRAP_CPU_SLOT) != 0
-            })
-        })
-    })
-    .expect("unexpected task CR3");
+        let index = runtime.current.expect("trap without current task");
+        let task = runtime.task(index);
+        assert_eq!(task.execution_cpu(), Some(BOOTSTRAP_CPU_SLOT));
+        assert_eq!(task.root(), root);
+        assert_ne!(task.resident_cpus() & (1 << BOOTSTRAP_CPU_SLOT), 0);
+        index
+    });
     (index, root)
 }

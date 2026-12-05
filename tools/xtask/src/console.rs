@@ -57,7 +57,7 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
         } else if boot.lines().any(|line| {
             line.starts_with("AP interrupts:")
                 || line.starts_with("Shared TLB:")
-                || line.starts_with("Task residency:")
+                || is_task_probe_line(line)
         }) {
             return Err("single-CPU boot unexpectedly ran AP interrupt probes".into());
         }
@@ -90,7 +90,7 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
     .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
     if boot.lines().any(|line| {
         line.starts_with("Shared TLB:")
-            || line.starts_with("Task residency:")
+            || is_task_probe_line(line)
             || (line.starts_with("AP ")
                 && (line.contains(": parked root=") || line.contains("wake-ipis=")))
     }) {
@@ -117,7 +117,7 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
     {
         return Err("an incomplete shootdown recycled the probe frames".into());
     }
-    if boot.lines().any(|line| line.starts_with("Task residency:")) {
+    if boot.lines().any(is_task_probe_line) {
         return Err("task residency probe ran after an incomplete shootdown".into());
     }
     verify_cpu_demo(&mut guest, &boot, 1)?;
@@ -126,7 +126,15 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
     Ok(())
 }
 
+fn is_task_probe_line(line: &str) -> bool {
+    line.starts_with("Task residency:") || line.starts_with("Task ownership:")
+}
+
 fn verify_task_residency(boot: &str) -> Result<()> {
+    expect_ordered_lines(
+        boot,
+        &["Task ownership: BSP and AP 1 excluded each other; BSP -> AP -> BSP verified."],
+    )?;
     let evidence = serial_value(boot, "Task residency: AP 1 held root ")?;
     let (root, evidence) = evidence
         .split_once(", retirement blocked, ")

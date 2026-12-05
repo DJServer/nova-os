@@ -1,24 +1,60 @@
-//! CPU pin tracking and single-request interprocessor mailboxes.
+//! Task execution ownership, CPU pin tracking, and interprocessor mailboxes.
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
-const CPU_SLOTS: u8 = 64;
-const EDITING: u8 = CPU_SLOTS + 1;
-const RETIRED: u8 = CPU_SLOTS + 2;
+const CPU_SLOTS: u16 = 64;
+const EDITING: u16 = CPU_SLOTS + 1;
+const RETIRED: u16 = CPU_SLOTS + 2;
+const PIN_STATE_MASK: u16 = 0xff;
+const OWNER_SHIFT: u32 = 8;
 
-/// Active CPU pins and the exclusive edit and retirement gate for one root.
-/// A pin covers the entire hardware transition, not just the active CR3.
+/// Execution owner, hardware pins, and the lifetime gate for one task root.
+/// The owner survives temporary switches to the bootstrap root. Pins cover
+/// the hardware transition and independently exclude edits and retirement.
 pub struct Residency {
-    state: AtomicU8,
+    // The low byte contains the pin count or lifecycle state. The high byte
+    // is zero or the logical execution owner's slot plus one.
+    state: AtomicU16,
     cpus: AtomicU64,
 }
 
 impl Residency {
     pub const fn new() -> Self {
         Self {
-            state: AtomicU8::new(0),
+            state: AtomicU16::new(0),
             cpus: AtomicU64::new(0),
         }
+    }
+
+    /// Claim the task's single execution context before running it.
+    pub fn claim_execution(&self, cpu: usize) -> bool {
+        if cpu >= usize::from(CPU_SLOTS) {
+            return false;
+        }
+        let owner = (cpu as u16 + 1) << OWNER_SHIFT;
+        self.state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state < EDITING).then_some(state | owner)
+            })
+            .is_ok()
+    }
+
+    /// Publish that the owner has saved or discarded the context and stopped
+    /// executing the task. Its hardware pin is released separately.
+    pub fn release_execution(&self, cpu: usize) -> bool {
+        if cpu >= usize::from(CPU_SLOTS) {
+            return false;
+        }
+        let owner = cpu as u16 + 1;
+        self.state
+            .try_update(Ordering::Release, Ordering::Relaxed, |state| {
+                (state >> OWNER_SHIFT == owner).then_some(state & PIN_STATE_MASK)
+            })
+            .is_ok()
+    }
+
+    pub fn execution_cpu(&self) -> Option<usize> {
+        usize::from(self.state.load(Ordering::Acquire) >> OWNER_SHIFT).checked_sub(1)
     }
 
     /// Reserve the root before the CPU loads it.
@@ -31,7 +67,7 @@ impl Residency {
         if self
             .state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state < CPU_SLOTS).then_some(state + 1)
+                (state & PIN_STATE_MASK < CPU_SLOTS).then_some(state + 1)
             })
             .is_err()
         {
@@ -66,7 +102,9 @@ impl Residency {
 
     pub fn edit(&self) -> Option<Edit<'_>> {
         self.state
-            .compare_exchange(0, EDITING, Ordering::AcqRel, Ordering::Acquire)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & PIN_STATE_MASK == 0).then_some(state | EDITING)
+            })
             .ok()
             .map(|_| Edit { residency: self })
     }
@@ -94,7 +132,9 @@ pub struct Edit<'a> {
 
 impl Drop for Edit<'_> {
     fn drop(&mut self) {
-        self.residency.state.store(0, Ordering::Release);
+        self.residency
+            .state
+            .fetch_and(!PIN_STATE_MASK, Ordering::Release);
     }
 }
 
