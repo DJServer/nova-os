@@ -5,6 +5,7 @@ use core::{
     ops::Range,
 };
 
+use nova_abi::net::arp;
 use nova_hal::virtio_net::{self, DmaMemory, FRAME_CAPACITY, QueueError, QueueSession, Queues};
 
 mod dns;
@@ -78,9 +79,6 @@ impl Config {
 
 const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
-const ARP_ETHERNET_IPV4: [u8; 8] = [0x08, 0x06, 0, 1, 0x08, 0, 6, 4];
-const REQUEST: [u8; 2] = [0, 1];
-const REPLY: [u8; 2] = [0, 2];
 const RECEIVE_BUDGET: usize = 2_000_000;
 
 // Only the BSP's boot console hands this reserved storage to Virtio. It remains
@@ -196,45 +194,34 @@ fn resolve(
     local: Ipv4Addr,
     peer: Ipv4Addr,
 ) -> Result<Option<[u8; 6]>, QueueError> {
-    let mut request = [0; 60];
-    request[..6].fill(0xff);
-    request[6..12].copy_from_slice(&mac);
-    request[12..20].copy_from_slice(&ARP_ETHERNET_IPV4);
-    request[20..22].copy_from_slice(&REQUEST);
-    request[22..28].copy_from_slice(&mac);
-    request[28..32].copy_from_slice(&local.octets());
-    request[38..42].copy_from_slice(&peer.octets());
-    queues.transmit(&request)?;
-    wait_for(queues, |frame| arp_reply(frame, mac, local, peer))
+    queues.transmit(&arp::request(mac, local, peer))?;
+    wait_for(queues, Some((mac, local)), |frame| {
+        arp::reply_from(frame, mac, local, peer)
+    })
 }
 
+/// Poll for a frame that `parse` accepts. Once the guest holds an address,
+/// pass it as `local` so that ARP requests for it are answered meanwhile and
+/// peers whose cache entry expired can still reach the guest.
 fn wait_for<T>(
     queues: &mut Queues,
+    local: Option<([u8; 6], Ipv4Addr)>,
     mut parse: impl FnMut(&[u8]) -> Option<T>,
 ) -> Result<Option<T>, QueueError> {
     let mut response = [0; FRAME_CAPACITY];
     for _ in 0..RECEIVE_BUDGET {
-        if let Some(length) = queues.receive(&mut response)?
-            && let Some(value) = parse(&response[..length])
-        {
-            return Ok(Some(value));
+        if let Some(length) = queues.receive(&mut response)? {
+            let frame = &response[..length];
+            if let Some(value) = parse(frame) {
+                return Ok(Some(value));
+            }
+            if let Some((mac, address)) = local
+                && let Some(reply) = arp::answer(frame, mac, address)
+            {
+                queues.transmit(&reply)?;
+            }
         }
         spin_loop();
     }
     Ok(None)
-}
-
-fn arp_reply(frame: &[u8], mac: [u8; 6], local: Ipv4Addr, peer: Ipv4Addr) -> Option<[u8; 6]> {
-    let frame = frame.get(..42)?;
-    let sender: [u8; 6] = frame[22..28].try_into().ok()?;
-    (frame[..6] == mac
-        && frame[6..12] == sender
-        && sender != [0; 6]
-        && sender[0] & 1 == 0
-        && frame[12..20] == ARP_ETHERNET_IPV4
-        && frame[20..22] == REPLY
-        && frame[28..32] == peer.octets()
-        && frame[32..38] == mac
-        && frame[38..42] == local.octets())
-    .then_some(sender)
 }

@@ -118,7 +118,7 @@ pub(super) fn acquire(
     };
 
     queues.transmit(&dhcp_frame(transaction, None))?;
-    let Some(offer) = super::wait_for(queues, |frame| {
+    let Some(offer) = super::wait_for(queues, None, |frame| {
         reply(frame, transaction).filter(|offer| offer.kind == dhcp::Kind::Offer)
     })?
     else {
@@ -129,7 +129,7 @@ pub(super) fn acquire(
         transaction,
         Some((offer.assigned, offer.server)),
     ))?;
-    let Some(ack) = super::wait_for(queues, |frame| {
+    let Some(ack) = super::wait_for(queues, None, |frame| {
         reply(frame, transaction).filter(|ack| {
             ack.server == offer.server
                 && (ack.kind == dhcp::Kind::Nak
@@ -242,7 +242,7 @@ fn echo(
     let sum = net::checksum(icmp);
     icmp[2..4].copy_from_slice(&sum.to_be_bytes());
     queues.transmit(&frame)?;
-    let answer = super::wait_for(queues, |frame| {
+    let answer = super::wait_for(queues, Some((mac, local)), |frame| {
         let header = frame.get(..ETHERNET)?;
         if header[..6] != mac || header[6..12] != peer_mac || header[12..14] != [8, 0] {
             return None;

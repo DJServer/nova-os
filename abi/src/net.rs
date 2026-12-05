@@ -1,5 +1,6 @@
 use core::net::Ipv4Addr;
 
+pub mod arp;
 pub mod dhcp;
 pub mod dns;
 pub mod tcp;

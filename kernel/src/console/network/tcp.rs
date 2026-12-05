@@ -298,7 +298,7 @@ impl Link {
         queues: &mut Queues,
         mut accept: impl FnMut(Header, usize) -> bool,
     ) -> Result<Option<Incoming>, QueueError> {
-        super::wait_for(queues, |frame| {
+        super::wait_for(queues, Some((self.mac, *self.local.ip())), |frame| {
             let ethernet = frame.get(..ETHERNET)?;
             if ethernet[..6] != self.mac
                 || ethernet[6..12] != self.peer_mac

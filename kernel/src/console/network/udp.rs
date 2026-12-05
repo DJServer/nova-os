@@ -65,7 +65,7 @@ pub(super) fn datagram(
     segment[6..8].copy_from_slice(&sum.to_be_bytes());
     queues.transmit(&frame[..end.max(60)])?;
 
-    let reply = super::wait_for(queues, |frame| {
+    let reply = super::wait_for(queues, Some((mac, lease.address)), |frame| {
         let header = frame.get(..ETHERNET)?;
         if header[..6] != mac || header[6..12] != peer_mac || header[12..14] != [8, 0] {
             return None;
