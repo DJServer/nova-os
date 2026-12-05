@@ -13,6 +13,7 @@ core::arch::global_asm!(
     scheduler = const cfg!(feature = "scheduler-probe") as u8,
     multi_service = const !cfg!(any(
         feature = "sync-ipc-probe",
+        feature = "user-fpu-probe",
         feature = "service-fault-probe",
         feature = "service-restart-probe",
         feature = "ipc-wait-probe",
@@ -20,7 +21,7 @@ core::arch::global_asm!(
         feature = "ipc-wait-cancel-probe"
     )) as u8,
     multi_fault = const cfg!(feature = "multi-service-probe") as u8,
-    sync = const cfg!(feature = "sync-ipc-probe") as u8,
+    sync = const cfg!(any(feature = "sync-ipc-probe", feature = "user-fpu-probe")) as u8,
     wait_peer = const cfg!(any(feature = "ipc-wait-probe", feature = "ipc-wait-cancel-probe")) as u8,
     wait_fault = const cfg!(feature = "ipc-wait-fault-probe") as u8,
     wait_cancel = const cfg!(feature = "ipc-wait-cancel-probe") as u8,

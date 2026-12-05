@@ -20,7 +20,7 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 | User writes ELF text, 128 MiB | The user write faults with error `0x7`, CR2 equal to the ELF entry and a frame on RSP0. | 43 |
 | User executes ELF data, 128 MiB | Instruction fetch from initialized data faults with error `0x15`, saved RIP and CR2 equal to the data address and a frame on RSP0. | 43 |
 | Invalid user ELF, 128 MiB | Replace the FAT module with a short invalid file. The kernel reports an unsupported ELF header before creating any task. | 49 |
-| User floating-point state, 128 MiB | The first user task's FNINIT raises vector 7 and both sets of private frames are retired. | 37 |
+| User floating-point state, 128 MiB | The client and service start with clean x87 and SSE state. They keep distinct x87 values, control words, XMM0, XMM15 and MXCSR through synchronous dispatch and IPC. | 41 |
 | Timer scheduling, 128 MiB | CPU-bound client and service alternate under IRQ0 while preserving registers, flags, private data and stacks. The service exits and the client resumes with reply 42. | 51 |
 | Blocking IPC delivery, 128 MiB | The service sleeps waiting for request 41 and the client sleeps waiting for reply 42. Both resume with their saved stack, flags and registers. The client also checks denial and Would block. | 53 |
 | Blocking IPC service fault, 128 MiB | A user fault wakes the client with Closed. The replacement reuses the service root, rejects stale handles and wakes the client with reply 100 to request 99. | 53 |
@@ -88,6 +88,8 @@ Run `cargo xtask test-vfs-packages` for three 128 MiB guests with the signed rep
 The user-mode probes also require each retired task to return all its frames under the bootstrap root. The kernel allocates those exact frames again and reads all words before applying the normal first-map clear, then returns them to the pool. The permission probes must also reclaim the unstarted service.
 
 The test guest uses isa-debug-exit values from `0x10` through `0x1d`, with `0x1c` unused. QEMU reports twice the value plus one. Each run has a 60-second deadline. The supervisor kills and reaps overdue guests and rejects unexpected exits or serial results. Inspect `target/genesis/*.serial` after failures. For the ordinary image, the QEMU monitor's `info registers` reports the final CR3, task register, kernel stack address, CPL 0, HLT and cleared IF.
+
+Run `cargo xtask test-fpu-context` for the five synchronous dispatch, timer scheduling, and blocking IPC guests. The scheduler and blocking IPC probes preserve distinct floating-point values across switches. The fault-and-restart probe also checks that the replacement starts with clean state. See the [Milestone 078 acceptance record](milestones/078-fpu-context.md).
 
 The scheduler, blocking IPC and two-pair tests use QEMU's instruction-driven virtual clock so the number of guest instructions between timer deadlines does not depend on host speed. The scheduler test requires at least five alternating IRQ0 switches and verifies the roots and interrupted user RIPs. The IPC tests verify the order of waits, wakes, cancellation and revocation. See the [QEMU invocation reference](https://www.qemu.org/docs/master/system/invocation.html).
 

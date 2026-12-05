@@ -57,6 +57,10 @@ struct OwnedStream {
     data: crate::console::TcpStream,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Each pending child keeps its initial context in a fixed slot"
+)]
 enum State {
     Empty,
     Pending { id: u64, context: x86::UserContext },
@@ -918,6 +922,10 @@ fn report_revocation(serial: &mut Serial, grant: Option<Grant>) {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "A blocked wait returns the complete next frame without allocation"
+)]
 enum Wait {
     Ready(Completion),
     Switch(u64, x86::UserContext),

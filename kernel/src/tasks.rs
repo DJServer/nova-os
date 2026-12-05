@@ -154,6 +154,10 @@ struct Runtime {
 // The BSP owns this from program startup until the last task retires.
 static mut RUNTIME: Option<Runtime> = None;
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Each service keeps its blocking continuation inline in a fixed slot"
+)]
 enum ServiceState {
     Ready,
     BlockingClient(x86::UserContext),
@@ -292,9 +296,9 @@ pub unsafe fn start(
         }))
     };
     // SAFETY: The IRQ gates are installed and the BSP keeps IF clear in ring zero.
-    // The freestanding kernel target uses integer instructions only.
+    // All returning user entries preserve the legacy FP state.
     unsafe {
-        x86::require_integer_context();
+        x86::enable_user_floating_point();
         x86::start_timer();
     }
     writeln!(serial, "Scheduler: PIT IRQ0 at {} Hz", x86::TIMER_HZ).unwrap();

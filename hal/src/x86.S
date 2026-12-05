@@ -75,7 +75,7 @@ nova_user_exit_stub:
     push {user_exit}
     jmp .Lexception_common
 
-.macro CALL_WITH_USER_CONTEXT handler
+.macro CALL_WITH_CONTEXT handler, user=0
     // The 15 saved registers and five hardware slots align the Rust call.
     push rax
     push rcx
@@ -93,24 +93,33 @@ nova_user_exit_stub:
     push r14
     push r15
     cld
+    .if \user
+        sub rsp, {fx_state_size}
+        // Initialize bytes FXSAVE64 leaves untouched before Rust copies the frame.
+        mov rdi, rsp
+        xor eax, eax
+        mov ecx, {fx_state_size} / 8
+        rep stosq
+        fxsave64 [rsp]
+    .endif
     mov rdi, rsp
     call \handler
 .endm
 
 .global nova_ap_wake_stub
 nova_ap_wake_stub:
-    CALL_WITH_USER_CONTEXT nova_ap_wake_handler
-    jmp .Lrestore_user_context
+    CALL_WITH_CONTEXT nova_ap_wake_handler
+    jmp .Lrestore_registers
 
 .global nova_ap_timer_stub
 nova_ap_timer_stub:
-    CALL_WITH_USER_CONTEXT nova_ap_timer_handler
-    jmp .Lrestore_user_context
+    CALL_WITH_CONTEXT nova_ap_timer_handler
+    jmp .Lrestore_registers
 
 .global nova_ap_tlb_stub
 nova_ap_tlb_stub:
-    CALL_WITH_USER_CONTEXT nova_ap_tlb_handler
-    jmp .Lrestore_user_context
+    CALL_WITH_CONTEXT nova_ap_tlb_handler
+    jmp .Lrestore_registers
 
 .global nova_ap_spurious_stub
 nova_ap_spurious_stub:
@@ -118,7 +127,7 @@ nova_ap_spurious_stub:
 
 .global nova_timer_stub
 nova_timer_stub:
-    CALL_WITH_USER_CONTEXT nova_timer_handler
+    CALL_WITH_CONTEXT nova_timer_handler, 1
     jmp .Lrestore_user_context
 
 .global nova_spurious_pic_stub
@@ -128,23 +137,29 @@ nova_spurious_pic_stub:
 
 .global nova_user_ipc_stub
 nova_user_ipc_stub:
-    CALL_WITH_USER_CONTEXT nova_ipc_handler
+    CALL_WITH_CONTEXT nova_ipc_handler, 1
     jmp .Lrestore_user_context
 
 .global nova_run_service_stub
 nova_run_service_stub:
-    CALL_WITH_USER_CONTEXT nova_run_service_handler
+    CALL_WITH_CONTEXT nova_run_service_handler, 1
     jmp .Lrestore_user_context
 
 .global nova_console_write_stub
 nova_console_write_stub:
-    CALL_WITH_USER_CONTEXT nova_console_write_handler
+    CALL_WITH_CONTEXT nova_console_write_handler, 1
     jmp .Lrestore_user_context
 
 .global nova_task_control_stub
 nova_task_control_stub:
-    CALL_WITH_USER_CONTEXT nova_task_control_handler
+    CALL_WITH_CONTEXT nova_task_control_handler, 1
 .Lrestore_user_context:
+    // Clear x87 pointers on CPUs that leave them unchanged when restoring
+    // an image with no pending x87 exception.
+    fninit
+    fxrstor64 [rsp]
+    add rsp, {fx_state_size}
+.Lrestore_registers:
     pop r15
     pop r14
     pop r13
@@ -165,6 +180,7 @@ nova_task_control_stub:
 .global nova_resume_user
 nova_resume_user:
     mov rsi, rdi
+    and rsp, -16
     sub rsp, {context_words} * 8
     mov rdi, rsp
     mov ecx, {context_words}

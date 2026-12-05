@@ -81,6 +81,7 @@ See the [NovaOS 0.2.0 Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) for p
 | 075 Local APIC interrupts | Deliver directed wake IPIs and verify local one-shot timers on started APs. See the [acceptance record](milestones/075-apic-interrupts.md). |
 | 076 Shared page TLB shootdown | Synchronize one shared mapping and require every AP's acknowledgement before returning its frames to the allocator. See the [acceptance record](milestones/076-shared-tlb.md). |
 | 077 Task address-space residency | Track loaded task roots per CPU and make both page-table edits and frame reclamation exclusive with residency. Verify the retirement gate on an AP in QEMU. See the [acceptance record](milestones/077-address-space-residency.md). |
+| 078 User x87 and SSE context | Preserve independent floating-point and SSE state across task switches, and initialize fresh state on task creation and restart. See the [acceptance record](milestones/078-fpu-context.md). |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

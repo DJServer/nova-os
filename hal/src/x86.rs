@@ -13,6 +13,7 @@ core::arch::global_asm!(
     tss_selector = const TSS_SELECTOR,
     user_exit = const USER_EXIT_VECTOR,
     context_words = const size_of::<UserContext>() / size_of::<u64>(),
+    fx_state_size = const FX_STATE_SIZE,
 );
 
 const KERNEL_CODE: u16 = 0x08;
@@ -132,9 +133,10 @@ impl Gate {
 
 static mut IDT: [Gate; IDT_ENTRIES] = [Gate::EMPTY; IDT_ENTRIES];
 
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct UserContext {
+    fx: [u8; FX_STATE_SIZE],
     high_registers: [u64; 8],
     rdi: u64,
     rsi: u64,
@@ -149,17 +151,33 @@ pub struct UserContext {
     ss: u64,
 }
 
+// FXSAVE64 layout. Untouched bytes start at zero, including the empty x87
+// tag word and all register data. FCW and MXCSR have architectural defaults.
+const FX_STATE_SIZE: usize = 512;
+const INITIAL_FX_STATE: [u8; FX_STATE_SIZE] = {
+    let mut state = [0; FX_STATE_SIZE];
+    state[0] = 0x7f;
+    state[1] = 0x03;
+    state[24] = 0x80;
+    state[25] = 0x1f;
+    state
+};
+
 const _: () = {
-    assert!(size_of::<UserContext>() == 160);
-    assert!(offset_of!(UserContext, rip) == 120);
-    assert!(offset_of!(UserContext, rdx) == 96);
-    assert!(offset_of!(UserContext, rdi) == 64);
-    assert!(offset_of!(UserContext, rsi) == 72);
+    assert!(core::mem::align_of::<UserContext>() == 16);
+    assert!(size_of::<UserContext>() == FX_STATE_SIZE + 160);
+    assert!(offset_of!(UserContext, high_registers) == FX_STATE_SIZE);
+    assert!(offset_of!(UserContext, rip) == FX_STATE_SIZE + 120);
+    assert!(offset_of!(UserContext, cs) == FX_STATE_SIZE + 128);
+    assert!(offset_of!(UserContext, rdx) == FX_STATE_SIZE + 96);
+    assert!(offset_of!(UserContext, rdi) == FX_STATE_SIZE + 64);
+    assert!(offset_of!(UserContext, rsi) == FX_STATE_SIZE + 72);
 };
 
 impl UserContext {
     pub fn initial(entry: u64, stack: u64, task_id: u64, generation: u64) -> Self {
         Self {
+            fx: INITIAL_FX_STATE,
             high_registers: [0; 8],
             rdi: task_id,
             rsi: 0,
@@ -339,19 +357,54 @@ pub unsafe fn resume_user(context: &UserContext) -> ! {
 }
 
 /// # Safety
-/// Call in ring zero with interrupts masked. Kernel code and its toolchain
-/// must avoid floating-point and SIMD instructions once this is enabled.
-pub unsafe fn require_integer_context() {
-    // SAFETY: Set only CR0.MP and CR0.TS to trap user extended-state instructions
-    // with #NM until the kernel supports preserving that state.
+/// Call on the CPU that runs user tasks, in ring zero with interrupts
+/// masked. Returning user gates must save and restore the legacy FP state.
+pub unsafe fn enable_user_floating_point() {
+    const CR0_MP_NE: u64 = (1 << 1) | (1 << 5);
+    const CR0_EM_TS: u64 = (1 << 2) | (1 << 3);
+    const CR4_OSFXSR_OSXMMEXCPT: u64 = (1 << 9) | (1 << 10);
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    const EFER: u32 = 0xc000_0080;
+    const EFER_FFXSR: u32 = 1 << 14;
+
+    // SAFETY: These registers are available in long mode at CPL0. Enable
+    // x87 and SSE, and keep AVX and other XSAVE-managed state unavailable.
     unsafe {
         asm!(
-            "mov {status}, cr0",
-            "or {status}, 0xa",
-            "mov cr0, {status}",
-            status = out(reg) _,
+            "mov {control}, cr0",
+            "and {control}, {cr0_mask}",
+            "or {control}, {cr0_bits}",
+            "mov cr0, {control}",
+            "mov {control}, cr4",
+            "and {control}, {cr4_mask}",
+            "or {control}, {cr4_bits}",
+            "mov cr4, {control}",
+            control = out(reg) _,
+            cr0_mask = const !(CR0_EM_TS as i32),
+            cr0_bits = const CR0_MP_NE,
+            cr4_mask = const !(CR4_OSXSAVE as i32),
+            cr4_bits = const CR4_OSFXSR_OSXMMEXCPT,
             options(nostack),
-        )
+        );
+    }
+
+    // SAFETY: EFER is available in long mode. If the loader enabled AMD's
+    // fast FXSAVE mode, clear it so CPL0 saves and restores every XMM register.
+    unsafe {
+        asm!(
+            "rdmsr",
+            "test eax, {fast}",
+            "jz 2f",
+            "and eax, {mask}",
+            "wrmsr",
+            "2:",
+            in("ecx") EFER,
+            out("eax") _,
+            out("edx") _,
+            fast = const EFER_FFXSR,
+            mask = const !EFER_FFXSR,
+            options(nostack),
+        );
     }
 }
 

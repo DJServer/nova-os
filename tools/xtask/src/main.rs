@@ -545,18 +545,6 @@ fn verify_user(log: &str, kernel_root: u64, mode: Probe) -> Result<()> {
     ) {
         return verify_ipc_wait(log, kernel_root, first_root, mode);
     }
-    if mode == Probe::UserFpu {
-        let rip = hex(serial_value(log, "User FAULT: task=1 vector=7 rip=")?)?;
-        if !(user::TEXT_BASE..user::TEXT_BASE + FRAME_SIZE).contains(&rip)
-            || log.contains("Task 2:")
-            || log.contains("IPC: ")
-        {
-            return Err("the task did not trap before using floating-point state".into());
-        }
-        verify_reclaimed(log, 1, kernel_root, Some(first_root))?;
-        verify_reclaimed(log, 2, kernel_root, None)?;
-        return Ok(());
-    }
     if mode == Probe::ServiceRestart {
         return verify_service_restart(log, kernel_root, client);
     }
@@ -1057,7 +1045,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
         Probe::Frames => 33,
         Probe::Panic => 35,
         Probe::DoubleFault => 39,
-        Probe::UserExit => 41,
+        Probe::UserExit | Probe::UserFpu => 41,
         Probe::UserKernelRead | Probe::UserTextWrite | Probe::UserDataExecute => 43,
         Probe::ServiceFault => 45,
         Probe::ServiceRestart => 47,
@@ -1208,6 +1196,19 @@ fn vfs_probe_image() -> Result<(PathBuf, u64)> {
     Ok((image, fs::metadata(app)?.len()))
 }
 
+fn test_fpu_context() -> Result<()> {
+    for (feature, mode) in [
+        ("user-fpu-probe", Probe::UserFpu),
+        ("scheduler-probe", Probe::Scheduler),
+        ("ipc-wait-probe", Probe::IpcWait),
+        ("ipc-wait-fault-probe", Probe::IpcWaitFault),
+        ("ipc-wait-cancel-probe", Probe::IpcWaitCancel),
+    ] {
+        probe(&image(Some(feature))?, 128, mode)?;
+    }
+    Ok(())
+}
+
 fn test_vfs() -> Result<()> {
     let (image, app_bytes) = vfs_probe_image()?;
     console::test_vfs(&image, app_bytes)
@@ -1251,6 +1252,7 @@ fn main() -> Result<()> {
             "console" => run_console(&[], None, None, "none", None),
             "console-image" => image(Some("serial-console")).map(|_| ()),
             "test-vfs" => test_vfs(),
+            "test-fpu-context" => test_fpu_context(),
             "test-cpu-topology" => console::test_cpu_topology(
                 &image(Some("serial-console-probe"))?,
                 &image(Some("serial-console-no-rsdp-probe"))?,
@@ -1346,15 +1348,11 @@ fn main() -> Result<()> {
                     ("user-text-write-probe", Probe::UserTextWrite),
                     ("user-data-execute-probe", Probe::UserDataExecute),
                     ("invalid-user-elf-probe", Probe::InvalidUserElf),
-                    ("user-fpu-probe", Probe::UserFpu),
-                    ("scheduler-probe", Probe::Scheduler),
-                    ("ipc-wait-probe", Probe::IpcWait),
-                    ("ipc-wait-fault-probe", Probe::IpcWaitFault),
-                    ("ipc-wait-cancel-probe", Probe::IpcWaitCancel),
                     ("multi-service-probe", Probe::MultiService),
                 ] {
                     probe(&image(Some(feature))?, 128, mode)?;
                 }
+                test_fpu_context()?;
                 let console_image = image(Some("serial-console-probe"))?;
                 console::test(
                     &console_image,
@@ -1414,7 +1412,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-gpt, test-package-reclamation, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-fpu-context, test-gpt, test-package-reclamation, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
         },
         [task, root, output] if task == "https-client" => {
             https::build(&invoked_from.join(root), &invoked_from.join(output))

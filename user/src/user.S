@@ -62,7 +62,76 @@
     jne .Luser_failure
 .endm
 
+// These probes use explicit instructions because the Rust target uses soft float.
+.macro CHECK_INITIAL_FP
+    sub rsp, 512
+    fxsave64 [rsp]
+    cmp dword ptr [rsp], 0x037f
+    jne .Luser_failure
+    cmp byte ptr [rsp + 4], 0
+    jne .Luser_failure
+    cmp dword ptr [rsp + 24], 0x1f80
+    jne .Luser_failure
+    // Check the x87/MMX payload and all sixteen XMM registers.
+    mov ecx, 32
+.Linitial_fp\@:
+    cmp qword ptr [rsp + rcx], 0
+    jne .Luser_failure
+    add ecx, 8
+    cmp ecx, 416
+    jb .Linitial_fp\@
+    add rsp, 512
+.endm
+
+.macro SET_FP marker
+    mov eax, \marker
+    movd xmm0, eax
+    pshufd xmm0, xmm0, 0
+    not eax
+    movd xmm15, eax
+    pshufd xmm15, xmm15, 0
+    sub rsp, 8
+    mov dword ptr [rsp], \marker
+    fild dword ptr [rsp]
+    mov dword ptr [rsp], 0x1f80 | ((\marker & 3) << 13)
+    ldmxcsr [rsp]
+    mov word ptr [rsp], 0x037f | ((\marker & 3) << 10)
+    fldcw [rsp]
+    add rsp, 8
+.endm
+
+.macro CHECK_FP marker
+    mov eax, \marker
+    movd xmm1, eax
+    pshufd xmm1, xmm1, 0
+    pcmpeqd xmm1, xmm0
+    pmovmskb ecx, xmm1
+    cmp ecx, 0xffff
+    jne .Luser_failure
+    not eax
+    movd xmm1, eax
+    pshufd xmm1, xmm1, 0
+    pcmpeqd xmm1, xmm15
+    pmovmskb ecx, xmm1
+    cmp ecx, 0xffff
+    jne .Luser_failure
+    sub rsp, 8
+    stmxcsr [rsp]
+    cmp dword ptr [rsp], 0x1f80 | ((\marker & 3) << 13)
+    jne .Luser_failure
+    fnstcw [rsp]
+    cmp word ptr [rsp], 0x037f | ((\marker & 3) << 10)
+    jne .Luser_failure
+    fistp dword ptr [rsp]
+    cmp dword ptr [rsp], \marker
+    jne .Luser_failure
+    add rsp, 8
+.endm
+
 .macro WAIT_CONTEXT handle, status, marker
+.if {wait_peer} || {wait_fault}
+    SET_FP \marker
+.endif
     mov r11d, \marker
     push r11
     std
@@ -77,6 +146,9 @@
     jne .Luser_failure
     cmp r11d, \marker
     jne .Luser_failure
+.if {wait_peer} || {wait_fault}
+    CHECK_FP \marker
+.endif
 .endm
 
 .fill 16, 1, 0xcc
@@ -87,6 +159,9 @@ _start:
     cmp byte ptr [rip + .Ltask_byte], 0
     jne .Luser_failure
     mov byte ptr [rip + .Ltask_byte], dil
+.if {fpu} || {scheduler} || {wait_peer} || {wait_fault}
+    CHECK_INITIAL_FP
+.endif
 .if {kernel_read}
     movabs rax, 0xffffffff80000000
     mov al, byte ptr [rax]
@@ -96,12 +171,10 @@ _start:
 .elseif {data_execute}
     call .Lreturn_byte
     ud2
-.elseif {fpu}
-    fninit
-    ud2
 .elseif {scheduler}
     cmp edi, 1
     jne .Lscheduler_service
+    SET_FP 0x13572468
     IPC {send}, {send_handle}, {ok}, {request}
     mov eax, {start_async}
     int {run_service}
@@ -112,6 +185,7 @@ _start:
     cmp rax, {denied}
     jne .Luser_failure
     SPIN 2000000, 0x13572468
+    CHECK_FP 0x13572468
     cmp byte ptr [rip + .Ltask_byte], 1
     jne .Luser_failure
     IPC {receive}, {reply_receive_handle}, {ok}
@@ -121,6 +195,7 @@ _start:
     mov eax, 0x4e4f5641
     jmp .Luser_exit
 .Lscheduler_service:
+    SET_FP 0x24681357
     mov eax, {start_async}
     int {run_service}
     cmp rax, {denied}
@@ -128,6 +203,7 @@ _start:
     IPC {receive}, {receive_handle}, {ok}
     mov r13, rdx
     SPIN 850000, 0x24681357
+    CHECK_FP 0x24681357
     cmp byte ptr [rip + .Ltask_byte], 2
     jne .Luser_failure
     lea rsi, [r13 + 1]
@@ -481,12 +557,18 @@ _start:
     IPC {send}, {reply_send_handle}, {denied}, 9
     IPC {receive}, {reply_receive_handle}, {empty}
     mov dword ptr [rsp - 4], 0x4e4f5641
+.if {fpu}
+    SET_FP 0x13572468
+.endif
     mov eax, {dispatch}
     int {run_service}
     cmp rax, {ok}
     jne .Luser_failure
     cmp r11d, 0x13572468
     jne .Luser_failure
+.if {fpu}
+    CHECK_FP 0x13572468
+.endif
     cmp dword ptr [rsp - 4], 0x4e4f5641
     jne .Luser_failure
     cmp byte ptr [rip + .Ltask_byte], 1
@@ -536,6 +618,9 @@ _start:
     mov eax, dword ptr [rsp - 4]
     jmp .Luser_exit
 .Lsecond_task:
+.if {fpu}
+    SET_FP 0x24681357
+.endif
     mov r12, rdx
     mov eax, {dispatch}
     int {run_service}
@@ -563,6 +648,9 @@ _start:
     IPC_REGISTER {send}, {reply_send_handle} + {generation_stride}, {ok}
 .endif
 .Lservice_exit:
+.if {fpu}
+    CHECK_FP 0x24681357
+.endif
     mov dword ptr [rsp - 4], 0x4e4f5642
     mov eax, dword ptr [rsp - 4]
 .endif
