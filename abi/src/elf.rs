@@ -46,16 +46,27 @@ impl<'a> UserElf<'a> {
     }
 
     pub fn heap_base(&self) -> Option<u64> {
+        self.free_ranges().next()
+    }
+
+    /// The task's shared-buffer window: the next free range after the heap.
+    pub fn shared_base(&self) -> Option<u64> {
+        self.free_ranges().nth(1)
+    }
+
+    /// Free 64 KiB ranges above the stack in the stack's leaf table.
+    fn free_ranges(&self) -> impl Iterator<Item = u64> + '_ {
+        const _: () = assert!(user::HEAP_MAX_PAGES == crate::buffers::WINDOW_PAGES);
         let span = user::SMALL_PAGE_TABLE_SPAN;
         let table_end = (user::STACK_BASE & !(span - 1)) + span;
-        let heap_bytes = user::HEAP_MAX_PAGES * FRAME_SIZE as usize;
+        let range_bytes = user::HEAP_MAX_PAGES * FRAME_SIZE as usize;
         (user::STACK_TOP..table_end)
-            .step_by(heap_bytes)
-            .take_while(|&base| base + heap_bytes as u64 <= table_end)
-            .find(|&base| {
+            .step_by(range_bytes)
+            .take_while(move |&base| base + range_bytes as u64 <= table_end)
+            .filter(move |&base| {
                 !self.segments().any(|segment| {
                     overlaps(
-                        base..base + heap_bytes as u64,
+                        base..base + range_bytes as u64,
                         segment.base..segment.page_end(),
                     )
                 })

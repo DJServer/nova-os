@@ -4,6 +4,7 @@ use core::{ops::Range, slice};
 
 pub mod acpi;
 pub mod args;
+pub mod buffers;
 pub mod elf;
 pub mod framebuffer;
 pub mod ipc;

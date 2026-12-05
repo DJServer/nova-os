@@ -8,6 +8,7 @@ use core::{
 use nova_abi::{
     FRAME_SIZE, FrameAllocator, PhysicalFrame,
     args::InitialStack,
+    buffers,
     elf::{MAX_LOAD_PAGES, MAX_SEGMENTS, Permission, USER_END, UserElf},
     smp::Residency,
     user,
@@ -88,6 +89,11 @@ pub struct TaskAddressSpace {
     heap_base: u64,
     heap_pages: usize,
     heap_leaf: usize,
+    /// The shared-buffer window, in the heap's leaf table, if the image left room.
+    #[cfg(feature = "serial-console")]
+    shared_base: Option<u64>,
+    #[cfg(feature = "serial-console")]
+    shared: buffers::Window,
     pub entry: u64,
 }
 
@@ -168,7 +174,14 @@ impl TaskAddressSpace {
             .try_for_each(|slot| initialize_bytes(window, slot, &[]));
         let mapped = prepared.and_then(|()| {
             let table = &mut tables[self.heap_leaf];
-            edit_heap_table(window, table, base, slots, HeapEdit::Map)
+            edit_leaf(
+                window,
+                table,
+                base,
+                addresses(slots, &mut [0; user::HEAP_MAX_PAGES]),
+                HEAP_FLAGS,
+                LeafEdit::Map,
+            )
         });
         if mapped.is_err() {
             release_unmapped(allocator, slots.iter_mut().map(Option::take));
@@ -198,12 +211,13 @@ impl TaskAddressSpace {
         let first = self.initial_frame_count() + end;
         let (tables, rest) = self.frames.split_at_mut(first);
         let slots = &mut rest[..count];
-        edit_heap_table(
+        edit_leaf(
             window,
             &mut tables[self.heap_leaf],
             base,
-            slots,
-            HeapEdit::Unmap,
+            addresses(slots, &mut [0; user::HEAP_MAX_PAGES]),
+            HEAP_FLAGS,
+            LeafEdit::Unmap,
         )
         .map_err(|_| user::TASK_INVALID_OPERATION)?;
         self.heap_pages = end;
@@ -213,6 +227,73 @@ impl TaskAddressSpace {
         }
         release_unmapped(allocator, slots.iter_mut().rev().map(Option::take));
         Ok(base)
+    }
+
+    /// Map frames that a shared buffer owns into this task's shared window and
+    /// return their address. The task must not be resident on any CPU.
+    #[cfg(feature = "serial-console")]
+    pub fn map_shared(
+        &mut self,
+        window: &mut FrameWindow,
+        frames: &[u64],
+        writable: bool,
+    ) -> Result<u64, u64> {
+        let base = self.shared_base.ok_or(user::TASK_NO_MEMORY)?;
+        let _exclusive = self.residency.edit().ok_or(user::TASK_BUSY)?;
+        let first = self
+            .shared
+            .reserve(frames.len())
+            .ok_or(user::TASK_NO_MEMORY)?;
+        let address = base + first as u64 * FRAME_SIZE;
+        let table = &mut self.frames[self.heap_leaf];
+        if edit_leaf(
+            window,
+            table,
+            address,
+            frames,
+            shared_flags(writable),
+            LeafEdit::Map,
+        )
+        .is_err()
+        {
+            assert!(self.shared.release(first, frames.len()));
+            return Err(user::TASK_INVALID_OPERATION);
+        }
+        Ok(address)
+    }
+
+    /// Remove a mapping that `map_shared` installed. Every entry must still
+    /// map the same frame with the same rights. The caller reloads or
+    /// abandons this root before the task runs again, which drops the old
+    /// translations, and must keep the frames until then.
+    #[cfg(feature = "serial-console")]
+    pub fn unmap_shared(
+        &mut self,
+        window: &mut FrameWindow,
+        address: u64,
+        frames: &[u64],
+        writable: bool,
+    ) -> Result<(), u64> {
+        let base = self.shared_base.ok_or(user::TASK_INVALID_OPERATION)?;
+        let offset = address
+            .checked_sub(base)
+            .filter(|offset| offset.is_multiple_of(FRAME_SIZE))
+            .ok_or(user::TASK_INVALID_OPERATION)?;
+        let first =
+            usize::try_from(offset / FRAME_SIZE).map_err(|_| user::TASK_INVALID_OPERATION)?;
+        let _exclusive = self.residency.edit().ok_or(user::TASK_BUSY)?;
+        let table = &mut self.frames[self.heap_leaf];
+        edit_leaf(
+            window,
+            table,
+            address,
+            frames,
+            shared_flags(writable),
+            LeafEdit::Unmap,
+        )
+        .map_err(|_| user::TASK_INVALID_OPERATION)?;
+        assert!(self.shared.release(first, frames.len()));
+        Ok(())
     }
 
     #[cfg(feature = "serial-console")]
@@ -446,6 +527,10 @@ impl<'a> TaskTemplate<'a> {
             heap_pages: 0,
             // The stack was the first region recorded, and the heap is in its leaf.
             heap_leaf: 2 + self.tables.directory_count,
+            #[cfg(feature = "serial-console")]
+            shared_base: self.elf.shared_base(),
+            #[cfg(feature = "serial-console")]
+            shared: buffers::Window::new(),
             entry: self.elf.entry,
         })
     }
@@ -540,18 +625,47 @@ impl<'a> TaskTemplate<'a> {
     }
 }
 
-enum HeapEdit {
+enum LeafEdit {
     Map,
     Unmap,
 }
 
-fn edit_heap_table(
+const HEAP_FLAGS: u64 = PRESENT | USER | WRITE | NO_EXECUTE;
+
+#[cfg(feature = "serial-console")]
+fn shared_flags(writable: bool) -> u64 {
+    if writable {
+        PRESENT | USER | WRITE | NO_EXECUTE
+    } else {
+        PRESENT | USER | NO_EXECUTE
+    }
+}
+
+/// Write the physical addresses of reserved frames for `edit_leaf` and
+/// return exactly one address per frame.
+fn addresses<'a>(
+    frames: &[Option<PhysicalFrame>],
+    buffer: &'a mut [u64; user::HEAP_MAX_PAGES],
+) -> &'a [u64] {
+    let addresses = &mut buffer[..frames.len()];
+    for (index, address) in addresses.iter_mut().enumerate() {
+        *address = frame_address(frames, index);
+    }
+    addresses
+}
+
+/// Map or unmap consecutive pages of the stack's leaf table. `frames` holds
+/// the physical address of each page, at most `HEAP_MAX_PAGES` of them. Every
+/// entry is checked before any changes.
+fn edit_leaf(
     window: &mut FrameWindow,
     slot: &mut Option<PhysicalFrame>,
     base: u64,
-    frames: &[Option<PhysicalFrame>],
-    edit: HeapEdit,
+    frames: &[u64],
+    flags: u64,
+    edit: LeafEdit,
 ) -> Result<(), &'static str> {
+    const _: () = assert!(buffers::MAX_PAGES <= user::HEAP_MAX_PAGES);
     let frame = slot.take().expect("missing stack and heap table");
     // SAFETY: This frame is the initialized, owned leaf of the inactive task root.
     // The scratch mapping must retain the stack and any previously mapped pages.
@@ -562,24 +676,64 @@ fn edit_heap_table(
         let entries = &mut replacement[..frames.len()];
         for (index, entry) in entries.iter_mut().enumerate() {
             let actual = mapped.read_word(first + index)?;
-            let mapping = frame_address(frames, index) | PRESENT | USER | WRITE | NO_EXECUTE;
+            let mapping = frames[index] | flags;
             *entry = match edit {
-                HeapEdit::Map if actual == 0 => mapping,
+                LeafEdit::Map if actual == 0 => mapping,
                 // The CPU can set these bits after a user read or write.
-                HeapEdit::Unmap if (actual & !(ACCESSED | DIRTY)) == mapping => 0,
-                _ => return Err("unexpected heap page entry"),
+                LeafEdit::Unmap if (actual & !(ACCESSED | DIRTY)) == mapping => 0,
+                _ => return Err("unexpected leaf page entry"),
             };
         }
         // All entries were checked before changing any of them.
         for (index, &entry) in entries.iter().enumerate() {
             mapped
                 .write_word(first + index, entry)
-                .expect("validated heap table index");
+                .expect("validated leaf table index");
         }
         Ok(())
     });
     *slot = Some(table.into_physical());
     result?
+}
+
+/// Reserve and zero frames for a shared buffer. On failure, return any frames
+/// already reserved to the allocator.
+#[cfg(feature = "serial-console")]
+pub(crate) fn allocate_zeroed(
+    allocator: &mut FrameAllocator<'_>,
+    window: &mut FrameWindow,
+    frames: &mut [Option<PhysicalFrame>],
+) -> Result<(), u64> {
+    allocator
+        .allocate_into(frames)
+        .ok_or(user::TASK_NO_MEMORY)?;
+    let zeroed = frames
+        .iter_mut()
+        .try_for_each(|slot| initialize_bytes(window, slot, &[]));
+    if zeroed.is_err() {
+        release_unmapped(allocator, frames.iter_mut().map(Option::take));
+        return Err(user::TASK_NO_MEMORY);
+    }
+    Ok(())
+}
+
+/// Scrub frames that no page table maps any more and return them.
+///
+/// # Safety
+/// No live page table maps these frames, and every root that mapped them
+/// was reloaded or retired since its entries were removed.
+#[cfg(feature = "serial-console")]
+pub(crate) unsafe fn release_scrubbed(
+    allocator: &mut FrameAllocator<'_>,
+    window: &mut FrameWindow,
+    frames: &mut [Option<PhysicalFrame>],
+) {
+    for slot in frames.iter_mut().filter(|slot| slot.is_some()) {
+        // Mapping a frame through the scratch window for the first time clears it.
+        initialize_bytes(window, slot, &[]).expect("scrub shared frame");
+    }
+    // Release in order, as task retirement does, so the last frame is reused first.
+    release_unmapped(allocator, frames.iter_mut().map(Option::take));
 }
 
 fn frame_address(frames: &[Option<PhysicalFrame>], index: usize) -> u64 {

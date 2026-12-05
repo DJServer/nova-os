@@ -11,9 +11,10 @@ use nova_abi::{
         vfs_packages::MAX_LIST_BYTES as PACKAGE_LIST_BYTES,
     },
     user::{
-        EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER, HEALTH_SERVICE_MODE,
-        PACKAGE_INSTALL, PACKAGE_LIST, PACKAGE_REMOVE, PACKAGE_UPDATE, STACK_TOP,
-        TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED,
+        BUFFER_WORKER_MODE, EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER,
+        HEALTH_SERVICE_MODE, PACKAGE_INSTALL, PACKAGE_LIST, PACKAGE_REMOVE, PACKAGE_UPDATE,
+        STACK_TOP, TASK_BAD_ARGUMENT, TASK_BUFFER_CREATE, TASK_BUFFER_DESTROY, TASK_BUFFER_GRANT,
+        TASK_BUFFER_REVOKE, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED,
         TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME,
         TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
         TASK_NETWORK_TIMEOUT, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE,
@@ -168,6 +169,9 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
         ),
         TASK_PACKAGE => package_control(caller_root, selection, argument, context.value()),
         TASK_GRANT_IPC => grant_ipc(&mut serial, selection),
+        TASK_BUFFER_CREATE | TASK_BUFFER_GRANT | TASK_BUFFER_REVOKE | TASK_BUFFER_DESTROY => {
+            super::buffers::control(&mut serial, PARENT_SLOT, caller_root, operation, context)
+        }
         TASK_READ_CONSOLE => read_console(&mut serial),
         TASK_FILE_NAME => file_name(selection, argument),
         TASK_STORAGE => storage(selection, argument),
@@ -643,6 +647,12 @@ fn spawn(
             }
             (Program::Init, EXECUTABLE_HEALTH) => (CHILD_CAPACITY, Some(HEALTH_SERVICE_MODE), None),
             (Program::Init, EXECUTABLE_WORKER) => (CHILD_CAPACITY, Some(WORKER_SERVICE_MODE), None),
+            (Program::Buffers, EXECUTABLE_HEALTH) => {
+                (CHILD_CAPACITY, Some(HEALTH_SERVICE_MODE), None)
+            }
+            (Program::Buffers, EXECUTABLE_WORKER) => {
+                (CHILD_CAPACITY, Some(BUFFER_WORKER_MODE), None)
+            }
             (Program::Shell, _) if matches!(payload, SpawnPayload::Disk { .. }) => (1, None, None),
             (Program::Shell, index) => {
                 let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
@@ -717,9 +727,12 @@ fn spawn(
                 }?;
                 return Ok((task, Some(stack)));
             }
+            // The buffer supervisor and its workers share the hello image.
+            let buffer_worker =
+                runtime.program == Program::Buffers && executable == EXECUTABLE_WORKER;
             let template = if let Some((template, _)) = file {
                 template
-            } else if mode.is_some() {
+            } else if mode.is_some() && !buffer_worker {
                 &programs.template
             } else {
                 programs.hello.as_ref().expect("validated child ELF")
@@ -806,6 +819,18 @@ fn spawn(
     }
     report_task(serial, slot);
     Ok(id)
+}
+
+/// The task slot of a pending or running child.
+pub(super) fn live_slot(runtime: &super::Runtime, id: u64) -> Option<usize> {
+    runtime
+        .children
+        .states
+        .iter()
+        .position(|state| {
+            matches!(state, State::Pending { id: live, .. } | State::Running { id: live, .. } if *live == id)
+        })
+        .map(|child| FIRST_CHILD_SLOT + child)
 }
 
 fn grant_ipc(serial: &mut Serial, id: u64) -> Result<u64, u64> {

@@ -20,6 +20,12 @@ pub const LAUNCHER_MODE: u64 = 2;
 pub const INIT_MODE: u64 = 3;
 pub const HEALTH_SERVICE_MODE: u64 = 4;
 pub const WORKER_SERVICE_MODE: u64 = 5;
+/// Startup mode of the shared-buffer supervisor and of its workers.
+pub const BUFFERS_MODE: u64 = 6;
+pub const BUFFER_WORKER_MODE: u64 = 7;
+/// The supervisor writes this word at the start of its buffer. A worker
+/// checks it and writes it plus one in the following word.
+pub const BUFFER_MARKER: u64 = 0x4e4f_5641_4255_4630;
 pub const TASK_SPAWN: u64 = 0;
 pub const TASK_WAIT: u64 = 1;
 pub const TASK_YIELD: u64 = 2;
@@ -64,6 +70,19 @@ pub const TASK_VFS_WRITE: u64 = 40;
 pub const TASK_VFS_SEEK: u64 = 41;
 pub const TASK_VFS_RENAME: u64 = 42;
 pub const TASK_VFS_REMOVE: u64 = 43;
+/// Map a new zeroed shared buffer of RDI pages into the supervisor and
+/// return its address.
+pub const TASK_BUFFER_CREATE: u64 = 44;
+/// Map the buffer at RSI into child RDI with the rights in RDX and return
+/// its address in the child.
+pub const TASK_BUFFER_GRANT: u64 = 45;
+/// Unmap the buffer at RSI from child RDI.
+pub const TASK_BUFFER_REVOKE: u64 = 46;
+/// Revoke every grant of the buffer at RDI, unmap it and free its frames.
+pub const TASK_BUFFER_DESTROY: u64 = 47;
+/// Return the address of the caller's grant number RDI, with its rights and
+/// size in the auxiliary value.
+pub const TASK_BUFFER_QUERY: u64 = 48;
 pub const STAGE_BEGIN: u64 = 0;
 pub const STAGE_WRITE: u64 = 1;
 pub const STAGE_COMMIT: u64 = 2;

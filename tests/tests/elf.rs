@@ -193,3 +193,24 @@ fn chooses_a_heap_window_outside_loaded_segments() {
         Some(user::STACK_TOP + 2 * window),
     );
 }
+
+#[test]
+fn places_the_shared_window_after_the_heap_outside_segments() {
+    let mut bytes = elf();
+    let window = user::HEAP_MAX_PAGES as u64 * FRAME_SIZE;
+    assert_eq!(
+        UserElf::parse(&bytes).unwrap().shared_base(),
+        Some(user::STACK_TOP + window)
+    );
+
+    // A segment between the heap and the next free range moves the window.
+    write(
+        &mut bytes,
+        DATA_HEADER + 16,
+        &(user::STACK_TOP + window).to_le_bytes(),
+    );
+    write(&mut bytes, DATA_HEADER + 40, &(window + 1).to_le_bytes());
+    let elf = UserElf::parse(&bytes).unwrap();
+    assert_eq!(elf.heap_base(), Some(user::STACK_TOP));
+    assert_eq!(elf.shared_base(), Some(user::STACK_TOP + 3 * window));
+}

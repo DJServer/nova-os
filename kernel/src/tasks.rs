@@ -17,6 +17,8 @@ use crate::{
 };
 
 #[cfg(feature = "serial-console")]
+mod buffers;
+#[cfg(feature = "serial-console")]
 mod children;
 #[cfg(feature = "serial-console")]
 mod vfs;
@@ -51,6 +53,8 @@ pub enum Program {
     #[cfg(feature = "serial-console")]
     Init,
     #[cfg(feature = "serial-console")]
+    Buffers,
+    #[cfg(feature = "serial-console")]
     Shell,
 }
 
@@ -62,7 +66,7 @@ impl Program {
             #[cfg(feature = "serial-console")]
             Self::Increment(_) => true,
             #[cfg(feature = "serial-console")]
-            Self::Launcher | Self::Init | Self::Shell => false,
+            Self::Launcher | Self::Init | Self::Buffers | Self::Shell => false,
         }
     }
 
@@ -74,13 +78,17 @@ impl Program {
             Self::Increment(_) => "Increment",
             Self::Launcher => "Launcher",
             Self::Init => "Init",
+            Self::Buffers => "Buffers",
             Self::Shell => "Shell",
         }
     }
 
     #[cfg(feature = "serial-console")]
     fn manages_children(self) -> bool {
-        matches!(self, Self::Launcher | Self::Init | Self::Shell)
+        matches!(
+            self,
+            Self::Launcher | Self::Init | Self::Buffers | Self::Shell
+        )
     }
 }
 
@@ -139,6 +147,8 @@ struct Runtime {
     expected_returned_frames: usize,
     #[cfg(feature = "serial-console")]
     children: children::Children,
+    #[cfg(feature = "serial-console")]
+    buffers: buffers::Buffers,
     #[cfg(feature = "serial-console")]
     storage: crate::storage::Storage,
     #[cfg(feature = "serial-console")]
@@ -236,6 +246,11 @@ pub unsafe fn start(
             &programs.template
         }
         #[cfg(feature = "serial-console")]
+        Program::Buffers => {
+            assert_eq!(count, 1);
+            programs.hello.as_ref().expect("missing hello ELF template")
+        }
+        #[cfg(feature = "serial-console")]
         Program::Shell => {
             assert_eq!(count, 1);
             programs
@@ -291,6 +306,8 @@ pub unsafe fn start(
             #[cfg(feature = "serial-console")]
             children: children::Children::new(),
             #[cfg(feature = "serial-console")]
+            buffers: buffers::Buffers::new(),
+            #[cfg(feature = "serial-console")]
             storage: crate::storage::Storage::new(),
             #[cfg(feature = "serial-console")]
             vfs: nova_abi::vfs::Handles::new(),
@@ -336,7 +353,7 @@ pub fn has_service_access() -> bool {
 
 #[cfg(feature = "serial-console")]
 pub fn route_child_ipc(task: usize, context: &mut x86::UserContext) -> bool {
-    if with_runtime(|runtime| runtime.program == Program::Init) {
+    if with_runtime(|runtime| matches!(runtime.program, Program::Init | Program::Buffers)) {
         children::ipc(task, context);
         true
     } else {
@@ -357,7 +374,7 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
         #[cfg(feature = "serial-console")]
         Program::Launcher => index != children::PARENT_SLOT,
         #[cfg(feature = "serial-console")]
-        Program::Init | Program::Shell => true,
+        Program::Init | Program::Buffers | Program::Shell => true,
     };
     if !allowed {
         context.set_status(DENIED);
@@ -508,8 +525,22 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     #[cfg(feature = "serial-console")]
     {
         let program = with_runtime(|runtime| runtime.program);
-        if program == Program::Init && context.operation() == nova_abi::user::TASK_YIELD {
+        let operation = context.operation();
+        if matches!(program, Program::Init | Program::Buffers)
+            && operation == nova_abi::user::TASK_YIELD
+        {
             children::yield_task(context, index);
+            return;
+        }
+        if operation == nova_abi::user::TASK_BUFFER_QUERY {
+            let reply = buffers::query(index, context.first_argument());
+            let (status, value, detail) = match reply {
+                Ok((address, detail)) => (nova_abi::user::TASK_OK, address, detail),
+                Err(status) => (status, 0, 0),
+            };
+            context.set_status(status);
+            context.set_value(value);
+            context.set_auxiliary_value(detail);
             return;
         }
         if index == children::PARENT_SLOT && program.manages_children() {
@@ -584,6 +615,7 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
         }
         (0, Program::Launcher) => context.with_startup_argument(nova_abi::user::LAUNCHER_MODE, 0),
         (0, Program::Init) => context.with_startup_argument(nova_abi::user::INIT_MODE, 0),
+        (0, Program::Buffers) => context.with_startup_argument(nova_abi::user::BUFFERS_MODE, 0),
         _ => context,
     };
     resume_task(root, &context)
@@ -909,6 +941,10 @@ fn reclaim(serial: &mut Serial, index: usize) {
         verify_recycled(runtime, addresses);
         writeln!(serial, "Task {id} reuse: {count} zeroed frames").unwrap();
     }
+    // Buffer frames return after the task's own frames, which keeps the
+    // order verify_recycled expects.
+    #[cfg(feature = "serial-console")]
+    buffers::retire(runtime, serial, index);
 }
 
 fn verify_recycled(runtime: &mut Runtime, addresses: [Option<u64>; MAX_TASK_FRAMES]) {

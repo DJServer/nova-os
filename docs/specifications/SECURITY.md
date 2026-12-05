@@ -18,4 +18,6 @@ Each console run starts with fresh IPC connection state and user contexts after 
 
 The active workload grants the standalone task byte-write authority and grants the demo tasks service operations and mailbox IPC. The byte gate validates the complete register value and accepts printable ASCII and the kernel's newline sequence. The shell alone can echo Backspace. The gate never dereferences application buffers.
 
+Only the `buffers` supervisor can create shared buffers and grant them to its own live children. A child can query its grants but cannot create, grant, revoke or destroy a buffer. Grants are never executable, and read-only grants are never writable. Revocation, destruction and the exit or fault of either side remove the mappings before the kernel scrubs and frees the frames, so a stale address faults instead of reaching reused memory. Each edit holds the root's residency gate and refuses a root that another CPU still uses. See [ADR 0083](../adr/0083-revocable-shared-buffers.md).
+
 The storage gate identifies the parent shell and requires it to be the only live task before polling the data controller. It uses register arguments and kernel-owned staging. Disk records have checksums to detect corruption. The host controls the backing image.

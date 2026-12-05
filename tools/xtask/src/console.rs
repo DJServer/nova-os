@@ -79,6 +79,9 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
             return Err(format!("unexpected CPU records. See {}", guest.log.display()).into());
         }
         verify_cpu_demo(&mut guest, &boot, 2)?;
+        let root = release::bootstrap_root(&boot)?;
+        verify_buffers(&guest.command(b"run buffers\r", 3)?, root)
+            .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
         guest.send(b"halt\r")?;
         guest.exit(59)?;
     }
@@ -424,6 +427,8 @@ fn test_run(disk: &Path) -> Result<()> {
     )?;
     prompts += 1;
     verify_init(&guest.command(b"run init\r", prompts)?, root)?;
+    prompts += 1;
+    verify_buffers(&guest.command(b"run buffers\r", prompts)?, root)?;
     guest.send(b"halt\r")?;
     let trace = guest.exit(59)?;
     if trace.matches("Paging: private CR3 ").count() != 1
@@ -639,6 +644,92 @@ fn verify_init(trace: &str, kernel_root: u64) -> Result<()> {
             "Worker result: 42",
         ],
     )?;
+    Ok(())
+}
+
+/// The supervisor grants one buffer to five workers in turn. Read-write
+/// access works, a read-only write faults, revocation and destruction fault a
+/// running worker, freed frames return scrubbed, and the supervisor's exit
+/// revokes the last grant.
+fn verify_buffers(trace: &str, kernel_root: u64) -> Result<()> {
+    let supervisor = verify_task_launch_at(trace, 1, TEXT_BASE + 0x20)?;
+    if !trace.starts_with("run buffers\r\nStarting buffers.\r\n")
+        || !trace.ends_with("Buffers completed.\r\n")
+        || trace.contains("PANIC:")
+        || trace.matches("User FAULT:").count() != 3
+    {
+        return Err("buffer supervisor did not complete".into());
+    }
+    let address = serial_value(trace, "Buffer create: address=")?
+        .split_once(' ')
+        .map(|(address, _)| address.to_owned())
+        .ok_or("missing buffer address")?;
+    let base = u64::from_str_radix(address.trim_start_matches("0x"), 16)?;
+    // Fault lines carry a RIP that depends on the build; keep the rest.
+    let lines: Vec<String> = trace
+        .lines()
+        .map(|line| match line.strip_prefix("User FAULT: CPL=3 ") {
+            Some(fault) => {
+                let (head, rest) = fault.split_once(" rip=").unwrap_or((fault, ""));
+                let tail = rest.split_once(' ').map_or("", |(_, tail)| tail);
+                format!("User FAULT: {head} {tail}")
+            }
+            None => line.to_owned(),
+        })
+        .collect();
+    let fault = |error: u64, offset: u64| {
+        format!(
+            "User FAULT: vector=14 error=0x{error:x} cr2=0x{:x} rsp0=verified",
+            base + offset
+        )
+    };
+    let expected = [
+        "Health service online.".to_owned(),
+        format!("Buffer grant: id=3 address=0x{base:x} rights=rw"),
+        format!("Buffer release: id=3 address=0x{base:x}"),
+        "Task child: id=3 exited".to_owned(),
+        format!("Buffer grant: id=4 address=0x{base:x} rights=r"),
+        // The read-only worker's first write is its start flag.
+        fault(7, 0x18),
+        format!("Buffer release: id=4 address=0x{base:x}"),
+        "Task child: id=4 faulted".to_owned(),
+        format!("Buffer grant: id=5 address=0x{base:x} rights=rw"),
+        format!("Buffer revoke: id=5 address=0x{base:x}"),
+        fault(4, 0x10),
+        "Task child: id=5 faulted".to_owned(),
+        format!("Buffer grant: id=6 address=0x{base:x} rights=rw"),
+        format!("Buffer destroy: address=0x{base:x} revoked=1 frames=2"),
+        fault(4, 0x10),
+        "Task child: id=6 faulted".to_owned(),
+        format!("Buffer create: address=0x{base:x} pages=2 reused=2"),
+        format!(
+            "Buffer create: address=0x{:x} pages=1 reused=1",
+            base + 0x2000
+        ),
+        format!(
+            "Buffer destroy: address=0x{:x} revoked=0 frames=1",
+            base + 0x2000
+        ),
+        format!("Buffer grant: id=7 address=0x{base:x} rights=rw"),
+        "Task 1 exit: CPL=3 CR3=0x".to_owned()
+            + &format!("{:x} marker=0x4e4f5641 rsp0=verified", supervisor.root),
+        format!("Buffer destroy: address=0x{base:x} revoked=1 frames=2"),
+        "Task cancel: id=2".to_owned(),
+        "Task cancel: id=7".to_owned(),
+    ];
+    let mut remaining = lines.iter();
+    for line in &expected {
+        if !remaining.any(|actual| actual == line) {
+            return Err(format!("missing ordered buffer line {line:?}").into());
+        }
+    }
+    if trace.matches("Buffer release:").count() != 2
+        || trace.matches("Buffer revoke:").count() != 1
+        || trace.matches("Buffer destroy:").count() != 3
+    {
+        return Err("unexpected buffer revocations".into());
+    }
+    verify_reclaimed(trace, 1, kernel_root, Some(supervisor.root))?;
     Ok(())
 }
 

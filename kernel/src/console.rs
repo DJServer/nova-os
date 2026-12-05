@@ -162,6 +162,8 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         (Program::Launcher, false) => "Launcher finished with errors.",
         (Program::Init, true) => "Init completed.",
         (Program::Init, false) => "Init finished with errors.",
+        (Program::Buffers, true) => "Buffers completed.",
+        (Program::Buffers, false) => "Buffers finished with errors.",
         (Program::Shell, true) => "Shell closed.",
         (Program::Shell, false) => "Shell finished with errors.",
     };
@@ -179,7 +181,7 @@ fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
     .expect("serial console output failed");
     let count = match program {
         Program::Demo => tasks::TASK_COUNT,
-        Program::Hello | Program::Launcher | Program::Init | Program::Shell => 1,
+        Program::Hello | Program::Launcher | Program::Init | Program::Buffers | Program::Shell => 1,
         Program::Increment(_) => 2,
     };
     // SAFETY: The console only runs under the bootstrap root, with the TSS
@@ -320,6 +322,11 @@ fn read_commands(
                 terminal.write_str("Starting init.\r\n")?;
                 return Ok(Program::Init);
             }
+            "run buffers" if has_hello => {
+                terminal.write_str("Starting buffers.\r\n")?;
+                return Ok(Program::Buffers);
+            }
+            "run buffers" => terminal.write_str("Buffer programs in hello are unavailable.\r\n")?,
             "run shell" if has_shell => {
                 terminal.write_str("Starting shell.\r\n")?;
                 return Ok(Program::Shell);

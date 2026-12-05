@@ -86,6 +86,7 @@ See the [NovaOS 0.2.0 Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) for p
 | 080 User slices on application processors | Run ring-three slices on APs that end at a system call, local timer interrupt or exception with the full context saved for any CPU to resume. See the [acceptance record](milestones/080-ap-user-dispatch.md). |
 | 081 Cross-CPU run queue and wakeups | Share runnable AP tasks through one FIFO, requeue preempted tasks and wake idle APs through an announce-and-check idle set. See the [acceptance record](milestones/081-cross-cpu-run-queue.md). |
 | 082 System calls from AP tasks | Settle system calls on the AP that owns the task: serve yields, deny calls that need capabilities and forward console writes to the BSP. See the [acceptance record](milestones/082-ap-system-calls.md). |
+| 083 Revocable shared buffers | Let a supervisor grant zero-filled buffers to its children read-only or read-write, and remove every mapping on revocation, destruction, exit or fault before scrubbing the frames. See the [acceptance record](milestones/083-revocable-shared-buffers.md). |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

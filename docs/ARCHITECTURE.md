@@ -44,6 +44,8 @@ The console can start a user launcher with permission to spawn and wait for a ch
 
 `init` uses the same task-control gate to manage two independent services at once. It decides when to restart a failed worker and uses the new child ID to wait for the replacement. The kernel gives each service its own address space and keeps the other service runnable. See [ADR 0023](adr/0023-user-service-supervisor.md).
 
+The `buffers` supervisor owns revocable shared buffers. The kernel maps a buffer's frames into the owner and into each child it grants, read-only or read-write, through a 16-page window after the heap. Revocation, destruction and the exit or fault of either side remove the mappings. The frames are scrubbed and returned only after the last mapping is gone. See [ADR 0083](adr/0083-revocable-shared-buffers.md).
+
 Each supervised worker receives an explicit directional mailbox grant from `init`. The kernel checks both the caller and the endpoint on each IPC operation. It revokes the grant on fault before freeing the worker's task frames. See [ADR 0024](adr/0024-child-ipc-grants.md).
 
 The boot console can start an independently linked user shell. It enumerates the read-only RAM filesystem and starts a named executable by catalog index. Its child uses a private address space and can write to COM1. See [ADR 0025](adr/0025-user-shell-ramfs.md).
