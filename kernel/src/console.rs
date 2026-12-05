@@ -334,7 +334,8 @@ fn read_commands(
             "halt" => {
                 terminal.write_str("Halting NovaOS.\r\n")?;
                 if cfg!(feature = "serial-console-probe") {
-                    nova_hal::test_exit(0x1d);
+                    // SAFETY: Test features run only under QEMU with isa-debug-exit at 0xf4.
+                    unsafe { nova_hal::test_exit(0x1d) }
                 }
                 nova_hal::halt();
             }

@@ -87,7 +87,12 @@ impl fmt::Write for Serial {
         Ok(())
     }
 }
-pub fn test_exit(value: u8) -> ! {
+/// Report `value` to QEMU's `isa-debug-exit` device and halt.
+///
+/// # Safety
+/// Only a test build that runs under QEMU with `isa-debug-exit` at port
+/// `0xf4` may call this. On other machines that port can decode another device.
+pub unsafe fn test_exit(value: u8) -> ! {
     output(0xf4, value);
     halt()
 }

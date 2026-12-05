@@ -279,7 +279,8 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         Err(reason) => {
             writeln!(serial, "User ELF rejected: {reason}").unwrap();
             if cfg!(feature = "smoke") {
-                nova_hal::test_exit(0x18);
+                // SAFETY: Test features run only under QEMU with isa-debug-exit at 0xf4.
+                unsafe { nova_hal::test_exit(0x18) }
             }
             nova_hal::halt();
         }
@@ -426,7 +427,8 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         }
     }
     if cfg!(feature = "smoke") {
-        nova_hal::test_exit(0x10);
+        // SAFETY: Test features run only under QEMU with isa-debug-exit at 0xf4.
+        unsafe { nova_hal::test_exit(0x10) }
     }
     nova_hal::halt()
 }
@@ -531,7 +533,8 @@ extern "C" fn nova_exception_handler(
         } else {
             0x12
         };
-        nova_hal::test_exit(status);
+        // SAFETY: Test features run only under QEMU with isa-debug-exit at 0xf4.
+        unsafe { nova_hal::test_exit(status) }
     }
     nova_hal::halt()
 }
@@ -541,8 +544,11 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     // SAFETY: Panic terminates the sole CPU's current execution. The interrupted writer never resumes.
     let mut serial = unsafe { Serial::init() };
     let _ = writeln!(serial, "PANIC: {info}");
+    // SAFETY: Test features run only under QEMU with isa-debug-exit at 0xf4.
     #[cfg(feature = "smoke")]
-    nova_hal::test_exit(0x11);
+    unsafe {
+        nova_hal::test_exit(0x11);
+    }
     #[cfg(not(feature = "smoke"))]
     nova_hal::halt()
 }

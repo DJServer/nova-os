@@ -1008,7 +1008,8 @@ fn finish_terminal(clean: bool, page_fault: bool, clients_clean: bool) -> ! {
             (false, true) => 0x15,
             (false, false) => 0x12,
         };
-        nova_hal::test_exit(code);
+        // SAFETY: Test features run only under QEMU with isa-debug-exit at 0xf4.
+        unsafe { nova_hal::test_exit(code) }
     }
     nova_hal::halt()
 }
