@@ -1,6 +1,9 @@
 //! Task execution ownership, CPU pin tracking, and interprocessor mailboxes.
 
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::{
+    cell::UnsafeCell,
+    sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
+};
 
 /// Startup mode in RCX that selects the first user program's AP dispatch
 /// probe. Only the kernel chooses startup registers.
@@ -14,6 +17,13 @@ pub const USER_PROBE_REPLY: u64 = 0x600d;
 pub const USER_PROBE_DONE: u64 = 0x4150_444f_4e45;
 /// The supervisor address the probe reads after it is resumed from its exit.
 pub const USER_PROBE_FAULT_ADDRESS: u64 = 0xffff_ffff_8000_0000;
+
+/// Startup mode in RCX that selects the first user program's run-queue
+/// task. RDI holds the task's identifier.
+pub const USER_QUEUE_MODE: u64 = 0x5251;
+/// A queued task keeps this value XOR its identifier in RBX and XMM1 and
+/// exits with it in RAX once the kernel sets R11.
+pub const USER_QUEUE_MARKER: u64 = 0x4e4f_5641_5251_0000;
 
 /// A page-fault error code for a ring-three read of a present page, which
 /// is how a user access to a supervisor mapping is reported.
@@ -223,6 +233,148 @@ impl Mailbox {
 }
 
 impl Default for Mailbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A bounded FIFO of task identifiers shared by all CPUs.
+///
+/// A spin lock serializes access. Callers keep interrupts masked while they
+/// hold it, and no interrupt handler uses the queue. The lock operations are
+/// sequentially consistent so that, together with [`IdleSet`], a CPU that
+/// announces itself idle and then finds the queue empty cannot miss a task
+/// whose producer pushed it and then looked for an idle CPU.
+pub struct RunQueue<const N: usize> {
+    locked: AtomicBool,
+    ring: UnsafeCell<Ring<N>>,
+}
+
+struct Ring<const N: usize> {
+    slots: [u8; N],
+    head: usize,
+    len: usize,
+}
+
+// SAFETY: The ring is accessed only while `locked` is held.
+unsafe impl<const N: usize> Sync for RunQueue<N> {}
+
+impl<const N: usize> RunQueue<N> {
+    pub const fn new() -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            ring: UnsafeCell::new(Ring {
+                slots: [0; N],
+                head: 0,
+                len: 0,
+            }),
+        }
+    }
+
+    /// Append a task. Returns false when the queue is full.
+    pub fn push(&self, task: u8) -> bool {
+        self.with(|ring| {
+            if ring.len == N {
+                return false;
+            }
+            ring.slots[(ring.head + ring.len) % N] = task;
+            ring.len += 1;
+            true
+        })
+    }
+
+    /// Remove the oldest task.
+    pub fn pop(&self) -> Option<u8> {
+        self.with(|ring| {
+            if ring.len == 0 {
+                return None;
+            }
+            let task = ring.slots[ring.head];
+            ring.head = (ring.head + 1) % N;
+            ring.len -= 1;
+            Some(task)
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.with(|ring| ring.len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn with<T>(&self, access: impl FnOnce(&mut Ring<N>) -> T) -> T {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: The lock grants exclusive access until it is released.
+        let result = access(unsafe { &mut *self.ring.get() });
+        self.locked.store(false, Ordering::SeqCst);
+        result
+    }
+}
+
+impl<const N: usize> Default for RunQueue<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// CPUs that may halt waiting for work.
+///
+/// A consumer announces itself, checks for work again and halts only if it
+/// found none, withdrawing after it wakes. A producer publishes work, then
+/// takes one announced CPU and sends it a wakeup. Taking a CPU removes its
+/// bit, so concurrent producers wake different CPUs.
+pub struct IdleSet {
+    cpus: AtomicU64,
+}
+
+impl IdleSet {
+    pub const fn new() -> Self {
+        Self {
+            cpus: AtomicU64::new(0),
+        }
+    }
+
+    pub fn announce(&self, cpu: usize) {
+        assert!(cpu < usize::from(CPU_SLOTS));
+        self.cpus.fetch_or(1 << cpu, Ordering::SeqCst);
+    }
+
+    /// Leave the set. Returns false if a producer already took this CPU.
+    pub fn withdraw(&self, cpu: usize) -> bool {
+        assert!(cpu < usize::from(CPU_SLOTS));
+        self.cpus.fetch_and(!(1 << cpu), Ordering::SeqCst) & (1 << cpu) != 0
+    }
+
+    /// Take the lowest announced CPU for a wakeup.
+    pub fn take_any(&self) -> Option<usize> {
+        let mut cpus = self.cpus.load(Ordering::SeqCst);
+        while cpus != 0 {
+            let bit = cpus.isolate_lowest_one();
+            match self
+                .cpus
+                .compare_exchange(cpus, cpus & !bit, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Some(bit.trailing_zeros() as usize),
+                Err(current) => cpus = current,
+            }
+        }
+        None
+    }
+
+    pub fn cpus(&self) -> u64 {
+        self.cpus.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for IdleSet {
     fn default() -> Self {
         Self::new()
     }

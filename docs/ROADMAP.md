@@ -84,6 +84,7 @@ See the [NovaOS 0.2.0 Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) for p
 | 078 User x87 and SSE context | Preserve independent floating-point and SSE state across task switches, and initialize fresh state on task creation and restart. See the [acceptance record](milestones/078-fpu-context.md). |
 | 079 Exclusive task execution ownership | Retain one CPU owner across temporary switches to the bootstrap root, and exclude retirement until the owner and hardware pins leave. Verify BSP–AP handoff. See the [acceptance record](milestones/079-scheduler-ownership.md). |
 | 080 User slices on application processors | Run ring-three slices on APs that end at a system call, local timer interrupt or exception with the full context saved for any CPU to resume. See the [acceptance record](milestones/080-ap-user-dispatch.md). |
+| 081 Cross-CPU run queue and wakeups | Share runnable AP tasks through one FIFO, requeue preempted tasks and wake idle APs through an announce-and-check idle set. See the [acceptance record](milestones/081-cross-cpu-run-queue.md). |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

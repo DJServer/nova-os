@@ -1,4 +1,13 @@
-use nova_abi::smp::{Mailbox, Residency, user_protection_read};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use nova_abi::smp::{IdleSet, Mailbox, Residency, RunQueue, user_protection_read};
 
 #[test]
 fn a_pending_request_cannot_be_replaced() {
@@ -178,4 +187,127 @@ fn user_reads_of_supervisor_pages_are_recognized() {
     }
     // Protection-key and other high bits do not change the classification.
     assert!(user_protection_read(0b101 | 1 << 5));
+}
+
+#[test]
+fn the_run_queue_is_a_bounded_fifo() {
+    let queue = RunQueue::<3>::new();
+    assert!(queue.is_empty());
+    assert_eq!(queue.pop(), None);
+    for round in 0..4_u8 {
+        assert!(queue.push(round));
+        assert!(queue.push(round + 10));
+        assert!(queue.push(round + 20));
+        assert!(!queue.push(99), "a full queue accepted a task");
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue.pop(), Some(round));
+        assert!(queue.push(round + 30));
+        assert_eq!(queue.pop(), Some(round + 10));
+        assert_eq!(queue.pop(), Some(round + 20));
+        assert_eq!(queue.pop(), Some(round + 30));
+        assert_eq!(queue.pop(), None);
+    }
+}
+
+#[test]
+fn concurrent_cpus_neither_lose_nor_duplicate_tasks() {
+    const ROUNDS: usize = 20_000;
+    const CPUS: usize = 4;
+    let queue = Arc::new(RunQueue::<8>::new());
+    for task in 0..8 {
+        assert!(queue.push(task));
+    }
+    let runs = Arc::new([const { AtomicUsize::new(0) }; 8]);
+    let workers: Vec<_> = (0..CPUS)
+        .map(|_| {
+            let (queue, runs) = (Arc::clone(&queue), Arc::clone(&runs));
+            thread::spawn(move || {
+                let mut done = 0;
+                while done < ROUNDS {
+                    // Each CPU runs a task for one slice and requeues it.
+                    if let Some(task) = queue.pop() {
+                        runs[usize::from(task)].fetch_add(1, Ordering::Relaxed);
+                        assert!(queue.push(task));
+                        done += 1;
+                    }
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let total: usize = runs.iter().map(|count| count.load(Ordering::Relaxed)).sum();
+    assert_eq!(total, ROUNDS * CPUS);
+    assert_eq!(queue.len(), 8);
+    let mut tasks: Vec<_> = (0..8).map(|_| queue.pop().unwrap()).collect();
+    tasks.sort_unstable();
+    assert_eq!(tasks, (0..8).collect::<Vec<_>>());
+}
+
+#[test]
+fn producers_take_distinct_idle_cpus() {
+    let idle = IdleSet::new();
+    assert_eq!(idle.take_any(), None);
+    idle.announce(5);
+    idle.announce(1);
+    idle.announce(63);
+    assert_eq!(idle.take_any(), Some(1));
+    assert!(!idle.withdraw(1), "a taken CPU still looked announced");
+    assert!(idle.withdraw(5));
+    assert_eq!(idle.cpus(), 1 << 63);
+    assert_eq!(idle.take_any(), Some(63));
+    assert_eq!(idle.take_any(), None);
+}
+
+/// One consumer halts only through the announce-check protocol. A lost wakeup
+/// would leave it halted with a task queued until the deadline.
+#[test]
+fn an_idle_cpu_cannot_miss_a_pushed_task() {
+    const TASKS: usize = 50_000;
+    const CPU: usize = 3;
+    let queue = Arc::new(RunQueue::<4>::new());
+    let idle = Arc::new(IdleSet::new());
+    let wake = Arc::new(AtomicBool::new(false));
+    let consumer = {
+        let (queue, idle, wake) = (Arc::clone(&queue), Arc::clone(&idle), Arc::clone(&wake));
+        thread::spawn(move || {
+            let mut taken = 0;
+            while taken < TASKS {
+                if queue.pop().is_some() {
+                    taken += 1;
+                    continue;
+                }
+                idle.announce(CPU);
+                if !queue.is_empty() {
+                    idle.withdraw(CPU);
+                    continue;
+                }
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !wake.swap(false, Ordering::Acquire) {
+                    assert!(Instant::now() < deadline, "lost wakeup after {taken} tasks");
+                    std::hint::spin_loop();
+                }
+                idle.withdraw(CPU);
+            }
+        })
+    };
+    let mut pushed = 0;
+    while pushed < TASKS {
+        // Stop producing if the consumer failed, so its panic is reported.
+        if consumer.is_finished() {
+            break;
+        }
+        if queue.push(pushed as u8) {
+            pushed += 1;
+            if let Some(cpu) = idle.take_any() {
+                assert_eq!(cpu, CPU);
+                wake.store(true, Ordering::Release);
+            }
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    consumer.join().unwrap();
+    assert!(queue.is_empty());
 }

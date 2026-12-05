@@ -13,9 +13,12 @@ use nova_hal::x86::{self, ap, lapic};
 
 use crate::paging::{FrameWindow, LOCAL_APIC_ADDRESS};
 
+mod queue_probe;
 mod residency_probe;
 mod shootdown;
+mod slices;
 mod user_probe;
+pub(crate) use queue_probe::verify as verify_run_queue;
 pub(crate) use residency_probe::verify as verify_task_residency;
 pub(crate) use user_probe::verify as verify_user_dispatch;
 
@@ -100,9 +103,10 @@ struct Slot {
     descriptors: ap::Descriptors,
     events: lapic::Events,
     sample: Mailbox,
-    // The mailbox generation of the user slice this AP is running. Only the
-    // AP accesses it, from its command loop and its ring-three entry.
-    running: u64,
+    // The AP task this AP is running, and the mailbox generation that asked
+    // for the slice or zero for a queued task. Only the AP accesses them,
+    // from its command loop and its ring-three entry.
+    running: (usize, u64),
 }
 
 impl Slot {
@@ -125,7 +129,7 @@ impl Slot {
             descriptors: ap::Descriptors::EMPTY,
             events: lapic::Events::new(),
             sample: Mailbox::new(),
-            running: 0,
+            running: (0, 0),
         }
     }
 }
@@ -141,6 +145,7 @@ pub(crate) struct ReadyAp {
     index: usize,
     id: u32,
     peer: Option<(usize, u32)>,
+    count: usize,
 }
 
 /// # Safety
@@ -265,6 +270,7 @@ pub unsafe fn launch(
                     index: 0,
                     id,
                     peer: ready.next().map(|id| (1, id)),
+                    count,
                 })
             })
         };
@@ -471,7 +477,7 @@ unsafe fn serve(slot: *mut Slot) -> ! {
                     // until it retires the task. A started slice does not
                     // return; its ring-three entry answers this generation.
                     unsafe {
-                        (&raw mut (*slot).running).write(generation);
+                        (&raw mut (*slot).running).write((user_probe::TASK, generation));
                         user_probe::command(operation, launch.cpu_slot, launch.root, &lapic)
                     }
                 }
@@ -480,14 +486,44 @@ unsafe fn serve(slot: *mut Slot) -> ! {
                 _ => unsafe { residency_probe::command(operation, launch.cpu_slot, launch.root) },
             };
             sample.complete(generation, answer);
+        } else if let Some(id) = queue_probe::next() {
+            // SAFETY: The BSP published every queued task and keeps it until
+            // the task exits. A started slice does not return.
+            let refused = unsafe {
+                (&raw mut (*slot).running).write((id, 0));
+                slices::start(
+                    id,
+                    launch.cpu_slot,
+                    launch.root,
+                    &lapic,
+                    Some(user_probe::PREEMPT_TICKS),
+                )
+            };
+            // SAFETY: This AP never claimed the refused task.
+            unsafe { queue_probe::after_slice(id, refused) };
         } else if wakes != seen {
             lapic.arm_one_shot(TIMER_INITIAL_COUNT);
         }
         seen = wakes;
-        // SAFETY: IF is clear outside this window and the AP handlers
-        // only access its live local APIC and event counters.
-        unsafe { ap::idle_interruptible() };
+        // Announce before the final check, so a producer that queues work
+        // afterwards finds this CPU and wakes it.
+        queue_probe::IDLE.announce(launch.cpu_slot);
+        if sample.pending().is_none() && queue_probe::QUEUE.is_empty() {
+            // SAFETY: IF is clear outside this window and the AP handlers
+            // only access its live local APIC and event counters.
+            unsafe { ap::idle_interruptible() };
+        }
+        queue_probe::IDLE.withdraw(launch.cpu_slot);
     }
+}
+
+/// The APIC ID of an AP's CPU slot.
+fn apic_id(cpu: usize) -> u32 {
+    assert!((1..=MAX_SECONDARIES).contains(&cpu));
+    let slot = (&raw const SLOTS).cast::<Slot>();
+    // SAFETY: The launch data of every released slot is immutable, and only
+    // announced, released APs are woken.
+    unsafe { (&raw const (*slot.add(cpu - 1)).launch.apic_id).read() }
 }
 
 /// Map a ring-zero stack address to the AP whose reservation contains it.
@@ -527,13 +563,15 @@ extern "C" fn nova_ap_user_trap(context: *const x86::UserContext, vector: u64, e
     let saved = unsafe { context.read() };
     // SAFETY: The launch data is immutable after publication.
     let launch = unsafe { (&raw const (*slot).launch).read() };
-    let stop = user_probe::Stop {
+    let stop = slices::Stop {
         vector,
         error,
         fault_address,
     };
+    // SAFETY: Only this AP accesses its running record.
+    let (task, _) = unsafe { (&raw const (*slot).running).read() };
     // SAFETY: This AP owns the running task, whose root is still active.
-    if !unsafe { user_probe::suspend(launch.cpu_slot, saved, stop) } {
+    if !unsafe { slices::suspend(task, launch.cpu_slot, saved, stop) } {
         // SAFETY: The slot state is atomic and lives through the boot.
         unsafe { (*slot).state.store(FAILED, Ordering::Release) };
         nova_hal::halt();
@@ -556,13 +594,18 @@ extern "C" fn after_user(_root: u64, slot: *mut ()) -> ! {
     let launch = unsafe { (&raw const (*slot).launch).read() };
     // SAFETY: This AP's xAPIC aperture is mapped in the bootstrap root.
     unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) }.stop_timer();
+    // SAFETY: Only this AP accesses its running record.
+    let (task, generation) = unsafe { (&raw const (*slot).running).read() };
     // SAFETY: The AP switched to the bootstrap root, flushing its task
     // translations, and still owns the task it just suspended.
-    let answer = unsafe { user_probe::depart(launch.cpu_slot) };
-    // SAFETY: Only this AP accesses its running generation and mailbox side.
-    unsafe {
-        let generation = (&raw const (*slot).running).read();
-        (*slot).sample.complete(generation, answer);
-        serve(slot)
+    let answer = unsafe { slices::depart(task, launch.cpu_slot) };
+    if generation == 0 {
+        // SAFETY: The AP released the task and its xAPIC is mapped.
+        unsafe { queue_probe::after_slice(task, answer) };
+    } else {
+        // SAFETY: Only this AP completes requests in its own mailbox.
+        unsafe { (*slot).sample.complete(generation, answer) };
     }
+    // SAFETY: The AP is back on the bootstrap root with interrupts masked.
+    unsafe { serve(slot) }
 }

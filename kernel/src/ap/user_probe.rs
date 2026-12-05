@@ -6,7 +6,7 @@
 //! local interrupt or an exception. The AP saves the context with the task
 //! and gives up execution, so the next slice can run on any CPU.
 
-use core::{fmt::Write, mem::MaybeUninit};
+use core::fmt::Write;
 use nova_abi::{
     FrameAllocator,
     smp::{
@@ -16,46 +16,25 @@ use nova_abi::{
     user::{EXIT_VECTOR, STACK_TOP, TASK_CONTROL_VECTOR},
 };
 use nova_hal::x86::{
-    self, Register, UserContext,
+    Register, UserContext,
     lapic::{self, TIMER_VECTOR},
 };
 
-use super::{PAGE_FAULT, ReadyAp, residency_probe::request};
-use crate::{
-    paging::{FrameWindow, LOCAL_APIC_ADDRESS, TaskAddressSpace, TaskTemplate},
-    tasks::BOOTSTRAP_CPU_SLOT,
+use super::{
+    PAGE_FAULT, ReadyAp,
+    residency_probe::request,
+    slices::{self, ApTask, REJECTED, Suspended},
 };
+use crate::paging::{FrameWindow, LOCAL_APIC_ADDRESS, TaskTemplate};
 
 pub(super) const RUN: u64 = 3;
 pub(super) const RUN_TIMED: u64 = 4;
 pub(super) const PING: u64 = 5;
-const REJECTED: u64 = u64::MAX;
+/// The probe's entry in the AP task table.
+pub(super) const TASK: usize = 0;
 // Long enough for the task to reach its loop under TCG, short enough to
 // preempt it well inside the BSP's polling budget.
-const PREEMPT_TICKS: u32 = 1_000_000;
-
-#[derive(Clone, Copy)]
-pub(super) struct Stop {
-    pub vector: u64,
-    pub error: u64,
-    pub fault_address: u64,
-}
-
-struct Probe {
-    space: TaskAddressSpace,
-    // The execution owner alone reads or writes the context and stop record.
-    // Claiming execution acquires them; releasing it publishes them.
-    context: UserContext,
-    stop: Stop,
-}
-
-// The BSP publishes the probe once. A failed exchange keeps it and its frames
-// here until shutdown, even if an AP still owns the task or uses its root.
-static mut PROBE: MaybeUninit<Probe> = MaybeUninit::uninit();
-
-fn probe() -> *mut Probe {
-    (&raw mut PROBE).cast()
-}
+pub(super) const PREEMPT_TICKS: u32 = 1_000_000;
 
 pub(crate) fn verify(
     ap: &ReadyAp,
@@ -70,20 +49,8 @@ pub(crate) fn verify(
     };
     let context = UserContext::initial(space.entry, STACK_TOP, 0, 0)
         .with_startup_argument(USER_PROBE_MODE, 0);
-    let stop = Stop {
-        vector: 0,
-        error: 0,
-        fault_address: 0,
-    };
-    // SAFETY: The ReadyAp token is used for one publication before any AP
-    // can receive a RUN command.
-    unsafe {
-        probe().write(Probe {
-            space,
-            context,
-            stop,
-        })
-    };
+    // SAFETY: The entry is unused and no AP can be asked to run it yet.
+    unsafe { slices::publish(TASK, ApTask::new(space, context, 0)) };
     let recycled = allocator.recycled_frames();
     // SAFETY: A ReadyAp requires a working, mapped xAPIC and the BSP is still
     // in the bootstrap root with interrupts masked.
@@ -101,9 +68,8 @@ pub(crate) fn verify(
         .unwrap();
         return;
     }
-    // SAFETY: The probe is initialized and no AP owns or holds it.
-    let space = unsafe { &(*probe()).space };
-    if !space.retire() {
+    // SAFETY: The entry is published and no AP owns or holds the task.
+    if !unsafe { slices::space(TASK) }.retire() {
         writeln!(
             output,
             "AP user dispatch: kept the task reserved (still owned or resident)."
@@ -112,8 +78,8 @@ pub(crate) fn verify(
         return;
     }
     // SAFETY: Retirement excludes every later claim and pin, and no pending
-    // command refers to the probe.
-    let task = unsafe { probe().read() }.space;
+    // command refers to the task.
+    let task = unsafe { slices::take(TASK) }.space;
     let frames = task
         .reclaim_frames(allocator, window)
         .iter()
@@ -142,7 +108,7 @@ fn exercise(
     let mut entered = 0;
     // The task starts with a clean FP image, loads its markers and calls the kernel.
     slice(first, sender, RUN, TASK_CONTROL_VECTOR)?;
-    edit(|context, _| {
+    edit(|Suspended { context, .. }| {
         if context.register(Register::Rax) != USER_PROBE_MARKER || !markers(context) {
             return Err("the system call did not save the task's registers");
         }
@@ -152,7 +118,7 @@ fn exercise(
     })?;
     // It checks the reply, clobbers GS and spins until the AP timer fires.
     slice(second, sender, RUN_TIMED, u64::from(TIMER_VECTOR))?;
-    edit(|context, _| {
+    edit(|Suspended { context, .. }| {
         if context.register(Register::High(10)) == 0
             || context.instruction_pointer() == entered
             || !markers(context)
@@ -164,14 +130,14 @@ fn exercise(
     })?;
     // It leaves the loop on the other AP, verifies its state and exits.
     slice(first, sender, RUN, EXIT_VECTOR)?;
-    edit(|context, _| {
+    edit(|Suspended { context, .. }| {
         (context.register(Register::Rax) == USER_PROBE_DONE && markers(context))
             .then_some(())
             .ok_or("the resumed task did not keep its state")
     })?;
     // Resumed after its exit call, it reads a supervisor page.
     slice(first, sender, RUN, PAGE_FAULT)?;
-    edit(|_, stop| {
+    edit(|Suspended { stop, .. }| {
         (user_protection_read(stop.error) && stop.fault_address == USER_PROBE_FAULT_ADDRESS)
             .then_some(())
             .ok_or("the user fault was not reported")
@@ -213,99 +179,29 @@ fn slice(
     }
 }
 
-/// Inspect or change the suspended task as its execution owner.
 fn edit<T>(
-    operation: impl FnOnce(&mut UserContext, Stop) -> Result<T, &'static str>,
+    operation: impl FnOnce(Suspended<'_>) -> Result<T, &'static str>,
 ) -> Result<T, &'static str> {
-    let probe = probe();
-    // SAFETY: The probe is initialized. Only the space's atomics are shared.
-    let space = unsafe { &(*probe).space };
-    if space.resident_cpus() != 0 || !space.claim_execution(BOOTSTRAP_CPU_SLOT) {
-        return Err("the AP did not give up the task");
-    }
-    // SAFETY: The claim made the BSP the sole owner of the context.
-    let result = unsafe { operation(&mut (*probe).context, (*probe).stop) };
-    assert!(space.release_execution(BOOTSTRAP_CPU_SLOT));
-    result
+    // SAFETY: `verify` published the entry before any slice ran.
+    unsafe { slices::edit(TASK, operation) }
 }
 
-/// Start a requested slice, or answer a ping.
+/// Start a requested slice of the probe task, or answer a ping.
 ///
 /// # Safety
-/// The BSP published the probe and keeps it until it retires the task. Call
-/// on the AP `cpu` in ring zero on the bootstrap root with interrupts masked,
-/// after recording the request generation for the ring-three entry.
+/// As for [`slices::start`], with the probe task published.
 pub(super) unsafe fn command(
     operation: u64,
     cpu: usize,
     kernel_root: u64,
     lapic: &lapic::LocalApic,
 ) -> u64 {
-    if operation == PING {
-        return cpu as u64;
-    }
-    let probe = probe();
-    // SAFETY: The probe is initialized. Only the space's atomics are shared.
-    let space = unsafe { &(*probe).space };
-    // SAFETY: PCID is disabled and the AP is executing in ring zero.
-    if unsafe { x86::active_root() } != kernel_root || !space.claim_execution(cpu) {
-        return REJECTED;
-    }
-    if !space.pin_on(cpu) {
-        assert!(space.release_execution(cpu));
-        return REJECTED;
-    }
-    // SAFETY: The claim made this AP the context's sole owner.
-    let context = unsafe { (*probe).context };
-    if operation == RUN_TIMED {
-        lapic.arm_one_shot(PREEMPT_TICKS);
-    } else {
-        lapic.stop_timer();
-    }
-    // SAFETY: The pinned root keeps every AP supervisor mapping. This AP's
-    // GDT holds the user segments and every AP gate switches to this AP's
-    // IST. The ring-three gates save the context and never return here.
-    unsafe {
-        x86::switch_root(space.root());
-        x86::enable_user_floating_point();
-        x86::resume_user(&context)
-    }
-}
-
-/// Save the context of the slice that just entered ring zero.
-///
-/// # Safety
-/// Call on the AP `cpu` from its ring-three entry, with the task root still
-/// active and interrupts masked.
-pub(super) unsafe fn suspend(cpu: usize, context: UserContext, stop: Stop) -> bool {
-    let probe = probe();
-    // SAFETY: Only a probe slice runs user code on an AP, so the probe is
-    // initialized. Its atomics confirm this AP still owns the task.
-    let space = unsafe { &(*probe).space };
-    if space.execution_cpu() != Some(cpu) || !context.is_user() {
-        return false;
-    }
-    // SAFETY: This AP owns the context until it releases execution.
-    unsafe {
-        (*probe).context = context;
-        (*probe).stop = stop;
-    }
-    true
-}
-
-/// End the slice after this AP left the task root, and report its stop.
-///
-/// # Safety
-/// The AP switched back to the bootstrap root after `suspend`, which flushed
-/// its translations of the task.
-pub(super) unsafe fn depart(cpu: usize) -> u64 {
-    let probe = probe();
-    // SAFETY: The probe is initialized and this AP owns its stop record.
-    let (space, vector) = unsafe { (&(*probe).space, (*probe).stop.vector) };
-    // SAFETY: The caller switched roots and flushed the task's translations.
-    if unsafe { space.unpin_after_switch(cpu) } && space.release_execution(cpu) {
-        vector
-    } else {
-        REJECTED
+    match operation {
+        PING => cpu as u64,
+        // SAFETY: The caller's contract covers the start.
+        RUN => unsafe { slices::start(TASK, cpu, kernel_root, lapic, None) },
+        // SAFETY: The caller's contract covers the start.
+        RUN_TIMED => unsafe { slices::start(TASK, cpu, kernel_root, lapic, Some(PREEMPT_TICKS)) },
+        _ => REJECTED,
     }
 }

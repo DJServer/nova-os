@@ -33,6 +33,8 @@ core::arch::global_asm!(
     ap_probe_reply = const nova_abi::smp::USER_PROBE_REPLY,
     ap_probe_done = const nova_abi::smp::USER_PROBE_DONE,
     ap_probe_fault = const nova_abi::smp::USER_PROBE_FAULT_ADDRESS,
+    queue_mode = const nova_abi::smp::USER_QUEUE_MODE,
+    queue_marker = const nova_abi::smp::USER_QUEUE_MARKER,
     console_write = const user::CONSOLE_WRITE_VECTOR,
     task_control = const user::TASK_CONTROL_VECTOR,
     increment_mode = const user::INCREMENT_MODE,

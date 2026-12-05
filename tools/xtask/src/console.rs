@@ -56,6 +56,8 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
             verify_user_dispatch(&boot)
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+            verify_run_queue(&boot, count)
+                .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
         } else if boot.lines().any(|line| {
             line.starts_with("AP interrupts:")
                 || line.starts_with("Shared TLB:")
@@ -132,6 +134,33 @@ fn is_task_probe_line(line: &str) -> bool {
     line.starts_with("Task residency:")
         || line.starts_with("Task ownership:")
         || line.starts_with("AP user dispatch:")
+        || line.starts_with("Run queue:")
+}
+
+/// One task per CPU slot runs four slices; which AP runs a slice varies.
+fn verify_run_queue(boot: &str, cpus: u32) -> Result<()> {
+    let tasks = cpus;
+    let summary = serial_value(
+        boot,
+        &format!("Run queue: {tasks} tasks finished {} slices on ", 4 * tasks),
+    )?;
+    let (used, summary) = summary
+        .split_once(" APs with ")
+        .ok_or("missing the APs that ran queued tasks")?;
+    let (migrations, frames) = summary
+        .split_once(" migrations; ")
+        .ok_or("missing the queued task migrations")?;
+    let (used, migrations) = (used.parse::<u32>()?, migrations.parse::<u32>()?);
+    if !(2..cpus).contains(&used) || migrations == 0 {
+        return Err(format!(
+            "queued tasks did not move between APs: {used} APs, {migrations} migrations"
+        )
+        .into());
+    }
+    if frames != format!("{} frames reclaimed.", 6 * tasks) {
+        return Err(format!("unexpected queued task reclamation: {frames:?}").into());
+    }
+    Ok(())
 }
 
 fn verify_user_dispatch(boot: &str) -> Result<()> {

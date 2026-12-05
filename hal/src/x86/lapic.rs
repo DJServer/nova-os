@@ -93,8 +93,9 @@ impl LocalApic {
     }
 
     /// # Safety
-    /// The BSP owns the ICR and keeps interrupts masked for this entire scope.
-    /// Only send fixed interrupts to APs whose matching handlers are ready.
+    /// This CPU owns its local APIC's ICR and keeps interrupts masked for this
+    /// entire scope. Only send fixed interrupts to APs whose matching handlers
+    /// are ready.
     pub unsafe fn with_sender<T>(&self, send: impl FnOnce(&Sender<'_>) -> T) -> T {
         let previous = self.read(SVR);
         if previous & SOFTWARE_ENABLE == 0 {

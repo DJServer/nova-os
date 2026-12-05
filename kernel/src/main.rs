@@ -422,6 +422,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
                 &mut serial,
             );
             ap::verify_user_dispatch(&ap, &template, &mut allocator, &mut window, &mut serial);
+            ap::verify_run_queue(&ap, &template, &mut allocator, &mut window, &mut serial);
         }
         #[cfg(feature = "serial-console")]
         let hello = hello.and_then(|bytes| match UserElf::parse(bytes) {

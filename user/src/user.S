@@ -156,6 +156,8 @@
 _start:
     cmp rcx, {ap_probe_mode}
     je .Lap_probe
+    cmp rcx, {queue_mode}
+    je .Lqueue_task
     cmp dword ptr [rip + .Linitial_word], 0x13572468
     jne .Luser_failure
     cmp byte ptr [rip + .Ltask_byte], 0
@@ -720,6 +722,29 @@ _start:
     int {user_exit}
     movabs rax, {ap_probe_fault}
     mov al, byte ptr [rax]
+    jmp .Luser_failure
+
+// A run-queue task spins until the kernel sets R11 on its last slice, then
+// checks its per-task markers and exits with the marker in RAX.
+.Lqueue_task:
+    CHECK_INITIAL_FP
+    movabs rbx, {queue_marker}
+    xor rbx, rdi
+    movq xmm1, rbx
+    xor r10d, r10d
+    xor r11d, r11d
+.Lqueue_spin:
+    inc r10
+    test r11, r11
+    jz .Lqueue_spin
+    movabs rax, {queue_marker}
+    xor rax, rdi
+    cmp rbx, rax
+    jne .Luser_failure
+    movq rcx, xmm1
+    cmp rcx, rax
+    jne .Luser_failure
+    int {user_exit}
     jmp .Luser_failure
 
 .section .data.user,"aw"
