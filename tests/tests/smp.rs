@@ -7,7 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nova_abi::smp::{IdleSet, Mailbox, Residency, RunQueue, user_protection_read};
+use nova_abi::{
+    ipc,
+    smp::{
+        ApCall, ConsoleLine, IdleSet, Mailbox, Residency, RunQueue, USER_CALLS_TEXT,
+        USER_CALLS_TEXT_WORD, ap_call, user_protection_read,
+    },
+    user,
+};
 
 #[test]
 fn a_pending_request_cannot_be_replaced() {
@@ -310,4 +317,72 @@ fn an_idle_cpu_cannot_miss_a_pushed_task() {
     }
     consumer.join().unwrap();
     assert!(queue.is_empty());
+}
+
+#[test]
+fn ap_calls_serve_only_capability_free_operations() {
+    assert_eq!(ap_call(user::EXIT_VECTOR, 0), Some(ApCall::Exit));
+    assert_eq!(
+        ap_call(user::TASK_CONTROL_VECTOR, user::TASK_YIELD),
+        Some(ApCall::Yield)
+    );
+    for operation in [
+        user::TASK_SPAWN,
+        user::TASK_HEAP_GROW,
+        user::TASK_SECURE_RANDOM,
+        u64::MAX,
+    ] {
+        assert_eq!(
+            ap_call(user::TASK_CONTROL_VECTOR, operation),
+            Some(ApCall::Deny(user::TASK_DENIED))
+        );
+    }
+    assert_eq!(
+        ap_call(user::CONSOLE_WRITE_VECTOR, 0),
+        Some(ApCall::Forward)
+    );
+    for vector in [user::IPC_VECTOR, user::RUN_SERVICE_VECTOR] {
+        assert_eq!(ap_call(vector, 0), Some(ApCall::Deny(ipc::DENIED)));
+    }
+    assert_eq!(ap_call(0x85, 0), None);
+    assert_eq!(ap_call(14, 0), None);
+}
+
+#[test]
+fn console_bytes_are_newline_or_printable_ascii() {
+    assert_eq!(user::console_byte(u64::from(b'\n')), Some(b'\n'));
+    assert_eq!(user::console_byte(0x20), Some(b' '));
+    assert_eq!(user::console_byte(0x7e), Some(b'~'));
+    for value in [0, 7, 8, 0x0d, 0x1f, 0x7f, 0x80, 0x120, u64::MAX] {
+        assert_eq!(user::console_byte(value), None, "{value:#x}");
+    }
+}
+
+#[test]
+fn console_lines_complete_on_newline_or_capacity() {
+    let mut line = ConsoleLine::<4>::new();
+    assert!(line.is_empty());
+    assert_eq!(line.push(b'o'), None);
+    assert_eq!(line.push(b'k'), None);
+    assert_eq!(line.push(b'\n'), Some("ok"));
+    assert!(line.is_empty());
+    assert_eq!(line.push(b'\n'), Some(""));
+    for byte in *b"abc" {
+        assert_eq!(line.push(byte), None);
+    }
+    assert_eq!(line.push(b'd'), Some("abcd"));
+    assert_eq!(line.push(b'e'), None);
+    assert_eq!(line.push(b'\n'), Some("e"));
+}
+
+#[test]
+fn system_call_text_word_unpacks_from_the_low_byte() {
+    let mut word = USER_CALLS_TEXT_WORD;
+    let mut text = Vec::new();
+    while word != 0 {
+        text.push(word as u8);
+        word >>= 8;
+    }
+    assert_eq!(text, USER_CALLS_TEXT);
+    assert_eq!(USER_CALLS_TEXT_WORD, 0x206f_6c6c_6568);
 }

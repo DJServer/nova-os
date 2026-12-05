@@ -368,7 +368,7 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
     let shell_edit = program == Program::Shell && index == children::PARENT_SLOT && byte == 8;
     #[cfg(not(feature = "serial-console"))]
     let shell_edit = false;
-    if !shell_edit && byte != u64::from(b'\n') && !(0x20..=0x7e).contains(&byte) {
+    if !shell_edit && nova_abi::user::console_byte(byte).is_none() {
         context.set_status(CONSOLE_INVALID_BYTE);
         return;
     }

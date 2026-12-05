@@ -90,7 +90,7 @@ pub(super) unsafe fn take(id: usize) -> ApTask {
     unsafe { entry(id).read() }
 }
 
-/// What the BSP sees of a suspended task while it owns its execution.
+/// What the execution owner sees of a suspended task.
 pub(super) struct Suspended<'a> {
     pub context: &'a mut UserContext,
     pub stop: Stop,
@@ -196,18 +196,37 @@ pub(super) unsafe fn suspend(id: usize, cpu: usize, context: UserContext, stop: 
     true
 }
 
-/// End the slice after this AP left the task root, and report its stop.
+/// End the slice after this AP left the task root. While the AP still owns
+/// the task, `settle` may inspect the stop and change the context, for
+/// example to return a system call's status. Return what `settle` decided,
+/// or `None` if the AP did not hold the task as expected. Act on the result
+/// only after this returns: the task is released by then, so another CPU can
+/// claim it.
 ///
 /// # Safety
 /// The AP switched back to the bootstrap root after `suspend`, which flushed
 /// its translations of the task.
-pub(super) unsafe fn depart(id: usize, cpu: usize) -> u64 {
-    // SAFETY: The task is published and this AP owns its stop record.
-    let (space, vector) = unsafe { (space(id), (*entry(id)).stop.vector) };
+pub(super) unsafe fn depart<T>(
+    id: usize,
+    cpu: usize,
+    settle: impl FnOnce(Suspended<'_>) -> T,
+) -> Option<T> {
+    let task = entry(id);
+    // SAFETY: The task is published.
+    let space = unsafe { space(id) };
     // SAFETY: The caller switched roots and flushed the task's translations.
-    if unsafe { space.unpin_after_switch(cpu) } && space.release_execution(cpu) {
-        vector
-    } else {
-        REJECTED
+    if !unsafe { space.unpin_after_switch(cpu) } || space.execution_cpu() != Some(cpu) {
+        return None;
     }
+    // SAFETY: This AP still owns execution, and with it the context and the
+    // slice record. The space and its atomics are not part of the borrow.
+    let decision = settle(unsafe {
+        Suspended {
+            context: &mut (*task).context,
+            stop: (*task).stop,
+            slices: (*task).slices,
+            cpus: (*task).cpus.load(Ordering::Relaxed),
+        }
+    });
+    space.release_execution(cpu).then_some(decision)
 }

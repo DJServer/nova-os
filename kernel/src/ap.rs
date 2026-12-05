@@ -13,11 +13,13 @@ use nova_hal::x86::{self, ap, lapic};
 
 use crate::paging::{FrameWindow, LOCAL_APIC_ADDRESS};
 
+mod call_probe;
 mod queue_probe;
 mod residency_probe;
 mod shootdown;
 mod slices;
 mod user_probe;
+pub(crate) use call_probe::verify as verify_system_calls;
 pub(crate) use queue_probe::verify as verify_run_queue;
 pub(crate) use residency_probe::verify as verify_task_residency;
 pub(crate) use user_probe::verify as verify_user_dispatch;
@@ -489,7 +491,7 @@ unsafe fn serve(slot: *mut Slot) -> ! {
         } else if let Some(id) = queue_probe::next() {
             // SAFETY: The BSP published every queued task and keeps it until
             // the task exits. A started slice does not return.
-            let refused = unsafe {
+            unsafe {
                 (&raw mut (*slot).running).write((id, 0));
                 slices::start(
                     id,
@@ -499,8 +501,8 @@ unsafe fn serve(slot: *mut Slot) -> ! {
                     Some(user_probe::PREEMPT_TICKS),
                 )
             };
-            // SAFETY: This AP never claimed the refused task.
-            unsafe { queue_probe::after_slice(id, refused) };
+            // This AP never claimed the refused task.
+            queue_probe::refused();
         } else if wakes != seen {
             lapic.arm_one_shot(TIMER_INITIAL_COUNT);
         }
@@ -596,13 +598,15 @@ extern "C" fn after_user(_root: u64, slot: *mut ()) -> ! {
     unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) }.stop_timer();
     // SAFETY: Only this AP accesses its running record.
     let (task, generation) = unsafe { (&raw const (*slot).running).read() };
-    // SAFETY: The AP switched to the bootstrap root, flushing its task
-    // translations, and still owns the task it just suspended.
-    let answer = unsafe { slices::depart(task, launch.cpu_slot) };
+    // The AP switched to the bootstrap root, flushing its task translations,
+    // and still owns the task it just suspended.
     if generation == 0 {
-        // SAFETY: The AP released the task and its xAPIC is mapped.
-        unsafe { queue_probe::after_slice(task, answer) };
+        // SAFETY: As above, and this AP's xAPIC is mapped.
+        unsafe { queue_probe::settle(task, launch.cpu_slot) };
     } else {
+        // SAFETY: As above.
+        let answer = unsafe { slices::depart(task, launch.cpu_slot, |task| task.stop.vector) }
+            .unwrap_or(slices::REJECTED);
         // SAFETY: Only this AP completes requests in its own mailbox.
         unsafe { (*slot).sample.complete(generation, answer) };
     }

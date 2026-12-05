@@ -25,6 +25,101 @@ pub const USER_QUEUE_MODE: u64 = 0x5251;
 /// exits with it in RAX once the kernel sets R11.
 pub const USER_QUEUE_MARKER: u64 = 0x4e4f_5641_5251_0000;
 
+/// Startup mode in RCX that selects the first user program's system-call
+/// task. RDI holds the task's identifier.
+pub const USER_CALLS_MODE: u64 = 0x5343;
+/// A system-call task keeps this value XOR its identifier in RBX and XMM1
+/// across every call and exits with it in RAX.
+pub const USER_CALLS_MARKER: u64 = 0x4e4f_5641_5343_0000;
+/// Yields a system-call task makes before it writes to the console.
+pub const USER_CALLS_YIELDS: u64 = 3;
+/// The text a system-call task writes before its decimal identifier and a
+/// newline. It then writes one invalid byte and asks to spawn a program.
+pub const USER_CALLS_TEXT: &[u8] = b"hello ";
+/// `USER_CALLS_TEXT` packed little-endian into one register, which the
+/// task writes from its low byte until the register is zero.
+pub const USER_CALLS_TEXT_WORD: u64 = {
+    let text = USER_CALLS_TEXT;
+    assert!(!text.is_empty() && text.len() < 8);
+    let mut word = 0;
+    let mut index = text.len();
+    while index > 0 {
+        index -= 1;
+        assert!(text[index] != 0);
+        word = word << 8 | text[index] as u64;
+    }
+    word
+};
+
+/// How an AP settles a system call from a queued task while it still owns
+/// the task. Queued tasks hold no capabilities, so only calls that need no
+/// kernel object are served at all.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApCall {
+    /// Return `TASK_OK` and put the task at the tail of the run queue.
+    Yield,
+    /// Return this status and keep the task runnable.
+    Deny(u64),
+    /// Hand the call to the bootstrap processor, which owns the device.
+    Forward,
+    /// The task leaves the run queue.
+    Exit,
+}
+
+/// Classify a system call by its gate vector and operation in RAX.
+pub const fn ap_call(vector: u64, operation: u64) -> Option<ApCall> {
+    use crate::user;
+    match vector {
+        user::EXIT_VECTOR => Some(ApCall::Exit),
+        user::CONSOLE_WRITE_VECTOR => Some(ApCall::Forward),
+        user::TASK_CONTROL_VECTOR if operation == user::TASK_YIELD => Some(ApCall::Yield),
+        user::TASK_CONTROL_VECTOR => Some(ApCall::Deny(user::TASK_DENIED)),
+        user::IPC_VECTOR | user::RUN_SERVICE_VECTOR => Some(ApCall::Deny(crate::ipc::DENIED)),
+        _ => None,
+    }
+}
+
+/// One console line a task assembles byte by byte. A newline or a full
+/// buffer completes the line.
+pub struct ConsoleLine<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> ConsoleLine<N> {
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0; N],
+            len: 0,
+        }
+    }
+
+    /// Append a byte accepted by `user::console_byte`. Return the completed
+    /// line, without its newline, and start a new one.
+    pub fn push(&mut self, byte: u8) -> Option<&str> {
+        if byte != b'\n' {
+            self.bytes[self.len] = byte;
+            self.len += 1;
+            if self.len < N {
+                return None;
+            }
+        }
+        let len = core::mem::take(&mut self.len);
+        // Accepted bytes are ASCII, so every prefix is valid UTF-8.
+        core::str::from_utf8(&self.bytes[..len]).ok()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl<const N: usize> Default for ConsoleLine<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A page-fault error code for a ring-three read of a present page, which
 /// is how a user access to a supervisor mapping is reported.
 pub fn user_protection_read(error: u64) -> bool {

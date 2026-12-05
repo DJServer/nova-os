@@ -58,6 +58,8 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
             verify_run_queue(&boot, count)
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+            verify_system_calls(&boot, count)
+                .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
         } else if boot.lines().any(|line| {
             line.starts_with("AP interrupts:")
                 || line.starts_with("Shared TLB:")
@@ -135,15 +137,20 @@ fn is_task_probe_line(line: &str) -> bool {
         || line.starts_with("Task ownership:")
         || line.starts_with("AP user dispatch:")
         || line.starts_with("Run queue:")
+        || line.starts_with("AP system calls:")
+        || line.starts_with("AP task ")
 }
 
-/// One task per CPU slot runs four slices; which AP runs a slice varies.
+/// One task per CPU slot runs at least four slices; which AP runs a slice varies.
 fn verify_run_queue(boot: &str, cpus: u32) -> Result<()> {
     let tasks = cpus;
-    let summary = serial_value(
-        boot,
-        &format!("Run queue: {tasks} tasks finished {} slices on ", 4 * tasks),
-    )?;
+    let summary = serial_value(boot, &format!("Run queue: {tasks} tasks finished "))?;
+    let (slices, summary) = summary
+        .split_once(" slices on ")
+        .ok_or("missing the queued task slices")?;
+    if slices.parse::<u32>()? < 4 * tasks {
+        return Err(format!("queued tasks ran only {slices} slices").into());
+    }
     let (used, summary) = summary
         .split_once(" APs with ")
         .ok_or("missing the APs that ran queued tasks")?;
@@ -159,6 +166,49 @@ fn verify_run_queue(boot: &str, cpus: u32) -> Result<()> {
     }
     if frames != format!("{} frames reclaimed.", 6 * tasks) {
         return Err(format!("unexpected queued task reclamation: {frames:?}").into());
+    }
+    Ok(())
+}
+
+/// One task per CPU slot yields three times, writes one console line byte by
+/// byte, writes an invalid byte and is denied a spawn. Each task's line comes
+/// out whole, though lines of different tasks may come in any order.
+fn verify_system_calls(boot: &str, cpus: u32) -> Result<()> {
+    let tasks = cpus;
+    for id in 1..=tasks {
+        let line = format!("AP task {id} console: hello {id}");
+        let found = boot.lines().filter(|candidate| *candidate == line).count();
+        if found != 1 {
+            return Err(format!("expected one console line {line:?}, found {found}").into());
+        }
+    }
+    if boot
+        .lines()
+        .filter(|line| line.starts_with("AP task "))
+        .count()
+        != tasks as usize
+    {
+        return Err("unexpected AP task console lines".into());
+    }
+    let summary = serial_value(boot, &format!("AP system calls: {tasks} tasks on "))?;
+    let expected = format!(
+        " APs; the APs served {} yields and denied {tasks} spawns; the BSP served {} console writes and rejected {tasks}; ",
+        3 * tasks,
+        9 * tasks,
+    );
+    let (used, rest) = summary
+        .split_once(&expected)
+        .ok_or_else(|| format!("unexpected AP system call summary: {summary:?}"))?;
+    let used = used.parse::<u32>()?;
+    let (interrupted, frames) = rest
+        .split_once(" slices interrupted; ")
+        .ok_or("missing interrupted system-call slices")?;
+    interrupted.parse::<u32>()?;
+    if frames != format!("{} frames reclaimed.", 6 * tasks) {
+        return Err(format!("unexpected system-call task reclamation: {frames:?}").into());
+    }
+    if !(1..cpus).contains(&used) {
+        return Err(format!("system-call tasks ran on {used} APs").into());
     }
     Ok(())
 }

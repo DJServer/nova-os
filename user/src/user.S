@@ -158,6 +158,8 @@ _start:
     je .Lap_probe
     cmp rcx, {queue_mode}
     je .Lqueue_task
+    cmp rcx, {calls_mode}
+    je .Lcalls_task
     cmp dword ptr [rip + .Linitial_word], 0x13572468
     jne .Luser_failure
     cmp byte ptr [rip + .Ltask_byte], 0
@@ -739,6 +741,59 @@ _start:
     jz .Lqueue_spin
     movabs rax, {queue_marker}
     xor rax, rdi
+    cmp rbx, rax
+    jne .Luser_failure
+    movq rcx, xmm1
+    cmp rcx, rax
+    jne .Luser_failure
+    int {user_exit}
+    jmp .Luser_failure
+
+// Write the byte in EDI to the console and fail unless the kernel returns
+// the status. RAX holds the marker beforehand, so an unanswered call fails.
+.macro CALLS_WRITE status
+    mov rax, rbx
+    int {console_write}
+    cmp rax, \status
+    jne .Luser_failure
+.endm
+
+// A system-call task runs on application processors. It yields, writes a
+// line byte by byte, writes an invalid byte and asks to spawn a program,
+// checking each status. RBX and XMM1 hold its marker across every call.
+.Lcalls_task:
+    CHECK_INITIAL_FP
+    mov r12, rdi
+    movabs rbx, {calls_marker}
+    xor rbx, r12
+    movq xmm1, rbx
+    mov r13d, {calls_yields}
+.Lcalls_yield:
+    mov eax, {task_yield}
+    int {task_control}
+    cmp rax, {task_ok}
+    jne .Luser_failure
+    dec r13d
+    jnz .Lcalls_yield
+    movabs r14, {calls_text}
+.Lcalls_text:
+    movzx edi, r14b
+    CALLS_WRITE {console_ok}
+    shr r14, 8
+    jnz .Lcalls_text
+    lea edi, [r12 + 0x30]
+    CALLS_WRITE {console_ok}
+    mov edi, 0x0a
+    CALLS_WRITE {console_ok}
+    mov edi, 0x07
+    CALLS_WRITE {console_invalid}
+    mov eax, {task_spawn}
+    mov edi, {hello_executable}
+    int {task_control}
+    cmp rax, {task_denied}
+    jne .Luser_failure
+    movabs rax, {calls_marker}
+    xor rax, r12
     cmp rbx, rax
     jne .Luser_failure
     movq rcx, xmm1

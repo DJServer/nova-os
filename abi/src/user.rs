@@ -146,6 +146,15 @@ pub const CHILD_REQUEST_RECEIVE: u64 = 2;
 pub const CHILD_REPLY_SEND: u64 = 3;
 pub const CONSOLE_INVALID_BYTE: u64 = 2;
 pub const CONSOLE_IO_ERROR: u64 = 3;
+
+/// The byte a console write may print: a newline or printable ASCII. Every
+/// other value is rejected with `CONSOLE_INVALID_BYTE`.
+pub const fn console_byte(value: u64) -> Option<u8> {
+    match value {
+        0x0a | 0x20..=0x7e => Some(value as u8),
+        _ => None,
+    }
+}
 pub const DISPATCH: u64 = 0;
 pub const RESTART: u64 = 1;
 pub const START_ASYNC: u64 = 2;
