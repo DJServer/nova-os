@@ -75,6 +75,7 @@ impl RootBus {
         let selector = configuration_address(address, 4);
         // SAFETY: The RootBus owner serializes mechanism 1 accesses. A 16-bit
         // write updates COMMAND without rewriting the adjacent W1C STATUS.
+        // It can grant or revoke bus mastering, so it is not `nomem`.
         unsafe {
             asm!(
                 "out dx, eax",
@@ -85,7 +86,7 @@ impl RootBus {
                 inout("dx") CONFIG_ADDRESS => _,
                 inout("eax") selector => _,
                 in("cx") command,
-                options(nomem, nostack, preserves_flags),
+                options(nostack, preserves_flags),
             );
         }
     }

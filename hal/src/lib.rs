@@ -15,18 +15,16 @@ const DATA_READY: u8 = 1;
 const RECEIVE_ERRORS: u8 = 0x1e;
 const TRANSMIT_READY: u8 = 0x20;
 
+// Byte port accesses omit `nomem`: device resets and status writes start or
+// stop DMA, so the compiler must not move memory accesses across them.
 fn output(port: u16, value: u8) {
     // SAFETY: The HAL calls this at ring zero with a port defined by the target PC.
-    unsafe {
-        asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
-    }
+    unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nostack, preserves_flags)) }
 }
 fn input(port: u16) -> u8 {
     let value;
     // SAFETY: The HAL calls this at ring zero with a readable port on the target PC.
-    unsafe {
-        asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags))
-    }
+    unsafe { asm!("in al, dx", in("dx") port, out("al") value, options(nostack, preserves_flags)) }
     value
 }
 
