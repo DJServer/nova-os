@@ -46,7 +46,7 @@ The shell and its children can open the boot VFS and the optional writable data 
 
 Errors include denied (1), missing path (2), invalid stack packet (12), invalid path (15), short directory buffer (17), read-only mount (31), invalid or foreign handle (32), not a directory (33), is a directory (34) and handle limit (35). Ranges outside the private stack and invalid lengths are rejected before the kernel changes a handle or copies any output. File and directory cursors are per handle and all handles are reclaimed on task retirement. See [ADR 0067](../adr/0067-boot-vfs.md) for path and mount rules.
 
-The following operations extend VFS for `/data`. Mutation and open with write rights require a live shell writer grant. The kernel reserves system paths for package management.
+The following operations extend VFS for `/data`. Mutation and open with write rights require a live shell writer grant. Read and traversal opens need no grant, unlike the legacy file calls. The kernel reserves system paths for package management.
 
 | Operation | Registers | Successful RDX result |
 | --- | --- | --- |
