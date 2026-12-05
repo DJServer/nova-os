@@ -1,3 +1,7 @@
+use super::{
+    Program, TASK_COUNT, children::check_file_access, enter_bootstrap_root, switch_tracked_root,
+    with_runtime, with_runtime_mut,
+};
 use crate::storage::{VolumeDisk, data_status, with_writable_disk};
 use nova_abi::{
     storage::{
@@ -6,12 +10,6 @@ use nova_abi::{
     },
     user::*,
     vfs::{self, DATA, Error, Handles, MAX_NAME, MAX_PATH, MAX_READ, MAX_WRITE, Path},
-};
-use nova_hal::x86;
-
-use super::{
-    Program, TASK_COUNT, children::check_file_access, enter_bootstrap_root, with_runtime,
-    with_runtime_mut,
 };
 
 type TaskHandles = Handles<'static, TASK_COUNT>;
@@ -130,8 +128,7 @@ pub(super) fn control(
             Ok(count as u64)
         })
     });
-    // SAFETY: Both roots map the interrupt stack and the caller is still live.
-    unsafe { x86::switch_root(caller_root) };
+    switch_tracked_root(caller_root);
     result
 }
 

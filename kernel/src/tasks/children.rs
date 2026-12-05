@@ -28,8 +28,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, enter_bootstrap_root, reclaim, report_task, switch_user_frame, with_runtime,
-    with_runtime_mut,
+    Program, enter_bootstrap_root, reclaim, report_task, switch_tracked_root, switch_user_frame,
+    with_runtime, with_runtime_mut,
 };
 
 mod channel;
@@ -527,8 +527,7 @@ fn with_user_stack(
             .expect("stack caller must be live");
         task.with_stack(&mut runtime.programs.window, operation)
     });
-    // SAFETY: Both roots map the kernel stack and the caller remains live.
-    unsafe { x86::switch_root(caller_root) };
+    switch_tracked_root(caller_root);
     result
 }
 
@@ -586,8 +585,7 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
             _ => Err(TASK_BAD_ARGUMENT),
         }
     });
-    // SAFETY: The live shell and bootstrap roots map the same trap stack.
-    unsafe { x86::switch_root(caller_root) };
+    switch_tracked_root(caller_root);
     result
 }
 
@@ -786,8 +784,7 @@ fn spawn(
         runtime.expected_returned_frames += owned - reused;
         Ok((reused, runtime.children.grants[child].take()))
     });
-    // SAFETY: The caller remains live. Both roots map its supervisor trap stack.
-    unsafe { x86::switch_root(caller_root) };
+    switch_tracked_root(caller_root);
     let (reused, old_grant) = result?;
     report_revocation(serial, old_grant);
     if matches!(payload, SpawnPayload::Disk { .. }) {

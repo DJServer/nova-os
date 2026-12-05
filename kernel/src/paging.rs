@@ -9,6 +9,7 @@ use nova_abi::{
     FRAME_SIZE, FrameAllocator, PhysicalFrame,
     args::InitialStack,
     elf::{MAX_LOAD_PAGES, MAX_SEGMENTS, Permission, USER_END, UserElf},
+    smp::Residency,
     user,
 };
 use nova_boot::BootFramebuffer;
@@ -81,6 +82,7 @@ pub struct KernelPageTables {
 
 pub struct TaskAddressSpace {
     frames: TaskFrames,
+    residency: Residency,
     stack: usize,
     data: Option<usize>,
     heap_base: u64,
@@ -92,6 +94,25 @@ pub struct TaskAddressSpace {
 impl TaskAddressSpace {
     pub fn root(&self) -> u64 {
         frame_address(&self.frames, 0)
+    }
+
+    pub(crate) fn pin_on(&self, cpu: usize) -> bool {
+        self.residency.pin(cpu)
+    }
+
+    /// # Safety
+    /// This CPU has switched away from the root and invalidated its local
+    /// translations, or it held a reservation that never reached CR3.
+    pub(crate) unsafe fn unpin_after_switch(&self, cpu: usize) -> bool {
+        self.residency.unpin(cpu)
+    }
+
+    pub(crate) fn resident_cpus(&self) -> u64 {
+        self.residency.cpus()
+    }
+
+    pub(crate) fn retire(&self) -> bool {
+        self.residency.retire()
     }
 
     pub fn stack_frame(&self) -> u64 {
@@ -124,6 +145,7 @@ impl TaskAddressSpace {
             return Ok(base);
         }
 
+        let _exclusive = self.residency.edit().ok_or(user::TASK_BUSY)?;
         let first = self.initial_frame_count() + self.heap_pages;
         let (tables, rest) = self.frames.split_at_mut(first);
         let slots = &mut rest[..count];
@@ -159,6 +181,7 @@ impl TaskAddressSpace {
             return Ok(base);
         }
 
+        let _exclusive = self.residency.edit().ok_or(user::TASK_BUSY)?;
         let first = self.initial_frame_count() + end;
         let (tables, rest) = self.frames.split_at_mut(first);
         let slots = &mut rest[..count];
@@ -218,8 +241,26 @@ impl TaskAddressSpace {
         self.frames.iter().flatten().count()
     }
 
-    pub fn into_frames(self) -> TaskFrames {
-        self.frames
+    pub(crate) fn reclaim_frames(
+        self,
+        allocator: &mut FrameAllocator<'_>,
+        window: &mut FrameWindow,
+    ) -> [Option<u64>; MAX_TASK_FRAMES] {
+        assert!(self.residency.is_retired());
+        let addresses = self
+            .frames
+            .each_ref()
+            .map(|frame| frame.as_ref().map(PhysicalFrame::start));
+        for frame in self.frames.into_iter().flatten() {
+            let mut mapped = WindowFrame::new(frame);
+            window
+                .with_frame(&mut mapped, |_| ())
+                .expect("scrub retired frame");
+            // SAFETY: Retirement excluded every CPU pin, and the BSP's scratch
+            // guard has removed its last alias before the frame returns.
+            unsafe { allocator.release(mapped.into_physical()) }.expect("retired frame pool full");
+        }
+        addresses
     }
 }
 
@@ -385,6 +426,7 @@ impl<'a> TaskTemplate<'a> {
         }
         Ok(TaskAddressSpace {
             frames,
+            residency: Residency::new(),
             stack,
             data: (self.writable_pages != 0).then_some(data_start),
             heap_base: self.heap_base,

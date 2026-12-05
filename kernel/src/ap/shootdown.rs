@@ -15,10 +15,10 @@ pub(super) fn verify(
     sender: &Sender<'_>,
     handoff: &Handoff,
     output: &mut impl Write,
-) {
+) -> bool {
     let Some(frames) = allocator.allocate_batch::<2>() else {
         writeln!(output, "Shared TLB: skipped (no probe frames).").unwrap();
-        return;
+        return false;
     };
     let mut frames = frames.map(WindowFrame::new);
     let recycled = allocator.recycled_frames();
@@ -27,7 +27,7 @@ pub(super) fn verify(
         // AP may still hold a translation for one of these physical frames.
         assert_eq!(allocator.recycled_frames(), recycled);
         writeln!(output, "Shared TLB: kept 2 frames reserved ({reason}).").unwrap();
-        return;
+        return false;
     }
     for frame in frames {
         // SAFETY: The dedicated entry and BSP scratch aliases are absent, and
@@ -41,6 +41,7 @@ pub(super) fn verify(
         handoff.secondaries().count()
     )
     .unwrap();
+    true
 }
 
 fn exercise(

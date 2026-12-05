@@ -164,7 +164,7 @@ nova_task_control_stub:
 
 .global nova_resume_user
 nova_resume_user:
-    mov cr3, rdi
+    mov rsi, rdi
     sub rsp, {context_words} * 8
     mov rdi, rsp
     mov ecx, {context_words}

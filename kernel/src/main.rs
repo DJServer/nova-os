@@ -277,7 +277,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     let topology = cpu::discover(&mut window, regions, rsdp, &mut serial);
     // SAFETY: This is the BSP's only release point, with the private root
     // active and the loader's handoff and stacks still permanently reserved.
-    unsafe {
+    let ready_ap = unsafe {
         ap::launch(
             &mut window,
             &mut allocator,
@@ -412,6 +412,16 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         let template = tables
             .load_user(&mut window, &mut allocator, elf)
             .expect("cannot load user ELF");
+        if let Some(ap) = ready_ap {
+            ap::verify_task_residency(
+                ap,
+                root,
+                &template,
+                &mut allocator,
+                &mut window,
+                &mut serial,
+            );
+        }
         #[cfg(feature = "serial-console")]
         let hello = hello.and_then(|bytes| match UserElf::parse(bytes) {
             Ok(elf) => {

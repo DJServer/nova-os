@@ -52,10 +52,13 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
             verify_shared_tlb(&boot, count - 1)
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
-        } else if boot
-            .lines()
-            .any(|line| line.starts_with("AP interrupts:") || line.starts_with("Shared TLB:"))
-        {
+            verify_task_residency(&boot)
+                .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+        } else if boot.lines().any(|line| {
+            line.starts_with("AP interrupts:")
+                || line.starts_with("Shared TLB:")
+                || line.starts_with("Task residency:")
+        }) {
             return Err("single-CPU boot unexpectedly ran AP interrupt probes".into());
         }
         let result = guest.command(b"cpus\r", 1)?;
@@ -87,6 +90,7 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
     .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
     if boot.lines().any(|line| {
         line.starts_with("Shared TLB:")
+            || line.starts_with("Task residency:")
             || (line.starts_with("AP ")
                 && (line.contains(": parked root=") || line.contains("wake-ipis=")))
     }) {
@@ -113,9 +117,27 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
     {
         return Err("an incomplete shootdown recycled the probe frames".into());
     }
+    if boot.lines().any(|line| line.starts_with("Task residency:")) {
+        return Err("task residency probe ran after an incomplete shootdown".into());
+    }
     verify_cpu_demo(&mut guest, &boot, 1)?;
     guest.send(b"halt\r")?;
     guest.exit(59)?;
+    Ok(())
+}
+
+fn verify_task_residency(boot: &str) -> Result<()> {
+    let evidence = serial_value(boot, "Task residency: AP 1 held root ")?;
+    let (root, evidence) = evidence
+        .split_once(", retirement blocked, ")
+        .ok_or("expected retirement to refuse the active root")?;
+    let frames = evidence
+        .strip_suffix(" frames reclaimed after departure.")
+        .ok_or("missing reclamation evidence after AP departure")?
+        .parse::<usize>()?;
+    if crate::hex(root)? == release::bootstrap_root(boot)? || frames == 0 {
+        return Err("the AP must use a disposable task root with owned frames".into());
+    }
     Ok(())
 }
 

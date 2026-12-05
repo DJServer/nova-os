@@ -245,7 +245,7 @@ unsafe extern "C" {
     fn nova_task_control_stub();
     fn nova_timer_stub();
     fn nova_spurious_pic_stub();
-    fn nova_resume_user(root: u64, context: *const UserContext) -> !;
+    fn nova_resume_user(context: *const UserContext) -> !;
 }
 
 /// # Safety
@@ -331,11 +331,11 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack
 
 /// # Safety
 /// Run in ring zero with interrupts masked, user segments and RSP0 installed.
-/// Supply a valid initial or captured ring-three context and its task root.
-/// The root must preserve the current kernel stack and context storage.
-pub unsafe fn resume_user(root: u64, context: &UserContext) -> ! {
-    // SAFETY: The caller supplies a complete context and preserves live kernel mappings.
-    unsafe { nova_resume_user(root, context) }
+/// Supply a valid initial or captured ring-three context. Its task root must
+/// already be active and preserve the current kernel stack and context storage.
+pub unsafe fn resume_user(context: &UserContext) -> ! {
+    // SAFETY: The complete context belongs to the active address space.
+    unsafe { nova_resume_user(context) }
 }
 
 /// # Safety

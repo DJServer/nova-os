@@ -13,7 +13,9 @@ use nova_hal::x86::{self, ap, lapic};
 
 use crate::paging::{FrameWindow, LOCAL_APIC_ADDRESS};
 
+mod residency_probe;
 mod shootdown;
+pub(crate) use residency_probe::verify as verify_task_residency;
 
 const MAX_SECONDARIES: usize = MAX_PROCESSORS - 1;
 const PAGE: usize = FRAME_SIZE as usize;
@@ -65,6 +67,7 @@ pub fn skip_stack_page(address: u64, count: usize) -> bool {
 struct Launch {
     root: u64,
     apic_id: u32,
+    cpu_slot: usize,
     base: u64,
     local_apic: Option<u64>,
 }
@@ -102,6 +105,7 @@ impl Slot {
             launch: Launch {
                 root: 0,
                 apic_id: 0,
+                cpu_slot: 0,
                 base: 0,
                 local_apic: None,
             },
@@ -124,6 +128,12 @@ impl Slot {
 // Slots and stack reservations are never reclaimed, including after timeout.
 static mut SLOTS: [Slot; MAX_SECONDARIES] = [const { Slot::new() }; MAX_SECONDARIES];
 
+/// One AP that completed the boot interrupt and shared-mapping checks.
+pub(crate) struct ReadyAp {
+    index: usize,
+    id: u32,
+}
+
 /// # Safety
 /// Exactly one BSP call under the private root, before task scheduling. The
 /// root, all slots, and loader memory must remain reserved for the boot.
@@ -135,14 +145,14 @@ pub unsafe fn launch(
     handoff: Option<&Handoff>,
     local_apic: Option<u64>,
     output: &mut impl Write,
-) {
+) -> Option<ReadyAp> {
     let (Some(topology), Some(handoff)) = (topology, handoff) else {
         writeln!(
             output,
             "AP startup: skipped (ACPI inventory or loader handoff unavailable)."
         )
         .unwrap();
-        return;
+        return None;
     };
     if !topology.matches_handoff(
         handoff.bootstrap_id,
@@ -153,7 +163,7 @@ pub unsafe fn launch(
             "AP startup: skipped (loader CPU list disagrees with ACPI)."
         )
         .unwrap();
-        return;
+        return None;
     }
     let count = handoff.secondaries().count();
     let local_apic = local_apic.filter(|&base| base == topology.local_apic_address);
@@ -169,6 +179,7 @@ pub unsafe fn launch(
         let launch = Launch {
             root,
             apic_id: cpu.processor.apic_id,
+            cpu_slot: index + 1,
             base,
             local_apic,
         };
@@ -233,13 +244,19 @@ pub unsafe fn launch(
         let lapic = unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) };
         // SAFETY: Only this BSP issues IPIs and the receiver mask names APs
         // that have already published their interrupt readiness.
-        unsafe {
+        return unsafe {
             lapic.with_sender(|sender| {
-                if probe_interrupts(sender, handoff, receivers, output) {
-                    shootdown::verify(window, allocator, sender, handoff, output);
+                if !probe_interrupts(sender, handoff, receivers, output)
+                    || !shootdown::verify(window, allocator, sender, handoff, output)
+                {
+                    return None;
                 }
-            });
-        }
+                handoff.secondaries().next().map(|cpu| ReadyAp {
+                    index: 0,
+                    id: cpu.processor.apic_id,
+                })
+            })
+        };
     } else if count != 0 {
         writeln!(
             output,
@@ -247,6 +264,7 @@ pub unsafe fn launch(
         )
         .unwrap();
     }
+    None
 }
 
 fn probe_interrupts(
@@ -412,11 +430,17 @@ extern "C" fn private_entry(expected_root: u64, slot: *mut ()) -> ! {
             let wakes = events.wakes();
             if wakes != seen {
                 seen = wakes;
-                if let Some((generation, _)) = sample.pending() {
-                    // SAFETY: The BSP has mapped the read-only probe page and
-                    // retains it until it sees this generation's answer.
-                    let marker = unsafe { crate::paging::read_shared_probe() };
-                    sample.complete(generation, marker);
+                if let Some((generation, operation)) = sample.pending() {
+                    let answer = if operation == 0 {
+                        // SAFETY: The BSP retains the read-only probe page
+                        // until it sees this generation's answer.
+                        unsafe { crate::paging::read_shared_probe() }
+                    } else {
+                        // SAFETY: The BSP publishes only the disposable task
+                        // probe and keeps it alive until this AP has left it.
+                        unsafe { residency_probe::command(operation, launch.cpu_slot, launch.root) }
+                    };
+                    sample.complete(generation, answer);
                 } else {
                     lapic.arm_one_shot(TIMER_INITIAL_COUNT);
                 }

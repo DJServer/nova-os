@@ -1,6 +1,6 @@
 use core::{fmt::Write, mem};
 use nova_abi::{
-    FrameAllocator, PhysicalFrame, RECYCLED_FRAME_CAPACITY,
+    FrameAllocator, RECYCLED_FRAME_CAPACITY,
     ipc::{CLOSED, DENIED, OK, Reply},
     user::{
         CONSOLE_INVALID_BYTE, CONSOLE_IO_ERROR, DISPATCH, HELLO_EXIT_MARKER, RESTART, STACK_TOP,
@@ -24,6 +24,7 @@ mod vfs;
 pub const SERVICE_COUNT: usize = 2;
 pub const TASK_COUNT: usize = 2 * SERVICE_COUNT;
 const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642, 0x4e4f5643, 0x4e4f5644];
+const BOOTSTRAP_CPU_SLOT: usize = 0;
 
 const _: () = assert!(RECYCLED_FRAME_CAPACITY >= TASK_COUNT * MAX_TASK_FRAMES);
 
@@ -166,6 +167,19 @@ struct IpcWait {
 }
 
 impl Runtime {
+    fn address_space(&self, root: u64) -> Option<&TaskAddressSpace> {
+        if root == self.programs.kernel_root {
+            return None;
+        }
+        Some(
+            self.tasks
+                .iter()
+                .flatten()
+                .find(|task| task.root() == root)
+                .expect("unknown task root"),
+        )
+    }
+
     fn take_runnable(&mut self, index: usize) -> Option<(u64, x86::UserContext)> {
         let context = self.runnable[index].take()?;
         let task = self.tasks[index].as_ref().expect("missing runnable task");
@@ -519,8 +533,7 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
         }
         result
     });
-    // SAFETY: The caller is still live. Reloading its root discards old user translations.
-    unsafe { x86::switch_root(user_root) };
+    switch_tracked_root(user_root);
     result
 }
 
@@ -561,16 +574,45 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
         (0, Program::Init) => context.with_startup_argument(nova_abi::user::INIT_MODE, 0),
         _ => context,
     };
-    // SAFETY: The task root preserves the kernel, stack and TSS, with a private
-    // user stack and the validated ELF entry. Arguments identify the task and connection.
-    unsafe { x86::resume_user(root, &context) }
+    resume_task(root, &context)
 }
 
 fn switch_user_frame(context: &mut x86::UserContext, root: u64, next: x86::UserContext) {
     *context = next;
-    // SAFETY: The caller selects a live task and its captured frame, with IF
-    // masked. Its root maps the supervisor RSP0 stack in use by this gate.
-    unsafe { x86::switch_root(root) };
+    switch_tracked_root(root);
+}
+
+fn resume_task(root: u64, context: &x86::UserContext) -> ! {
+    switch_tracked_root(root);
+    // SAFETY: The context belongs to this live task. The tracked switch
+    // already loaded its root, with the kernel stack preserved and IF masked.
+    unsafe { x86::resume_user(context) }
+}
+
+fn switch_tracked_root(root: u64) {
+    // SAFETY: The BSP runs these transitions in ring zero with IF masked.
+    let previous = unsafe { x86::active_root() };
+    with_runtime(|runtime| {
+        let incoming = runtime.address_space(root);
+        let outgoing = runtime.address_space(previous);
+        if previous != root
+            && let Some(task) = incoming
+        {
+            assert!(
+                task.pin_on(BOOTSTRAP_CPU_SLOT),
+                "task root cannot be entered"
+            );
+        }
+        // SAFETY: Both known roots preserve the supervisor stack and PCID and
+        // global pages are disabled. The outgoing pin stays set through MOV CR3.
+        unsafe { x86::switch_root(root) };
+        if previous != root
+            && let Some(task) = outgoing
+        {
+            // SAFETY: CR3 now names the new root and has flushed this CPU.
+            assert!(unsafe { task.unpin_after_switch(BOOTSTRAP_CPU_SLOT) });
+        }
+    });
 }
 
 pub fn block_for_ipc(
@@ -720,16 +762,12 @@ fn resume_client(serial: &mut Serial, service: usize, clean: bool) -> ! {
         client + 1
     )
     .unwrap();
-    // SAFETY: This frame was captured from the client under this root. Both
-    // roots map the live kernel stack that supplies the saved context.
-    unsafe { x86::resume_user(root, &context) }
+    resume_task(root, &context)
 }
 
 fn enter_bootstrap_root() -> u64 {
     let kernel_root = with_runtime(|runtime| runtime.programs.kernel_root);
-    // SAFETY: The bootstrap root preserves all live supervisor mappings and
-    // PGE/PCID are disabled. Loading it invalidates the retired translations.
-    unsafe { x86::switch_root(kernel_root) };
+    switch_tracked_root(kernel_root);
     // SAFETY: The BSP remains at ring zero with PCID disabled after the switch.
     let active = unsafe { x86::active_root() };
     assert_eq!(active, kernel_root);
@@ -779,8 +817,7 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
         "Service restart: generation={generation} root=0x{root:x} stack_frame=0x{stack:x} reused={reused}"
     )
     .unwrap();
-    // SAFETY: The client is live and maps the kernel stack containing this trap frame.
-    unsafe { x86::switch_root(client_root) };
+    switch_tracked_root(client_root);
     generation
 }
 
@@ -789,6 +826,13 @@ fn reclaim(serial: &mut Serial, index: usize) {
     let slot = &raw mut RUNTIME;
     // SAFETY: This is the only mutable borrow in this serialized retire path.
     let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
+    assert!(
+        runtime.tasks[index]
+            .as_ref()
+            .expect("task already retired")
+            .retire(),
+        "cannot retire a resident task root"
+    );
     let task = runtime.tasks[index].take().expect("task already retired");
     #[cfg(feature = "serial-console")]
     runtime.vfs.retire(index);
@@ -805,27 +849,13 @@ fn reclaim(serial: &mut Serial, index: usize) {
     let retired = task.root();
     assert_ne!(retired, active);
     let initial_frames = task.initial_frame_count();
-    let frames = task.into_frames();
-    let addresses = frames
-        .each_ref()
-        .map(|frame| frame.as_ref().map(PhysicalFrame::start));
+    let programs = &mut runtime.programs;
+    let addresses = task.reclaim_frames(&mut programs.allocator, &mut programs.window);
     let count = addresses.iter().flatten().count();
     if runtime.program.uses_services() && !is_client(index) {
         let mut restart_frames = addresses;
         restart_frames[initial_frames..].fill(None);
         runtime.retired_services[service_group(index)] = Some(restart_frames);
-    }
-    for frame in frames.into_iter().flatten() {
-        let mut mapped = WindowFrame::new(frame);
-        runtime
-            .programs
-            .window
-            .with_frame(&mut mapped, |_| ())
-            .expect("scrub retired frame");
-        // SAFETY: The active root has changed, the owner is removed, and the
-        // frame belongs only to the retired task. The scratch guard unmapped it.
-        unsafe { runtime.programs.allocator.release(mapped.into_physical()) }
-            .expect("retired frame pool full");
     }
     let id = index + 1;
     writeln!(
@@ -969,8 +999,7 @@ pub fn terminal_trap(
         (next, runtime.clients_clean)
     });
     if let Some((_, root, next)) = next {
-        // SAFETY: The captured frame belongs to the next runnable task and its root.
-        unsafe { x86::resume_user(root, &next) };
+        resume_task(root, &next);
     }
     #[cfg(feature = "serial-console")]
     {
@@ -1020,10 +1049,11 @@ pub fn current_task(frame_rsp: u64) -> (usize, u64) {
     // SAFETY: The ring-zero trap handler runs with PCID disabled.
     let root = unsafe { x86::active_root() };
     let index = with_runtime(|runtime| {
-        runtime
-            .tasks
-            .iter()
-            .position(|task| task.as_ref().is_some_and(|task| task.root() == root))
+        runtime.tasks.iter().position(|task| {
+            task.as_ref().is_some_and(|task| {
+                task.root() == root && task.resident_cpus() & (1 << BOOTSTRAP_CPU_SLOT) != 0
+            })
+        })
     })
     .expect("unexpected task CR3");
     (index, root)
