@@ -5,9 +5,22 @@ permissions:
 jobs:
   genesis:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The 73 QEMU scenarios run under TCG, followed by two release builds.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Restore toolchain, crates and build outputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.rustup/update-hashes
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            !target/genesis
+          key: genesis-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: genesis-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
       - name: Install QEMU, UEFI firmware and image and repository tools
         run: |
           sudo apt-get update
