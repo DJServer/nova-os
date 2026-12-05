@@ -71,7 +71,9 @@ fn main() {
         } else {
             "link.ld"
         };
-        println!("cargo:rustc-link-arg-bin={bin}=-Tuser/{layout}");
+        // An absolute path keeps the link working whatever directory rustc runs in.
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(layout);
+        println!("cargo:rustc-link-arg-bin={bin}=-T{}", script.display());
         println!("cargo:rustc-link-arg-bin={bin}=-zmax-page-size=4096");
         println!("cargo:rustc-link-arg-bin={bin}=-s");
     }
