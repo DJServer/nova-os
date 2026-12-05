@@ -2,6 +2,30 @@
 
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
+/// Startup mode in RCX that selects the first user program's AP dispatch
+/// probe. Only the kernel chooses startup registers.
+pub const USER_PROBE_MODE: u64 = 0x4150;
+/// RBX holds this value, and RBP and R12–R15 hold it plus 1 to 5. XMM0 holds
+/// it and XMM15 holds the value in R15.
+pub const USER_PROBE_MARKER: u64 = 0x4e4f_5641_4150_0000;
+/// The status the kernel returns from the probe's first system call.
+pub const USER_PROBE_REPLY: u64 = 0x600d;
+/// RAX at the probe's exit call.
+pub const USER_PROBE_DONE: u64 = 0x4150_444f_4e45;
+/// The supervisor address the probe reads after it is resumed from its exit.
+pub const USER_PROBE_FAULT_ADDRESS: u64 = 0xffff_ffff_8000_0000;
+
+/// A page-fault error code for a ring-three read of a present page, which
+/// is how a user access to a supervisor mapping is reported.
+pub fn user_protection_read(error: u64) -> bool {
+    const PRESENT: u64 = 1;
+    const WRITE: u64 = 1 << 1;
+    const USER: u64 = 1 << 2;
+    const RESERVED: u64 = 1 << 3;
+    const FETCH: u64 = 1 << 4;
+    error & (PRESENT | WRITE | USER | RESERVED | FETCH) == PRESENT | USER
+}
+
 const CPU_SLOTS: u16 = 64;
 const EDITING: u16 = CPU_SLOTS + 1;
 const RETIRED: u16 = CPU_SLOTS + 2;

@@ -1,4 +1,4 @@
-use nova_abi::smp::{Mailbox, Residency};
+use nova_abi::smp::{Mailbox, Residency, user_protection_read};
 
 #[test]
 fn a_pending_request_cannot_be_replaced() {
@@ -161,4 +161,21 @@ fn concurrent_dispatchers_can_claim_a_task_only_once() {
         assert!(root.release_execution(owner));
     });
     assert!(root.retire());
+}
+
+#[test]
+fn user_reads_of_supervisor_pages_are_recognized() {
+    // Present, user-mode read: a ring-three access to a supervisor mapping.
+    assert!(user_protection_read(0b101));
+    for error in [
+        0b100,   // Not present.
+        0b001,   // Supervisor access.
+        0b111,   // Write.
+        0b1101,  // Reserved-bit violation.
+        0b10101, // Instruction fetch.
+    ] {
+        assert!(!user_protection_read(error), "{error:#b}");
+    }
+    // Protection-key and other high bits do not change the classification.
+    assert!(user_protection_read(0b101 | 1 << 5));
 }

@@ -15,7 +15,9 @@ use crate::paging::{FrameWindow, LOCAL_APIC_ADDRESS};
 
 mod residency_probe;
 mod shootdown;
+mod user_probe;
 pub(crate) use residency_probe::verify as verify_task_residency;
+pub(crate) use user_probe::verify as verify_user_dispatch;
 
 const MAX_SECONDARIES: usize = MAX_PROCESSORS - 1;
 const PAGE: usize = FRAME_SIZE as usize;
@@ -27,6 +29,7 @@ const FAILED: u8 = 3;
 const POLL_LIMIT: usize = 50_000_000;
 const INTERRUPT_ROUNDS: u32 = 2;
 const TIMER_INITIAL_COUNT: u32 = 250_000;
+const PAGE_FAULT: u64 = 14;
 
 #[derive(Clone, Copy)]
 #[repr(C, align(4096))]
@@ -97,6 +100,9 @@ struct Slot {
     descriptors: ap::Descriptors,
     events: lapic::Events,
     sample: Mailbox,
+    // The mailbox generation of the user slice this AP is running. Only the
+    // AP accesses it, from its command loop and its ring-three entry.
+    running: u64,
 }
 
 impl Slot {
@@ -119,6 +125,7 @@ impl Slot {
             descriptors: ap::Descriptors::EMPTY,
             events: lapic::Events::new(),
             sample: Mailbox::new(),
+            running: 0,
         }
     }
 }
@@ -128,10 +135,12 @@ impl Slot {
 // Slots and stack reservations are never reclaimed, including after timeout.
 static mut SLOTS: [Slot; MAX_SECONDARIES] = [const { Slot::new() }; MAX_SECONDARIES];
 
-/// One AP that completed the boot interrupt and shared-mapping checks.
+/// One AP that completed the boot interrupt and shared-mapping checks, and
+/// a second one when the machine has it. Every AP passed those checks.
 pub(crate) struct ReadyAp {
     index: usize,
     id: u32,
+    peer: Option<(usize, u32)>,
 }
 
 /// # Safety
@@ -251,9 +260,11 @@ pub unsafe fn launch(
                 {
                     return None;
                 }
-                handoff.secondaries().next().map(|cpu| ReadyAp {
+                let mut ready = handoff.secondaries().map(|cpu| cpu.processor.apic_id);
+                ready.next().map(|id| ReadyAp {
                     index: 0,
-                    id: cpu.processor.apic_id,
+                    id,
+                    peer: ready.next().map(|id| (1, id)),
                 })
             })
         };
@@ -408,8 +419,6 @@ extern "C" fn private_entry(expected_root: u64, slot: *mut ()) -> ! {
     };
     // SAFETY: The AP owns this persistent event slot. The BSP only reads counters.
     let events = unsafe { &(*slot).events };
-    // SAFETY: This AP is the sole receiver for its persistent sample mailbox.
-    let sample = unsafe { &(*slot).sample };
     if let Some(lapic) = &lapic {
         // SAFETY: The AP's IDT is active, GS is local, and IF is still clear.
         unsafe { lapic.enable_receiver(events) };
@@ -424,31 +433,136 @@ extern "C" fn private_entry(expected_root: u64, slot: *mut ()) -> ! {
         });
         (*slot).state.store(PARKED, Ordering::Release);
     }
-    if let Some(lapic) = &lapic {
-        let mut seen = 0;
-        loop {
-            let wakes = events.wakes();
-            if wakes != seen {
-                seen = wakes;
-                if let Some((generation, operation)) = sample.pending() {
-                    let answer = if operation == 0 {
-                        // SAFETY: The BSP retains the read-only probe page
-                        // until it sees this generation's answer.
-                        unsafe { crate::paging::read_shared_probe() }
-                    } else {
-                        // SAFETY: The BSP publishes only the disposable task
-                        // probe and keeps it alive until this AP has left it.
-                        unsafe { residency_probe::command(operation, launch.cpu_slot, launch.root) }
-                    };
-                    sample.complete(generation, answer);
-                } else {
-                    lapic.arm_one_shot(TIMER_INITIAL_COUNT);
-                }
-            }
-            // SAFETY: IF is clear outside this window and the AP handlers
-            // only access its live local APIC and event counters.
-            unsafe { ap::idle_interruptible() };
-        }
+    if lapic.is_some() {
+        // SAFETY: This AP enabled its receiver and published PARKED.
+        unsafe { serve(slot) };
     }
     nova_hal::halt();
+}
+
+/// The AP command loop. It starts afresh after every user slice because
+/// entering ring three abandons the previous kernel stack.
+///
+/// # Safety
+/// Call on the AP that owns `slot`, in ring zero on the bootstrap root with
+/// interrupts masked, after its local APIC receiver is enabled.
+unsafe fn serve(slot: *mut Slot) -> ! {
+    // SAFETY: The launch data is immutable after publication.
+    let launch = unsafe { (&raw const (*slot).launch).read() };
+    // SAFETY: The receiver check confirmed this AP's xAPIC at the mapped
+    // uncacheable supervisor aperture.
+    let lapic = unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) };
+    // SAFETY: The AP owns this persistent event slot. The BSP only reads counters.
+    let events = unsafe { &(*slot).events };
+    // SAFETY: This AP is the sole receiver for its persistent sample mailbox.
+    let sample = unsafe { &(*slot).sample };
+    let mut seen = events.wakes();
+    loop {
+        let wakes = events.wakes();
+        // Check for a request on every pass: one can arrive while this loop
+        // restarts after a user slice, before its wake is counted here.
+        if let Some((generation, operation)) = sample.pending() {
+            let answer = match operation {
+                // SAFETY: The BSP retains the read-only probe page until it
+                // sees this generation's answer.
+                0 => unsafe { crate::paging::read_shared_probe() },
+                user_probe::RUN | user_probe::RUN_TIMED | user_probe::PING => {
+                    // SAFETY: The BSP published the user probe and keeps it
+                    // until it retires the task. A started slice does not
+                    // return; its ring-three entry answers this generation.
+                    unsafe {
+                        (&raw mut (*slot).running).write(generation);
+                        user_probe::command(operation, launch.cpu_slot, launch.root, &lapic)
+                    }
+                }
+                // SAFETY: The BSP publishes only the disposable task probe and
+                // keeps it alive until this AP has left it.
+                _ => unsafe { residency_probe::command(operation, launch.cpu_slot, launch.root) },
+            };
+            sample.complete(generation, answer);
+        } else if wakes != seen {
+            lapic.arm_one_shot(TIMER_INITIAL_COUNT);
+        }
+        seen = wakes;
+        // SAFETY: IF is clear outside this window and the AP handlers
+        // only access its live local APIC and event counters.
+        unsafe { ap::idle_interruptible() };
+    }
+}
+
+/// Map a ring-zero stack address to the AP whose reservation contains it.
+fn slot_for_stack(address: u64) -> Option<usize> {
+    let start = (&raw const STACKS).addr() as u64;
+    let offset = address.checked_sub(start)?;
+    let slot_bytes = size_of::<Stacks>() as u64;
+    let index = usize::try_from(offset / slot_bytes).ok()?;
+    let within = (offset % slot_bytes) as usize;
+    let stack = offset_of!(Stacks, _stack)..offset_of!(Stacks, _stack) + STACK_BYTES;
+    let emergency =
+        offset_of!(Stacks, _emergency)..offset_of!(Stacks, _emergency) + EMERGENCY_BYTES;
+    (index < MAX_SECONDARIES && (stack.contains(&within) || emergency.contains(&within)))
+        .then_some(index)
+}
+
+/// Every AP gate that ring three can reach saves a complete user context on
+/// that AP's interrupt stack and calls here with interrupts masked.
+#[unsafe(no_mangle)]
+extern "C" fn nova_ap_user_trap(context: *const x86::UserContext, vector: u64, error: u64) -> ! {
+    let Some(index) = slot_for_stack(context.addr() as u64) else {
+        nova_hal::halt();
+    };
+    let slot = (&raw mut SLOTS).cast::<Slot>();
+    // SAFETY: The index names this AP's persistent slot.
+    let slot = unsafe { slot.add(index) };
+    // SAFETY: Only a ready AP runs user code. Ring three may have changed GS,
+    // so rebind the event slot before any local interrupt handling.
+    unsafe { lapic::recover_user_entry(&(*slot).events, vector) };
+    let fault_address = if vector == PAGE_FAULT {
+        // SAFETY: CR2 still holds this ring-three fault's linear address.
+        unsafe { x86::fault_address() }
+    } else {
+        0
+    };
+    // SAFETY: The stub just saved the complete context at this address.
+    let saved = unsafe { context.read() };
+    // SAFETY: The launch data is immutable after publication.
+    let launch = unsafe { (&raw const (*slot).launch).read() };
+    let stop = user_probe::Stop {
+        vector,
+        error,
+        fault_address,
+    };
+    // SAFETY: This AP owns the running task, whose root is still active.
+    if !unsafe { user_probe::suspend(launch.cpu_slot, saved, stop) } {
+        // SAFETY: The slot state is atomic and lives through the boot.
+        unsafe { (*slot).state.store(FAILED, Ordering::Release) };
+        nova_hal::halt();
+    }
+    // SAFETY: The bootstrap root maps this AP's stack, slot and code. Nothing
+    // on the interrupt stack or the abandoned kernel stack is used again.
+    unsafe {
+        x86::enter_address_space(
+            launch.root,
+            (launch.stack() + STACK_BYTES as u64) as usize,
+            after_user,
+            slot.cast(),
+        )
+    }
+}
+
+extern "C" fn after_user(_root: u64, slot: *mut ()) -> ! {
+    let slot = slot.cast::<Slot>();
+    // SAFETY: The trap handler passed this AP's persistent slot.
+    let launch = unsafe { (&raw const (*slot).launch).read() };
+    // SAFETY: This AP's xAPIC aperture is mapped in the bootstrap root.
+    unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) }.stop_timer();
+    // SAFETY: The AP switched to the bootstrap root, flushing its task
+    // translations, and still owns the task it just suspended.
+    let answer = unsafe { user_probe::depart(launch.cpu_slot) };
+    // SAFETY: Only this AP accesses its running generation and mailbox side.
+    unsafe {
+        let generation = (&raw const (*slot).running).read();
+        (*slot).sample.complete(generation, answer);
+        serve(slot)
+    }
 }

@@ -6,9 +6,9 @@ use core::{
 };
 use nova_abi::{FRAME_SIZE, smp::Mailbox};
 
-pub(super) const WAKE_VECTOR: u8 = 0xf0;
-pub(super) const TIMER_VECTOR: u8 = 0xf1;
-pub(super) const TLB_VECTOR: u8 = 0xf2;
+pub const WAKE_VECTOR: u8 = 0xf0;
+pub const TIMER_VECTOR: u8 = 0xf1;
+pub const TLB_VECTOR: u8 = 0xf2;
 pub(super) const SPURIOUS_VECTOR: u8 = 0xff;
 
 const APIC_BASE: u32 = 0x1b;
@@ -116,6 +116,10 @@ impl LocalApic {
         self.write(TIMER_INITIAL, ticks);
     }
 
+    pub fn stop_timer(&self) {
+        self.write(TIMER_INITIAL, 0);
+    }
+
     fn read(&self, offset: usize) -> u32 {
         let register = ptr::with_exposed_provenance::<u32>(self.address + offset);
         // SAFETY: This is an aligned, readable register of the live xAPIC page.
@@ -211,6 +215,23 @@ impl Events {
 impl Default for Events {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Rebind this AP's event slot after an entry from ring three, which can
+/// reload GS, then perform the work of an interrupted local vector.
+///
+/// # Safety
+/// Call on the AP that owns `events`, in ring zero with interrupts masked,
+/// once per entry from ring three. Its local APIC page must still be mapped.
+pub unsafe fn recover_user_entry(events: &'static Events, vector: u64) {
+    // SAFETY: This AP owns its GS base and the persistent event slot.
+    unsafe { write_msr(GS_BASE, (events as *const Events).addr() as u64) };
+    match u8::try_from(vector) {
+        Ok(WAKE_VECTOR) => nova_ap_wake_handler(),
+        Ok(TIMER_VECTOR) => nova_ap_timer_handler(),
+        Ok(TLB_VECTOR) => nova_ap_tlb_handler(),
+        _ => {}
     }
 }
 

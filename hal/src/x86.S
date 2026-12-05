@@ -42,8 +42,11 @@ nova_ap_probe_guard:
 
 .global nova_ap_guard_fault
 nova_ap_guard_fault:
-    // IST1 contains the error code and the hardware frame. Resume only the
-    // deliberate supervisor read of a non-present guard page.
+    // IST1 contains the error code and the hardware frame. A fault from ring
+    // three ends that task's slice. Otherwise resume only the deliberate
+    // supervisor read of a non-present guard page.
+    test byte ptr [rsp + 16], 3
+    jnz .Lap_user_14
     lea rax, [rip + .Lap_guard_read]
     cmp [rsp + 8], rax
     jne nova_ap_stop
@@ -57,6 +60,66 @@ nova_ap_guard_fault:
     mov rax, rsp
     add rsp, 8
     iretq
+
+// Ring-three entry on an AP. The user RAX occupies the slot above the
+// hardware frame and RAX holds the error code. Build a UserContext like the
+// BSP gates do and hand it to the kernel, which never returns here: it
+// copies the context and leaves this stack.
+.macro AP_USER_ENTRY vector
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    cld
+    mov rdx, rax
+    sub rsp, {fx_state_size}
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, {fx_state_size} / 8
+    rep stosq
+    fxsave64 [rsp]
+    mov rdi, rsp
+    mov esi, \vector
+    call nova_ap_user_trap
+    ud2
+.endm
+
+// Each AP vector that ring three can reach. A supervisor-mode arrival
+// is unexpected for these exception and system-call gates and parks the AP.
+.macro AP_USER_VECTOR vector, error=0
+.Lap_vector_\vector:
+    .if \error
+        test byte ptr [rsp + 16], 3
+    .else
+        test byte ptr [rsp + 8], 3
+    .endif
+    jz nova_ap_stop
+.Lap_user_\vector:
+    .if \error
+        xchg rax, [rsp]
+    .else
+        push rax
+        xor eax, eax
+    .endif
+    AP_USER_ENTRY \vector
+.endm
+
+.irp vector,0,1,3,4,5,6,7,9,15,16,19,20,22,23,24,25,26,27,28,31,{user_exit},{user_ipc_vector},{run_service_vector},{console_write_vector},{task_control_vector},{ap_wake_vector},{ap_timer_vector},{ap_tlb_vector}
+    AP_USER_VECTOR \vector
+.endr
+.irp vector,10,11,12,13,14,17,21,29,30
+    AP_USER_VECTOR \vector, 1
+.endr
 
 .global nova_probe_instruction_fetch
 nova_probe_instruction_fetch:
@@ -108,16 +171,22 @@ nova_user_exit_stub:
 
 .global nova_ap_wake_stub
 nova_ap_wake_stub:
+    test byte ptr [rsp + 8], 3
+    jnz .Lap_user_{ap_wake_vector}
     CALL_WITH_CONTEXT nova_ap_wake_handler
     jmp .Lrestore_registers
 
 .global nova_ap_timer_stub
 nova_ap_timer_stub:
+    test byte ptr [rsp + 8], 3
+    jnz .Lap_user_{ap_timer_vector}
     CALL_WITH_CONTEXT nova_ap_timer_handler
     jmp .Lrestore_registers
 
 .global nova_ap_tlb_stub
 nova_ap_tlb_stub:
+    test byte ptr [rsp + 8], 3
+    jnz .Lap_user_{ap_tlb_vector}
     CALL_WITH_CONTEXT nova_ap_tlb_handler
     jmp .Lrestore_registers
 
@@ -225,4 +294,30 @@ nova_exception_stubs:
 .endm
 .irp vector,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     STUB_ADDRESS \vector
+.endr
+
+// AP exception gates. NMI, double fault and machine check always park the
+// AP; the page-fault gate also recognizes the guard-page probe.
+.balign 8
+.global nova_ap_exception_stubs
+nova_ap_exception_stubs:
+.macro AP_STUB_ADDRESS vector
+    .if \vector == 2 || \vector == 8 || \vector == 18
+        .quad nova_ap_stop
+    .elseif \vector == 14
+        .quad nova_ap_guard_fault
+    .else
+        .quad .Lap_vector_\vector
+    .endif
+.endm
+.irp vector,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    AP_STUB_ADDRESS \vector
+.endr
+
+// AP system-call gates in vector order, from the exit vector.
+.balign 8
+.global nova_ap_user_call_stubs
+nova_ap_user_call_stubs:
+.irp vector,{user_exit},{user_ipc_vector},{run_service_vector},{console_write_vector},{task_control_vector}
+    .quad .Lap_vector_\vector
 .endr

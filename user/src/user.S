@@ -154,6 +154,8 @@
 .fill 16, 1, 0xcc
 .global _start
 _start:
+    cmp rcx, {ap_probe_mode}
+    je .Lap_probe
     cmp dword ptr [rip + .Linitial_word], 0x13572468
     jne .Luser_failure
     cmp byte ptr [rip + .Ltask_byte], 0
@@ -658,6 +660,67 @@ _start:
     int {user_exit}
 .Luser_failure:
     ud2
+
+// The kernel runs this disposable task on application processors, one slice
+// per entry to ring zero. Each slice checks what the previous one left.
+.macro AP_PROBE_CHECK
+    movabs rax, {ap_probe_marker}
+    cmp rbx, rax
+    jne .Luser_failure
+    lea rcx, [rax + 1]
+    cmp rbp, rcx
+    jne .Luser_failure
+    lea rcx, [rax + 2]
+    cmp r12, rcx
+    jne .Luser_failure
+    lea rcx, [rax + 3]
+    cmp r13, rcx
+    jne .Luser_failure
+    lea rcx, [rax + 4]
+    cmp r14, rcx
+    jne .Luser_failure
+    lea rcx, [rax + 5]
+    cmp r15, rcx
+    jne .Luser_failure
+    movq rcx, xmm0
+    cmp rcx, rax
+    jne .Luser_failure
+    movq rcx, xmm15
+    cmp rcx, r15
+    jne .Luser_failure
+.endm
+
+.Lap_probe:
+    CHECK_INITIAL_FP
+    movabs rbx, {ap_probe_marker}
+    lea rbp, [rbx + 1]
+    lea r12, [rbx + 2]
+    lea r13, [rbx + 3]
+    lea r14, [rbx + 4]
+    lea r15, [rbx + 5]
+    movq xmm0, rbx
+    movq xmm15, r15
+    xor r10d, r10d
+    xor r11d, r11d
+    mov rax, rbx
+    int {task_control}
+    cmp rax, {ap_probe_reply}
+    jne .Luser_failure
+    AP_PROBE_CHECK
+    // Load a data selector into GS, which zeroes this CPU's GS base. The
+    // kernel must not rely on it after the timer interrupts this loop.
+    mov ax, ss
+    mov gs, ax
+.Lap_probe_spin:
+    inc r10
+    test r11, r11
+    jz .Lap_probe_spin
+    AP_PROBE_CHECK
+    movabs rax, {ap_probe_done}
+    int {user_exit}
+    movabs rax, {ap_probe_fault}
+    mov al, byte ptr [rax]
+    jmp .Luser_failure
 
 .section .data.user,"aw"
 .Linitial_word: .long 0x13572468

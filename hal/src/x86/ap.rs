@@ -1,13 +1,14 @@
 use core::arch::asm;
 
 use super::{
-    AlignedTss, DOUBLE_FAULT_IST, GDT_ENTRIES, Gate, TableRegister, TaskStateSegment, gdt_for_tss,
+    AlignedTss, DOUBLE_FAULT_IST, EXCEPTION_COUNT, GDT_ENTRIES, Gate, TableRegister,
+    TaskStateSegment, USER_EXIT_VECTOR, gdt_for_tss,
     lapic::{SPURIOUS_VECTOR, TIMER_VECTOR, TLB_VECTOR, WAKE_VECTOR},
     nova_load_descriptor_tables,
 };
 
-const PAGE_FAULT: usize = 14;
 const VECTORS: usize = 256;
+const USER_CALLS: usize = 5;
 
 // The BSP initializes the table before release. Every AP subsequently reads
 // the same gates, whose IST selector resolves through that CPU's own TSS.
@@ -27,22 +28,35 @@ impl Descriptors {
 
 unsafe extern "C" {
     fn nova_ap_stop() -> !;
-    fn nova_ap_guard_fault();
     fn nova_ap_probe_guard(address: u64) -> u64;
     fn nova_ap_wake_stub();
     fn nova_ap_timer_stub();
     fn nova_ap_tlb_stub();
     fn nova_ap_spurious_stub();
+    static nova_ap_exception_stubs: [unsafe extern "C" fn(); EXCEPTION_COUNT];
+    static nova_ap_user_call_stubs: [unsafe extern "C" fn(); USER_CALLS];
 }
 
 /// # Safety
 /// One BSP call before release. The table must remain mapped and immutable
 /// after any AP loads it.
+///
+/// Every gate uses the AP's IST. A ring-three arrival saves the user context
+/// there and the kernel then leaves that stack, so nested local interrupts
+/// never find it in use. User system calls get DPL 3 gates; any other
+/// software interrupt from ring three raises #GP and ends the slice.
 pub unsafe fn prepare_idt() {
     let mut gates =
         [Gate::for_handler(nova_ap_stop as *const () as u64, DOUBLE_FAULT_IST, 0); VECTORS];
-    gates[PAGE_FAULT] =
-        Gate::for_handler(nova_ap_guard_fault as *const () as u64, DOUBLE_FAULT_IST, 0);
+    // SAFETY: The assembly tables hold one valid code address per entry.
+    let (exceptions, calls) = unsafe { (&nova_ap_exception_stubs, &nova_ap_user_call_stubs) };
+    for (gate, stub) in gates.iter_mut().zip(exceptions) {
+        *gate = Gate::for_handler(*stub as usize as u64, DOUBLE_FAULT_IST, 0);
+    }
+    for (offset, stub) in calls.iter().enumerate() {
+        gates[USER_EXIT_VECTOR as usize + offset] =
+            Gate::for_handler(*stub as usize as u64, DOUBLE_FAULT_IST, 3);
+    }
     for (vector, handler) in [
         (WAKE_VECTOR, nova_ap_wake_stub as *const ()),
         (TIMER_VECTOR, nova_ap_timer_stub as *const ()),

@@ -18,7 +18,7 @@ const OWNED: u64 = u64::MAX - 1;
 static mut SPACE: MaybeUninit<TaskAddressSpace> = MaybeUninit::uninit();
 
 pub(crate) fn verify(
-    ap: ReadyAp,
+    ap: &ReadyAp,
     kernel_root: u64,
     template: &TaskTemplate<'_>,
     allocator: &mut FrameAllocator<'_>,
@@ -39,7 +39,7 @@ pub(crate) fn verify(
     // still in the bootstrap root with interrupts masked.
     let lapic = unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) };
     // SAFETY: The BSP owns its ICR and sends only to the AP named by the token.
-    let result = unsafe { lapic.with_sender(|sender| exercise(&ap, space, sender, kernel_root)) };
+    let result = unsafe { lapic.with_sender(|sender| exercise(ap, space, sender, kernel_root)) };
     if let Err(reason) = result {
         assert_eq!(recycled, allocator.recycled_frames());
         writeln!(
@@ -89,7 +89,7 @@ fn exercise(
     if !space.claim_execution(BOOTSTRAP_CPU_SLOT) {
         return Err("BSP could not claim the disposable task");
     }
-    if request(ap, sender, ENTER)? != OWNED
+    if request((ap.index, ap.id), sender, ENTER)? != OWNED
         || space.execution_cpu() != Some(BOOTSTRAP_CPU_SLOT)
         || space.resident_cpus() != 0
         || space.retire()
@@ -101,7 +101,7 @@ fn exercise(
     }
 
     let ap_cpu = ap.index + 1;
-    let loaded = request(ap, sender, ENTER)?;
+    let loaded = request((ap.index, ap.id), sender, ENTER)?;
     if loaded != space.root()
         || space.execution_cpu() != Some(ap_cpu)
         || space.resident_cpus() != 1 << ap_cpu
@@ -112,7 +112,7 @@ fn exercise(
     if space.retire() {
         return Err("retirement accepted a pinned root");
     }
-    let departed = request(ap, sender, LEAVE)?;
+    let departed = request((ap.index, ap.id), sender, LEAVE)?;
     if departed != kernel_root || space.resident_cpus() != 0 || space.execution_cpu().is_some() {
         return Err("AP did not leave the disposable root");
     }
@@ -122,10 +122,15 @@ fn exercise(
     Ok(())
 }
 
-fn request(ap: &ReadyAp, sender: &lapic::Sender<'_>, operation: u64) -> Result<u64, &'static str> {
-    let mailbox = samples(ap.index);
+/// Submit one mailbox command to the AP `(index, APIC ID)` and wait for it.
+pub(super) fn request(
+    (index, id): (usize, u32),
+    sender: &lapic::Sender<'_>,
+    operation: u64,
+) -> Result<u64, &'static str> {
+    let mailbox = samples(index);
     let generation = mailbox.submit(operation).ok_or("AP mailbox busy")?;
-    if !sender.wake(ap.id) {
+    if !sender.wake(id) {
         return Err("AP wake IPI failed");
     }
     for _ in 0..POLL_LIMIT {

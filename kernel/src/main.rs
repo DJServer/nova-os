@@ -414,13 +414,14 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
             .expect("cannot load user ELF");
         if let Some(ap) = ready_ap {
             ap::verify_task_residency(
-                ap,
+                &ap,
                 root,
                 &template,
                 &mut allocator,
                 &mut window,
                 &mut serial,
             );
+            ap::verify_user_dispatch(&ap, &template, &mut allocator, &mut window, &mut serial);
         }
         #[cfg(feature = "serial-console")]
         let hello = hello.and_then(|bytes| match UserElf::parse(bytes) {

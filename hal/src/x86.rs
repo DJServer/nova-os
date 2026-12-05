@@ -12,6 +12,13 @@ core::arch::global_asm!(
     include_str!("x86.S"),
     tss_selector = const TSS_SELECTOR,
     user_exit = const USER_EXIT_VECTOR,
+    user_ipc_vector = const USER_IPC_VECTOR,
+    run_service_vector = const USER_RUN_SERVICE_VECTOR,
+    console_write_vector = const USER_CONSOLE_WRITE_VECTOR,
+    task_control_vector = const USER_TASK_CONTROL_VECTOR,
+    ap_wake_vector = const lapic::WAKE_VECTOR,
+    ap_timer_vector = const lapic::TIMER_VECTOR,
+    ap_tlb_vector = const lapic::TLB_VECTOR,
     context_words = const size_of::<UserContext>() / size_of::<u64>(),
     fx_state_size = const FX_STATE_SIZE,
 );
@@ -243,6 +250,45 @@ impl UserContext {
     pub fn set_value(&mut self, value: u64) {
         self.rdx = value;
     }
+
+    pub fn register(&self, register: Register) -> u64 {
+        match register {
+            Register::Rax => self.rax,
+            Register::Rbx => self.rbp_rbx[1],
+            Register::Rbp => self.rbp_rbx[0],
+            Register::High(number) => self.high_registers[high_index(number)],
+        }
+    }
+
+    pub fn set_register(&mut self, register: Register, value: u64) {
+        match register {
+            Register::Rax => self.rax = value,
+            Register::Rbx => self.rbp_rbx[1] = value,
+            Register::Rbp => self.rbp_rbx[0] = value,
+            Register::High(number) => self.high_registers[high_index(number)] = value,
+        }
+    }
+
+    /// The low 64 bits of XMM`index` in the saved FXSAVE64 image.
+    pub fn xmm_low(&self, index: usize) -> u64 {
+        assert!(index < 16);
+        let start = 160 + 16 * index;
+        u64::from_le_bytes(self.fx[start..start + 8].try_into().expect("eight bytes"))
+    }
+}
+
+/// A general-purpose register saved in a [`UserContext`]. `High` names R8–R15.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Register {
+    Rax,
+    Rbx,
+    Rbp,
+    High(u8),
+}
+
+fn high_index(number: u8) -> usize {
+    assert!((8..=15).contains(&number), "not a high register");
+    usize::from(15 - number)
 }
 
 unsafe extern "C" {

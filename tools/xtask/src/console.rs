@@ -54,6 +54,8 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
             verify_task_residency(&boot)
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+            verify_user_dispatch(&boot)
+                .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
         } else if boot.lines().any(|line| {
             line.starts_with("AP interrupts:")
                 || line.starts_with("Shared TLB:")
@@ -127,7 +129,29 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
 }
 
 fn is_task_probe_line(line: &str) -> bool {
-    line.starts_with("Task residency:") || line.starts_with("Task ownership:")
+    line.starts_with("Task residency:")
+        || line.starts_with("Task ownership:")
+        || line.starts_with("AP user dispatch:")
+}
+
+fn verify_user_dispatch(boot: &str) -> Result<()> {
+    expect_ordered_lines(
+        boot,
+        &[
+            "AP user dispatch: AP 1 returned a system call, AP 2 preempted the task by timer, AP 1 resumed it to exit.",
+        ],
+    )?;
+    let frames = serial_value(
+        boot,
+        "AP user dispatch: user #PF at 0xffffffff80000000 isolated on AP 1; ",
+    )?
+    .strip_suffix(" frames reclaimed.")
+    .ok_or("missing reclamation evidence after the user fault")?
+    .parse::<usize>()?;
+    if frames == 0 {
+        return Err("the AP user task must own frames to reclaim".into());
+    }
+    Ok(())
 }
 
 fn verify_task_residency(boot: &str) -> Result<()> {
