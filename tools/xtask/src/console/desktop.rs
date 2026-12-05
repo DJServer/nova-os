@@ -1,0 +1,253 @@
+//! Milestone 084: drive the desktop prototype with QEMU's PS/2 mouse and
+//! keyboard through the monitor, check the serial reports and the pixels.
+
+use std::{path::Path, thread, time::Duration};
+
+use super::Guest;
+use crate::{Result, release};
+
+const ACCENT: [u8; 3] = [0x64, 0xe8, 0xbc];
+const MUTED: [u8; 3] = [0xad, 0xbe, 0xd2];
+const BODY: [u8; 3] = [0xe6, 0xec, 0xf2];
+const DESK: [u8; 3] = [0x20, 0x30, 0x40];
+const CONSOLE: [u8; 3] = [0x10, 0x18, 0x24];
+
+/// The layout the desktop reports when it opens.
+struct Layout {
+    cursor: (i64, i64),
+    first: (i64, i64),
+    second: (i64, i64),
+    size: (i64, i64),
+    title: i64,
+}
+
+pub fn test(disk: &Path) -> Result<()> {
+    let mut guest = Guest::start_with_io(disk, "desktop", None, true)?;
+    guest.prompt(1)?;
+    // The console discards mouse bytes without losing keys.
+    guest.send(b"mouse_move 7 -5\nmouse_button 1\nmouse_button 0\n")?;
+    guest.keys(&["d", "e", "s", "k", "t", "o", "p", "ret"])?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 1)?;
+    let layout = parse_layout(&trace)?;
+    let (a, b) = layout.first;
+    let (c, d) = layout.second;
+    let (w, h) = layout.size;
+    let t = layout.title;
+    let scale = t / 12;
+    let mut reports = Vec::new();
+
+    // Grab the second window's title bar.
+    let grab = (c + 30, d + t / 2);
+    let mut cursor = layout.cursor;
+    move_to(&mut guest, &mut cursor, grab)?;
+    guest.send(b"mouse_button 1\n")?;
+    expect(
+        &mut guest,
+        &mut reports,
+        &format!(
+            "Desktop: press at {},{} on window 2 title; focus window 2\r\n",
+            grab.0, grab.1
+        ),
+    )?;
+    // Drag it so its title bar lies across the first window's body.
+    let corner = (a + w / 2, b + h / 2);
+    move_to(&mut guest, &mut cursor, (corner.0 + 30, corner.1 + t / 2))?;
+    guest.send(b"mouse_button 0\n")?;
+    expect(
+        &mut guest,
+        &mut reports,
+        &format!(
+            "Desktop: release at {},{}; window 2 moved to {},{}\r\n",
+            cursor.0, cursor.1, corner.0, corner.1
+        ),
+    )?;
+    for text in ["n", "no", "nov", "nova"] {
+        guest.keys(&[&text[text.len() - 1..]])?;
+        expect(
+            &mut guest,
+            &mut reports,
+            &format!("Desktop: window 2 text \"{text}\"\r\n"),
+        )?;
+    }
+    let dragged = disk.with_extension("desktop-dragged.ppm");
+    capture(&mut guest, &dragged)?;
+
+    // Press the first window's body where the second does not cover it.
+    let body = (a + w / 4, b + 3 * h / 4);
+    move_to(&mut guest, &mut cursor, body)?;
+    guest.send(b"mouse_button 1\n")?;
+    expect(
+        &mut guest,
+        &mut reports,
+        &format!(
+            "Desktop: press at {},{} on window 1 body; focus window 1\r\n",
+            body.0, body.1
+        ),
+    )?;
+    guest.send(b"mouse_button 0\n")?;
+    expect(
+        &mut guest,
+        &mut reports,
+        &format!("Desktop: release at {},{}\r\n", body.0, body.1),
+    )?;
+    let raised = disk.with_extension("desktop-raised.ppm");
+    capture(&mut guest, &raised)?;
+
+    guest.keys(&["esc"])?;
+    let trace = guest.prompt(2)?;
+    let closed = trace
+        .lines()
+        .find_map(|line| line.strip_prefix("Desktop closed: "))
+        .ok_or("the desktop did not close")?;
+    let packets: u32 = closed
+        .strip_suffix(" pointer packets, 0 discarded.")
+        .ok_or("the desktop discarded pointer bytes")?
+        .parse()?;
+    if packets < 4 {
+        return Err("the desktop counted too few pointer packets".into());
+    }
+    let reported: Vec<_> = trace
+        .lines()
+        .filter(|line| line.starts_with("Desktop: ") && !line.ends_with("Escape closes."))
+        .collect();
+    if reported
+        != reports
+            .iter()
+            .map(|line| line.trim_end())
+            .collect::<Vec<_>>()
+    {
+        return Err(format!(
+            "the desktop reported unexpected events. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    let restored = disk.with_extension("desktop-console.ppm");
+    capture(&mut guest, &restored)?;
+    guest.keys(&["h", "a", "l", "t", "ret"])?;
+    guest.exit(59)?;
+
+    // A point on the second window's title bar, above its label, that lies
+    // over the first window's body.
+    let overlap = (corner.0 + w / 4, corner.1 + scale);
+    let first_title = (a + w - 2 * scale, b + scale);
+    let second_title = (corner.0 + w - 2 * scale, corner.1 + scale);
+    check(
+        &dragged,
+        &[
+            (
+                overlap,
+                ACCENT,
+                "the dragged window's title over the first window",
+            ),
+            (first_title, MUTED, "the unfocused first title bar"),
+            ((2, 2), DESK, "the desktop background"),
+            (
+                (c + w - 4 * scale, d + h - 4 * scale),
+                DESK,
+                "the vacated area of the dragged window",
+            ),
+        ],
+    )?;
+    check(
+        &raised,
+        &[
+            (overlap, BODY, "the raised first window's body"),
+            (first_title, ACCENT, "the focused first title bar"),
+            (second_title, MUTED, "the unfocused second title bar"),
+        ],
+    )?;
+    check(
+        &restored,
+        &[
+            ((0, 0), ACCENT, "the console accent"),
+            (overlap, CONSOLE, "the console background"),
+        ],
+    )?;
+    Ok(())
+}
+
+fn parse_layout(trace: &str) -> Result<Layout> {
+    let line = trace
+        .lines()
+        .find(|line| line.starts_with("Desktop: ") && line.ends_with("Escape closes."))
+        .ok_or("missing desktop layout")?;
+    // Each value follows its key: "cursor X,Y window 1 X,Y window 2 X,Y
+    // size WxH title T".
+    let words: Vec<&str> = line.split([' ', '.']).collect();
+    let value = |key: &str| -> Result<&str> {
+        let position = words
+            .iter()
+            .position(|word| *word == key)
+            .ok_or("missing desktop layout field")?;
+        Ok(words
+            .get(position + 1)
+            .ok_or("missing desktop layout value")?)
+    };
+    let pair = |key: &str, separator: char| -> Result<(i64, i64)> {
+        let (x, y) = value(key)?
+            .split_once(separator)
+            .ok_or("invalid desktop layout pair")?;
+        Ok((x.parse()?, y.parse()?))
+    };
+    Ok(Layout {
+        cursor: pair("cursor", ',')?,
+        first: pair("1", ',')?,
+        second: pair("2", ',')?,
+        size: pair("size", 'x')?,
+        title: value("title")?.parse()?,
+    })
+}
+
+/// Move the cursor in steps small enough for one PS/2 packet each.
+fn move_to(guest: &mut Guest, cursor: &mut (i64, i64), target: (i64, i64)) -> Result<()> {
+    while *cursor != target {
+        let dx = (target.0 - cursor.0).clamp(-60, 60);
+        let dy = (target.1 - cursor.1).clamp(-60, 60);
+        guest.send(format!("mouse_move {dx} {dy}\n").as_bytes())?;
+        cursor.0 += dx;
+        cursor.1 += dy;
+        thread::sleep(Duration::from_millis(60));
+    }
+    Ok(())
+}
+
+/// Wait for a report and record it in the expected sequence.
+fn expect(guest: &mut Guest, reports: &mut Vec<String>, line: &str) -> Result<()> {
+    reports.push(line.to_owned());
+    guest.prompt_text(line, 1).map(drop).map_err(|_| {
+        format!(
+            "the desktop did not report {:?}. See {}",
+            line.trim_end(),
+            guest.log.display()
+        )
+        .into()
+    })
+}
+
+/// Capture the screen and wait until QEMU has written the whole image.
+fn capture(guest: &mut Guest, path: &Path) -> Result<()> {
+    guest.capture(path)?;
+    for _ in 0..200 {
+        if release::read_screen(path).is_ok() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Err(format!("QEMU did not write {}", path.display()).into())
+}
+
+fn check(path: &Path, expected: &[((i64, i64), [u8; 3], &str)]) -> Result<()> {
+    let (width, _, pixels) = release::read_screen(path)?;
+    for &((x, y), color, what) in expected {
+        let pixel = release::screen_pixel(width, &pixels, x as usize, y as usize);
+        if pixel != color {
+            return Err(format!(
+                "{what} at {x},{y} is {pixel:02x?}, expected {color:02x?}. See {}",
+                path.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}

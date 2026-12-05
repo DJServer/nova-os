@@ -13,6 +13,7 @@ use crate::{
     tasks::{self, Program, Programs},
 };
 
+mod desktop;
 mod network;
 
 pub(crate) use network::Stream as TcpStream;
@@ -250,6 +251,7 @@ fn read_commands(
                  run launcher  Start hello through the user launcher\r\n\
                  run init  Start the user service supervisor\r\n\
                  run shell  Open the user shell\r\n\
+                 desktop  Open the pointer desktop prototype\r\n\
                  increment <number>  Ask the increment service\r\n\
                  binary <name>  Verify a saved binary\r\n\
                  block-cache  Show /data sector cache counters\r\n\
@@ -285,6 +287,23 @@ fn read_commands(
                         stats.hits, stats.misses, stats.writes, stats.errors,
                     )?,
                     None => terminal.write_str("Block cache: /data unavailable.\r\n")?,
+                }
+            }
+            "desktop" => {
+                let closed = devices(|devices| {
+                    desktop::run(
+                        terminal.0,
+                        devices.screen.as_mut(),
+                        devices.keyboard.as_mut(),
+                    )
+                });
+                match closed {
+                    Ok(closed) => write!(
+                        terminal,
+                        "Desktop closed: {} pointer packets, {} discarded.\r\n",
+                        closed.packets, closed.dropped
+                    )?,
+                    Err(reason) => write!(terminal, "Desktop unavailable: {reason}.\r\n")?,
                 }
             }
             "net" => report_network(terminal)?,

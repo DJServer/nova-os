@@ -1,9 +1,13 @@
+#[cfg(feature = "serial-console")]
+mod desktop;
 mod glyphs;
 #[cfg(feature = "serial-console")]
 mod terminal;
 
 use nova_hal::framebuffer::Framebuffer;
 
+#[cfg(feature = "serial-console")]
+pub use desktop::{DesktopScreen, geometry as desktop_geometry};
 use glyphs::glyph;
 #[cfg(feature = "serial-console")]
 pub use terminal::ScreenConsole;
@@ -33,7 +37,19 @@ pub fn draw_start_screen(screen: &mut Framebuffer) {
     );
 }
 
-fn draw_text(screen: &mut Framebuffer, x: usize, y: usize, scale: usize, color: u32, text: &[u8]) {
+/// A surface that accepts solid rectangles: the framebuffer itself or a
+/// clipped view of it.
+trait Canvas {
+    fn fill_rect(&mut self, x: usize, y: usize, width: usize, height: usize, rgb: u32);
+}
+
+impl Canvas for Framebuffer {
+    fn fill_rect(&mut self, x: usize, y: usize, width: usize, height: usize, rgb: u32) {
+        Framebuffer::fill_rect(self, x, y, width, height, rgb);
+    }
+}
+
+fn draw_text(screen: &mut impl Canvas, x: usize, y: usize, scale: usize, color: u32, text: &[u8]) {
     for (index, &character) in text.iter().enumerate() {
         for (row, mask) in glyph(character).into_iter().enumerate() {
             for column in 0..5 {

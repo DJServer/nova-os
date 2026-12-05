@@ -4,6 +4,7 @@ pub enum Key {
     PageUp,
     PageDown,
     End,
+    Escape,
 }
 
 /// Decoder for the translated PS/2 scan-code set used by the PC controller.
@@ -54,6 +55,7 @@ impl Keyboard {
                 }
                 self.caps_down = down;
             }
+            0x01 if down => return Some(Key::Escape),
             _ if down => {
                 let shifted = self.left_shift || self.right_shift;
                 let (plain, upper) = keys(code)?;

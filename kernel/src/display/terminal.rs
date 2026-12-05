@@ -44,10 +44,21 @@ impl ScreenConsole {
             Key::PageUp => self.history.page_up(),
             Key::PageDown => self.history.page_down(),
             Key::End | Key::Byte(_) => self.history.end(),
+            Key::Escape => false,
         };
         if changed {
             self.redraw();
         }
+    }
+
+    /// Lend the framebuffer to another renderer, then repaint the console.
+    pub fn lend<T>(&mut self, render: impl FnOnce(&mut Framebuffer, usize) -> T) -> T {
+        let result = render(&mut self.screen, self.scale);
+        let (width, height) = self.screen.dimensions();
+        self.screen.fill_rect(0, 0, width, height, BACKGROUND);
+        self.screen.fill_rect(0, 0, width, 4, ACCENT);
+        self.redraw();
+        result
     }
 
     pub fn write(&mut self, bytes: &[u8]) {

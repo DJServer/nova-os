@@ -28,13 +28,19 @@ fn reports_navigation_without_emitting_text_or_key_releases() {
     let mut keyboard = Keyboard::default();
     let keys: Vec<_> = [
         0x49, // Numeric keypad, without the extended prefix.
-        0xe0, 0x49, 0xe0, 0xc9, 0xe0, 0x51, 0xe0, 0xd1, 0xe0, 0x4f, 0xe0, 0xcf, 0x1e,
+        0xe0, 0x49, 0xe0, 0xc9, 0xe0, 0x51, 0xe0, 0xd1, 0xe0, 0x4f, 0xe0, 0xcf, 0x01, 0x81, 0x1e,
     ]
     .into_iter()
     .filter_map(|scan| keyboard.decode(scan))
     .collect();
     assert_eq!(
         keys,
-        [Key::PageUp, Key::PageDown, Key::End, Key::Byte(b'a')]
+        [
+            Key::PageUp,
+            Key::PageDown,
+            Key::End,
+            Key::Escape,
+            Key::Byte(b'a')
+        ]
     );
 }

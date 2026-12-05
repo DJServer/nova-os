@@ -12,7 +12,7 @@ The timer and all kernel gates run with interrupts masked. The timer only exchan
 
 A receive must resolve to a live, receive-capable binding before blocking. Wakeup completes only the wait for that mailbox. Revocation disables the terminating task's bindings before closing endpoints, and the retirement path drops any remaining wait frame before the paging root can be recycled.
 
-The boot console trusts the QEMU terminal operator. It has a fixed command set and a 64-byte input buffer. It discards the whole line after receive errors, excess input or unsupported control bytes before commands can execute.
+The boot console trusts the QEMU terminal operator. It has a fixed command set and a 64-byte input buffer. It discards the whole line after receive errors, excess input or unsupported control bytes before commands can execute. The `desktop` command runs only at the prompt with no live task. It trusts the same operator and the attached PS/2 devices. Pointer movement is clamped to the screen and window positions to keep their title bars on screen, so no input can draw outside the framebuffer. Windows keep printable ASCII only, and the console discards mouse bytes so that a pointer cannot block keyboard input. See [ADR 0084](../adr/0084-pointer-desktop-prototype.md).
 
 Each console run starts with fresh IPC connection state and user contexts after every previous task and wait has retired. A new run may reuse a physical root or a numeric handle. Its authority belongs to the newly initialized task.
 

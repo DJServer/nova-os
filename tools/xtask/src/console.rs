@@ -26,6 +26,10 @@ use crate::{
     verify_reclaimed_frames, verify_task_launch, verify_task_launch_at,
 };
 
+mod desktop;
+
+pub use desktop::test as test_desktop;
+
 const PROMPT: &str = "nova> ";
 const SHELL_PROMPT: &str = "nova$ ";
 
