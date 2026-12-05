@@ -3,6 +3,7 @@ use core::{mem, ops::Range, ptr, slice};
 use nova_abi::Region;
 
 mod framebuffer;
+pub mod mp;
 pub use framebuffer::{BootFramebuffer, framebuffer};
 
 core::arch::global_asm!(

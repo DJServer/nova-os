@@ -3,6 +3,7 @@ use core::{
     mem::{offset_of, size_of},
 };
 
+pub mod ap;
 mod timer;
 pub use timer::{TIMER_HZ, acknowledge_timer, mask_timer, start_timer};
 
@@ -71,6 +72,19 @@ fn tss_descriptor(base: u64) -> [u64; 2] {
     let limit = size_of::<TaskStateSegment>() as u64 - 1;
     let low = limit | ((base & 0x00ff_ffff) << 16) | (0x89 << 40) | ((base & 0xff00_0000) << 32);
     [low, base >> 32]
+}
+
+fn gdt_for_tss(base: u64) -> [u64; GDT_ENTRIES] {
+    let [tss_low, tss_high] = tss_descriptor(base);
+    [
+        0,
+        0x00af9b00_0000ffff,
+        0x00cf9300_0000ffff,
+        tss_low,
+        tss_high,
+        0x00cff300_0000ffff, // Ring 3 data.
+        0x00affb00_0000ffff, // Ring 3 64-bit code.
+    ]
 }
 
 #[repr(C, packed)]
@@ -240,7 +254,6 @@ unsafe extern "C" {
 pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack_top: u64) {
     let tss = &raw mut TSS;
     let gdt = &raw mut GDT;
-    let [tss_low, tss_high] = tss_descriptor(tss.addr() as u64);
     // SAFETY: The BSP owns both objects before their first load. The GDT remains
     // writable so the processor can mark the TSS descriptor busy.
     unsafe {
@@ -248,15 +261,7 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack
             double_fault_stack_top,
             kernel_stack_top,
         )));
-        gdt.write([
-            0,
-            0x00af9b00_0000ffff,
-            0x00cf9300_0000ffff,
-            tss_low,
-            tss_high,
-            0x00cff300_0000ffff, // Ring 3 data.
-            0x00affb00_0000ffff, // Ring 3 64-bit code.
-        ]);
+        gdt.write(gdt_for_tss(tss.addr() as u64));
     }
     let idt = (&raw mut IDT).cast::<Gate>();
     // SAFETY: The assembly table contains one valid code address for every exception vector.

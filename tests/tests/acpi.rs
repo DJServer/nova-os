@@ -196,6 +196,24 @@ fn bootstrap_and_processor_ids_must_be_unambiguous() {
 }
 
 #[test]
+fn loader_handoff_must_match_the_complete_enabled_inventory() {
+    let image = fixture(&[&local_apic(7, 4, 1), &x2apic(258, 0x302, 1)], true);
+    let topology = discover(&image, 4).unwrap();
+    let [bootstrap, secondary] = topology.processors() else {
+        panic!("expected two enabled CPUs");
+    };
+    assert!(topology.matches_handoff(4, [*secondary, *bootstrap]));
+    assert!(!topology.matches_handoff(0x302, [*secondary, *bootstrap]));
+    assert!(!topology.matches_handoff(4, [*bootstrap]));
+    assert!(!topology.matches_handoff(4, [*bootstrap, *bootstrap]));
+    let foreign = Processor {
+        acpi_uid: secondary.acpi_uid + 1,
+        ..*secondary
+    };
+    assert!(!topology.matches_handoff(4, [*bootstrap, foreign]));
+}
+
+#[test]
 fn oversized_inventory_is_rejected_without_truncation() {
     let processors: Vec<_> = (0..=MAX_PROCESSORS)
         .map(|id| local_apic(id as u8, id as u8, 1))

@@ -40,6 +40,33 @@ impl Topology {
         &self.processors[..self.count]
     }
 
+    /// Compare the loader handoff with the complete enabled inventory.
+    pub fn matches_handoff(
+        &self,
+        bootstrap_id: u32,
+        processors: impl IntoIterator<Item = Processor>,
+    ) -> bool {
+        if self.bootstrap_id != bootstrap_id {
+            return false;
+        }
+        let mut matched = 0_u64;
+        for processor in processors {
+            let Some(index) = self
+                .processors()
+                .iter()
+                .position(|entry| *entry == processor)
+            else {
+                return false;
+            };
+            let bit = 1_u64 << index;
+            if matched & bit != 0 {
+                return false;
+            }
+            matched |= bit;
+        }
+        matched.count_ones() as usize == self.count
+    }
+
     fn add(&mut self, processor: Processor) -> Result<(), Error> {
         if self.processors().iter().any(|existing| {
             existing.apic_id == processor.apic_id || existing.acpi_uid == processor.acpi_uid

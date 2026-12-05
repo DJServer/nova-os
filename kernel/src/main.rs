@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+mod ap;
 #[cfg(feature = "serial-console")]
 mod console;
 mod cpu;
@@ -86,6 +87,7 @@ struct PrivateState {
     module: &'static [u8],
     framebuffer: Option<BootFramebuffer>,
     rsdp: Option<u64>,
+    multiprocessor: Option<nova_boot::mp::Handoff>,
     #[cfg(feature = "serial-console")]
     network_dma: Option<u64>,
     #[cfg(feature = "serial-console")]
@@ -122,6 +124,11 @@ pub unsafe extern "C" fn _start() -> ! {
     let boot = unsafe { nova_boot::boot_info(&mut *storage) }.expect("invalid boot information");
     // SAFETY: The optional loader response is still mapped at this point.
     let rsdp = unsafe { nova_boot::rsdp_physical() };
+    // SAFETY: The loader root still maps the bootloader's reserved descriptors.
+    let multiprocessor = unsafe { nova_boot::mp::capture(boot.regions, boot.direct_map_offset) };
+    let secondary_count = multiprocessor
+        .as_ref()
+        .map_or(0, |handoff| handoff.secondaries().count());
     let module_storage = &raw mut USER_MODULE;
     // SAFETY: This is the BSP's only write to disjoint kernel-owned storage.
     // The trusted Limine module bytes still have their loader mapping here.
@@ -174,6 +181,7 @@ pub unsafe extern "C" fn _start() -> ! {
             &boot.kernel,
             boot.direct_map_offset,
             framebuffer,
+            secondary_count,
         )
     }
     .expect("cannot build private page tables");
@@ -197,6 +205,7 @@ pub unsafe extern "C" fn _start() -> ! {
             module,
             framebuffer,
             rsdp,
+            multiprocessor,
             #[cfg(feature = "serial-console")]
             network_dma: console::network_dma(&boot.kernel),
             #[cfg(feature = "serial-console")]
@@ -239,6 +248,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         module,
         framebuffer,
         rsdp,
+        multiprocessor,
         #[cfg(feature = "serial-console")]
         network_dma,
         #[cfg(feature = "serial-console")]
@@ -253,6 +263,17 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     // SAFETY: This CPU stays on the verified root with interrupts masked through this entry.
     let mut window = unsafe { tables.activate() }.expect("cannot activate paging");
     let topology = cpu::discover(&mut window, regions, rsdp, &mut serial);
+    // SAFETY: This is the BSP's only release point, with the private root
+    // active and the loader's handoff and stacks still permanently reserved.
+    unsafe {
+        ap::launch(
+            &mut window,
+            root,
+            topology.as_ref(),
+            multiprocessor.as_ref(),
+            &mut serial,
+        )
+    };
     #[cfg(not(feature = "serial-console"))]
     let _ = topology;
     let mut screen = framebuffer.map(|framebuffer| {

@@ -30,7 +30,7 @@ const PROMPT: &str = "nova> ";
 const SHELL_PROMPT: &str = "nova$ ";
 
 pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path) -> Result<()> {
-    for count in [1, 4] {
+    for count in [1, 4, 8] {
         let command = crate::qemu_with_cpus(disk, 128, "none", count)?;
         let case = format!("cpu-topology-{count}");
         let mut guest = Guest::start_configured(command, disk, &case, false)?;
@@ -44,6 +44,8 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path) -> Result<()> {
         let lines: Vec<_> = expected.iter().map(String::as_str).collect();
         let boot = guest.prompt(1)?;
         expect_ordered_lines(&boot, &lines)
+            .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+        verify_parked_aps(&boot, count)
             .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
         let result = guest.command(b"cpus\r", 1)?;
         expect_ordered_lines(&result, &lines)
@@ -61,18 +63,60 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path) -> Result<()> {
         guest.exit(59)?;
     }
 
-    let mut guest = Guest::start(no_rsdp, "cpu-topology")?;
+    let command = crate::qemu_with_cpus(no_rsdp, 128, "none", 4)?;
+    let mut guest = Guest::start_configured(command, no_rsdp, "cpu-topology", false)?;
     let boot = guest.prompt(1)?;
     expect_ordered_lines(
         &boot,
-        &["CPU topology: unavailable (missing ACPI root or local APIC)."],
+        &[
+            "CPU topology: unavailable (missing ACPI root or local APIC).",
+            "AP startup: skipped (ACPI inventory or loader handoff unavailable).",
+        ],
     )
     .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+    if boot
+        .lines()
+        .any(|line| line.starts_with("AP ") && line.contains(": parked root="))
+    {
+        return Err("a missing ACPI handoff still released an AP".into());
+    }
     let result = guest.command(b"cpus\r", 1)?;
     expect_ordered_lines(&result, &["CPU topology: unavailable."])?;
     verify_cpu_demo(&mut guest, &boot)?;
     guest.send(b"halt\r")?;
     guest.exit(59)?;
+    Ok(())
+}
+
+fn verify_parked_aps(boot: &str, count: u32) -> Result<()> {
+    let root = release::bootstrap_root(boot)?;
+    let mut stack_pages = std::collections::BTreeSet::new();
+    for apic in 1..count {
+        let observation = serial_value(boot, &format!("AP {apic}: parked root="))?;
+        let (ap_root, observation) = observation.split_once(" rsp=").ok_or("missing AP stack")?;
+        let (rsp, guards) = observation
+            .split_once(" guard-ist=")
+            .ok_or("missing AP guard probes")?;
+        let (first, second) = guards
+            .trim_end_matches('.')
+            .split_once('/')
+            .ok_or("missing AP guard result")?;
+        let (rsp, ist) = (crate::hex(rsp)?, crate::hex(first)?);
+        if crate::hex(ap_root)? != root
+            || ist == 0
+            || ist != crate::hex(second)?
+            || !stack_pages.insert(rsp / nova_abi::FRAME_SIZE)
+            || !stack_pages.insert(ist / nova_abi::FRAME_SIZE)
+        {
+            return Err(
+                format!("AP {apic} did not use its own stack and IST on the private root").into(),
+            );
+        }
+    }
+    let expected = format!("AP startup: {0}/{0} parked.", count - 1);
+    if !boot.lines().any(|line| line == expected) {
+        return Err(format!("missing AP startup result {expected:?}").into());
+    }
     Ok(())
 }
 

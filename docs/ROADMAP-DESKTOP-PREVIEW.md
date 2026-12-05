@@ -18,8 +18,9 @@ Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53
 5. **Milestone 071 — Block cache.** Cache sectors of the mounted data volume with a fixed memory budget. Keep synchronous write and flush ordering, and invalidate cached sectors after I/O errors. See the [acceptance record](milestones/071-block-cache.md).
 6. **Milestone 072 — Package source reclamation.** Reclaim retired sources as part of the registry transaction while keeping the previous generation executable. See the [acceptance record](milestones/072-package-source-reclamation.md).
 7. **Milestone 073 — ACPI CPU topology.** Discover enabled processors and identify the bootstrap CPU from firmware tables. Verify one- and four-vCPU boots before bringing up application processors. See the [acceptance record](milestones/073-acpi-cpu-topology.md).
-8. **Build the foundation in parallel.** Kernel work continues with AP bring-up, CPU ownership and memory/IPC contracts. Desktop prototypes use today's framebuffer and keyboard. Hardware work starts with UEFI boot and serial diagnostics on a reference machine. QA supplies fixtures and repeatable acceptance runs from the first change.
-9. **Integrate one end-to-end preview.** Move desktop file access onto the writable VFS. Run the user-space desktop on the SMP kernel, package its applications with the SDK, and exercise the same desktop on QEMU and the reference PC. Complete the install and recovery workflow before tagging 0.2.0.
+8. **Milestone 074 — Additional processor startup.** Match the Limine handoff to ACPI, bring APs onto separate guarded stacks and park them in the kernel. Verify the unchanged BSP task demo with one, four, and eight vCPUs. See the [acceptance record](milestones/074-ap-startup.md).
+9. **Build the foundation in parallel.** Kernel work continues with local APIC timers, interprocessor wakeups and memory/IPC ownership contracts. Desktop prototypes use today's framebuffer and keyboard. Hardware work starts with UEFI boot and serial diagnostics on a reference machine. QA supplies fixtures and repeatable acceptance runs from the first change.
+10. **Integrate one end-to-end preview.** Move desktop file access onto the writable VFS. Run the user-space desktop on the SMP kernel, package its applications with the SDK, and exercise the same desktop on QEMU and the reference PC. Complete the install and recovery workflow before tagging 0.2.0.
 
 Assign later milestone numbers when their scoped acceptance tests are agreed. GUI bring-up can start before writable storage or SMP lands. The integrated desktop depends on revocable shared buffers and input rights. Physical installation depends on durable storage and a supported disk controller.
 
@@ -32,7 +33,7 @@ Assign later milestone numbers when their scoped acceptance tests are agreed. GU
 
 ## Kernel and SMP
 
-- Use ACPI topology and APIC interrupts to start application processors. Give each CPU its own guarded kernel/exception stacks, TSS, timer and scheduler state. Retain one-CPU boot and establish interrupt and lock ordering before concurrent kernel entry.
+- Use ACPI topology and the loader's hardware startup to bring up application processors. Give each CPU its own guarded kernel and exception stacks and TSS. Add local APIC timers and interprocessor wakeups, and establish interrupt and lock ordering before concurrent scheduling.
 - Enable scheduling on multiple CPUs after establishing frame and page-table ownership, cross-CPU TLB invalidation before reuse, and FPU/SIMD save and restore across switches. Exercise preemption and cross-CPU wakeups before adding broader thread and scheduling APIs.
 - Define shared-memory mappings and IPC grants together. Track ownership, access rights, mapping lifetime and revocation through exit, fault and service restart. Specify a scoped grant mechanism for desktop buffers and input. Stage more general capability transfer and resource-management improvements behind documented ABI changes.
 

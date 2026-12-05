@@ -25,6 +25,39 @@ nova_switch_address_space:
     call rdx
     ud2
 
+.global nova_ap_stop
+nova_ap_stop:
+    cli
+.Lap_stop:
+    hlt
+    jmp .Lap_stop
+
+.global nova_ap_probe_guard
+nova_ap_probe_guard:
+    xor eax, eax
+.Lap_guard_read:
+    cmp byte ptr [rdi], 0
+.Lap_guard_return:
+    ret
+
+.global nova_ap_guard_fault
+nova_ap_guard_fault:
+    // IST1 contains the error code and the hardware frame. Resume only the
+    // deliberate supervisor read of a non-present guard page.
+    lea rax, [rip + .Lap_guard_read]
+    cmp [rsp + 8], rax
+    jne nova_ap_stop
+    cmp qword ptr [rsp], 0
+    jne nova_ap_stop
+    mov rax, cr2
+    cmp rax, rdi
+    jne nova_ap_stop
+    lea rax, [rip + .Lap_guard_return]
+    mov [rsp + 8], rax
+    mov rax, rsp
+    add rsp, 8
+    iretq
+
 .global nova_probe_instruction_fetch
 nova_probe_instruction_fetch:
     jmp rdi

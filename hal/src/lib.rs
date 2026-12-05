@@ -98,7 +98,7 @@ pub unsafe fn test_exit(value: u8) -> ! {
 }
 pub fn halt() -> ! {
     loop {
-        // SAFETY: Ring zero, single bootstrap CPU; interrupts stay masked across halt and wakeup.
+        // SAFETY: Ring zero. This CPU's interrupts stay masked across halt and wakeup.
         unsafe { asm!("cli", "hlt", options(nomem, nostack)) }
     }
 }

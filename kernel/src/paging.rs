@@ -1,4 +1,10 @@
-use core::{marker::PhantomData, mem::size_of, ops::Range, ptr};
+use core::{
+    marker::PhantomData,
+    mem::size_of,
+    ops::Range,
+    ptr,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use nova_abi::{
     FRAME_SIZE, FrameAllocator, PhysicalFrame,
     args::InitialStack,
@@ -602,6 +608,7 @@ impl KernelPageTables {
         kernel: &Range<u64>,
         direct_map: u64,
         framebuffer: Option<BootFramebuffer>,
+        secondary_count: usize,
     ) -> Result<Self, &'static str> {
         let start = (&raw const __nova_kernel_start).addr() as u64;
         let text = (&raw const __nova_text_start).addr() as u64;
@@ -641,6 +648,9 @@ impl KernelPageTables {
                 return Err("unusable linked section bounds");
             }
             for address in (first..end).step_by(FRAME_SIZE as usize) {
+                if crate::ap::skip_stack_page(address, secondary_count) {
+                    continue;
+                }
                 builder.map(root, address, kernel.start + (address - start), flags)?;
             }
         }
@@ -771,6 +781,28 @@ impl FrameWindow {
         let start = address & !(FRAME_SIZE - 1);
         let offset = (address - start) as usize;
         self.map_frame(start, 0)?.read_bytes(offset, bytes)
+    }
+
+    /// # Safety
+    /// The address names an aligned atomic startup word from a validated
+    /// Limine AP descriptor. Only the BSP publishes the word, once.
+    pub unsafe fn publish_loader_word(
+        &mut self,
+        address: u64,
+        value: u64,
+    ) -> Result<(), &'static str> {
+        if !address.is_multiple_of(size_of::<u64>() as u64) {
+            return Err("unaligned AP startup word");
+        }
+        let start = address & !(FRAME_SIZE - 1);
+        let mapping = self.map_frame(start, WRITE)?;
+        let index = ((address - start) / size_of::<u64>() as u64) as usize;
+        let word = MappedFrame::word(index)?;
+        // SAFETY: The guard holds the writable alias and the AP accesses the
+        // same aligned physical word atomically under the loader root.
+        unsafe { AtomicU64::from_ptr(word) }.store(value, Ordering::Release);
+        drop(mapping);
+        Ok(())
     }
 
     fn map_frame(&mut self, physical: u64, flags: u64) -> Result<MappedFrame<'_>, &'static str> {
