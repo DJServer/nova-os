@@ -3,6 +3,7 @@
 
 #[cfg(feature = "serial-console")]
 mod console;
+mod cpu;
 mod display;
 mod ipc;
 mod paging;
@@ -84,6 +85,7 @@ struct PrivateState {
     tables: KernelPageTables,
     module: &'static [u8],
     framebuffer: Option<BootFramebuffer>,
+    rsdp: Option<u64>,
     #[cfg(feature = "serial-console")]
     network_dma: Option<u64>,
     #[cfg(feature = "serial-console")]
@@ -118,6 +120,8 @@ pub unsafe extern "C" fn _start() -> ! {
     // SAFETY: Only this entry uses the buffer, on the sole active CPU before interrupts.
     // Limine owns the handoff and loader memory remains reserved while it is copied.
     let boot = unsafe { nova_boot::boot_info(&mut *storage) }.expect("invalid boot information");
+    // SAFETY: The optional loader response is still mapped at this point.
+    let rsdp = unsafe { nova_boot::rsdp_physical() };
     let module_storage = &raw mut USER_MODULE;
     // SAFETY: This is the BSP's only write to disjoint kernel-owned storage.
     // The trusted Limine module bytes still have their loader mapping here.
@@ -192,6 +196,7 @@ pub unsafe extern "C" fn _start() -> ! {
             tables,
             module,
             framebuffer,
+            rsdp,
             #[cfg(feature = "serial-console")]
             network_dma: console::network_dma(&boot.kernel),
             #[cfg(feature = "serial-console")]
@@ -233,6 +238,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         tables,
         module,
         framebuffer,
+        rsdp,
         #[cfg(feature = "serial-console")]
         network_dma,
         #[cfg(feature = "serial-console")]
@@ -246,6 +252,9 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     let table_frames = tables.used_frames;
     // SAFETY: This CPU stays on the verified root with interrupts masked through this entry.
     let mut window = unsafe { tables.activate() }.expect("cannot activate paging");
+    let topology = cpu::discover(&mut window, regions, rsdp, &mut serial);
+    #[cfg(not(feature = "serial-console"))]
+    let _ = topology;
     let mut screen = framebuffer.map(|framebuffer| {
         // SAFETY: This bootstrap root maps the validated, exclusive framebuffer
         // extent. This entry runs on the BSP with interrupts still masked.
@@ -410,7 +419,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
             // console access or task interrupts are live before initialization.
             unsafe {
                 storage::initialize(&mut serial, storage_dma);
-                console::initialize(screen, network_dma);
+                console::initialize(screen, network_dma, topology);
             }
             console::enter(&mut serial, programs);
         }

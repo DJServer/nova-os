@@ -174,7 +174,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
     let name = feature.unwrap_or("novaos");
     let console = matches!(
         kernel_feature,
-        Some("serial-console" | "serial-console-probe")
+        Some("serial-console" | "serial-console-probe" | "serial-console-no-rsdp-probe")
     );
     let boot_config = if console {
         "boot/limine-console.conf"
@@ -270,6 +270,10 @@ fn qemu(img: &Path, ram: u32) -> Result<Command> {
 }
 
 fn qemu_with_display(img: &Path, ram: u32, display: &str) -> Result<Command> {
+    qemu_with_cpus(img, ram, display, 1)
+}
+
+fn qemu_with_cpus(img: &Path, ram: u32, display: &str, cpus: u32) -> Result<Command> {
     let (code, template) = firmware()?;
     let vars = Path::new(OUTPUT).join("vars.fd");
     fs::copy(template, &vars)?;
@@ -280,7 +284,7 @@ fn qemu_with_display(img: &Path, ram: u32, display: &str) -> Result<Command> {
         "-m",
         &ram.to_string(),
         "-smp",
-        "1",
+        &cpus.to_string(),
         "-display",
         display,
         "-monitor",
@@ -1242,6 +1246,10 @@ fn main() -> Result<()> {
             "console" => run_console(&[], None, None, "none", None),
             "console-image" => image(Some("serial-console")).map(|_| ()),
             "test-vfs" => test_vfs(),
+            "test-cpu-topology" => console::test_cpu_topology(
+                &image(Some("serial-console-probe"))?,
+                &image(Some("serial-console-no-rsdp-probe"))?,
+            ),
             "test-vfs-data" => test_vfs_data(),
             "test-gpt" => test_gpt(),
             "test-block-cache" => test_block_cache(),
@@ -1279,6 +1287,7 @@ fn main() -> Result<()> {
                     Some("multi-service-probe"),
                     Some("serial-console"),
                     Some("serial-console-probe"),
+                    Some("serial-console-no-rsdp-probe"),
                 ] {
                     freestanding("clippy", "nova-kernel", feature)?;
                 }
@@ -1347,6 +1356,10 @@ fn main() -> Result<()> {
                     &image(Some("serial-console-launch-fault-probe"))?,
                 )?;
                 console::test_keyboard(&console_image)?;
+                console::test_cpu_topology(
+                    &console_image,
+                    &image(Some("serial-console-no-rsdp-probe"))?,
+                )?;
                 test_vfs()?;
                 test_vfs_data()?;
                 test_gpt()?;
@@ -1393,7 +1406,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-gpt, test-package-reclamation, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-gpt, test-package-reclamation, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
         },
         [task, root, output] if task == "https-client" => {
             https::build(&invoked_from.join(root), &invoked_from.join(output))

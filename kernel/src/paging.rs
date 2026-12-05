@@ -750,20 +750,7 @@ impl FrameWindow {
         frame: &mut WindowFrame,
         operation: impl FnOnce(&mut MappedFrame<'_>) -> T,
     ) -> Result<T, &'static str> {
-        // SAFETY: The BSP is at ring zero with PCID disabled.
-        if unsafe { x86::active_root() } != self.root {
-            return Err("scratch page requires the bootstrap kernel root");
-        }
-        let physical = frame.start();
-        if physical & !ADDRESS_MASK != 0 {
-            return Err("unsupported scratch-frame physical address");
-        }
-        // SAFETY: Activation verified this root and self owns its scratch PTE.
-        if unsafe { window_entry().read_volatile() } & PRESENT != 0 {
-            return Err("scratch page is already mapped");
-        }
-        self.set_entry(physical | PRESENT | WRITE | NO_EXECUTE);
-        let mut mapped = MappedFrame { window: self };
+        let mut mapped = self.map_frame(frame.start(), WRITE)?;
         if !frame.initialized {
             let words = ptr::with_exposed_provenance_mut::<u64>(FRAME_WINDOW_ADDRESS as usize);
             // SAFETY: This mapping covers the entire owned frame, and the scratch PTE is writable.
@@ -771,6 +758,35 @@ impl FrameWindow {
             frame.initialized = true;
         }
         Ok(operation(&mut mapped))
+    }
+
+    /// # Safety
+    /// The supplied range lies in initialized firmware RAM reserved for this boot.
+    /// The extent must fit within a single physical page.
+    pub unsafe fn read_firmware_page(
+        &mut self,
+        address: u64,
+        bytes: &mut [u8],
+    ) -> Result<(), &'static str> {
+        let start = address & !(FRAME_SIZE - 1);
+        let offset = (address - start) as usize;
+        self.map_frame(start, 0)?.read_bytes(offset, bytes)
+    }
+
+    fn map_frame(&mut self, physical: u64, flags: u64) -> Result<MappedFrame<'_>, &'static str> {
+        // SAFETY: The BSP is at ring zero with PCID disabled.
+        if unsafe { x86::active_root() } != self.root {
+            return Err("scratch page requires the bootstrap kernel root");
+        }
+        if physical & !ADDRESS_MASK != 0 {
+            return Err("unsupported scratch-frame physical address");
+        }
+        // SAFETY: Activation verified this root and self owns its scratch PTE.
+        if unsafe { window_entry().read_volatile() } & PRESENT != 0 {
+            return Err("scratch page is already mapped");
+        }
+        self.set_entry(physical | PRESENT | NO_EXECUTE | flags);
+        Ok(MappedFrame { window: self })
     }
 
     fn set_entry(&mut self, value: u64) {
@@ -793,7 +809,6 @@ pub struct MappedFrame<'a> {
 }
 
 impl MappedFrame<'_> {
-    #[cfg(feature = "serial-console")]
     fn byte_range(offset: usize, length: usize) -> Result<*mut u8, &'static str> {
         if offset
             .checked_add(length)
@@ -805,7 +820,6 @@ impl MappedFrame<'_> {
         Ok(start.wrapping_add(offset))
     }
 
-    #[cfg(feature = "serial-console")]
     pub fn read_bytes(&self, offset: usize, bytes: &mut [u8]) -> Result<(), &'static str> {
         let source = Self::byte_range(offset, bytes.len())?;
         for (index, byte) in bytes.iter_mut().enumerate() {

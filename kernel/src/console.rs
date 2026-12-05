@@ -25,6 +25,7 @@ struct Devices {
     keyboard: Option<Ps2Keyboard>,
     network_dma: Option<u64>,
     network: network::Config,
+    topology: Option<nova_abi::acpi::Topology>,
 }
 
 // One owner at a time. Only the BSP's boot console and synchronous user
@@ -34,11 +35,16 @@ static mut DEVICES: Devices = Devices {
     keyboard: None,
     network_dma: None,
     network: network::Config::EMPTY,
+    topology: None,
 };
 
 /// # Safety
 /// Call once on the BSP before exposing the console, with interrupts masked.
-pub unsafe fn initialize(screen: Option<Framebuffer>, network_dma: Option<u64>) {
+pub unsafe fn initialize(
+    screen: Option<Framebuffer>,
+    network_dma: Option<u64>,
+    topology: Option<nova_abi::acpi::Topology>,
+) {
     // SAFETY: At this point the BSP owns the PC keyboard controller.
     let keyboard = unsafe { Ps2Keyboard::init() };
     let devices = &raw mut DEVICES;
@@ -49,6 +55,7 @@ pub unsafe fn initialize(screen: Option<Framebuffer>, network_dma: Option<u64>) 
             keyboard,
             network_dma,
             network: network::Config::EMPTY,
+            topology,
         })
     };
 }
@@ -236,6 +243,7 @@ fn read_commands(
             "help" => terminal.write_str(
                 "help     List commands\r\nversion  Show the NovaOS version\r\n\
                  memory   Show usable physical memory\r\nrun      Start the task demo\r\n\
+                 cpus     Show the processor inventory\r\n\
                  run hello  Start the standalone hello program\r\n\
                  run launcher  Start hello through the user launcher\r\n\
                  run init  Start the user service supervisor\r\n\
@@ -261,6 +269,10 @@ fn read_commands(
                 "Usable physical memory: {} bytes in {} map entries\r\n",
                 map.usable_bytes, map.entries
             )?,
+            "cpus" => {
+                let topology = devices(|devices| devices.topology);
+                crate::cpu::report(terminal, topology.as_ref())?;
+            }
             "block-cache" => {
                 // SAFETY: At the boot prompt, the BSP owns storage with interrupts
                 // masked and no live user task or storage callback.

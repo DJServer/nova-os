@@ -480,6 +480,32 @@ pub unsafe fn probe_double_fault(unmapped_stack_top: u64) -> ! {
     unsafe { nova_probe_double_fault(unmapped_stack_top) }
 }
 
+/// Return the executing processor's local APIC ID from CPUID.
+pub fn local_apic_id() -> Option<u32> {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+
+    let maximum = __cpuid(0).eax;
+    if maximum < 1 {
+        return None;
+    }
+    let features = __cpuid(1);
+    if features.edx & (1 << 9) == 0 {
+        return None;
+    }
+    for leaf in [0x1f, 0xb] {
+        if maximum >= leaf {
+            let topology = __cpuid_count(leaf, 0);
+            if topology.ebx & 0xffff != 0 {
+                return Some(topology.edx);
+            }
+        }
+    }
+    if __cpuid(0x8000_0000).eax >= 0x8000_001e && __cpuid(0x8000_0001).ecx & (1 << 22) != 0 {
+        return Some(__cpuid(0x8000_001e).eax);
+    }
+    Some(features.ebx >> 24)
+}
+
 /// Read a cryptographic random word, or fail if RDRAND is unavailable.
 pub fn secure_random() -> Option<u64> {
     use core::arch::x86_64::{__cpuid, _rdrand64_step};

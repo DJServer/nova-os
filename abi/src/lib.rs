@@ -2,6 +2,7 @@
 
 use core::{ops::Range, slice};
 
+pub mod acpi;
 pub mod args;
 pub mod elf;
 pub mod framebuffer;

@@ -5,7 +5,10 @@ use nova_abi::Region;
 mod framebuffer;
 pub use framebuffer::{BootFramebuffer, framebuffer};
 
-core::arch::global_asm!(include_str!("requests.S"));
+core::arch::global_asm!(
+    include_str!("requests.S"),
+    request_rsdp = const !cfg!(feature = "omit-rsdp-probe") as u8,
+);
 
 pub const MAX_MEMORY_ENTRIES: usize = 4096;
 
@@ -30,6 +33,12 @@ struct HhdmResponse {
 }
 
 #[repr(C)]
+struct RsdpResponse {
+    _revision: u64,
+    address: u64,
+}
+
+#[repr(C)]
 struct ModuleResponse {
     _revision: u64,
     count: u64,
@@ -48,9 +57,37 @@ unsafe extern "C" {
     static nova_memory_response: *const MemoryResponse;
     static nova_executable_address_response: *const ExecutableAddressResponse;
     static nova_hhdm_response: *const HhdmResponse;
+    static nova_rsdp_response: *const RsdpResponse;
     static nova_module_response: *const ModuleResponse;
     static __nova_kernel_start: u8;
     static __nova_kernel_end: u8;
+}
+
+/// # Safety
+/// The trusted Limine response must still be mapped through the loader root.
+pub unsafe fn rsdp_physical() -> Option<u64> {
+    // SAFETY: The loader finished initializing this retained slot before entry.
+    let response = unsafe { (&raw const nova_rsdp_response).read_volatile() };
+    if !valid(response, 1) {
+        return None;
+    }
+    // SAFETY: The loader supplies an initialized revision-zero prefix.
+    let address = unsafe { (*response).address };
+    (address != 0).then_some(address)
+}
+
+/// Return the end of the reserved RAM extent supplying ACPI bytes.
+pub fn acpi_extent(regions: &[Region], address: u64) -> Option<u64> {
+    const ACPI_RECLAIMABLE: u64 = 2;
+    const ACPI_NVS: u64 = 3;
+    regions.iter().find_map(|region| {
+        let end = region.base.checked_add(region.length)?;
+        (matches!(
+            region.kind,
+            ACPI_RECLAIMABLE | ACPI_NVS | nova_abi::BOOTLOADER_RECLAIMABLE
+        ) && (region.base..end).contains(&address))
+        .then_some(end)
+    })
 }
 
 /// Copy a configured file while Limine's mappings are still active.

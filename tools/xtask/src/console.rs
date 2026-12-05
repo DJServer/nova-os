@@ -29,6 +29,62 @@ use crate::{
 const PROMPT: &str = "nova> ";
 const SHELL_PROMPT: &str = "nova$ ";
 
+pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path) -> Result<()> {
+    for count in [1, 4] {
+        let command = crate::qemu_with_cpus(disk, 128, "none", count)?;
+        let case = format!("cpu-topology-{count}");
+        let mut guest = Guest::start_configured(command, disk, &case, false)?;
+        let summary =
+            format!("CPU topology: BSP APIC 0, {count} enabled, LAPIC address 0xfee00000.");
+        let processors = (0..count).map(|id| {
+            let role = if id == 0 { "bootstrap" } else { "secondary" };
+            format!("CPU APIC {id}, ACPI UID {id}, {role}.")
+        });
+        let expected: Vec<_> = std::iter::once(summary).chain(processors).collect();
+        let lines: Vec<_> = expected.iter().map(String::as_str).collect();
+        let boot = guest.prompt(1)?;
+        expect_ordered_lines(&boot, &lines)
+            .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+        let result = guest.command(b"cpus\r", 1)?;
+        expect_ordered_lines(&result, &lines)
+            .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+        if result
+            .lines()
+            .filter(|line| line.starts_with("CPU APIC "))
+            .count()
+            != count as usize
+        {
+            return Err(format!("unexpected CPU records. See {}", guest.log.display()).into());
+        }
+        verify_cpu_demo(&mut guest, &boot)?;
+        guest.send(b"halt\r")?;
+        guest.exit(59)?;
+    }
+
+    let mut guest = Guest::start(no_rsdp, "cpu-topology")?;
+    let boot = guest.prompt(1)?;
+    expect_ordered_lines(
+        &boot,
+        &["CPU topology: unavailable (missing ACPI root or local APIC)."],
+    )
+    .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+    let result = guest.command(b"cpus\r", 1)?;
+    expect_ordered_lines(&result, &["CPU topology: unavailable."])?;
+    verify_cpu_demo(&mut guest, &boot)?;
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
+fn verify_cpu_demo(guest: &mut Guest, boot: &str) -> Result<()> {
+    let demo = guest.command(b"run\r", 2)?;
+    release::verify_demo(&demo, release::bootstrap_root(boot)?)?;
+    if !demo.lines().any(|line| line == "Task demo completed.") {
+        return Err(format!("task demo failed. See {}", guest.log.display()).into());
+    }
+    Ok(())
+}
+
 pub fn test(disk: &Path, faulty: &Path, invalid_hello: &Path, faulting_child: &Path) -> Result<()> {
     test_run(disk)?;
     test_fault(faulty)?;

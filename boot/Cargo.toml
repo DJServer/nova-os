@@ -9,3 +9,6 @@ workspace = true
 
 [dependencies]
 nova-abi = { path = "../abi" }
+
+[features]
+omit-rsdp-probe = []

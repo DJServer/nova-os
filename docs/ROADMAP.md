@@ -76,6 +76,7 @@ See the [NovaOS 0.2.0 Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) for p
 | 070 GPT data partition | Discover the NovaOS data partition, validate mirrored tables and bound every filesystem request to the selected extent. See the [acceptance record](milestones/070-gpt-data-partition.md). |
 | 071 Block cache | Cache sectors of the mounted data volume while preserving synchronous writes and recovery after I/O errors. See the [acceptance record](milestones/071-block-cache.md). |
 | 072 Package source reclamation | Reclaim sources when a registry publication displaces their last reference. Preserve the previous generation and verify atomic recovery. See the [acceptance record](milestones/072-package-source-reclamation.md). |
+| 073 ACPI CPU topology | Identify enabled processors and match the bootstrap CPU before AP bring-up. See the [acceptance record](milestones/073-acpi-cpu-topology.md). |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

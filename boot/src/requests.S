@@ -26,6 +26,12 @@ nova_module_response: .quad 0
 .quad 0
 .global nova_framebuffer_response
 nova_framebuffer_response: .quad 0
+.if {request_rsdp}
+.quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b, 0xc5e77b6b397e7b43, 0x27637845accdcf3c
+.quad 0
+.endif
+.global nova_rsdp_response
+nova_rsdp_response: .quad 0
 .section .requests.end,"aw"
 .balign 8
 .quad 0xadc0e0531bb10d03, 0x9572709f31764c62
