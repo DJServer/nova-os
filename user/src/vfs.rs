@@ -40,7 +40,10 @@ impl Handle {
     pub fn read(&mut self, output: &mut [u8]) -> Result<usize, Error> {
         let mut packet = [0; MAX_READ];
         let capacity = output.len().min(packet.len());
-        let count = call(TASK_VFS_READ, &mut packet[..capacity], self.0)? as usize;
+        let count = counted(
+            call(TASK_VFS_READ, &mut packet[..capacity], self.0)?,
+            capacity,
+        )?;
         output[..count].copy_from_slice(&packet[..count]);
         Ok(count)
     }
@@ -49,7 +52,10 @@ impl Handle {
     pub fn next<'a>(&mut self, output: &'a mut [u8]) -> Result<Option<&'a str>, Error> {
         let mut packet = [0; MAX_NAME];
         let capacity = output.len().min(packet.len());
-        let count = call(TASK_VFS_NEXT, &mut packet[..capacity], self.0)? as usize;
+        let count = counted(
+            call(TASK_VFS_NEXT, &mut packet[..capacity], self.0)?,
+            capacity,
+        )?;
         if count == 0 {
             return Ok(None);
         }
@@ -64,7 +70,7 @@ impl Handle {
         let mut packet = [0; MAX_WRITE];
         let count = input.len().min(packet.len());
         packet[..count].copy_from_slice(&input[..count]);
-        call(TASK_VFS_WRITE, &mut packet[..count], self.0).map(|written| written as usize)
+        counted(call(TASK_VFS_WRITE, &mut packet[..count], self.0)?, count)
     }
 
     pub fn seek(&mut self, offset: u64) -> Result<u64, Error> {
@@ -76,6 +82,14 @@ impl Drop for Handle {
     fn drop(&mut self) {
         let _ = call(TASK_VFS_CLOSE, &mut [], self.0);
     }
+}
+
+/// Accept a kernel byte count only within the packet it described.
+fn counted(count: u64, capacity: usize) -> Result<usize, Error> {
+    usize::try_from(count)
+        .ok()
+        .filter(|&count| count <= capacity)
+        .ok_or(Error::Unexpected(count))
 }
 
 fn call(operation: u64, packet: &mut [u8], value: u64) -> Result<u64, Error> {
