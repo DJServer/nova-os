@@ -1215,6 +1215,11 @@ fn test_gpt() -> Result<()> {
     console::test_gpt(&image, app_bytes, &artifact("nova-echo", None))
 }
 
+fn test_block_cache() -> Result<()> {
+    let (image, _) = vfs_probe_image()?;
+    console::test_block_cache(&image)
+}
+
 fn main() -> Result<()> {
     let invoked_from = env::current_dir()?;
     env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
@@ -1234,6 +1239,7 @@ fn main() -> Result<()> {
             "test-vfs" => test_vfs(),
             "test-vfs-data" => test_vfs_data(),
             "test-gpt" => test_gpt(),
+            "test-block-cache" => test_block_cache(),
             "test-vfs-packages" => {
                 freestanding("build", "nova-user", None)?;
                 console::test_repository_dependencies(&artifact("nova-echo", None), true)
@@ -1338,6 +1344,7 @@ fn main() -> Result<()> {
                 test_vfs()?;
                 test_vfs_data()?;
                 test_gpt()?;
+                test_block_cache()?;
                 console::test_network(&console_image)?;
                 console::test_ipv4(&console_image)?;
                 console::test_binary_storage(&console_image)?;
@@ -1379,7 +1386,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test, test-gpt, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-gpt, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
         },
         [task, root, output] if task == "https-client" => {
             https::build(&invoked_from.join(root), &invoked_from.join(output))

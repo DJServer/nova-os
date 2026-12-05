@@ -1,5 +1,6 @@
 pub mod binary;
 pub mod block;
+pub mod cache;
 mod catalog;
 pub mod data;
 pub mod files;

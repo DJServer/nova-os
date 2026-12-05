@@ -14,6 +14,7 @@ use nova_abi::{
     storage::{
         CATALOG_SECTORS, LEGACY_DISK_BYTES, SECTOR_BYTES, Sector,
         binary::MAX_BINARY_BYTES,
+        cache::Stats,
         files::{LEGACY_DIRECTORY_SECTORS, MAX_FILE_WRITE_CHUNK, MAX_SAVED_FILE_TEXT},
         installed::REGISTRY_SECTORS,
     },
@@ -2470,6 +2471,82 @@ fn start_data_shell(
     start_vfs_shell(disk, case, command, (!ata).then_some("flush enabled."))
 }
 
+pub fn test_block_cache(disk: &Path) -> Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let backing = disk.with_extension(format!("block-cache-{nonce}.img"));
+    let _scratch = Scratch::new(&backing);
+    crate::vfs_disk::create(&backing, crate::vfs_disk::Format::Gpt)?;
+    let original = fs::read(&backing)?;
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = Guest::start_configured(command, disk, "block-cache", false)?;
+    let boot = guest.prompt(1)?;
+    serial_value(&boot, "VFS disk: Virtio-blk PCI ")?;
+    expect_ordered_lines(&boot, &["VFS volume: GPT LBAs 2048-34815 (both tables)."])?;
+    let baseline = block_cache_stats(&mut guest, 1)?;
+    let mut samples = [Stats::default(); 2];
+    for (pass, sample) in samples.iter_mut().enumerate() {
+        guest.send(b"run shell\r")?;
+        let prompt = 2 * pass + 1;
+        guest.prompt_text(SHELL_PROMPT, prompt)?;
+        let result = guest.command_at_prompt(
+            SHELL_PROMPT,
+            b"run fs.elf vfs-size /data/system/registry\r",
+            prompt,
+        )?;
+        if !vfs_response(&result)
+            .lines()
+            .any(|line| line == "4096 bytes")
+        {
+            return Err(format!("registry size missing. See {}", guest.log.display()).into());
+        }
+        guest.send(b"exit\r")?;
+        let prompt = 2 * pass + 3;
+        guest.prompt(prompt)?;
+        *sample = block_cache_stats(&mut guest, prompt)?;
+    }
+    let [cold, warm] = samples;
+    if baseline != Stats::default()
+        || cold.misses == 0
+        || warm.misses != cold.misses
+        || warm.hits <= cold.hits
+        || warm.writes != 0
+        || warm.errors != 0
+    {
+        return Err(format!(
+            "unexpected block cache counters {baseline:?}, {cold:?}, {warm:?}. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    if fs::read(&backing)? != original {
+        return Err("block cache read scenario changed its backing image".into());
+    }
+    Ok(())
+}
+
+fn block_cache_stats(guest: &mut Guest, prompt: usize) -> Result<Stats> {
+    let response = guest.command(b"block-cache\r", prompt)?;
+    let mut fields = serial_value(&response, "Block cache: ")?.split_ascii_whitespace();
+    let mut counter = |prefix| -> Result<u64> {
+        Ok(fields
+            .next()
+            .and_then(|field| field.strip_prefix(prefix))
+            .ok_or("missing block cache counter")?
+            .parse()?)
+    };
+    Ok(Stats {
+        hits: counter("hits=")?,
+        misses: counter("misses=")?,
+        writes: counter("writes=")?,
+        errors: counter("errors=")?,
+    })
+}
+
 pub fn test_virtio_blk_errors(disk: &Path) -> Result<()> {
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
@@ -2519,7 +2596,18 @@ once = \"on\"\n",
             ),
         ],
     )?;
-    halt_storage_shell(guest)?;
+    guest.send(b"exit\r")?;
+    guest.prompt(2)?;
+    let stats = block_cache_stats(&mut guest, 2)?;
+    if stats.errors != 1 || stats.writes <= stats.errors {
+        return Err(format!(
+            "flush failure or retry uncounted. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
 
     let before = fs::read(&backing)?;
     let mut command = qemu(disk, 128)?;

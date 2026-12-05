@@ -1,6 +1,7 @@
 use nova_abi::storage::{
     SECTOR_BYTES, Sector,
     block::{BlockDevice, Error as BlockError},
+    cache::SectorCache,
     data::{Error, HEADER_SECTORS, IMAGE_BYTES, Kind, MAX_FILE_BYTES, Volume},
 };
 
@@ -164,6 +165,36 @@ fn interrupted_range_writes_leave_a_complete_previous_snapshot_and_allow_retry()
     let mut actual = [0; 8];
     assert_eq!(reopened.read_at(file, offset as u64, &mut actual), Ok(8));
     assert_eq!(actual, update);
+}
+
+#[test]
+fn cached_volume_reopens_the_durable_catalog_after_root_acknowledgement_fails() {
+    let mut baseline = Disk::new();
+    let mut volume = Volume::format(&mut baseline).unwrap();
+    let file = volume.create(0, "document", Kind::File).unwrap();
+    volume.write_at(file, 0, b"old").unwrap();
+    let mut success = baseline.clone();
+    Volume::open(&mut success)
+        .unwrap()
+        .write_at(file, 0, b"new")
+        .unwrap();
+
+    for (acknowledge, expected) in [(true, b"old"), (false, b"new")] {
+        let mut disk = baseline.clone();
+        disk.fail_at = Some(success.writes - 1);
+        disk.acknowledge = acknowledge;
+        let mut cache = SectorCache::<128>::new();
+        let mut volume = Volume::open(cache.bind(&mut disk)).unwrap();
+        assert_eq!(
+            volume.write_at(file, 0, b"new"),
+            Err(Error::Block(BlockError::Device))
+        );
+        let mut reopened = Volume::open(cache.bind(&mut disk)).unwrap();
+        let mut actual = [0; 3];
+        assert_eq!(reopened.read_at(file, 0, &mut actual), Ok(3));
+        assert_eq!(&actual, expected);
+        assert_eq!(cache.stats().errors, 1);
+    }
 }
 
 #[test]

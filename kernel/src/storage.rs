@@ -12,6 +12,7 @@ use nova_abi::{
         MAX_TEXT, Sector,
         binary::{BinaryInfo, MAX_BINARY_BYTES},
         block::{BlockDevice, Error as BlockError, Extent, Slice},
+        cache::{Cached, SectorCache, Stats},
         data,
         files::{FileError, MAX_SAVED_FILE_TEXT, SavedDirectory},
         gpt::Tables,
@@ -45,6 +46,10 @@ enum VfsController {
 // stays mapped and reserved for the life of the kernel, including after errors.
 static mut VFS_CONTROLLER: VfsController = VfsController::Absent;
 static mut VFS_DMA: virtio_blk::DmaMemory = virtio_blk::DmaMemory::ZEROED;
+const CACHE_SECTORS: usize = 128;
+// The BSP owns the cache alongside the controller, for its one selected extent.
+// Keep the cache in kernel data so servicing a request does not use stack space for it.
+static mut VFS_CACHE: SectorCache<CACHE_SECTORS> = SectorCache::new();
 
 pub fn dma_physical(kernel: &Range<u64>) -> Option<u64> {
     crate::paging::kernel_data_physical(
@@ -134,7 +139,7 @@ fn report_media_error(serial: &mut Serial, error: media::Error) -> u64 {
     }
 }
 
-pub type VolumeDisk<'a> = Slice<WritableDisk<'a>>;
+pub type VolumeDisk<'a> = Cached<'a, Slice<WritableDisk<'a>>, CACHE_SECTORS>;
 
 pub enum WritableDisk<'a> {
     Ata(&'a mut DataDisk),
@@ -162,16 +167,29 @@ impl BlockDevice for WritableDisk<'_> {
 /// cannot reenter the storage backend while it holds the borrowed device.
 pub unsafe fn with_writable_disk<T>(operation: impl FnOnce(Result<VolumeDisk<'_>, u64>) -> T) -> T {
     let controller = &raw mut VFS_CONTROLLER;
-    // SAFETY: The callback is the only controller owner for the synchronous operation.
-    match unsafe { &mut *controller } {
-        VfsController::Virtio(disk, extent) => {
-            operation(Ok(Slice::new(WritableDisk::Virtio(disk), *extent)))
-        }
-        VfsController::Ata(disk, extent) => {
-            operation(Ok(Slice::new(WritableDisk::Ata(disk), *extent)))
-        }
-        VfsController::Absent => operation(Err(TASK_NOT_FOUND)),
-        VfsController::Failed(status) => operation(Err(*status)),
+    let cache = &raw mut VFS_CACHE;
+    // SAFETY: The callback has exclusive ownership of the device and cache
+    // for the synchronous operation, and the device view is fixed at boot.
+    let (controller, cache) = unsafe { (&mut *controller, &mut *cache) };
+    let (disk, extent) = match controller {
+        VfsController::Virtio(disk, extent) => (WritableDisk::Virtio(disk), *extent),
+        VfsController::Ata(disk, extent) => (WritableDisk::Ata(disk), *extent),
+        VfsController::Absent => return operation(Err(TASK_NOT_FOUND)),
+        VfsController::Failed(status) => return operation(Err(*status)),
+    };
+    operation(Ok(cache.bind(Slice::new(disk, extent))))
+}
+
+/// # Safety
+/// Call on the BSP with interrupts masked and no active storage callback.
+pub unsafe fn cache_stats() -> Option<Stats> {
+    let controller = &raw const VFS_CONTROLLER;
+    let cache = &raw const VFS_CACHE;
+    // SAFETY: No callback holds a mutable borrow of the controller or cache.
+    let (controller, cache) = unsafe { (&*controller, &*cache) };
+    match controller {
+        VfsController::Virtio(..) | VfsController::Ata(..) => Some(cache.stats()),
+        VfsController::Absent | VfsController::Failed(_) => None,
     }
 }
 

@@ -242,6 +242,7 @@ fn read_commands(
                  run shell  Open the user shell\r\n\
                  increment <number>  Ask the increment service\r\n\
                  binary <name>  Verify a saved binary\r\n\
+                 block-cache  Show /data sector cache counters\r\n\
                  net      Inspect the Virtio network adapter\r\n\
                  net probe  Exchange ARP frames with the QEMU gateway\r\n\
                  net ipv4   Request an IPv4 address and ping the DHCP server\r\n\
@@ -260,6 +261,18 @@ fn read_commands(
                 "Usable physical memory: {} bytes in {} map entries\r\n",
                 map.usable_bytes, map.entries
             )?,
+            "block-cache" => {
+                // SAFETY: At the boot prompt, the BSP owns storage with interrupts
+                // masked and no live user task or storage callback.
+                match unsafe { crate::storage::cache_stats() } {
+                    Some(stats) => write!(
+                        terminal,
+                        "Block cache: hits={} misses={} writes={} errors={}\r\n",
+                        stats.hits, stats.misses, stats.writes, stats.errors,
+                    )?,
+                    None => terminal.write_str("Block cache: /data unavailable.\r\n")?,
+                }
+            }
             "net" => report_network(terminal)?,
             "net config" => devices(|devices| devices.network).show(terminal)?,
             command if command.starts_with("net lookup ") => {

@@ -74,6 +74,7 @@ See the [NovaOS 0.2.0 Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) for p
 | 068 Writable data VFS | Mount persistent hierarchical storage, import the Milestone 066 format, and move native packages to a recoverable registry with 16 entries. See the [acceptance record](milestones/068-writable-data-vfs.md). |
 | 069 Virtio block device | Use Virtio-blk for the writable data volume and preserve ATA compatibility. Exercise cache-flush errors, retry, read-only media and recovery. See the [acceptance record](milestones/069-virtio-block.md). |
 | 070 GPT data partition | Discover the NovaOS data partition, validate mirrored tables and bound every filesystem request to the selected extent. See the [acceptance record](milestones/070-gpt-data-partition.md). |
+| 071 Block cache | Cache sectors of the mounted data volume while preserving synchronous writes and recovery after I/O errors. See the [acceptance record](milestones/071-block-cache.md). |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
