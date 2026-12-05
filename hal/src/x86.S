@@ -107,6 +107,11 @@ nova_ap_timer_stub:
     CALL_WITH_USER_CONTEXT nova_ap_timer_handler
     jmp .Lrestore_user_context
 
+.global nova_ap_tlb_stub
+nova_ap_tlb_stub:
+    CALL_WITH_USER_CONTEXT nova_ap_tlb_handler
+    jmp .Lrestore_user_context
+
 .global nova_ap_spurious_stub
 nova_ap_spurious_stub:
     iretq

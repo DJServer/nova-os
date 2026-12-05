@@ -29,7 +29,7 @@ use crate::{
 const PROMPT: &str = "nova> ";
 const SHELL_PROMPT: &str = "nova$ ";
 
-pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path) -> Result<()> {
+pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Result<()> {
     for count in [1, 4, 8] {
         let command = crate::qemu_with_cpus(disk, 128, "none", count)?;
         let case = format!("cpu-topology-{count}");
@@ -50,7 +50,12 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path) -> Result<()> {
         if count > 1 {
             verify_ap_interrupts(&boot, count - 1)
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
-        } else if boot.lines().any(|line| line.starts_with("AP interrupts:")) {
+            verify_shared_tlb(&boot, count - 1)
+                .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+        } else if boot
+            .lines()
+            .any(|line| line.starts_with("AP interrupts:") || line.starts_with("Shared TLB:"))
+        {
             return Err("single-CPU boot unexpectedly ran AP interrupt probes".into());
         }
         let result = guest.command(b"cpus\r", 1)?;
@@ -64,7 +69,7 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path) -> Result<()> {
         {
             return Err(format!("unexpected CPU records. See {}", guest.log.display()).into());
         }
-        verify_cpu_demo(&mut guest, &boot)?;
+        verify_cpu_demo(&mut guest, &boot, 2)?;
         guest.send(b"halt\r")?;
         guest.exit(59)?;
     }
@@ -81,16 +86,50 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path) -> Result<()> {
     )
     .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
     if boot.lines().any(|line| {
-        line.starts_with("AP ") && (line.contains(": parked root=") || line.contains("wake-ipis="))
+        line.starts_with("Shared TLB:")
+            || (line.starts_with("AP ")
+                && (line.contains(": parked root=") || line.contains("wake-ipis=")))
     }) {
         return Err("a missing ACPI handoff still released an AP".into());
     }
     let result = guest.command(b"cpus\r", 1)?;
     expect_ordered_lines(&result, &["CPU topology: unavailable."])?;
-    verify_cpu_demo(&mut guest, &boot)?;
+    verify_cpu_demo(&mut guest, &boot, 2)?;
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+
+    let command = crate::qemu_with_cpus(tlb_timeout, 128, "none", 4)?;
+    let mut guest = Guest::start_configured(command, tlb_timeout, "cpu-topology", false)?;
+    let boot = guest.prompt(1)?;
+    verify_ap_interrupts(&boot, 3)?;
+    expect_ordered_lines(
+        &boot,
+        &["Shared TLB: kept 2 frames reserved (AP acknowledgement timed out)."],
+    )
+    .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+    if boot
+        .lines()
+        .any(|line| line.starts_with("Shared TLB:") && line.contains("frames recycled"))
+    {
+        return Err("an incomplete shootdown recycled the probe frames".into());
+    }
+    verify_cpu_demo(&mut guest, &boot, 1)?;
     guest.send(b"halt\r")?;
     guest.exit(59)?;
     Ok(())
+}
+
+fn verify_shared_tlb(boot: &str, ap_count: u32) -> Result<()> {
+    let series = (1..=ap_count).map(|id| {
+        format!(
+            "AP {id}: shared before=0x1122334455667788 after=0x8877665544332211 invalidations=2."
+        )
+    });
+    let summary =
+        format!("Shared TLB: {ap_count} APs acknowledged both invalidations, 2 frames recycled.");
+    let expected: Vec<_> = series.chain(std::iter::once(summary)).collect();
+    let lines: Vec<_> = expected.iter().map(String::as_str).collect();
+    expect_ordered_lines(boot, &lines)
 }
 
 fn verify_ap_interrupts(boot: &str, ap_count: u32) -> Result<()> {
@@ -133,8 +172,8 @@ fn verify_parked_aps(boot: &str, count: u32) -> Result<()> {
     Ok(())
 }
 
-fn verify_cpu_demo(guest: &mut Guest, boot: &str) -> Result<()> {
-    let demo = guest.command(b"run\r", 2)?;
+fn verify_cpu_demo(guest: &mut Guest, boot: &str, prompts: usize) -> Result<()> {
+    let demo = guest.command(b"run\r", prompts)?;
     release::verify_demo(&demo, release::bootstrap_root(boot)?)?;
     if !demo.lines().any(|line| line == "Task demo completed.") {
         return Err(format!("task demo failed. See {}", guest.log.display()).into());

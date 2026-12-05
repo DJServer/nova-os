@@ -174,7 +174,12 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
     let name = feature.unwrap_or("novaos");
     let console = matches!(
         kernel_feature,
-        Some("serial-console" | "serial-console-probe" | "serial-console-no-rsdp-probe")
+        Some(
+            "serial-console"
+                | "serial-console-probe"
+                | "serial-console-no-rsdp-probe"
+                | "serial-console-tlb-timeout-probe"
+        )
     );
     let boot_config = if console {
         "boot/limine-console.conf"
@@ -1249,6 +1254,7 @@ fn main() -> Result<()> {
             "test-cpu-topology" => console::test_cpu_topology(
                 &image(Some("serial-console-probe"))?,
                 &image(Some("serial-console-no-rsdp-probe"))?,
+                &image(Some("serial-console-tlb-timeout-probe"))?,
             ),
             "test-vfs-data" => test_vfs_data(),
             "test-gpt" => test_gpt(),
@@ -1288,6 +1294,7 @@ fn main() -> Result<()> {
                     Some("serial-console"),
                     Some("serial-console-probe"),
                     Some("serial-console-no-rsdp-probe"),
+                    Some("serial-console-tlb-timeout-probe"),
                 ] {
                     freestanding("clippy", "nova-kernel", feature)?;
                 }
@@ -1359,6 +1366,7 @@ fn main() -> Result<()> {
                 console::test_cpu_topology(
                     &console_image,
                     &image(Some("serial-console-no-rsdp-probe"))?,
+                    &image(Some("serial-console-tlb-timeout-probe"))?,
                 )?;
                 test_vfs()?;
                 test_vfs_data()?;

@@ -4,9 +4,11 @@ use core::{
     ptr,
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
+use nova_abi::{FRAME_SIZE, smp::Mailbox};
 
 pub(super) const WAKE_VECTOR: u8 = 0xf0;
 pub(super) const TIMER_VECTOR: u8 = 0xf1;
+pub(super) const TLB_VECTOR: u8 = 0xf2;
 pub(super) const SPURIOUS_VECTOR: u8 = 0xff;
 
 const APIC_BASE: u32 = 0x1b;
@@ -134,11 +136,19 @@ pub struct Sender<'a> {
 
 impl Sender<'_> {
     pub fn wake(&self, apic_id: u32) -> bool {
+        self.send_fixed(apic_id, WAKE_VECTOR)
+    }
+
+    pub fn invalidate(&self, apic_id: u32) -> bool {
+        self.send_fixed(apic_id, TLB_VECTOR)
+    }
+
+    fn send_fixed(&self, apic_id: u32, vector: u8) -> bool {
         if apic_id >= 0xff || !self.wait_for_delivery() {
             return false;
         }
         self.apic.write(ICR_HIGH, apic_id << 24);
-        self.apic.write(ICR_LOW, u32::from(WAKE_VECTOR));
+        self.apic.write(ICR_LOW, u32::from(vector));
         self.wait_for_delivery()
     }
 
@@ -165,6 +175,7 @@ pub struct Events {
     mmio: AtomicU64,
     wakes: AtomicU32,
     ticks: AtomicU32,
+    invalidation: Mailbox,
 }
 
 impl Events {
@@ -173,6 +184,7 @@ impl Events {
             mmio: AtomicU64::new(0),
             wakes: AtomicU32::new(0),
             ticks: AtomicU32::new(0),
+            invalidation: Mailbox::new(),
         }
     }
 
@@ -182,6 +194,17 @@ impl Events {
 
     pub fn ticks(&self) -> u32 {
         self.ticks.load(Ordering::Acquire)
+    }
+
+    pub fn request_invalidation(&self, page: u64) -> Option<u64> {
+        if page >> 47 != 0x1ffff || !page.is_multiple_of(FRAME_SIZE) {
+            return None;
+        }
+        self.invalidation.submit(page)
+    }
+
+    pub fn invalidation_response(&self, generation: u64) -> Option<u64> {
+        self.invalidation.response(generation)
     }
 }
 
@@ -203,6 +226,18 @@ extern "C" fn nova_ap_timer_handler() {
     // SAFETY: The AP gate is enabled only after the local event slot is bound.
     let events = unsafe { acknowledge_event() };
     events.ticks.fetch_add(1, Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nova_ap_tlb_handler() {
+    // SAFETY: The AP gate is enabled only after the local event slot is bound.
+    let events = unsafe { acknowledge_event() };
+    if let Some((generation, page)) = events.invalidation.pending() {
+        // SAFETY: This ring-zero gate runs on a ready AP. The producer checked
+        // that the address is a canonical supervisor page before publication.
+        unsafe { super::invalidate_page(page) };
+        events.invalidation.complete(generation, 0);
+    }
 }
 
 unsafe fn acknowledge_event() -> &'static Events {

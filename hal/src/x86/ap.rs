@@ -2,7 +2,7 @@ use core::arch::asm;
 
 use super::{
     AlignedTss, DOUBLE_FAULT_IST, GDT_ENTRIES, Gate, TableRegister, TaskStateSegment, gdt_for_tss,
-    lapic::{SPURIOUS_VECTOR, TIMER_VECTOR, WAKE_VECTOR},
+    lapic::{SPURIOUS_VECTOR, TIMER_VECTOR, TLB_VECTOR, WAKE_VECTOR},
     nova_load_descriptor_tables,
 };
 
@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn nova_ap_probe_guard(address: u64) -> u64;
     fn nova_ap_wake_stub();
     fn nova_ap_timer_stub();
+    fn nova_ap_tlb_stub();
     fn nova_ap_spurious_stub();
 }
 
@@ -45,6 +46,7 @@ pub unsafe fn prepare_idt() {
     for (vector, handler) in [
         (WAKE_VECTOR, nova_ap_wake_stub as *const ()),
         (TIMER_VECTOR, nova_ap_timer_stub as *const ()),
+        (TLB_VECTOR, nova_ap_tlb_stub as *const ()),
         (SPURIOUS_VECTOR, nova_ap_spurious_stub as *const ()),
     ] {
         gates[usize::from(vector)] = Gate::for_handler(handler as u64, DOUBLE_FAULT_IST, 0);

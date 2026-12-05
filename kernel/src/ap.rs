@@ -4,13 +4,16 @@ use core::{
     sync::atomic::{AtomicU8, Ordering},
 };
 use nova_abi::{
-    FRAME_SIZE,
+    FRAME_SIZE, FrameAllocator,
     acpi::{MAX_PROCESSORS, Topology},
+    smp::Mailbox,
 };
 use nova_boot::mp::{self, Handoff};
 use nova_hal::x86::{self, ap, lapic};
 
 use crate::paging::{FrameWindow, LOCAL_APIC_ADDRESS};
+
+mod shootdown;
 
 const MAX_SECONDARIES: usize = MAX_PROCESSORS - 1;
 const PAGE: usize = FRAME_SIZE as usize;
@@ -90,6 +93,7 @@ struct Slot {
     state: AtomicU8,
     descriptors: ap::Descriptors,
     events: lapic::Events,
+    sample: Mailbox,
 }
 
 impl Slot {
@@ -110,6 +114,7 @@ impl Slot {
             state: AtomicU8::new(0),
             descriptors: ap::Descriptors::EMPTY,
             events: lapic::Events::new(),
+            sample: Mailbox::new(),
         }
     }
 }
@@ -124,6 +129,7 @@ static mut SLOTS: [Slot; MAX_SECONDARIES] = [const { Slot::new() }; MAX_SECONDAR
 /// root, all slots, and loader memory must remain reserved for the boot.
 pub unsafe fn launch(
     window: &mut FrameWindow,
+    allocator: &mut FrameAllocator<'_>,
     root: u64,
     topology: Option<&Topology>,
     handoff: Option<&Handoff>,
@@ -228,7 +234,11 @@ pub unsafe fn launch(
         // SAFETY: Only this BSP issues IPIs and the receiver mask names APs
         // that have already published their interrupt readiness.
         unsafe {
-            lapic.with_sender(|sender| probe_interrupts(sender, handoff, receivers, output));
+            lapic.with_sender(|sender| {
+                if probe_interrupts(sender, handoff, receivers, output) {
+                    shootdown::verify(window, allocator, sender, handoff, output);
+                }
+            });
         }
     } else if count != 0 {
         writeln!(
@@ -244,7 +254,7 @@ fn probe_interrupts(
     handoff: &Handoff,
     receivers: u64,
     output: &mut impl Write,
-) {
+) -> bool {
     let mut eligible = receivers;
     for round in 1..=INTERRUPT_ROUNDS {
         let mut pending = 0_u64;
@@ -288,12 +298,13 @@ fn probe_interrupts(
         )
         .unwrap();
     }
+    let total = handoff.secondaries().count();
     writeln!(
         output,
-        "AP interrupts: {complete}/{} completed {INTERRUPT_ROUNDS} rounds.",
-        handoff.secondaries().count()
+        "AP interrupts: {complete}/{total} completed {INTERRUPT_ROUNDS} rounds."
     )
     .unwrap();
+    complete == total
 }
 
 fn events(index: usize) -> &'static lapic::Events {
@@ -301,6 +312,13 @@ fn events(index: usize) -> &'static lapic::Events {
     let slots = (&raw const SLOTS).cast::<Slot>();
     // SAFETY: All event slots are permanently reserved and use atomic fields.
     unsafe { &(*slots.add(index)).events }
+}
+
+fn samples(index: usize) -> &'static Mailbox {
+    assert!(index < MAX_SECONDARIES);
+    let slots = (&raw const SLOTS).cast::<Slot>();
+    // SAFETY: Each persistent mailbox is shared through atomic fields only.
+    unsafe { &(*slots.add(index)).sample }
 }
 
 unsafe extern "C" fn loader_entry(entry: *const mp::Entry) -> ! {
@@ -372,6 +390,8 @@ extern "C" fn private_entry(expected_root: u64, slot: *mut ()) -> ! {
     };
     // SAFETY: The AP owns this persistent event slot. The BSP only reads counters.
     let events = unsafe { &(*slot).events };
+    // SAFETY: This AP is the sole receiver for its persistent sample mailbox.
+    let sample = unsafe { &(*slot).sample };
     if let Some(lapic) = &lapic {
         // SAFETY: The AP's IDT is active, GS is local, and IF is still clear.
         unsafe { lapic.enable_receiver(events) };
@@ -392,7 +412,14 @@ extern "C" fn private_entry(expected_root: u64, slot: *mut ()) -> ! {
             let wakes = events.wakes();
             if wakes != seen {
                 seen = wakes;
-                lapic.arm_one_shot(TIMER_INITIAL_COUNT);
+                if let Some((generation, _)) = sample.pending() {
+                    // SAFETY: The BSP has mapped the read-only probe page and
+                    // retains it until it sees this generation's answer.
+                    let marker = unsafe { crate::paging::read_shared_probe() };
+                    sample.complete(generation, marker);
+                } else {
+                    lapic.arm_one_shot(TIMER_INITIAL_COUNT);
+                }
             }
             // SAFETY: IF is clear outside this window and the AP handlers
             // only access its live local APIC and event counters.

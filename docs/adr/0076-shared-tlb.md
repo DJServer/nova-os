@@ -1,0 +1,9 @@
+# ADR 0076 — Acknowledge shared page invalidations before frame reuse
+
+The BSP owns one read-only, supervisor-only, NX probe alias in the shared kernel leaf table. It stays separate from the BSP's writable scratch address. All participating APs remain on the bootstrap root with PCID and global pages disabled throughout the exercise. Start only when every AP in the verified handoff has already completed the local APIC wake and timer checks.
+
+An AP first reads an initialized marker through the alias. After all samples complete, the BSP installs a different physical frame, invalidates its own translation, and publishes a new request to every AP. A directed xAPIC interrupt causes each recipient to execute `INVLPG` and publish the corresponding acknowledgement. Only then do the APs sample the new marker. The BSP clears the alias after the second samples, invalidates its own translation again, and waits for a second acknowledgement from every AP. [Intel SDM, page translation invalidation and propagation](https://cdrdv2-public.intel.com/843836/325384-sdm-vol-3abcd-dec-24.pdf#page=160)
+
+Each mailbox has a single BSP sender and one AP receiver. The sender publishes a fresh generation after the request payload. The receiver publishes the answer after performing the work. An outstanding request stays immutable, and a stale or duplicate acknowledgement cannot complete a later request. The BSP bounds waits and returns both frames to the allocator only after the final acknowledgements. On an error, the alias retains its last state and both frames remain reserved for the rest of the boot. The BSP can start its normal tasks without making a stale translation refer to recycled memory.
+
+The protocol exercises a single shared supervisor page. Task address-space residency, scheduler ownership and invalidation across address-space switches remain separate work.

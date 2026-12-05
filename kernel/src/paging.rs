@@ -27,6 +27,7 @@ const FRAMEBUFFER_ADDRESS: u64 = 0xffff_fe80_0000_0000;
 pub const LOCAL_APIC_ADDRESS: usize = 0xffff_fe00_0000_0000;
 const WINDOW_TABLE_ADDRESS: u64 = 0xffff_ff00_0000_0000;
 pub const FRAME_WINDOW_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + FRAME_SIZE;
+pub(crate) const SHARED_PROBE_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + 2 * FRAME_SIZE;
 pub fn framebuffer_virtual(physical: u64) -> u64 {
     FRAMEBUFFER_ADDRESS + (physical & (FRAME_SIZE - 1))
 }
@@ -831,6 +832,36 @@ impl FrameWindow {
         Ok(MappedFrame { window: self })
     }
 
+    /// # Safety
+    /// The BSP owns the dedicated probe entry. No participant may read it
+    /// while it changes. Every frame exposed through it must remain allocated
+    /// until the entry is cleared and all participating APs acknowledge.
+    pub(crate) unsafe fn replace_shared_probe(
+        &mut self,
+        frame: Option<&WindowFrame>,
+    ) -> Result<(), &'static str> {
+        // SAFETY: The caller is on the BSP in ring zero with PCID disabled.
+        if unsafe { x86::active_root() } != self.root {
+            return Err("shared probe requires the bootstrap kernel root");
+        }
+        let entry = if let Some(frame) = frame {
+            if !frame.initialized || frame.start() & !ADDRESS_MASK != 0 {
+                return Err("invalid shared probe frame");
+            }
+            frame.start() | PRESENT | NO_EXECUTE
+        } else {
+            0
+        };
+        let table = ptr::with_exposed_provenance_mut::<u64>(WINDOW_TABLE_ADDRESS as usize);
+        // SAFETY: The control page maps its own leaf table. This aligned entry
+        // is BSP-owned, and the BSP flushes its own translation before return.
+        unsafe {
+            table.add(2).write_volatile(entry);
+            x86::invalidate_page(SHARED_PROBE_ADDRESS);
+        }
+        Ok(())
+    }
+
     fn set_entry(&mut self, value: u64) {
         // SAFETY: The active control page maps its own leaf table. This aligned PTE
         // is only updated by the BSP, and the flush covers the scratch address.
@@ -839,6 +870,15 @@ impl FrameWindow {
             x86::invalidate_page(FRAME_WINDOW_ADDRESS);
         }
     }
+}
+
+/// # Safety
+/// The caller has a published sample request under the bootstrap root. The
+/// BSP keeps the initialized page mapped until that sample is acknowledged.
+pub(crate) unsafe fn read_shared_probe() -> u64 {
+    let word = ptr::with_exposed_provenance::<u64>(SHARED_PROBE_ADDRESS as usize);
+    // SAFETY: The current sample gives this caller a live read-only alias.
+    unsafe { word.read_volatile() }
 }
 
 fn window_entry() -> *mut u64 {

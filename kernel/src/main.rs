@@ -280,6 +280,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     unsafe {
         ap::launch(
             &mut window,
+            &mut allocator,
             root,
             topology.as_ref(),
             multiprocessor.as_ref(),

@@ -13,6 +13,7 @@ pub mod package;
 pub mod ramfs;
 pub mod repository;
 pub mod scrollback;
+pub mod smp;
 pub mod storage;
 pub mod user;
 pub mod vfs;
