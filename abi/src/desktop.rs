@@ -382,6 +382,31 @@ pub fn render(canvas: &mut (impl Canvas + ?Sized), desktop: &Desktop, damage: Re
     render_with(canvas, desktop, damage, scale, [None; WINDOWS]);
 }
 
+/// The surface pixel under screen point `x`, `y` in `window`'s body, where
+/// [`render_with`] draws its surface. Return `None` outside the part of the
+/// body the surface covers.
+pub fn surface_point(
+    desktop: &Desktop,
+    window: usize,
+    x: usize,
+    y: usize,
+    scale: usize,
+) -> Option<(usize, usize)> {
+    let frame = desktop.window(window).frame;
+    let title = desktop.geometry().title;
+    let body = Rect::new(
+        frame.x + scale,
+        frame.y + title,
+        frame.width.checked_sub(2 * scale)?,
+        frame.height.checked_sub(title + scale)?,
+    );
+    if scale == 0 || !body.contains(x, y) {
+        return None;
+    }
+    let (column, row) = ((x - body.x) / scale, (y - body.y) / scale);
+    (column < surface::WIDTH && row < surface::HEIGHT).then_some((column, row))
+}
+
 /// Like [`render`], but show a client surface in the body of each window
 /// that has one, scaled like the text, instead of the window's own text.
 pub fn render_with(

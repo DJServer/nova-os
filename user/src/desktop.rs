@@ -2,12 +2,14 @@
 //!
 //! - **Server with clients.** Started by the boot console's `run desktop`, it
 //!   may share buffers. It gives each of two clients a surface buffer,
-//!   composites their presented frames into the windows and sends keys only
-//!   to the client of the focused window. See ADR 0086.
+//!   composites their presented frames into the windows and sends keys,
+//!   focus changes and presses only to the client of the focused window.
+//!   See ADR 0086 and ADR 0087.
 //! - **Standalone server.** Started by the shell's `run-desktop`, it cannot
 //!   share buffers and keeps the typed text in its own windows. See ADR 0085.
 //! - **Client.** Started by the server with `client N`, it draws into its
-//!   surface and presents a frame after each change.
+//!   surface and presents a frame after each change. It marks its last press
+//!   and draws a bar along its bottom edge while its window has focus.
 //!
 //! The server reports presses, releases, typed text and composited frames on
 //! the console after painting them, and returns the screen on Escape.
@@ -24,6 +26,7 @@ use nova_abi::{
     desktop::{self, Desktop, Event, Rect, Target, WINDOWS},
     display::{ESCAPE, InputEvent},
     paint::{Canvas, draw_text},
+    surface::Event as ClientEvent,
     surface::{self, Image, Surface},
     user::{TASK_BUSY, TASK_DENIED},
 };
@@ -53,6 +56,20 @@ struct Client {
     surface: Surface<'static>,
     /// The last frame copied, or zero before the first.
     frame: u32,
+    /// Whether the last event was dropped, so a full ring is reported once.
+    dropping: bool,
+}
+
+impl Client {
+    /// Queue an event and report the first one dropped by a full ring.
+    fn send(&mut self, window: usize, event: ClientEvent) {
+        if self.surface.send_event(event) {
+            self.dropping = false;
+        } else if !self.dropping {
+            self.dropping = true;
+            let _ = writeln!(Console, "Desktop: window {} dropped an event", window + 1);
+        }
+    }
 }
 
 fn server() -> u64 {
@@ -74,7 +91,7 @@ fn server() -> u64 {
         let _ = writeln!(Console, "Display too small.");
         return 1;
     };
-    let mut clients = match start_clients() {
+    let mut clients = match start_clients(model.focus()) {
         Ok(clients) => clients,
         Err(reason) => {
             let _ = writeln!(Console, "Desktop clients unavailable: {reason}.");
@@ -97,21 +114,22 @@ fn server() -> u64 {
     );
     let mut packets = 0_u32;
     let mut damage = Rect::default();
+    // The focus before the latest pointer packet.
+    let mut previous = model.focus();
     loop {
         let (update, key) = match display::read_input() {
             Some(InputEvent::Key(ESCAPE)) => break,
-            Some(InputEvent::Key(byte)) => match &clients {
+            Some(InputEvent::Key(byte)) => match &mut clients {
                 Some(clients) => {
                     let focus = model.focus();
-                    if !clients[focus].surface.send_key(byte) {
-                        let _ = writeln!(Console, "Desktop: window {} dropped a key", focus + 1);
-                    }
+                    clients[focus].send(focus, ClientEvent::Key(byte));
                     continue;
                 }
                 None => (model.key(byte), true),
             },
             Some(InputEvent::Pointer(packet)) => {
                 packets = packets.wrapping_add(1);
+                previous = model.focus();
                 (model.pointer(packet), false)
             }
             None => {
@@ -156,14 +174,21 @@ fn server() -> u64 {
             let text = core::str::from_utf8(model.window(focus).text()).unwrap_or("");
             let _ = writeln!(Console, "Desktop: window {} text \"{text}\"", focus + 1);
         }
+        // Route pointer results after reporting them.
+        if let Some(clients) = &mut clients
+            && !key
+        {
+            route(clients, &model, previous, update.event, scale);
+        }
     }
     let _ = writeln!(Console, "Desktop closed: {packets} pointer packets.");
     0
 }
 
-/// Create a surface per window and start its client. Return `None` when the
-/// kernel does not let this task share buffers.
-fn start_clients() -> Result<Option<[Client; WINDOWS]>, &'static str> {
+/// Create a surface per window and start its client. The client of window
+/// `focus` finds the focus in its ring. Return `None` when the kernel does not
+/// let this task share buffers.
+fn start_clients(focus: usize) -> Result<Option<[Client; WINDOWS]>, &'static str> {
     let first = match display::create_buffer(surface::PAGES) {
         Ok(address) => address,
         Err(TASK_DENIED) => return Ok(None),
@@ -173,17 +198,57 @@ fn start_clients() -> Result<Option<[Client; WINDOWS]>, &'static str> {
         first,
         display::create_buffer(surface::PAGES).map_err(|_| "no surface buffer")?,
     ];
-    for (index, &address) in addresses.iter().enumerate() {
-        let arguments = if index == 0 { "client 1" } else { "client 2" };
-        let id = display::spawn_client(arguments).map_err(|_| "spawn failed")?;
-        display::grant_buffer(id, address).map_err(|_| "grant failed")?;
-    }
-    Ok(Some(addresses.map(|address| Client {
+    let clients = addresses.map(|address| Client {
         // SAFETY: The kernel maps this buffer read-write into the server
         // until the server exits; the server never destroys it.
         surface: unsafe { surface_at(address) },
         frame: 0,
-    })))
+        dropping: false,
+    });
+    for (index, (client, &address)) in clients.iter().zip(&addresses).enumerate() {
+        // The client sees the header and its first events with the grant.
+        client.surface.initialize();
+        client
+            .surface
+            .send_event(ClientEvent::Focus(index == focus));
+        let arguments = if index == 0 { "client 1" } else { "client 2" };
+        let id = display::spawn_client(arguments).map_err(|_| "spawn failed")?;
+        display::grant_buffer(id, address).map_err(|_| "grant failed")?;
+    }
+    Ok(Some(clients))
+}
+
+/// Tell the clients about a focus change and send a press on a surface to
+/// its client, which the press has just focused.
+fn route(
+    clients: &mut [Client; WINDOWS],
+    model: &Desktop,
+    previous: usize,
+    event: Option<Event>,
+    scale: usize,
+) {
+    let focus = model.focus();
+    if focus != previous {
+        clients[previous].send(previous, ClientEvent::Focus(false));
+        clients[focus].send(focus, ClientEvent::Focus(true));
+    }
+    let Some(Event::Press {
+        x,
+        y,
+        target: Target::Body(window),
+    }) = event
+    else {
+        return;
+    };
+    if let Some((column, row)) = desktop::surface_point(model, window, x, y, scale) {
+        let (x, y) = (column as u16, row as u16);
+        clients[window].send(window, ClientEvent::Press { x, y });
+        let _ = writeln!(
+            Console,
+            "Desktop: window {} surface press at {x},{y}",
+            window + 1
+        );
+    }
 }
 
 /// # Safety
@@ -278,6 +343,8 @@ fn report(model: &Desktop, event: Event) {
 /// Client colors: background and text.
 const CLIENT_COLORS: [(u32, u32); WINDOWS] = [(0x30_50_a0, 0xff_ff_ff), (0x80_30_50, 0xff_e0_80)];
 const CLIENT_TEXT: usize = 15;
+/// Rows of the bar a focused client draws along its bottom edge.
+const FOCUS_BAR: usize = 2;
 
 fn client(number: &str) -> u64 {
     let index = match number {
@@ -298,35 +365,28 @@ fn client(number: &str) -> u64 {
     // SAFETY: The grant maps the surface read-write until this task exits;
     // the server revokes it only by exiting, which cancels this task.
     let surface = unsafe { surface_at(address) };
-    let mut text = [0_u8; CLIENT_TEXT];
-    let mut length = 0;
-    paint_client(&surface, index, &text[..length]);
+    if !surface.compatible() {
+        return 4;
+    }
+    let mut state = ClientState {
+        index,
+        text: [0; CLIENT_TEXT],
+        length: 0,
+        focused: false,
+        mark: None,
+    };
+    // Take the events queued before the grant, so the first frame shows the
+    // initial focus.
+    state.take_events(&surface);
+    state.paint(&surface);
     surface.present();
     loop {
         if !surface.may_draw() {
             display::yield_now();
             continue;
         }
-        let mut changed = false;
-        while let Some(byte) = surface.next_key() {
-            match byte {
-                // A deliberate fault, to show that the desktop survives it.
-                b'!' => {
-                    // SAFETY: UD2 raises an invalid-opcode exception; the
-                    // kernel retires this task and nothing runs after it.
-                    unsafe { core::arch::asm!("ud2", options(nomem, nostack, noreturn)) }
-                }
-                8 | 0x7f if length != 0 => length -= 1,
-                b' '..=b'~' if length < CLIENT_TEXT => {
-                    text[length] = byte;
-                    length += 1;
-                }
-                _ => continue,
-            }
-            changed = true;
-        }
-        if changed {
-            paint_client(&surface, index, &text[..length]);
+        if state.take_events(&surface) {
+            state.paint(&surface);
             surface.present();
         } else {
             display::yield_now();
@@ -334,13 +394,74 @@ fn client(number: &str) -> u64 {
     }
 }
 
-fn paint_client(surface: &Surface<'_>, index: usize, text: &[u8]) {
-    let (background, foreground) = CLIENT_COLORS[index];
-    let mut canvas = surface.canvas();
-    canvas.fill_rect(0, 0, surface::WIDTH, surface::HEIGHT, background);
-    let label = [b'C', b'L', b'I', b'E', b'N', b'T', b' ', b'1' + index as u8];
-    draw_text(&mut canvas, 4, 4, 1, foreground, &label);
-    draw_text(&mut canvas, 4, 16, 1, foreground, text);
+/// What a client shows.
+struct ClientState {
+    index: usize,
+    text: [u8; CLIENT_TEXT],
+    length: usize,
+    focused: bool,
+    /// The surface pixel of the last press.
+    mark: Option<(usize, usize)>,
+}
+
+impl ClientState {
+    /// Apply every pending event. Return whether the picture changed.
+    fn take_events(&mut self, surface: &Surface<'_>) -> bool {
+        let mut changed = false;
+        while let Some(event) = surface.next_event() {
+            match event {
+                // A deliberate fault, to show that the desktop survives it.
+                Some(ClientEvent::Key(b'!')) => {
+                    // SAFETY: UD2 raises an invalid-opcode exception; the
+                    // kernel retires this task and nothing runs after it.
+                    unsafe { core::arch::asm!("ud2", options(nomem, nostack, noreturn)) }
+                }
+                Some(ClientEvent::Key(8 | 0x7f)) if self.length != 0 => self.length -= 1,
+                Some(ClientEvent::Key(byte @ b' '..=b'~')) if self.length < CLIENT_TEXT => {
+                    self.text[self.length] = byte;
+                    self.length += 1;
+                }
+                Some(ClientEvent::Focus(focused)) => self.focused = focused,
+                Some(ClientEvent::Press { x, y }) => {
+                    self.mark = Some((usize::from(x), usize::from(y)));
+                }
+                _ => continue,
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn paint(&self, surface: &Surface<'_>) {
+        let (background, foreground) = CLIENT_COLORS[self.index];
+        let mut canvas = surface.canvas();
+        canvas.fill_rect(0, 0, surface::WIDTH, surface::HEIGHT, background);
+        let label = [
+            b'C',
+            b'L',
+            b'I',
+            b'E',
+            b'N',
+            b'T',
+            b' ',
+            b'1' + self.index as u8,
+        ];
+        draw_text(&mut canvas, 4, 4, 1, foreground, &label);
+        draw_text(&mut canvas, 4, 16, 1, foreground, &self.text[..self.length]);
+        if self.focused {
+            canvas.fill_rect(
+                0,
+                surface::HEIGHT - FOCUS_BAR,
+                surface::WIDTH,
+                FOCUS_BAR,
+                foreground,
+            );
+        }
+        if let Some((x, y)) = self.mark {
+            // A 3 by 3 square centered on the press, clipped by the canvas.
+            canvas.fill_rect(x.saturating_sub(1), y.saturating_sub(1), 3, 3, foreground);
+        }
+    }
 }
 
 #[panic_handler]

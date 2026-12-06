@@ -4,8 +4,8 @@ use nova_abi::{
     desktop::{self, Desktop, Rect, colors},
     paint::{Canvas, draw_text},
     surface::{
-        self, ACKNOWLEDGED, HEIGHT, Image, KEY_HEAD, KEY_TAIL, KEYS, PRESENTED, Surface, WIDTH,
-        WORDS,
+        self, ACKNOWLEDGED, EVENT_HEAD, EVENT_TAIL, EVENTS, Event, HEIGHT, Image, PRESENTED,
+        PROTOCOL_WORD, SIZE_WORD, Surface, WIDTH, WORDS,
     },
 };
 
@@ -43,38 +43,96 @@ fn presentation_waits_for_the_acknowledgement() {
     assert_eq!(client.present(), 0);
 }
 
+fn key(byte: u8) -> Option<Option<Event>> {
+    Some(Some(Event::Key(byte)))
+}
+
 #[test]
-fn keys_pass_in_order_and_a_full_ring_drops_them() {
+fn events_pass_in_order_and_a_full_ring_drops_them() {
     let words = words();
     let surface = Surface::new(&words).unwrap();
-    assert_eq!(surface.next_key(), None);
-    for byte in 0..KEYS as u8 {
-        assert!(surface.send_key(b'a' + byte));
+    assert_eq!(surface.next_event(), None);
+    for byte in 0..EVENTS as u8 {
+        assert!(surface.send_event(Event::Key(b'a' + byte)));
     }
-    assert!(!surface.send_key(b'!'));
-    assert_eq!(surface.next_key(), Some(b'a'));
-    assert!(surface.send_key(b'!'));
-    for byte in 1..KEYS as u8 {
-        assert_eq!(surface.next_key(), Some(b'a' + byte));
+    assert!(!surface.send_event(Event::Focus(true)));
+    assert_eq!(surface.next_event(), key(b'a'));
+    assert!(surface.send_event(Event::Focus(true)));
+    for byte in 1..EVENTS as u8 {
+        assert_eq!(surface.next_event(), key(b'a' + byte));
     }
-    assert_eq!(surface.next_key(), Some(b'!'));
-    assert_eq!(surface.next_key(), None);
-    assert_eq!(words[KEY_HEAD].load(Ordering::Relaxed), KEYS as u32 + 1);
-    assert_eq!(words[KEY_TAIL].load(Ordering::Relaxed), KEYS as u32 + 1);
+    assert_eq!(surface.next_event(), Some(Some(Event::Focus(true))));
+    assert_eq!(surface.next_event(), None);
+    assert_eq!(words[EVENT_HEAD].load(Ordering::Relaxed), EVENTS as u32 + 1);
+    assert_eq!(words[EVENT_TAIL].load(Ordering::Relaxed), EVENTS as u32 + 1);
 
     // Counters wrap, and a tail ahead of the head only looks full.
     assert!(surface::ring_has_room(3, u32::MAX - 2));
     assert!(!surface::ring_has_room(13, u32::MAX - 2));
     assert!(!surface::ring_has_room(0, 1));
-    words[KEY_HEAD].store(u32::MAX, Ordering::Relaxed);
-    words[KEY_TAIL].store(u32::MAX, Ordering::Relaxed);
-    assert!(surface.send_key(b'x'));
-    assert!(surface.send_key(b'y'));
-    assert_eq!(surface.next_key(), Some(b'x'));
-    assert_eq!(surface.next_key(), Some(b'y'));
-    words[KEY_TAIL].store(5, Ordering::Relaxed);
-    words[KEY_HEAD].store(1, Ordering::Relaxed);
-    assert!(!surface.send_key(b'z'));
+    words[EVENT_HEAD].store(u32::MAX, Ordering::Relaxed);
+    words[EVENT_TAIL].store(u32::MAX, Ordering::Relaxed);
+    assert!(surface.send_event(Event::Key(b'x')));
+    assert!(surface.send_event(Event::Press { x: 95, y: 39 }));
+    assert_eq!(surface.next_event(), key(b'x'));
+    assert_eq!(
+        surface.next_event(),
+        Some(Some(Event::Press { x: 95, y: 39 }))
+    );
+    words[EVENT_TAIL].store(5, Ordering::Relaxed);
+    words[EVENT_HEAD].store(1, Ordering::Relaxed);
+    assert!(!surface.send_event(Event::Key(b'z')));
+
+    // A word the protocol does not know is consumed and reported as such.
+    words[EVENT_HEAD].store(1, Ordering::Relaxed);
+    words[EVENT_TAIL].store(0, Ordering::Relaxed);
+    words[surface::event_word(0)].store(0xf000_0000, Ordering::Relaxed);
+    assert_eq!(surface.next_event(), Some(None));
+    assert_eq!(surface.next_event(), None);
+}
+
+#[test]
+fn events_round_trip_through_one_word() {
+    for event in [
+        Event::Key(b'a'),
+        Event::Key(8),
+        Event::Focus(true),
+        Event::Focus(false),
+        Event::Press { x: 0, y: 0 },
+        Event::Press { x: 95, y: 39 },
+        Event::Press { x: 4095, y: 4095 },
+    ] {
+        assert_eq!(Event::decode(event.encode()), Some(event));
+    }
+    assert_eq!(Event::Key(b'a').encode(), 0x1000_0061);
+    assert_eq!(Event::Focus(true).encode(), 0x2000_0001);
+    assert_eq!(Event::Press { x: 60, y: 30 }.encode(), 0x3003_c01e);
+    for word in [
+        0,
+        0x1000_0100,
+        0x2000_0002,
+        0x3100_0000,
+        0x4000_0000,
+        u32::MAX,
+    ] {
+        assert_eq!(Event::decode(word), None, "{word:#x}");
+    }
+}
+
+#[test]
+fn clients_check_the_protocol_and_size() {
+    let words = words();
+    let surface = Surface::new(&words).unwrap();
+    assert!(!surface.compatible());
+    surface.initialize();
+    assert!(surface.compatible());
+    assert_eq!(words[PROTOCOL_WORD].load(Ordering::Relaxed), 0x4e53_0001);
+    assert_eq!(words[SIZE_WORD].load(Ordering::Relaxed), 40 << 16 | 96);
+    words[PROTOCOL_WORD].store(0x4e53_0002, Ordering::Relaxed);
+    assert!(!surface.compatible());
+    surface.initialize();
+    words[SIZE_WORD].store(40 << 16 | 95, Ordering::Relaxed);
+    assert!(!surface.compatible());
 }
 
 #[test]
@@ -228,4 +286,30 @@ fn render_with_clips_a_surface_to_its_window() {
             })
         });
     assert!(painted);
+}
+
+#[test]
+fn surface_points_follow_the_rendered_surface() {
+    let desktop = Desktop::new(desktop::geometry(1280, 800, 2)).unwrap();
+    let title = desktop.geometry().title;
+    let frame = desktop.window(1).frame;
+    let (left, top) = (frame.x + 2, frame.y + title);
+    let point = |x, y| desktop::surface_point(&desktop, 1, x, y, 2);
+    assert_eq!(point(left, top), Some((0, 0)));
+    assert_eq!(point(left + 1, top + 1), Some((0, 0)));
+    assert_eq!(point(left + 121, top + 61), Some((60, 30)));
+    assert_eq!(point(left + 191, top + 79), Some((95, 39)));
+    // Past the surface, on the border or in the title there is no pixel.
+    assert_eq!(point(left + 192, top), None);
+    assert_eq!(point(left, top + 80), None);
+    assert_eq!(point(left - 1, top), None);
+    assert_eq!(point(left, top - 1), None);
+    assert_eq!(desktop::surface_point(&desktop, 1, left, top, 0), None);
+
+    // The point names the pixel that render_with draws there.
+    let mut image = [0; WIDTH * HEIGHT];
+    image[30 * WIDTH + 60] = 0x77;
+    let (pixels, _) = render(1280, 800, 2, [None, Some(&image)]);
+    assert_eq!(pixels.at(left + 121, top + 61), 0x77);
+    assert_eq!(pixels.at(left + 119, top + 61), 0);
 }

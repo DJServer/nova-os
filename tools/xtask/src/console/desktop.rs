@@ -253,9 +253,10 @@ fn parse_layout(trace: &str) -> Result<Layout> {
 const CLIENT_BACKGROUNDS: [[u8; 3]; 2] = [[0x30, 0x50, 0xa0], [0x80, 0x30, 0x50]];
 const CLIENT_TEXT: [[u8; 3]; 2] = [[0xff, 0xff, 0xff], [0xff, 0xe0, 0x80]];
 
-/// Milestone 086: run the desktop server with two clients from the boot
-/// console. Type into the second client, fault the first and type into the
-/// second again. Return the captures before and after the fault.
+/// Milestones 086 and 087: run the desktop server with two clients from the
+/// boot console. Type into the second client, focus the first, make it
+/// fault, then press on the second client's surface and type into it again.
+/// Return the captures before and after the fault.
 fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
     type_line(guest, "run desktop")?;
     let trace = guest.prompt_text("Escape closes.\r\n", 2).map_err(|_| {
@@ -277,6 +278,7 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
         guest.keys(&[key])?;
         wait_for(guest, &format!("Desktop: window 2 frame {frame}\r\n"))?;
     }
+    settle(guest)?;
     let clients = disk.with_extension("desktop-clients.ppm");
     capture(guest, &clients)?;
 
@@ -292,11 +294,18 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
         guest,
         &format!("Desktop: release at {},{}\r\n", first.0, first.1),
     )?;
+    // The first client draws its focus bar before it faults.
+    wait_for(guest, "Desktop: window 1 frame 2\r\n")?;
     guest.keys(&["shift-1"])?;
     wait_for(guest, " faulted\n")?;
     wait_for(guest, "Buffer release: ")?;
-    // The desktop and the other client keep working.
-    let second = (c + w - 40, d + h / 2);
+    // The desktop and the other client keep working. Press on the second
+    // client's surface pixel 60,30.
+    let scale = layout.title / 12;
+    let second = (
+        c + scale + 60 * scale + 1,
+        d + layout.title + 30 * scale + 1,
+    );
     move_to(guest, &mut cursor, second)?;
     guest.send(b"mouse_button 1\nmouse_button 0\n")?;
     wait_for(
@@ -306,12 +315,13 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
             second.0, second.1
         ),
     )?;
+    wait_for(guest, "Desktop: window 2 surface press at 60,30\r\n")?;
     wait_for(
         guest,
         &format!("Desktop: release at {},{}\r\n", second.0, second.1),
     )?;
     guest.keys(&["x"])?;
-    wait_for(guest, "Desktop: window 2 frame 4\r\n")?;
+    settle(guest)?;
     let isolated = disk.with_extension("desktop-isolated.ppm");
     capture(guest, &isolated)?;
     guest.keys(&["esc"])?;
@@ -334,8 +344,16 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
             .into());
         }
     }
-    if closed.contains("dropped a key") {
-        return Err("the desktop dropped a key".into());
+    if closed.contains("dropped an event") {
+        return Err("the desktop dropped an event".into());
+    }
+    // Only the press on a surface reaches a client.
+    if closed.matches("surface press at").count() != 1 {
+        return Err(format!(
+            "the desktop routed other presses to a client. See {}",
+            guest.log.display()
+        )
+        .into());
     }
     Ok((clients, isolated))
 }
@@ -384,14 +402,63 @@ fn check_clients(clients: &Path, isolated: &Path, layout: &Layout) -> Result<()>
     ];
     check(clients, &common)?;
     check(isolated, &common)?;
-    // The x typed after the fault follows "hi" in the third cell.
+    // Only the focused second client draws its bar at first.
+    check(
+        clients,
+        &[
+            (
+                body(second, (50, 39)),
+                CLIENT_TEXT[1],
+                "the second client's focus bar",
+            ),
+            (
+                body(first, (50, 39)),
+                CLIENT_BACKGROUNDS[0],
+                "the first client without focus",
+            ),
+            (
+                body(second, (60, 30)),
+                CLIENT_BACKGROUNDS[1],
+                "the second client before the press",
+            ),
+        ],
+    )?;
     check(
         isolated,
-        &[(
-            body(second, (4 + 12, 18)),
-            CLIENT_TEXT[1],
-            "the text typed after the fault",
-        )],
+        &[
+            // The x typed after the fault follows "hi" in the third cell.
+            (
+                body(second, (4 + 12, 18)),
+                CLIENT_TEXT[1],
+                "the text typed after the fault",
+            ),
+            (
+                body(second, (50, 39)),
+                CLIENT_TEXT[1],
+                "the second client's focus bar after the press",
+            ),
+            (
+                body(second, (60, 30)),
+                CLIENT_TEXT[1],
+                "the mark of the press",
+            ),
+            (
+                body(second, (59, 29)),
+                CLIENT_TEXT[1],
+                "the corner of the mark, clear of the cursor",
+            ),
+            (
+                body(second, (62, 30)),
+                CLIENT_BACKGROUNDS[1],
+                "the edge of the mark",
+            ),
+            // The first client's last frame had the focus.
+            (
+                body(first, (50, 39)),
+                CLIENT_TEXT[0],
+                "the first client's last frame",
+            ),
+        ],
     )?;
     Ok(())
 }
@@ -415,6 +482,27 @@ fn wait_for(guest: &mut Guest, text: &str) -> Result<()> {
             .into());
         }
         thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Wait until the desktop has reported no new frame for half a second, so
+/// the clients have drawn every event sent to them.
+fn settle(guest: &mut Guest) -> Result<()> {
+    let frames = |trace: &str| trace.matches(" frame ").count();
+    let mut seen = frames(&guest.trace()?);
+    let mut quiet = std::time::Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(50));
+        let count = frames(&guest.trace()?);
+        if count != seen {
+            seen = count;
+            quiet = std::time::Instant::now();
+        } else if quiet.elapsed() >= Duration::from_millis(500) {
+            return Ok(());
+        }
+        if guest.child.try_wait()?.is_some() || std::time::Instant::now() >= guest.deadline {
+            return Err(format!("the desktop did not settle. See {}", guest.log.display()).into());
+        }
     }
 }
 

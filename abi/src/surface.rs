@@ -1,19 +1,22 @@
 //! Client surfaces: the layout and protocol of a shared buffer between the
-//! desktop server and one client. See ADR 0086.
+//! desktop server and one client. See ADR 0086 and ADR 0087.
 //!
 //! The server owns the buffer and grants it read-write to the client. The
 //! buffer starts with a header of 32-bit words, followed by the pixels as
 //! 0xRRGGBB words, row by row. Both sides access every word atomically, so a
 //! hostile peer can corrupt a frame but cannot cause undefined behavior.
 //!
+//! - **Version.** Before the grant, the server writes the protocol word and
+//!   the surface size. A client that finds another protocol word or size
+//!   must not use the buffer.
 //! - **Presentation.** The client draws only while `PRESENTED` equals
 //!   `ACKNOWLEDGED`. It then increments `PRESENTED` with release ordering.
 //!   The server sees the new value with acquire ordering, copies the pixels
 //!   and stores the value in `ACKNOWLEDGED` with release ordering. A copied
 //!   frame is therefore never torn by a well-behaved client.
-//! - **Keys.** The server writes key bytes into a ring and advances
-//!   `KEY_HEAD`. The client consumes them in order and advances `KEY_TAIL`.
-//!   The server drops a key when the ring is full.
+//! - **Events.** The server writes encoded [`Event`]s into a ring and
+//!   advances `EVENT_HEAD`. The client consumes them in order and advances
+//!   `EVENT_TAIL`. The server drops an event when the ring is full.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -24,21 +27,78 @@ pub const PAGES: u64 = 4;
 pub const WIDTH: usize = 96;
 pub const HEIGHT: usize = 40;
 
+/// The protocol this module implements.
+pub const VERSION: u32 = 1;
+/// "NS" in the high half of the protocol word, the version in the low half.
+pub const PROTOCOL: u32 = 0x4e53 << 16 | VERSION;
+
 /// Header word indices.
 pub const PRESENTED: usize = 0;
 pub const ACKNOWLEDGED: usize = 1;
-pub const KEY_HEAD: usize = 2;
-pub const KEY_TAIL: usize = 3;
-/// First word of the key ring, one byte per word.
-pub const KEY_RING: usize = 4;
-pub const KEYS: usize = 16;
+pub const EVENT_HEAD: usize = 2;
+pub const EVENT_TAIL: usize = 3;
+/// The protocol word.
+pub const PROTOCOL_WORD: usize = 4;
+/// Width in bits 15–0 and height in bits 31–16.
+pub const SIZE_WORD: usize = 5;
+/// First word of the event ring, one event per word.
+pub const EVENT_RING: usize = 8;
+pub const EVENTS: usize = 16;
 /// Index of the first pixel word.
 pub const PIXELS: usize = 32;
 /// Words a surface buffer must hold.
 pub const WORDS: usize = PIXELS + WIDTH * HEIGHT;
 
-const _: () = assert!(KEY_RING + KEYS <= PIXELS);
+const _: () = assert!(EVENT_RING + EVENTS <= PIXELS);
 const _: () = assert!((WORDS * 4) as u64 <= PAGES * FRAME_SIZE);
+
+/// The size word for this module's surfaces.
+pub const SIZE: u32 = (HEIGHT as u32) << 16 | WIDTH as u32;
+
+/// An input event for a client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    /// A key byte: printable ASCII, Carriage Return or Backspace.
+    Key(u8),
+    /// The client's window gained (true) or lost (false) the focus.
+    Focus(bool),
+    /// A primary-button press at a surface pixel.
+    Press { x: u16, y: u16 },
+}
+
+const KEY: u32 = 1;
+const FOCUS: u32 = 2;
+const PRESS: u32 = 3;
+const COORDINATE: u32 = 0xfff;
+
+impl Event {
+    /// The kind in bits 31–28. A key carries its byte in bits 7–0, a focus
+    /// change its state in bit 0, and a press X in bits 23–12 and Y in bits
+    /// 11–0.
+    pub fn encode(self) -> u32 {
+        match self {
+            Self::Key(byte) => KEY << 28 | u32::from(byte),
+            Self::Focus(gained) => FOCUS << 28 | u32::from(gained),
+            Self::Press { x, y } => {
+                PRESS << 28 | (u32::from(x) & COORDINATE) << 12 | u32::from(y) & COORDINATE
+            }
+        }
+    }
+
+    /// Return `None` for an unknown kind or stray bits.
+    pub fn decode(word: u32) -> Option<Self> {
+        let payload = word & 0x0fff_ffff;
+        match word >> 28 {
+            KEY if payload <= 0xff => Some(Self::Key(payload as u8)),
+            FOCUS if payload <= 1 => Some(Self::Focus(payload == 1)),
+            PRESS if payload >> 24 == 0 => Some(Self::Press {
+                x: (payload >> 12) as u16,
+                y: (payload & COORDINATE) as u16,
+            }),
+            _ => None,
+        }
+    }
+}
 
 /// A source of pixels for composition.
 pub trait Image {
@@ -78,6 +138,18 @@ impl<'a> Surface<'a> {
         SurfaceCanvas(self.pixels())
     }
 
+    /// Server: write the protocol word and the size before the grant.
+    pub fn initialize(&self) {
+        self.words[SIZE_WORD].store(SIZE, Ordering::Relaxed);
+        self.words[PROTOCOL_WORD].store(PROTOCOL, Ordering::Release);
+    }
+
+    /// Client: whether the server speaks this protocol at this size.
+    pub fn compatible(&self) -> bool {
+        self.words[PROTOCOL_WORD].load(Ordering::Acquire) == PROTOCOL
+            && self.words[SIZE_WORD].load(Ordering::Relaxed) == SIZE
+    }
+
     /// Client: whether the server has taken the last frame.
     pub fn may_draw(&self) -> bool {
         self.words[PRESENTED].load(Ordering::Acquire)
@@ -92,15 +164,16 @@ impl<'a> Surface<'a> {
             .wrapping_add(1)
     }
 
-    /// Client: take the next key the server sent.
-    pub fn next_key(&self) -> Option<u8> {
-        let tail = self.words[KEY_TAIL].load(Ordering::Relaxed);
-        if tail == self.words[KEY_HEAD].load(Ordering::Acquire) {
+    /// Client: take the next event word the server sent and decode it.
+    /// `Some(None)` is a word this protocol does not know.
+    pub fn next_event(&self) -> Option<Option<Event>> {
+        let tail = self.words[EVENT_TAIL].load(Ordering::Relaxed);
+        if tail == self.words[EVENT_HEAD].load(Ordering::Acquire) {
             return None;
         }
-        let byte = self.words[key_word(tail)].load(Ordering::Relaxed) as u8;
-        self.words[KEY_TAIL].store(tail.wrapping_add(1), Ordering::Release);
-        Some(byte)
+        let word = self.words[event_word(tail)].load(Ordering::Relaxed);
+        self.words[EVENT_TAIL].store(tail.wrapping_add(1), Ordering::Release);
+        Some(Event::decode(word))
     }
 
     /// Server: the client's latest frame number.
@@ -113,27 +186,28 @@ impl<'a> Surface<'a> {
         self.words[ACKNOWLEDGED].store(frame, Ordering::Release);
     }
 
-    /// Server: queue a key for the client. Return false when the ring is full.
-    pub fn send_key(&self, byte: u8) -> bool {
-        let head = self.words[KEY_HEAD].load(Ordering::Relaxed);
-        if !ring_has_room(head, self.words[KEY_TAIL].load(Ordering::Acquire)) {
+    /// Server: queue an event for the client. Return false when the ring is
+    /// full.
+    pub fn send_event(&self, event: Event) -> bool {
+        let head = self.words[EVENT_HEAD].load(Ordering::Relaxed);
+        if !ring_has_room(head, self.words[EVENT_TAIL].load(Ordering::Acquire)) {
             return false;
         }
-        self.words[key_word(head)].store(u32::from(byte), Ordering::Relaxed);
-        self.words[KEY_HEAD].store(head.wrapping_add(1), Ordering::Release);
+        self.words[event_word(head)].store(event.encode(), Ordering::Relaxed);
+        self.words[EVENT_HEAD].store(head.wrapping_add(1), Ordering::Release);
         true
     }
 }
 
-/// Whether a ring with these counters can take another key. A client that
+/// Whether a ring with these counters can take another event. A client that
 /// writes a tail ahead of the head only makes the ring look full.
 pub fn ring_has_room(head: u32, tail: u32) -> bool {
-    head.wrapping_sub(tail) < KEYS as u32
+    head.wrapping_sub(tail) < EVENTS as u32
 }
 
-/// The ring word for a key sequence number.
-pub fn key_word(sequence: u32) -> usize {
-    KEY_RING + sequence as usize % KEYS
+/// The ring word for an event sequence number.
+pub fn event_word(sequence: u32) -> usize {
+    EVENT_RING + sequence as usize % EVENTS
 }
 
 /// The surface's pixels as a canvas clipped to the surface.

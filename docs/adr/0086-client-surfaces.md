@@ -17,6 +17,8 @@ The shell's `run-desktop desktop.elf` keeps the behavior of ADR 0085. A shell ch
 
 ## Surfaces
 
+[ADR 0087](0087-client-events.md) versions this layout and replaces the key ring with an event ring for keys, focus changes and presses.
+
 `nova_abi::surface` defines the buffer layout and the protocol that both sides share. A surface is four pages of 32-bit words. Words 0–3 hold the presented and acknowledged frame numbers and the head and tail of a key ring. Words 4–19 hold the ring, one key byte per word. Pixels start at word 32 as 0xRRGGBB values, 96 by 40, row by row. Both sides access every word atomically, so a hostile peer can corrupt the content of a frame but cannot cause undefined behavior in the other.
 
 - **Presentation.** The client draws only while the presented and acknowledged numbers are equal. After drawing, it increments the presented number with release ordering. The server reads it with acquire ordering, copies the pixels into its own memory and stores the number as acknowledged with release ordering. A well-behaved client therefore never changes a frame while the server copies it. The server composites only its own copies, so a client that keeps drawing cannot tear the screen during a repaint.
