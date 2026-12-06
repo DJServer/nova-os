@@ -5,7 +5,7 @@ use core::arch::asm;
 use nova_abi::{
     display::InputEvent,
     framebuffer::Layout,
-    paint::Canvas,
+    paint::{Band, Canvas},
     user::{self, TASK_CONTROL_VECTOR, TASK_DISPLAY_ATTACH, TASK_INPUT_READ, TASK_OK},
 };
 
@@ -13,11 +13,48 @@ use nova_abi::{
 pub struct Display {
     base: *mut u8,
     layout: Layout,
+    /// Framebuffer pixels written since attach.
+    written: u64,
 }
 
 impl Display {
     pub fn dimensions(&self) -> (usize, usize) {
         (self.layout.width(), self.layout.height())
+    }
+
+    /// Framebuffer pixels written since attach, counting every write.
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// Copy a finished band to the framebuffer, clipped to the screen.
+    pub fn show(&mut self, band: &Band<'_>) {
+        let area = band.area();
+        let (width, height) = self.dimensions();
+        let right = area.x.saturating_add(area.width).min(width);
+        let bottom = area.y.saturating_add(area.height).min(height);
+        if area.x >= right {
+            return;
+        }
+        for row in area.y..bottom {
+            let source = &band.row(row - area.y)[..right - area.x];
+            let start = self.row_start(area.x, row);
+            for (column, &rgb) in source.iter().enumerate() {
+                // SAFETY: As in `fill_rect`: the row is clipped to the
+                // pixel grid of the mapping the kernel gave this task.
+                unsafe {
+                    start
+                        .wrapping_add(column)
+                        .write_volatile(self.layout.encode(rgb));
+                }
+            }
+            self.written += source.len() as u64;
+        }
+    }
+
+    fn row_start(&self, x: usize, row: usize) -> *mut u32 {
+        let offset = self.layout.pixel_offset(x, row).expect("clipped pixel");
+        self.base.wrapping_add(offset).cast::<u32>()
     }
 }
 
@@ -48,6 +85,7 @@ pub fn attach() -> Result<Display, u64> {
     Ok(Display {
         base: core::ptr::with_exposed_provenance_mut(address as usize),
         layout,
+        written: 0,
     })
 }
 
@@ -80,13 +118,13 @@ impl Canvas for Display {
         }
         let pixel = self.layout.encode(rgb);
         for row in y..bottom {
-            let offset = self.layout.pixel_offset(x, row).expect("clipped pixel");
-            let start = self.base.wrapping_add(offset).cast::<u32>();
+            let start = self.row_start(x, row);
             for column in 0..right - x {
                 // SAFETY: The kernel mapped the whole layout read-write for
                 // this task, and the rectangle is clipped to its pixel grid.
                 unsafe { start.wrapping_add(column).write_volatile(pixel) };
             }
+            self.written += (right - x) as u64;
         }
     }
 }

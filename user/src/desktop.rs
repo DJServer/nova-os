@@ -12,11 +12,16 @@
 //!   and draws a bar along its bottom edge while its window has focus.
 //!
 //! The server reports presses, releases, typed text and composited frames on
-//! the console after painting them, and returns the screen on Escape.
+//! the console after painting them, and returns the screen on Escape. It
+//! composes each repaint off-screen in bands and copies them to the
+//! framebuffer, so every damaged pixel is written once. See ADR 0088.
 
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use core::{
     fmt::Write,
     sync::atomic::{AtomicU32, Ordering},
@@ -25,7 +30,7 @@ use nova_abi::{
     buffers,
     desktop::{self, Desktop, Event, Rect, Target, WINDOWS},
     display::{ESCAPE, InputEvent},
-    paint::{Canvas, draw_text},
+    paint::{self, Canvas, draw_text},
     surface::Event as ClientEvent,
     surface::{self, Image, Surface},
     user::{TASK_BUSY, TASK_DENIED},
@@ -33,12 +38,22 @@ use nova_abi::{
 use nova_user::{
     console::Console,
     display,
+    heap::HeapAllocator,
     process::{self, Args},
 };
+
+/// The server takes its off-screen band from the task heap, so clients from
+/// the same image do not carry it.
+#[global_allocator]
+static HEAP: HeapAllocator = HeapAllocator;
 
 nova_user::entry!(main);
 
 const PIXELS: usize = surface::WIDTH * surface::HEIGHT;
+
+/// Pixels in the server's off-screen band: 7 rows of a 2048-pixel screen,
+/// 56 KiB of the 64 KiB task heap.
+const BAND_PIXELS: usize = 2048 * 7;
 
 /// The server's copies of the last frame each client presented.
 static FRAMES: [[AtomicU32; PIXELS]; WINDOWS] =
@@ -91,6 +106,19 @@ fn server() -> u64 {
         let _ = writeln!(Console, "Display too small.");
         return 1;
     };
+    let mut band = Vec::new();
+    if band.try_reserve_exact(BAND_PIXELS).is_err() {
+        let _ = writeln!(Console, "Desktop memory unavailable.");
+        return 1;
+    }
+    band.resize(BAND_PIXELS, 0);
+    let mut painter = Painter {
+        screen: &mut screen,
+        band: &mut band,
+        scale,
+        repaints: 0,
+        damaged: 0,
+    };
     let mut clients = match start_clients(model.focus()) {
         Ok(clients) => clients,
         Err(reason) => {
@@ -98,7 +126,7 @@ fn server() -> u64 {
             return 1;
         }
     };
-    desktop::render(&mut screen, &model, Rect::new(0, 0, width, height), scale);
+    painter.draw(&model, &clients, Rect::new(0, 0, width, height));
     let (x, y) = model.cursor();
     let (first, second) = (model.window(0).frame, model.window(1).frame);
     let _ = writeln!(
@@ -139,13 +167,7 @@ fn server() -> u64 {
                     damage = damage.union(model.window(window).frame);
                 }
                 let painted = !damage.is_empty();
-                draw(
-                    &mut screen,
-                    &model,
-                    &clients,
-                    core::mem::take(&mut damage),
-                    scale,
-                );
+                painter.draw(&model, &clients, core::mem::take(&mut damage));
                 for (window, frame) in presented.into_iter().flatten() {
                     let _ = writeln!(Console, "Desktop: window {} frame {frame}", window + 1);
                 }
@@ -159,13 +181,7 @@ fn server() -> u64 {
         let typed = key && !update.damage.is_empty();
         if update.event.is_some() || typed {
             // Paint before reporting, so the report describes the screen.
-            draw(
-                &mut screen,
-                &model,
-                &clients,
-                core::mem::take(&mut damage),
-                scale,
-            );
+            painter.draw(&model, &clients, core::mem::take(&mut damage));
         }
         if let Some(event) = update.event {
             report(&model, event);
@@ -181,6 +197,13 @@ fn server() -> u64 {
             route(clients, &model, previous, update.event, scale);
         }
     }
+    let _ = writeln!(
+        Console,
+        "Desktop painted: {} repaints, {} damaged pixels, {} framebuffer writes.",
+        painter.repaints,
+        painter.damaged,
+        painter.screen.written()
+    );
     let _ = writeln!(Console, "Desktop closed: {packets} pointer packets.");
     0
 }
@@ -285,22 +308,41 @@ fn collect_frames(clients: &mut [Client; WINDOWS]) -> [Option<(usize, u32)>; WIN
     presented
 }
 
-fn draw(
-    screen: &mut display::Display,
-    model: &Desktop,
-    clients: &Option<[Client; WINDOWS]>,
-    damage: Rect,
+/// Repaints damage through the off-screen band and counts the work.
+struct Painter<'a> {
+    screen: &'a mut display::Display,
+    band: &'a mut [u32],
     scale: usize,
-) {
-    let mut surfaces: [Option<&dyn Image>; WINDOWS] = [None; WINDOWS];
-    if let Some(clients) = clients {
-        for (index, client) in clients.iter().enumerate() {
-            if client.frame != 0 {
-                surfaces[index] = Some(&FRAMES[index]);
+    repaints: u64,
+    /// Screen pixels in all repainted damage.
+    damaged: u64,
+}
+
+impl Painter<'_> {
+    fn draw(&mut self, model: &Desktop, clients: &Option<[Client; WINDOWS]>, damage: Rect) {
+        let (width, height) = self.screen.dimensions();
+        let area = damage.intersect(Rect::new(0, 0, width, height));
+        if area.is_empty() {
+            return;
+        }
+        let mut surfaces: [Option<&dyn Image>; WINDOWS] = [None; WINDOWS];
+        if let Some(clients) = clients {
+            for (index, client) in clients.iter().enumerate() {
+                if client.frame != 0 {
+                    surfaces[index] = Some(&FRAMES[index]);
+                }
             }
         }
+        let (scale, screen) = (self.scale, &mut *self.screen);
+        paint::compose(
+            area,
+            self.band,
+            |band| desktop::render_with(band, model, band.area(), scale, surfaces),
+            |band| screen.show(band),
+        );
+        self.repaints += 1;
+        self.damaged += (area.width * area.height) as u64;
     }
-    desktop::render_with(screen, model, damage, scale, surfaces);
 }
 
 fn report(model: &Desktop, event: Event) {

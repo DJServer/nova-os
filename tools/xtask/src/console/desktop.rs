@@ -132,6 +132,7 @@ pub fn test(disk: &Path) -> Result<()> {
     if !trace.contains("Display release: task=2") {
         return Err("the display grant was not released".into());
     }
+    check_painted(&trace)?;
     if packets < 4 {
         return Err("the desktop counted too few pointer packets".into());
     }
@@ -344,6 +345,7 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
             .into());
         }
     }
+    check_painted(closed)?;
     if closed.contains("dropped an event") {
         return Err("the desktop dropped an event".into());
     }
@@ -483,6 +485,34 @@ fn wait_for(guest: &mut Guest, text: &str) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Milestone 088: check the last paint summary in `trace`. Off-screen
+/// composition writes every damaged framebuffer pixel exactly once.
+fn check_painted(trace: &str) -> Result<()> {
+    let summary = trace
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("Desktop painted: "))
+        .ok_or("the desktop did not report its painting")?;
+    let numbers: Vec<u64> = summary
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()?;
+    let [repaints, damaged, written] = numbers[..] else {
+        return Err(format!("unexpected paint summary {summary:?}").into());
+    };
+    if repaints == 0 || damaged == 0 {
+        return Err(format!("the desktop painted nothing: {summary:?}").into());
+    }
+    if written != damaged {
+        return Err(format!(
+            "the desktop wrote {written} framebuffer pixels for {damaged} damaged pixels"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Wait until the desktop has reported no new frame for half a second, so

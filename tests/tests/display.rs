@@ -2,7 +2,7 @@ use nova_abi::{
     desktop::{self, Desktop, Rect, colors},
     display::{DISPLAY_BASE, ESCAPE, InputEvent},
     framebuffer::Layout,
-    paint::{Canvas, Clip},
+    paint::{self, Band, Canvas, Clip},
     pointer::{LEFT, MIDDLE, Packet},
 };
 
@@ -158,4 +158,104 @@ fn clip_limits_drawing_to_its_area() {
     clip.fill_rect(6, 6, 2, 2, 9);
     let painted: Vec<_> = (0..64).filter(|&index| pixels.data[index] != 0).collect();
     assert_eq!(painted, [18, 19, 20, 26, 27, 28, 34, 35, 36]);
+}
+
+#[test]
+fn bands_clip_to_their_area() {
+    let mut pixels = [0_u32; 12];
+    assert!(Band::new(&mut pixels, Rect::new(0, 0, 4, 4)).is_none());
+    let mut band = Band::new(&mut pixels, Rect::new(10, 20, 4, 3)).unwrap();
+    band.fill_rect(0, 0, 100, 100, 1);
+    band.fill_rect(12, 21, 1, 1, 2);
+    band.fill_rect(13, 22, usize::MAX, usize::MAX, 3);
+    band.fill_rect(14, 20, 5, 5, 9);
+    band.fill_rect(0, 23, 50, 50, 9);
+    assert_eq!(band.row(0), [1, 1, 1, 1]);
+    assert_eq!(band.row(1), [1, 1, 2, 1]);
+    assert_eq!(band.row(2), [1, 1, 1, 3]);
+}
+
+/// Counts writes per pixel on top of `Pixels`.
+struct Counting {
+    pixels: Pixels,
+    writes: Vec<u32>,
+}
+
+impl Counting {
+    fn new(width: usize, height: usize) -> Self {
+        Self {
+            pixels: Pixels::new(width, height, SENTINEL),
+            writes: vec![0; width * height],
+        }
+    }
+}
+
+impl Canvas for Counting {
+    fn fill_rect(&mut self, x: usize, y: usize, width: usize, height: usize, rgb: u32) {
+        for row in y..(y + height).min(self.pixels.height) {
+            for column in x..(x + width).min(self.pixels.width) {
+                self.writes[row * self.pixels.width + column] += 1;
+            }
+        }
+        self.pixels.fill_rect(x, y, width, height, rgb);
+    }
+}
+
+fn compose_into(target: &mut Counting, desktop: &Desktop, area: Rect, buffer: &mut [u32]) {
+    paint::compose(
+        area,
+        buffer,
+        |band| desktop::render(band, desktop, band.area(), 1),
+        |band| {
+            let area = band.area();
+            for row in 0..area.height {
+                for (column, &rgb) in band.row(row).iter().enumerate() {
+                    target.fill_rect(area.x + column, area.y + row, 1, 1, rgb);
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn composition_writes_each_damaged_pixel_once() {
+    let (_, desktop) = screen();
+    let whole = Rect::new(0, 0, 320, 200);
+    let mut direct = Counting::new(320, 200);
+    desktop::render(&mut direct, &desktop, whole, 1);
+    // Drawing directly paints the overlapping windows over the desktop.
+    assert!(direct.writes.iter().any(|&count| count > 1));
+
+    // Bands of whole rows, bands narrower than the area and a band that
+    // leaves a partial last row all produce the same picture.
+    for buffer_size in [320 * 16, 320 * 7 + 5, 100, 1] {
+        let mut composed = Counting::new(320, 200);
+        let mut buffer = vec![0; buffer_size];
+        compose_into(&mut composed, &desktop, whole, &mut buffer);
+        assert_eq!(composed.pixels.data, direct.pixels.data, "{buffer_size}");
+        assert!(
+            composed.writes.iter().all(|&count| count == 1),
+            "{buffer_size}"
+        );
+    }
+
+    // A damage rectangle is written once and nothing outside it.
+    let damage = Rect::new(37, 11, 150, 90);
+    let mut composed = Counting::new(320, 200);
+    compose_into(&mut composed, &desktop, damage, &mut vec![0; 512]);
+    for y in 0..200 {
+        for x in 0..320 {
+            let expected = u32::from(damage.contains(x, y));
+            assert_eq!(composed.writes[y * 320 + x], expected, "{x},{y}");
+            if damage.contains(x, y) {
+                assert_eq!(composed.pixels.at(x, y), direct.pixels.at(x, y));
+            }
+        }
+    }
+
+    // Nothing to compose, or nowhere to compose it, writes nothing.
+    let mut untouched = Counting::new(320, 200);
+    compose_into(&mut untouched, &desktop, Rect::default(), &mut vec![0; 64]);
+    compose_into(&mut untouched, &desktop, whole, &mut []);
+    assert!(untouched.writes.iter().all(|&count| count == 0));
 }

@@ -91,6 +91,7 @@ See the [NovaOS 0.2.0 Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) for p
 | 085 User-space desktop with a display grant | Move the desktop into a user program that the shell starts with `run-desktop`. Map the framebuffer into that task alone and deliver keyboard and pointer events to it until it exits. See the [acceptance record](milestones/085-user-space-desktop.md). |
 | 086 Client surfaces in shared buffers | Start the desktop with `run desktop` as a server whose two client tasks draw into shared-buffer surfaces. Composite presented frames, route keys to the focused client and survive a client fault. See the [acceptance record](milestones/086-client-surfaces.md). |
 | 087 Versioned client protocol with focus and pointer events | Version the surface header and replace the key ring with an event ring. Send focus changes, and presses on a surface in surface coordinates, only to the client of the focused window. See the [acceptance record](milestones/087-client-events.md). |
+| 088 Off-screen composition in the desktop server | Compose each repaint off-screen in bands from the task heap and copy finished pixels to the framebuffer, so every damaged pixel is written once. See the [acceptance record](milestones/088-off-screen-composition.md). |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
