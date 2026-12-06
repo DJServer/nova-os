@@ -359,20 +359,24 @@ pub(super) fn check_file_access(index: usize, writing: bool) -> Result<(), u64> 
     })
 }
 
-/// Allow only a running shell child that was spawned with the display grant.
+/// Allow a running shell child spawned with the display grant, or the
+/// desktop server itself.
 pub(super) fn check_display_access(index: usize) -> Result<(), u64> {
-    let child = index.checked_sub(FIRST_CHILD_SLOT).ok_or(TASK_DENIED)?;
     with_runtime(|runtime| {
-        (runtime.program == Program::Shell
-            && matches!(
-                runtime.children.states.get(child),
-                Some(State::Running {
-                    access: Access::Display,
-                    ..
-                })
-            ))
-        .then_some(())
-        .ok_or(TASK_DENIED)
+        let allowed = match runtime.program {
+            Program::Desktop => index == PARENT_SLOT,
+            Program::Shell => index.checked_sub(FIRST_CHILD_SLOT).is_some_and(|child| {
+                matches!(
+                    runtime.children.states.get(child),
+                    Some(State::Running {
+                        access: Access::Display,
+                        ..
+                    })
+                )
+            }),
+            _ => false,
+        };
+        allowed.then_some(()).ok_or(TASK_DENIED)
     })
 }
 
@@ -658,7 +662,20 @@ fn spawn(
     payload: SpawnPayload,
 ) -> Result<u64, u64> {
     let (id, child, mode, file) = with_runtime(|runtime| {
-        if !matches!(payload, SpawnPayload::Legacy(_)) && runtime.program != Program::Shell {
+        let arguments = matches!(
+            payload,
+            SpawnPayload::Arguments {
+                access: Access::Ordinary,
+                ..
+            }
+        );
+        let allowed = match runtime.program {
+            Program::Shell => true,
+            // The desktop server starts clients from its own image.
+            Program::Desktop => arguments,
+            _ => matches!(payload, SpawnPayload::Legacy(_)),
+        };
+        if !allowed {
             return Err(TASK_DENIED);
         }
         let (limit, mode, file) = match (runtime.program, executable) {
@@ -674,6 +691,18 @@ fn spawn(
                 (CHILD_CAPACITY, Some(BUFFER_WORKER_MODE), None)
             }
             (Program::Shell, _) if matches!(payload, SpawnPayload::Disk { .. }) => (1, None, None),
+            (Program::Desktop, 0) => {
+                let fs = runtime
+                    .programs
+                    .ramfs
+                    .expect("desktop has a RAM filesystem");
+                let index = fs.desktop_index().ok_or(TASK_NOT_FOUND)?;
+                let template = fs.executable(index)?;
+                let name = fs
+                    .executable_name(index)
+                    .expect("validated catalog executable");
+                (CHILD_CAPACITY, None, Some((template, name)))
+            }
             (Program::Shell, index) => {
                 let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
                 let fs = runtime.programs.ramfs.expect("shell has a RAM filesystem");
@@ -1090,10 +1119,12 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
         context.set_value(task_id);
         assert!(runtime.runnable[current].is_none());
         runtime.runnable[current] = Some(*context);
-        Some((task_id, root, next))
+        let quiet = runtime.program == Program::Desktop;
+        Some((task_id, root, next, quiet))
     });
-    if let Some((task_id, root, next)) = next {
-        if current == PARENT_SLOT {
+    if let Some((task_id, root, next, quiet)) = next {
+        // The desktop server yields whenever it is idle; do not log those.
+        if current == PARENT_SLOT && !quiet {
             // SAFETY: The sole CPU owns the initialized UART with interrupts masked.
             let mut serial = unsafe { Serial::use_initialized() };
             writeln!(serial, "Task yield: init scheduled id={task_id}").unwrap();

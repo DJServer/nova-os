@@ -55,6 +55,17 @@ impl RamPrograms {
         self.templates[0].as_ref()
     }
 
+    /// The desktop server, if the catalog carries `desktop.elf`.
+    pub fn desktop(&self) -> Option<&TaskTemplate<'static>> {
+        self.executable(self.desktop_index()?).ok()
+    }
+
+    pub fn desktop_index(&self) -> Option<usize> {
+        self.mount
+            .files()
+            .position(|file| file.name == "desktop.elf")
+    }
+
     pub fn mount(&self) -> &BootMount<'static> {
         &self.mount
     }

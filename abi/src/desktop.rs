@@ -9,6 +9,7 @@
 use crate::{
     paint::{Canvas, Clip, draw_text},
     pointer::{LEFT, Packet},
+    surface::{self, Image},
 };
 
 pub const WINDOWS: usize = 2;
@@ -378,6 +379,18 @@ pub fn geometry(width: usize, height: usize, scale: usize) -> Geometry {
 /// Repaint `damage`, clipped to the screen: the desktop color, then each
 /// window that intersects it from back to front, then the cursor.
 pub fn render(canvas: &mut (impl Canvas + ?Sized), desktop: &Desktop, damage: Rect, scale: usize) {
+    render_with(canvas, desktop, damage, scale, [None; WINDOWS]);
+}
+
+/// Like [`render`], but show a client surface in the body of each window
+/// that has one, scaled like the text, instead of the window's own text.
+pub fn render_with(
+    canvas: &mut (impl Canvas + ?Sized),
+    desktop: &Desktop,
+    damage: Rect,
+    scale: usize,
+    surfaces: [Option<&dyn Image>; WINDOWS],
+) {
     let Geometry { width, height, .. } = desktop.geometry();
     let area = damage.intersect(Rect::new(0, 0, width, height));
     if area.is_empty() {
@@ -387,7 +400,7 @@ pub fn render(canvas: &mut (impl Canvas + ?Sized), desktop: &Desktop, damage: Re
     canvas.fill_rect(area.x, area.y, area.width, area.height, colors::DESK);
     for index in desktop.order() {
         if !desktop.window(index).frame.intersect(area).is_empty() {
-            render_window(&mut canvas, desktop, index, scale);
+            render_window(&mut canvas, desktop, index, scale, surfaces[index]);
         }
     }
     let (x, y) = desktop.cursor();
@@ -403,7 +416,13 @@ pub fn render(canvas: &mut (impl Canvas + ?Sized), desktop: &Desktop, damage: Re
     }
 }
 
-fn render_window(canvas: &mut impl Canvas, desktop: &Desktop, index: usize, scale: usize) {
+fn render_window(
+    canvas: &mut impl Canvas,
+    desktop: &Desktop,
+    index: usize,
+    scale: usize,
+    surface: Option<&dyn Image>,
+) {
     let window = desktop.window(index);
     let Rect {
         x,
@@ -444,6 +463,16 @@ fn render_window(canvas: &mut impl Canvas, desktop: &Desktop, index: usize, scal
         colors::LABEL,
         &label[..label.len().min(columns)],
     );
+    let body = Rect::new(
+        x + border,
+        y + title,
+        width - 2 * border,
+        height - title - border,
+    );
+    if let Some(image) = surface {
+        render_image(&mut Clip::new(canvas, body), image, body.x, body.y, scale);
+        return;
+    }
     let text = window.text();
     draw_text(
         canvas,
@@ -453,4 +482,33 @@ fn render_window(canvas: &mut impl Canvas, desktop: &Desktop, index: usize, scal
         colors::LABEL,
         &text[..text.len().min(columns)],
     );
+}
+
+/// Draw a surface with its corner at `left`, `top`, merging runs of equal
+/// pixels in each row into one rectangle.
+fn render_image(
+    canvas: &mut impl Canvas,
+    image: &dyn Image,
+    left: usize,
+    top: usize,
+    scale: usize,
+) {
+    for y in 0..surface::HEIGHT {
+        let mut start = 0;
+        while start < surface::WIDTH {
+            let color = image.pixel(start, y);
+            let mut end = start + 1;
+            while end < surface::WIDTH && image.pixel(end, y) == color {
+                end += 1;
+            }
+            canvas.fill_rect(
+                left + start * scale,
+                top + y * scale,
+                (end - start) * scale,
+                scale,
+                color,
+            );
+            start = end;
+        }
+    }
 }

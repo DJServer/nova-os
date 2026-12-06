@@ -2,6 +2,8 @@
 
 [ADR 0084](0084-pointer-desktop-prototype.md) ran the desktop prototype inside the kernel at the boot prompt. The roadmap puts the display server in user space with bounded framebuffer and input access ([roadmap](../ROADMAP-DESKTOP-PREVIEW.md#nova-desktop)). This milestone moves the prototype into an ordinary user program and defines the grant the kernel gives it. The kernel `desktop` command is removed.
 
+[ADR 0086](0086-client-surfaces.md) adds a boot-console desktop server with client surfaces. The shell path below is unchanged.
+
 ## Grant
 
 - **Who.** The shell's `run-desktop <name> [args]` spawns a child with the display grant (operation 49, the layout of operation 10). It works like `run-net` and `run-tcp`. No other task can attach the display, and a child started with plain `run` is denied.

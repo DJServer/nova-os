@@ -21,6 +21,7 @@ pub mod repository;
 pub mod scrollback;
 pub mod smp;
 pub mod storage;
+pub mod surface;
 pub mod user;
 pub mod vfs;
 

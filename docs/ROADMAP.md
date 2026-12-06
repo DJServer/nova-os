@@ -89,6 +89,7 @@ See the [NovaOS 0.2.0 Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) for p
 | 083 Revocable shared buffers | Let a supervisor grant zero-filled buffers to its children read-only or read-write, and remove every mapping on revocation, destruction, exit or fault before scrubbing the frames. See the [acceptance record](milestones/083-revocable-shared-buffers.md). |
 | 084 Pointer input and desktop prototype | Decode PS/2 mouse packets beside the keyboard. Drag and focus two windows under a software cursor on the framebuffer from a polled event loop. See the [acceptance record](milestones/084-pointer-desktop-prototype.md). |
 | 085 User-space desktop with a display grant | Move the desktop into a user program that the shell starts with `run-desktop`. Map the framebuffer into that task alone and deliver keyboard and pointer events to it until it exits. See the [acceptance record](milestones/085-user-space-desktop.md). |
+| 086 Client surfaces in shared buffers | Start the desktop with `run desktop` as a server whose two client tasks draw into shared-buffer surfaces. Composite presented frames, route keys to the focused client and survive a client fault. See the [acceptance record](milestones/086-client-surfaces.md). |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

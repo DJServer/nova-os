@@ -223,6 +223,8 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         (Program::Buffers, false) => "Buffers finished with errors.",
         (Program::Shell, true) => "Shell closed.",
         (Program::Shell, false) => "Shell finished with errors.",
+        (Program::Desktop, true) => "Desktop closed.",
+        (Program::Desktop, false) => "Desktop finished with errors.",
     };
     write!(Terminal(&mut serial), "\r\n{status}\r\n").expect("serial console output failed");
     read_and_start(&mut serial, programs)
@@ -234,11 +236,17 @@ fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
         programs.memory(),
         programs.has_hello(),
         programs.has_shell(),
+        programs.has_desktop(),
     )
     .expect("serial console output failed");
     let count = match program {
         Program::Demo => tasks::TASK_COUNT,
-        Program::Hello | Program::Launcher | Program::Init | Program::Buffers | Program::Shell => 1,
+        Program::Hello
+        | Program::Launcher
+        | Program::Init
+        | Program::Buffers
+        | Program::Shell
+        | Program::Desktop => 1,
         Program::Increment(_) => 2,
     };
     // SAFETY: The console only runs under the bootstrap root, with the TSS
@@ -288,6 +296,7 @@ fn read_commands(
     map: &Summary,
     has_hello: bool,
     has_shell: bool,
+    has_desktop: bool,
 ) -> Result<Program, fmt::Error> {
     let mut buffer = [0; LINE_LIMIT];
     let mut skip_lf = false;
@@ -307,6 +316,7 @@ fn read_commands(
                  run launcher  Start hello through the user launcher\r\n\
                  run init  Start the user service supervisor\r\n\
                  run shell  Open the user shell\r\n\
+                 run desktop  Open the desktop with two client windows\r\n\
                  increment <number>  Ask the increment service\r\n\
                  binary <name>  Verify a saved binary\r\n\
                  block-cache  Show /data sector cache counters\r\n\
@@ -389,6 +399,11 @@ fn read_commands(
                 return Ok(Program::Shell);
             }
             "run shell" => terminal.write_str("User shell is unavailable.\r\n")?,
+            "run desktop" if has_desktop => {
+                terminal.write_str("Starting desktop.\r\n")?;
+                return Ok(Program::Desktop);
+            }
+            "run desktop" => terminal.write_str("Desktop program is unavailable.\r\n")?,
             command if command == "increment" || command.starts_with("increment ") => {
                 let argument = command["increment".len()..].trim_matches(' ');
                 if let Ok(value) = argument.parse::<u64>() {

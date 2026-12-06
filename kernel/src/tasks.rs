@@ -58,6 +58,9 @@ pub enum Program {
     Buffers,
     #[cfg(feature = "serial-console")]
     Shell,
+    /// The desktop server from the RAM filesystem, with up to two clients.
+    #[cfg(feature = "serial-console")]
+    Desktop,
 }
 
 impl Program {
@@ -68,7 +71,7 @@ impl Program {
             #[cfg(feature = "serial-console")]
             Self::Increment(_) => true,
             #[cfg(feature = "serial-console")]
-            Self::Launcher | Self::Init | Self::Buffers | Self::Shell => false,
+            Self::Launcher | Self::Init | Self::Buffers | Self::Shell | Self::Desktop => false,
         }
     }
 
@@ -82,14 +85,21 @@ impl Program {
             Self::Init => "Init",
             Self::Buffers => "Buffers",
             Self::Shell => "Shell",
+            Self::Desktop => "Desktop",
         }
+    }
+
+    /// Programs whose parent may share buffers with its children.
+    #[cfg(feature = "serial-console")]
+    fn shares_buffers(self) -> bool {
+        matches!(self, Self::Buffers | Self::Desktop)
     }
 
     #[cfg(feature = "serial-console")]
     fn manages_children(self) -> bool {
         matches!(
             self,
-            Self::Launcher | Self::Init | Self::Buffers | Self::Shell
+            Self::Launcher | Self::Init | Self::Buffers | Self::Shell | Self::Desktop
         )
     }
 }
@@ -143,6 +153,13 @@ impl Programs {
     pub fn has_shell(&self) -> bool {
         self.ramfs
             .and_then(crate::ram_programs::RamPrograms::shell)
+            .is_some()
+    }
+
+    #[cfg(feature = "serial-console")]
+    pub fn has_desktop(&self) -> bool {
+        self.ramfs
+            .and_then(crate::ram_programs::RamPrograms::desktop)
             .is_some()
     }
 }
@@ -268,6 +285,14 @@ pub unsafe fn start(
                 .and_then(crate::ram_programs::RamPrograms::shell)
                 .expect("missing shell ELF")
         }
+        #[cfg(feature = "serial-console")]
+        Program::Desktop => {
+            assert_eq!(count, 1);
+            programs
+                .ramfs
+                .and_then(crate::ram_programs::RamPrograms::desktop)
+                .expect("missing desktop ELF")
+        }
         Program::Hello => {
             assert_eq!(count, 1);
             programs.hello.as_ref().expect("missing hello ELF template")
@@ -386,7 +411,7 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
         #[cfg(feature = "serial-console")]
         Program::Launcher => index != children::PARENT_SLOT,
         #[cfg(feature = "serial-console")]
-        Program::Init | Program::Buffers | Program::Shell => true,
+        Program::Init | Program::Buffers | Program::Shell | Program::Desktop => true,
     };
     if !allowed {
         context.set_status(DENIED);
@@ -538,7 +563,7 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     {
         let program = with_runtime(|runtime| runtime.program);
         let operation = context.operation();
-        if matches!(program, Program::Init | Program::Buffers)
+        if matches!(program, Program::Init | Program::Buffers | Program::Desktop)
             && operation == nova_abi::user::TASK_YIELD
         {
             children::yield_task(context, index);
@@ -649,6 +674,8 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
         (0, Program::Launcher) => context.with_startup_argument(nova_abi::user::LAUNCHER_MODE, 0),
         (0, Program::Init) => context.with_startup_argument(nova_abi::user::INIT_MODE, 0),
         (0, Program::Buffers) => context.with_startup_argument(nova_abi::user::BUFFERS_MODE, 0),
+        // A Rust process without an argument vector expects a zero RSI.
+        (0, Program::Desktop) => context.with_startup_argument(0, 0),
         _ => context,
     };
     resume_task(root, &context)
@@ -1030,8 +1057,9 @@ pub fn terminal_trap(
     let managed_child = program.manages_children() && index != children::PARENT_SLOT;
     #[cfg(not(feature = "serial-console"))]
     let managed_child = false;
+    // The shell and the desktop server report an exit status, not a marker.
     #[cfg(feature = "serial-console")]
-    let shell = program == Program::Shell;
+    let shell = matches!(program, Program::Shell | Program::Desktop);
     #[cfg(not(feature = "serial-console"))]
     let shell = false;
     let expected_marker = if program == Program::Hello || managed_child {

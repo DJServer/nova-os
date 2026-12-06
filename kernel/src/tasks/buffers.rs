@@ -15,8 +15,7 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, Runtime, TASK_COUNT, children, enter_bootstrap_root, switch_tracked_root,
-    with_runtime_mut,
+    Runtime, TASK_COUNT, children, enter_bootstrap_root, switch_tracked_root, with_runtime_mut,
 };
 use crate::paging;
 
@@ -72,7 +71,7 @@ pub(super) fn control(
     operation: u64,
     context: &x86::UserContext,
 ) -> Result<u64, u64> {
-    if super::with_runtime(|runtime| runtime.program) != Program::Buffers {
+    if !super::with_runtime(|runtime| runtime.program.shares_buffers()) {
         return Err(TASK_DENIED);
     }
     let (first, second) = context.arguments();
@@ -365,7 +364,7 @@ fn unmap(
 /// Return a grantee's mapping number `index`: its address and its detail.
 pub(super) fn query(slot: usize, index: u64) -> Result<(u64, u64), u64> {
     with_runtime_mut(|runtime| {
-        if runtime.program != Program::Buffers {
+        if !runtime.program.shares_buffers() {
             return Err(TASK_DENIED);
         }
         let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;

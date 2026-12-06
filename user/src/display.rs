@@ -6,7 +6,7 @@ use nova_abi::{
     display::InputEvent,
     framebuffer::Layout,
     paint::Canvas,
-    user::{TASK_CONTROL_VECTOR, TASK_DISPLAY_ATTACH, TASK_INPUT_READ, TASK_OK},
+    user::{self, TASK_CONTROL_VECTOR, TASK_DISPLAY_ATTACH, TASK_INPUT_READ, TASK_OK},
 };
 
 /// The framebuffer, mapped into this task.
@@ -89,4 +89,86 @@ impl Canvas for Display {
             }
         }
     }
+}
+
+/// Issue a task-control call with up to three arguments and return the
+/// status with the two result registers.
+fn control(operation: u64, first: u64, second: u64, third: u64) -> (u64, u64, u64) {
+    let status: u64;
+    let value: u64;
+    let detail: u64;
+    // SAFETY: The task-control gate takes the operation in RAX and arguments
+    // in RDI, RSI and RDX, returns in RAX, RDX and RSI and preserves the
+    // other registers. The arguments are plain values or addresses that the
+    // kernel validates.
+    unsafe {
+        asm!(
+            "int {vector}",
+            vector = const TASK_CONTROL_VECTOR,
+            inlateout("rax") operation => status,
+            in("rdi") first,
+            inlateout("rsi") second => detail,
+            inlateout("rdx") third => value,
+            options(nostack, preserves_flags),
+        );
+    }
+    (status, value, detail)
+}
+
+fn reply((status, value, _): (u64, u64, u64)) -> Result<u64, u64> {
+    if status == TASK_OK {
+        Ok(value)
+    } else {
+        Err(status)
+    }
+}
+
+/// Create a zero-filled shared buffer of `pages` and return its address.
+/// Only a parent that may share buffers succeeds.
+pub fn create_buffer(pages: u64) -> Result<u64, u64> {
+    reply(control(user::TASK_BUFFER_CREATE, pages, 0, 0))
+}
+
+/// Grant the buffer at `address` read-write to the live child `id`.
+pub fn grant_buffer(id: u64, address: u64) -> Result<u64, u64> {
+    reply(control(
+        user::TASK_BUFFER_GRANT,
+        id,
+        address,
+        nova_abi::buffers::READ | nova_abi::buffers::WRITE,
+    ))
+}
+
+/// Return this task's grant number `index`: its address and its detail.
+pub fn query_grant(index: u64) -> Result<(u64, u64), u64> {
+    let (status, address, detail) = control(user::TASK_BUFFER_QUERY, index, 0, 0);
+    if status == TASK_OK {
+        Ok((address, detail))
+    } else {
+        Err(status)
+    }
+}
+
+/// Start a client from the desktop's own image with these argument bytes and
+/// return its task identifier.
+pub fn spawn_client(arguments: &str) -> Result<u64, u64> {
+    let mut line = [0_u8; nova_abi::args::MAX_ARGUMENT_BYTES];
+    let bytes = arguments.as_bytes();
+    let line = line.get_mut(..bytes.len()).ok_or(user::TASK_BAD_ARGUMENT)?;
+    line.copy_from_slice(bytes);
+    let address = line.as_ptr().addr() as u64;
+    let result = reply(control(
+        user::TASK_SPAWN_ARGS,
+        0,
+        address,
+        bytes.len() as u64,
+    ));
+    // Keep the bytes alive until the kernel has copied them.
+    core::hint::black_box(line);
+    result
+}
+
+/// Let another task run.
+pub fn yield_now() {
+    let _ = control(user::TASK_YIELD, 0, 0, 0);
 }

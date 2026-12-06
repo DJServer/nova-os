@@ -2,7 +2,11 @@
 //! mouse and keyboard through the monitor, check the display grant, the
 //! serial reports and the pixels.
 
-use std::{path::Path, thread, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
 
 use super::{Guest, SHELL_PROMPT};
 use crate::{Result, release};
@@ -151,8 +155,10 @@ pub fn test(disk: &Path) -> Result<()> {
     capture(&mut guest, &restored)?;
     type_line(&mut guest, "exit")?;
     guest.prompt(2)?;
+    let (clients, isolated) = test_clients(&mut guest, disk)?;
     type_line(&mut guest, "halt")?;
     guest.exit(59)?;
+    check_clients(&clients, &isolated, &layout)?;
 
     // A point on the second window's title bar, above its label, that lies
     // over the first window's body.
@@ -242,6 +248,174 @@ fn parse_layout(trace: &str) -> Result<Layout> {
         size: pair("size", 'x')?,
         title: value("title")?.parse()?,
     })
+}
+
+const CLIENT_BACKGROUNDS: [[u8; 3]; 2] = [[0x30, 0x50, 0xa0], [0x80, 0x30, 0x50]];
+const CLIENT_TEXT: [[u8; 3]; 2] = [[0xff, 0xff, 0xff], [0xff, 0xe0, 0x80]];
+
+/// Milestone 086: run the desktop server with two clients from the boot
+/// console. Type into the second client, fault the first and type into the
+/// second again. Return the captures before and after the fault.
+fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
+    type_line(guest, "run desktop")?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 2).map_err(|_| {
+        format!(
+            "the desktop with clients did not open. See {}",
+            guest.log.display()
+        )
+    })?;
+    let opened = trace
+        .rsplit_once("Starting desktop.")
+        .ok_or("the desktop program did not start")?
+        .1;
+    let layout = parse_layout(opened)?;
+    for window in 1..=2 {
+        wait_for(guest, &format!("Desktop: window {window} frame 1\r\n"))?;
+    }
+    // The second window has focus: its client receives the keys.
+    for (key, frame) in [("h", 2), ("i", 3)] {
+        guest.keys(&[key])?;
+        wait_for(guest, &format!("Desktop: window 2 frame {frame}\r\n"))?;
+    }
+    let clients = disk.with_extension("desktop-clients.ppm");
+    capture(guest, &clients)?;
+
+    // Focus the first window and make its client fault.
+    let (a, b) = layout.first;
+    let (c, d) = layout.second;
+    let (w, h) = layout.size;
+    let mut cursor = layout.cursor;
+    let first = (a + w / 4, b + 3 * h / 4);
+    move_to(guest, &mut cursor, first)?;
+    guest.send(b"mouse_button 1\nmouse_button 0\n")?;
+    wait_for(
+        guest,
+        &format!("Desktop: release at {},{}\r\n", first.0, first.1),
+    )?;
+    guest.keys(&["shift-1"])?;
+    wait_for(guest, " faulted\n")?;
+    wait_for(guest, "Buffer release: ")?;
+    // The desktop and the other client keep working.
+    let second = (c + w - 40, d + h / 2);
+    move_to(guest, &mut cursor, second)?;
+    guest.send(b"mouse_button 1\nmouse_button 0\n")?;
+    wait_for(
+        guest,
+        &format!(
+            "Desktop: press at {},{} on window 2 body; focus window 2\r\n",
+            second.0, second.1
+        ),
+    )?;
+    wait_for(
+        guest,
+        &format!("Desktop: release at {},{}\r\n", second.0, second.1),
+    )?;
+    guest.keys(&["x"])?;
+    wait_for(guest, "Desktop: window 2 frame 4\r\n")?;
+    let isolated = disk.with_extension("desktop-isolated.ppm");
+    capture(guest, &isolated)?;
+    guest.keys(&["esc"])?;
+    let trace = guest.prompt(3)?;
+    let closed = trace
+        .rsplit_once("Starting desktop.")
+        .ok_or("missing desktop run")?
+        .1;
+    for line in [
+        "Display release: task=1",
+        "Buffer destroy: ",
+        "Task cancel: ",
+        "\r\nDesktop closed.\r\n",
+    ] {
+        if !closed.contains(line) {
+            return Err(format!(
+                "the desktop did not close cleanly: missing {line:?}. See {}",
+                guest.log.display()
+            )
+            .into());
+        }
+    }
+    if closed.contains("dropped a key") {
+        return Err("the desktop dropped a key".into());
+    }
+    Ok((clients, isolated))
+}
+
+/// Check the client frames in both captures. Each window shows its client's
+/// surface at twice the size: the background, the first label column of C
+/// and the typed text.
+fn check_clients(clients: &Path, isolated: &Path, layout: &Layout) -> Result<()> {
+    let scale = layout.title / 12;
+    let body = |(x, y): (i64, i64), (sx, sy): (i64, i64)| {
+        (x + scale + sx * scale, y + layout.title + sy * scale)
+    };
+    let (first, second) = (layout.first, layout.second);
+    // C lights its second column in its first row; h its first.
+    let common = [
+        (
+            body(first, (90, 35)),
+            CLIENT_BACKGROUNDS[0],
+            "the first client's background",
+        ),
+        (
+            body(first, (5, 4)),
+            CLIENT_TEXT[0],
+            "the first client's label",
+        ),
+        (
+            body(second, (90, 35)),
+            CLIENT_BACKGROUNDS[1],
+            "the second client's background",
+        ),
+        (
+            body(second, (5, 4)),
+            CLIENT_TEXT[1],
+            "the second client's label",
+        ),
+        (
+            body(second, (4, 16)),
+            CLIENT_TEXT[1],
+            "the second client's text",
+        ),
+        (
+            body(second, (5, 16)),
+            CLIENT_BACKGROUNDS[1],
+            "the gap in the second client's text",
+        ),
+    ];
+    check(clients, &common)?;
+    check(isolated, &common)?;
+    // The x typed after the fault follows "hi" in the third cell.
+    check(
+        isolated,
+        &[(
+            body(second, (4 + 12, 18)),
+            CLIENT_TEXT[1],
+            "the text typed after the fault",
+        )],
+    )?;
+    Ok(())
+}
+
+/// Wait until `text` appears after the latest start of the desktop program.
+fn wait_for(guest: &mut Guest, text: &str) -> Result<()> {
+    loop {
+        let trace = guest.trace()?;
+        let latest = trace
+            .rsplit_once("Starting desktop.")
+            .map_or("", |(_, rest)| rest);
+        if latest.contains(text) {
+            return Ok(());
+        }
+        if guest.child.try_wait()?.is_some() || std::time::Instant::now() >= guest.deadline {
+            return Err(format!(
+                "the desktop did not report {:?}. See {}",
+                text.trim_end(),
+                guest.log.display()
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// Type a line with the PS/2 keyboard and press Enter.
