@@ -3,10 +3,13 @@
 //! The model keeps the cursor inside the screen, keeps each window's title
 //! bar on screen, raises and focuses the window under a left press, drags a
 //! window by its title bar and routes typed bytes to the focused window. Every
-//! update returns the screen rectangle that must be redrawn. Drawing belongs
-//! to the kernel; the model only does integer geometry. See ADR 0084.
+//! update returns the screen rectangle that must be redrawn, and [`render`]
+//! repaints such a rectangle on any [`Canvas`]. See ADR 0084 and ADR 0085.
 
-use crate::pointer::{LEFT, Packet};
+use crate::{
+    paint::{Canvas, Clip, draw_text},
+    pointer::{LEFT, Packet},
+};
 
 pub const WINDOWS: usize = 2;
 /// Bytes of text a window keeps.
@@ -328,4 +331,126 @@ fn offset(position: usize, delta: i16, limit: usize) -> usize {
     position
         .saturating_add_signed(isize::from(delta))
         .min(limit)
+}
+
+/// Colors of the desktop, as 0xRRGGBB.
+pub mod colors {
+    pub const DESK: u32 = 0x20_30_40;
+    pub const BORDER: u32 = 0x05_08_0c;
+    pub const BODY: u32 = 0xe6_ec_f2;
+    pub const FOCUSED: u32 = 0x64_e8_bc;
+    pub const UNFOCUSED: u32 = 0xad_be_d2;
+    pub const LABEL: u32 = 0x10_18_24;
+    pub const CURSOR: u32 = 0xff_ff_ff;
+}
+
+/// Cursor rows, eight cells wide: `#` outline, `o` fill, `.` transparent.
+const CURSOR: [&[u8; 8]; 12] = [
+    b"#.......",
+    b"##......",
+    b"#o#.....",
+    b"#oo#....",
+    b"#ooo#...",
+    b"#oooo#..",
+    b"#ooooo#.",
+    b"#oooooo#",
+    b"#ooo####",
+    b"#o#oo#..",
+    b"##.#oo#.",
+    b"#...##..",
+];
+
+/// The text scale the console uses for a screen of this size.
+pub fn text_scale(width: usize, height: usize) -> usize {
+    if width >= 640 && height >= 400 { 2 } else { 1 }
+}
+
+/// The desktop's sizes for a screen whose text uses `scale`.
+pub fn geometry(width: usize, height: usize, scale: usize) -> Geometry {
+    Geometry {
+        width,
+        height,
+        title: 12 * scale,
+        cursor: (8 * scale, 12 * scale),
+    }
+}
+
+/// Repaint `damage`, clipped to the screen: the desktop color, then each
+/// window that intersects it from back to front, then the cursor.
+pub fn render(canvas: &mut (impl Canvas + ?Sized), desktop: &Desktop, damage: Rect, scale: usize) {
+    let Geometry { width, height, .. } = desktop.geometry();
+    let area = damage.intersect(Rect::new(0, 0, width, height));
+    if area.is_empty() {
+        return;
+    }
+    let mut canvas = Clip::new(canvas, area);
+    canvas.fill_rect(area.x, area.y, area.width, area.height, colors::DESK);
+    for index in desktop.order() {
+        if !desktop.window(index).frame.intersect(area).is_empty() {
+            render_window(&mut canvas, desktop, index, scale);
+        }
+    }
+    let (x, y) = desktop.cursor();
+    for (row, cells) in CURSOR.iter().enumerate() {
+        for (column, cell) in cells.iter().enumerate() {
+            let color = match cell {
+                b'#' => colors::BORDER,
+                b'o' => colors::CURSOR,
+                _ => continue,
+            };
+            canvas.fill_rect(x + column * scale, y + row * scale, scale, scale, color);
+        }
+    }
+}
+
+fn render_window(canvas: &mut impl Canvas, desktop: &Desktop, index: usize, scale: usize) {
+    let window = desktop.window(index);
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = window.frame;
+    let title = desktop.geometry().title;
+    let border = scale;
+    canvas.fill_rect(x, y, width, height, colors::BORDER);
+    let color = if desktop.focus() == index {
+        colors::FOCUSED
+    } else {
+        colors::UNFOCUSED
+    };
+    canvas.fill_rect(
+        x + border,
+        y + border,
+        width - 2 * border,
+        title - border,
+        color,
+    );
+    canvas.fill_rect(
+        x + border,
+        y + title,
+        width - 2 * border,
+        height - title - border,
+        colors::BODY,
+    );
+    let inset = 4 * scale;
+    let columns = (width - 2 * inset) / (6 * scale);
+    let label = [b'W', b'I', b'N', b'D', b'O', b'W', b' ', b'1' + index as u8];
+    draw_text(
+        canvas,
+        x + inset,
+        y + (title - 7 * scale).div_ceil(2),
+        scale,
+        colors::LABEL,
+        &label[..label.len().min(columns)],
+    );
+    let text = window.text();
+    draw_text(
+        canvas,
+        x + inset,
+        y + title + inset,
+        scale,
+        colors::LABEL,
+        &text[..text.len().min(columns)],
+    );
 }

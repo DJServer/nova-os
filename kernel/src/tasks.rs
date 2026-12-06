@@ -21,6 +21,8 @@ mod buffers;
 #[cfg(feature = "serial-console")]
 mod children;
 #[cfg(feature = "serial-console")]
+mod display;
+#[cfg(feature = "serial-console")]
 mod vfs;
 
 pub const SERVICE_COUNT: usize = 2;
@@ -100,6 +102,8 @@ pub struct Programs {
     hello: Option<TaskTemplate<'static>>,
     #[cfg(feature = "serial-console")]
     ramfs: Option<&'static crate::ram_programs::RamPrograms>,
+    #[cfg(feature = "serial-console")]
+    display: Option<crate::paging::DisplayMapping>,
 }
 
 impl Programs {
@@ -110,6 +114,7 @@ impl Programs {
         template: TaskTemplate<'static>,
         hello: Option<TaskTemplate<'static>>,
         #[cfg(feature = "serial-console")] ramfs: Option<&'static crate::ram_programs::RamPrograms>,
+        #[cfg(feature = "serial-console")] display: Option<crate::paging::DisplayMapping>,
     ) -> Self {
         Self {
             kernel_root,
@@ -119,6 +124,8 @@ impl Programs {
             hello,
             #[cfg(feature = "serial-console")]
             ramfs,
+            #[cfg(feature = "serial-console")]
+            display,
         }
     }
 
@@ -149,6 +156,9 @@ struct Runtime {
     children: children::Children,
     #[cfg(feature = "serial-console")]
     buffers: buffers::Buffers,
+    /// The task that holds the display grant.
+    #[cfg(feature = "serial-console")]
+    display_owner: Option<usize>,
     #[cfg(feature = "serial-console")]
     storage: crate::storage::Storage,
     #[cfg(feature = "serial-console")]
@@ -307,6 +317,8 @@ pub unsafe fn start(
             children: children::Children::new(),
             #[cfg(feature = "serial-console")]
             buffers: buffers::Buffers::new(),
+            #[cfg(feature = "serial-console")]
+            display_owner: None,
             #[cfg(feature = "serial-console")]
             storage: crate::storage::Storage::new(),
             #[cfg(feature = "serial-console")]
@@ -530,6 +542,27 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
             && operation == nova_abi::user::TASK_YIELD
         {
             children::yield_task(context, index);
+            return;
+        }
+        if operation == nova_abi::user::TASK_DISPLAY_ATTACH {
+            // SAFETY: The BSP is in a user interrupt gate with interrupts masked.
+            let mut serial = unsafe { Serial::use_initialized() };
+            let (status, value, detail) = match display::attach(&mut serial, index, root) {
+                Ok((address, description)) => (nova_abi::user::TASK_OK, address, description),
+                Err(status) => (status, 0, 0),
+            };
+            context.set_status(status);
+            context.set_value(value);
+            context.set_auxiliary_value(detail);
+            return;
+        }
+        if operation == nova_abi::user::TASK_INPUT_READ {
+            let (status, value) = match display::read_input(index) {
+                Ok(event) => (nova_abi::user::TASK_OK, event),
+                Err(status) => (status, 0),
+            };
+            context.set_status(status);
+            context.set_value(value);
             return;
         }
         if operation == nova_abi::user::TASK_BUFFER_QUERY {
@@ -945,6 +978,8 @@ fn reclaim(serial: &mut Serial, index: usize) {
     // order verify_recycled expects.
     #[cfg(feature = "serial-console")]
     buffers::retire(runtime, serial, index);
+    #[cfg(feature = "serial-console")]
+    display::retire(runtime, serial, index);
 }
 
 fn verify_recycled(runtime: &mut Runtime, addresses: [Option<u64>; MAX_TASK_FRAMES]) {

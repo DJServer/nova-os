@@ -83,6 +83,14 @@ pub const TASK_BUFFER_DESTROY: u64 = 47;
 /// Return the address of the caller's grant number RDI, with its rights and
 /// size in the auxiliary value.
 pub const TASK_BUFFER_QUERY: u64 = 48;
+/// Spawn a shell child like TASK_SPAWN_ARGS, with the right to attach the display.
+pub const TASK_SPAWN_DISPLAY: u64 = 49;
+/// Map the framebuffer into a display-granted child at DISPLAY_BASE. Return the
+/// first pixel's address, with the packed layout in the auxiliary value.
+pub const TASK_DISPLAY_ATTACH: u64 = 50;
+/// Return the next keyboard or pointer event of the attached child, encoded by
+/// `display::InputEvent`, or TASK_NOT_FOUND when none is pending.
+pub const TASK_INPUT_READ: u64 = 51;
 pub const STAGE_BEGIN: u64 = 0;
 pub const STAGE_WRITE: u64 = 1;
 pub const STAGE_COMMIT: u64 = 2;

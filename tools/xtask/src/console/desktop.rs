@@ -1,9 +1,10 @@
-//! Milestone 084: drive the desktop prototype with QEMU's PS/2 mouse and
-//! keyboard through the monitor, check the serial reports and the pixels.
+//! Milestones 084 and 085: drive the user-space desktop with QEMU's PS/2
+//! mouse and keyboard through the monitor, check the display grant, the
+//! serial reports and the pixels.
 
 use std::{path::Path, thread, time::Duration};
 
-use super::Guest;
+use super::{Guest, SHELL_PROMPT};
 use crate::{Result, release};
 
 const ACCENT: [u8; 3] = [0x64, 0xe8, 0xbc];
@@ -14,6 +15,7 @@ const CONSOLE: [u8; 3] = [0x10, 0x18, 0x24];
 
 /// The layout the desktop reports when it opens.
 struct Layout {
+    screen: (i64, i64),
     cursor: (i64, i64),
     first: (i64, i64),
     second: (i64, i64),
@@ -26,8 +28,28 @@ pub fn test(disk: &Path) -> Result<()> {
     guest.prompt(1)?;
     // The console discards mouse bytes without losing keys.
     guest.send(b"mouse_move 7 -5\nmouse_button 1\nmouse_button 0\n")?;
-    guest.keys(&["d", "e", "s", "k", "t", "o", "p", "ret"])?;
+    type_line(&mut guest, "run shell")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    // Without the grant, the desktop cannot attach the display.
+    type_line(&mut guest, "run desktop.elf")?;
+    let trace = guest.prompt_text(SHELL_PROMPT, 2)?;
+    if !trace.contains("\nDisplay access denied.\r\n") || trace.contains("Display attach:") {
+        return Err(format!(
+            "an ungranted desktop reached the display. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    type_line(&mut guest, "run-desktop desktop.elf")?;
     let trace = guest.prompt_text("Escape closes.\r\n", 1)?;
+    let attach = format!("Display attach: task=2 address=0x{:x}", 1_u64 << 39);
+    if !trace.contains(&attach) {
+        return Err(format!(
+            "the desktop did not attach the display. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
     let layout = parse_layout(&trace)?;
     let (a, b) = layout.first;
     let (c, d) = layout.second;
@@ -94,15 +116,18 @@ pub fn test(disk: &Path) -> Result<()> {
     capture(&mut guest, &raised)?;
 
     guest.keys(&["esc"])?;
-    let trace = guest.prompt(2)?;
+    let trace = guest.prompt_text(SHELL_PROMPT, 3)?;
     let closed = trace
         .lines()
         .find_map(|line| line.strip_prefix("Desktop closed: "))
         .ok_or("the desktop did not close")?;
     let packets: u32 = closed
-        .strip_suffix(" pointer packets, 0 discarded.")
-        .ok_or("the desktop discarded pointer bytes")?
+        .strip_suffix(" pointer packets.")
+        .ok_or("unexpected desktop summary")?
         .parse()?;
+    if !trace.contains("Display release: task=2") {
+        return Err("the display grant was not released".into());
+    }
     if packets < 4 {
         return Err("the desktop counted too few pointer packets".into());
     }
@@ -124,7 +149,9 @@ pub fn test(disk: &Path) -> Result<()> {
     }
     let restored = disk.with_extension("desktop-console.ppm");
     capture(&mut guest, &restored)?;
-    guest.keys(&["h", "a", "l", "t", "ret"])?;
+    type_line(&mut guest, "exit")?;
+    guest.prompt(2)?;
+    type_line(&mut guest, "halt")?;
     guest.exit(59)?;
 
     // A point on the second window's title bar, above its label, that lies
@@ -149,6 +176,14 @@ pub fn test(disk: &Path) -> Result<()> {
             ),
         ],
     )?;
+    // The console starts each line in this strip. While the desktop holds the
+    // display, the console must not draw its reports there.
+    check_region(
+        &dragged,
+        (16, 16, 28, layout.screen.1 - 16),
+        DESK,
+        "the desktop beside the suspended console",
+    )?;
     check(
         &raised,
         &[
@@ -161,7 +196,12 @@ pub fn test(disk: &Path) -> Result<()> {
         &restored,
         &[
             ((0, 0), ACCENT, "the console accent"),
-            (overlap, CONSOLE, "the console background"),
+            ((2, 8), CONSOLE, "the console margin"),
+            (
+                (layout.screen.0 - 8, layout.screen.1 - 8),
+                CONSOLE,
+                "the console's lower margin",
+            ),
         ],
     )?;
     Ok(())
@@ -190,13 +230,33 @@ fn parse_layout(trace: &str) -> Result<Layout> {
             .ok_or("invalid desktop layout pair")?;
         Ok((x.parse()?, y.parse()?))
     };
+    let screen = words
+        .get(1)
+        .and_then(|size| size.split_once('x'))
+        .ok_or("missing desktop screen size")?;
     Ok(Layout {
+        screen: (screen.0.parse()?, screen.1.parse()?),
         cursor: pair("cursor", ',')?,
         first: pair("1", ',')?,
         second: pair("2", ',')?,
         size: pair("size", 'x')?,
         title: value("title")?.parse()?,
     })
+}
+
+/// Type a line with the PS/2 keyboard and press Enter.
+fn type_line(guest: &mut Guest, text: &str) -> Result<()> {
+    let mut keys: Vec<String> = text
+        .chars()
+        .map(|character| match character {
+            ' ' => "spc".to_owned(),
+            '-' => "minus".to_owned(),
+            '.' => "dot".to_owned(),
+            other => other.to_string(),
+        })
+        .collect();
+    keys.push("ret".to_owned());
+    guest.keys(&keys.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 /// Move the cursor in steps small enough for one PS/2 packet each.
@@ -235,6 +295,29 @@ fn capture(guest: &mut Guest, path: &Path) -> Result<()> {
         thread::sleep(Duration::from_millis(25));
     }
     Err(format!("QEMU did not write {}", path.display()).into())
+}
+
+/// Require every pixel in `[left, right) x [top, bottom)` to have `color`.
+fn check_region(
+    path: &Path,
+    (left, top, right, bottom): (i64, i64, i64, i64),
+    color: [u8; 3],
+    what: &str,
+) -> Result<()> {
+    let (width, _, pixels) = release::read_screen(path)?;
+    for y in top..bottom {
+        for x in left..right {
+            let pixel = release::screen_pixel(width, &pixels, x as usize, y as usize);
+            if pixel != color {
+                return Err(format!(
+                    "{what} at {x},{y} is {pixel:02x?}, expected {color:02x?}. See {}",
+                    path.display()
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check(path: &Path, expected: &[((i64, i64), [u8; 3], &str)]) -> Result<()> {

@@ -19,11 +19,11 @@ use nova_abi::{
         TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
         TASK_NETWORK_TIMEOUT, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE,
         TASK_READ_CONSOLE, TASK_READ_FILE, TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE,
-        TASK_SPAWN, TASK_SPAWN_ARGS, TASK_SPAWN_DISK, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE,
-        TASK_SPAWN_REPOSITORY, TASK_SPAWN_TCP, TASK_SPAWN_UDP, TASK_STORAGE, TASK_TCP_CLOSE,
-        TASK_TCP_CLOSED, TASK_TCP_EXCHANGE, TASK_TCP_FINISH, TASK_TCP_OPEN, TASK_TCP_READ,
-        TASK_TCP_WRITE, TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE, TASK_WRITE_FILE_AT,
-        TCP_MAX_PAYLOAD, UDP_MAX_PAYLOAD, WORKER_SERVICE_MODE, stack_offset,
+        TASK_SPAWN, TASK_SPAWN_ARGS, TASK_SPAWN_DISK, TASK_SPAWN_DISPLAY, TASK_SPAWN_FILE_WRITER,
+        TASK_SPAWN_PACKAGE, TASK_SPAWN_REPOSITORY, TASK_SPAWN_TCP, TASK_SPAWN_UDP, TASK_STORAGE,
+        TASK_TCP_CLOSE, TASK_TCP_CLOSED, TASK_TCP_EXCHANGE, TASK_TCP_FINISH, TASK_TCP_OPEN,
+        TASK_TCP_READ, TASK_TCP_WRITE, TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE,
+        TASK_WRITE_FILE_AT, TCP_MAX_PAYLOAD, UDP_MAX_PAYLOAD, WORKER_SERVICE_MODE, stack_offset,
     },
 };
 use nova_hal::{Serial, x86};
@@ -76,6 +76,7 @@ enum Access {
     Udp,
     Tcp,
     Repository,
+    Display,
 }
 
 impl State {
@@ -140,7 +141,8 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
         | TASK_SPAWN_FILE_WRITER
         | TASK_SPAWN_UDP
         | TASK_SPAWN_TCP
-        | TASK_SPAWN_REPOSITORY => spawn(
+        | TASK_SPAWN_REPOSITORY
+        | TASK_SPAWN_DISPLAY => spawn(
             &mut serial,
             caller_root,
             selection,
@@ -152,6 +154,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
                     TASK_SPAWN_UDP => Access::Udp,
                     TASK_SPAWN_TCP => Access::Tcp,
                     TASK_SPAWN_REPOSITORY => Access::Repository,
+                    TASK_SPAWN_DISPLAY => Access::Display,
                     _ => Access::Ordinary,
                 },
             },
@@ -350,6 +353,23 @@ pub(super) fn check_file_access(index: usize, writing: bool) -> Result<(), u64> 
             && matches!(
                 runtime.children.states.get(child),
                 Some(State::Running { access, .. }) if !writing || *access == Access::FileWriter
+            ))
+        .then_some(())
+        .ok_or(TASK_DENIED)
+    })
+}
+
+/// Allow only a running shell child that was spawned with the display grant.
+pub(super) fn check_display_access(index: usize) -> Result<(), u64> {
+    let child = index.checked_sub(FIRST_CHILD_SLOT).ok_or(TASK_DENIED)?;
+    with_runtime(|runtime| {
+        (runtime.program == Program::Shell
+            && matches!(
+                runtime.children.states.get(child),
+                Some(State::Running {
+                    access: Access::Display,
+                    ..
+                })
             ))
         .then_some(())
         .ok_or(TASK_DENIED)

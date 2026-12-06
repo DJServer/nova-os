@@ -71,4 +71,36 @@ impl Layout {
     pub fn bytes(self) -> u64 {
         self.bytes
     }
+
+    /// Pack the layout into one register: width, height and pitch in pixels
+    /// in three 16-bit fields, then each channel shift in units of eight bits
+    /// in two bits each. Return `None` when a field does not fit.
+    pub fn describe(self) -> Option<u64> {
+        let fields = [self.width, self.height, self.pitch / PIXEL_BYTES as usize];
+        if fields.iter().any(|&field| field > usize::from(u16::MAX)) {
+            return None;
+        }
+        let [red, green, blue] = self.shifts.map(|shift| u64::from(shift / 8));
+        Some(
+            fields[0] as u64
+                | (fields[1] as u64) << 16
+                | (fields[2] as u64) << 32
+                | (red | green << 2 | blue << 4) << 48,
+        )
+    }
+
+    /// Validate and unpack a layout that [`Self::describe`] produced.
+    pub fn from_description(description: u64) -> Option<Self> {
+        if description >> 54 != 0 {
+            return None;
+        }
+        let field = |shift: u32| description >> shift & 0xffff;
+        let channel = |index: u32| ((description >> (48 + 2 * index) & 3) * 8) as u8;
+        Self::rgb32(
+            field(0),
+            field(16),
+            field(32) * PIXEL_BYTES,
+            [channel(0), channel(1), channel(2)],
+        )
+    }
 }

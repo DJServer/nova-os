@@ -272,6 +272,8 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     } = unsafe { state.cast::<PrivateState>().read() };
     let loader_alias = tables.loader_alias;
     let table_frames = tables.used_frames;
+    #[cfg(feature = "serial-console")]
+    let display = tables.display;
     // SAFETY: This CPU stays on the verified root with interrupts masked through this entry.
     let mut window = unsafe { tables.activate() }.expect("cannot activate paging");
     let topology = cpu::discover(&mut window, regions, rsdp, &mut serial);
@@ -460,6 +462,8 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
             hello,
             #[cfg(feature = "serial-console")]
             ramfs,
+            #[cfg(feature = "serial-console")]
+            display,
         );
         #[cfg(feature = "serial-console")]
         {

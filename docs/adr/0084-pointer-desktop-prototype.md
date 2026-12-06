@@ -1,5 +1,7 @@
 # ADR 0084 — Pointer input and desktop prototype
 
+[ADR 0085](0085-user-space-desktop.md) moved the desktop into a user program and removed the kernel `desktop` command. The input, model and rendering decisions below still apply.
+
 The desktop track starts with a software-rendered prototype on today's framebuffer and keyboard ([roadmap](../ROADMAP-DESKTOP-PREVIEW.md#nova-desktop)). It needs pointer input, a cursor, bitmap text, two movable windows and an event loop. The display server will move to user space later. This prototype fixes the input decoding and the window behavior that the server will inherit, and adds a repeatable pointer test.
 
 ## Pointer input

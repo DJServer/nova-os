@@ -154,7 +154,8 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
             | "serial-console-tcp-probe"
             | "serial-console-tcp-stream-probe"
             | "serial-console-https-probe"
-            | "serial-console-repository-probe",
+            | "serial-console-repository-probe"
+            | "serial-console-desktop-probe",
         ) => (Some("serial-console-probe"), None),
         Some("serial-console-launch-fault-probe") => {
             (Some("serial-console-probe"), Some("launch-fault-probe"))
@@ -1253,7 +1254,7 @@ fn main() -> Result<()> {
             "console-image" => image(Some("serial-console")).map(|_| ()),
             "test-vfs" => test_vfs(),
             "test-fpu-context" => test_fpu_context(),
-            "test-desktop" => console::test_desktop(&image(Some("serial-console-probe"))?),
+            "test-desktop" => console::test_desktop(&image(Some("serial-console-desktop-probe"))?),
             "test-cpu-topology" => console::test_cpu_topology(
                 &image(Some("serial-console-probe"))?,
                 &image(Some("serial-console-no-rsdp-probe"))?,
@@ -1362,7 +1363,7 @@ fn main() -> Result<()> {
                     &image(Some("serial-console-launch-fault-probe"))?,
                 )?;
                 console::test_keyboard(&console_image)?;
-                console::test_desktop(&console_image)?;
+                console::test_desktop(&image(Some("serial-console-desktop-probe"))?)?;
                 console::test_cpu_topology(
                     &console_image,
                     &image(Some("serial-console-no-rsdp-probe"))?,

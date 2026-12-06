@@ -42,3 +42,9 @@ impl Framebuffer {
         }
     }
 }
+
+impl nova_abi::paint::Canvas for Framebuffer {
+    fn fill_rect(&mut self, x: usize, y: usize, width: usize, height: usize, rgb: u32) {
+        Framebuffer::fill_rect(self, x, y, width, height, rgb);
+    }
+}

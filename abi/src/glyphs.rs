@@ -1,5 +1,7 @@
+//! The 5x7 bitmap font shared by the console and the desktop.
+
 // Five pixels per row, from the most significant used bit to the least.
-pub(super) fn glyph(character: u8) -> [u8; 7] {
+pub fn glyph(character: u8) -> [u8; 7] {
     match character {
         b'A' => [14, 17, 17, 31, 17, 17, 17],
         b'C' => [14, 17, 16, 16, 16, 17, 14],

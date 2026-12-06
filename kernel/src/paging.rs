@@ -5,6 +5,8 @@ use core::{
     ptr,
     sync::atomic::{AtomicU64, Ordering},
 };
+#[cfg(feature = "serial-console")]
+use nova_abi::display;
 use nova_abi::{
     FRAME_SIZE, FrameAllocator, PhysicalFrame,
     args::InitialStack,
@@ -79,6 +81,24 @@ pub struct KernelPageTables {
     upper: [u64; 256],
     pub loader_alias: u64,
     pub used_frames: u64,
+    /// User-accessible tables that map the framebuffer for a display grant.
+    #[cfg(feature = "serial-console")]
+    pub display: Option<DisplayMapping>,
+}
+
+/// The framebuffer as a display-granted task sees it. The kernel builds the
+/// tables once at boot and owns them for the kernel's lifetime: a grant only
+/// copies `entry` into one slot of the task's root, and retirement scrubs the
+/// root, so no task frame refers to them and no grant allocates. See ADR 0085.
+#[cfg(feature = "serial-console")]
+#[derive(Clone, Copy)]
+pub struct DisplayMapping {
+    /// The top-level entry that points to the user framebuffer tables.
+    entry: u64,
+    /// User address of the first pixel.
+    pub address: u64,
+    /// The packed framebuffer layout.
+    pub description: u64,
 }
 
 pub struct TaskAddressSpace {
@@ -260,6 +280,34 @@ impl TaskAddressSpace {
             return Err(user::TASK_INVALID_OPERATION);
         }
         Ok(address)
+    }
+
+    /// Install the display mapping in this inactive root. The root must not
+    /// map anything at that slot yet. See ADR 0085.
+    #[cfg(feature = "serial-console")]
+    pub fn attach_display(
+        &mut self,
+        window: &mut FrameWindow,
+        display: &DisplayMapping,
+    ) -> Result<u64, u64> {
+        let _exclusive = self.residency.edit().ok_or(user::TASK_BUSY)?;
+        let frame = self.frames[0].take().expect("missing task root");
+        // SAFETY: This frame is the initialized, owned root of the inactive
+        // task. The scratch mapping must keep its other entries intact.
+        let mut root = unsafe { WindowFrame::from_initialized(frame) };
+        let result = window.with_frame(&mut root, |mapped| {
+            let slot = display::DISPLAY_ROOT_INDEX;
+            if mapped.read_word(slot)? != 0 {
+                return Err("display slot already used");
+            }
+            mapped.write_word(slot, display.entry)
+        });
+        self.frames[0] = Some(root.into_physical());
+        result
+            .ok()
+            .and_then(Result::ok)
+            .map(|()| display.address)
+            .ok_or(user::TASK_BUSY)
     }
 
     /// Remove a mapping that `map_shared` installed. Every entry must still
@@ -887,6 +935,11 @@ impl KernelPageTables {
                 )?;
             }
         }
+        #[cfg(feature = "serial-console")]
+        let display = match framebuffer {
+            Some(framebuffer) => display_tables(&mut builder, framebuffer)?,
+            None => None,
+        };
         if let Some(physical) = local_apic {
             builder.map(
                 root,
@@ -905,6 +958,8 @@ impl KernelPageTables {
             upper,
             loader_alias: root.entries.addr() as u64,
             used_frames: builder.used_frames,
+            #[cfg(feature = "serial-console")]
+            display,
         })
     }
 
@@ -1187,6 +1242,42 @@ impl Table {
         }
         Ok(())
     }
+}
+
+/// Map the framebuffer read-write, uncached and never executable for user
+/// mode at `DISPLAY_BASE` in a private top-level table, and return the entry
+/// that a grant copies. Return `None` when the layout does not fit the grant.
+#[cfg(feature = "serial-console")]
+fn display_tables(
+    builder: &mut Builder<'_, '_>,
+    framebuffer: BootFramebuffer,
+) -> Result<Option<DisplayMapping>, &'static str> {
+    let pages = framebuffer
+        .layout
+        .page_range(framebuffer.physical)
+        .ok_or("invalid framebuffer page range")?;
+    let Some(description) = framebuffer.layout.describe() else {
+        return Ok(None);
+    };
+    if pages.end - pages.start > display::DISPLAY_MAX_BYTES {
+        return Ok(None);
+    }
+    let table = builder.new_table()?;
+    for physical in pages.clone().step_by(PAGE_BYTES) {
+        builder.map(
+            table,
+            display::DISPLAY_BASE + (physical - pages.start),
+            physical,
+            USER | WRITE | NO_EXECUTE | UNCACHEABLE,
+        )?;
+    }
+    // SAFETY: The builder owns this initialized table; the index is in bounds.
+    let entry = unsafe { table.entries.add(display::DISPLAY_ROOT_INDEX).read() };
+    Ok(Some(DisplayMapping {
+        entry,
+        address: display::DISPLAY_BASE + (framebuffer.physical - pages.start),
+        description,
+    }))
 }
 
 fn table_index(address: u64, shift: u32) -> usize {

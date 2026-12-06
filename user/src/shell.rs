@@ -52,6 +52,7 @@ core::arch::global_asm!(
     spawn_writer = const user::TASK_SPAWN_FILE_WRITER,
     spawn_udp = const user::TASK_SPAWN_UDP,
     spawn_repository = const user::TASK_SPAWN_REPOSITORY,
+    spawn_display = const user::TASK_SPAWN_DISPLAY,
     spawn_tcp = const user::TASK_SPAWN_TCP,
     argument_bytes = const args::MAX_ARGUMENT_BYTES,
     wait = const user::TASK_WAIT_DETAIL,

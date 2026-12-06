@@ -15,6 +15,9 @@ pub struct ScreenConsole {
     columns: usize,
     rows: usize,
     scale: usize,
+    /// A user display server owns the screen. Text still enters the history
+    /// and appears when the console resumes.
+    suspended: bool,
 }
 
 impl ScreenConsole {
@@ -36,6 +39,7 @@ impl ScreenConsole {
             columns,
             rows,
             scale,
+            suspended: false,
         })
     }
 
@@ -51,14 +55,18 @@ impl ScreenConsole {
         }
     }
 
-    /// Lend the framebuffer to another renderer, then repaint the console.
-    pub fn lend<T>(&mut self, render: impl FnOnce(&mut Framebuffer, usize) -> T) -> T {
-        let result = render(&mut self.screen, self.scale);
+    /// Stop drawing while a user display server owns the screen.
+    pub fn suspend(&mut self) {
+        self.suspended = true;
+    }
+
+    /// Take the screen back and repaint the console.
+    pub fn resume(&mut self) {
+        self.suspended = false;
         let (width, height) = self.screen.dimensions();
         self.screen.fill_rect(0, 0, width, height, BACKGROUND);
         self.screen.fill_rect(0, 0, width, 4, ACCENT);
         self.redraw();
-        result
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
@@ -86,6 +94,9 @@ impl ScreenConsole {
     }
 
     fn draw_cell(&mut self, byte: u8) {
+        if self.suspended {
+            return;
+        }
         let x = MARGIN + self.column * 6 * self.scale;
         let y = MARGIN + self.row * 9 * self.scale;
         self.screen
@@ -104,6 +115,9 @@ impl ScreenConsole {
     }
 
     fn redraw(&mut self) {
+        if self.suspended {
+            return;
+        }
         let height = self.rows * 9 * self.scale;
         self.screen.fill_rect(
             MARGIN,

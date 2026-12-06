@@ -97,6 +97,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "nova-desktop"
+path = "src/desktop.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "nova-udp"
 path = "src/udp.rs"
 test = false

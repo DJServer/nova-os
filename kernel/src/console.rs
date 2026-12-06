@@ -13,7 +13,6 @@ use crate::{
     tasks::{self, Program, Programs},
 };
 
-mod desktop;
 mod network;
 
 pub(crate) use network::Stream as TcpStream;
@@ -27,6 +26,8 @@ struct Devices {
     network_dma: Option<u64>,
     network: network::Config,
     topology: Option<nova_abi::acpi::Topology>,
+    /// A display-granted user task owns the screen and the PS/2 input.
+    display_claimed: bool,
 }
 
 // One owner at a time. Only the BSP's boot console and synchronous user
@@ -37,6 +38,7 @@ static mut DEVICES: Devices = Devices {
     network_dma: None,
     network: network::Config::EMPTY,
     topology: None,
+    display_claimed: false,
 };
 
 /// # Safety
@@ -57,6 +59,7 @@ pub unsafe fn initialize(
             network_dma,
             network: network::Config::EMPTY,
             topology,
+            display_claimed: false,
         })
     };
 }
@@ -87,6 +90,59 @@ pub fn read_byte(serial: &mut Serial) -> Result<u8, SerialReceiveError> {
         }
         core::hint::spin_loop();
     }
+}
+
+/// Give the screen and the PS/2 input to a display-granted user task. The
+/// console keeps recording text and repaints it on release. See ADR 0085.
+pub(crate) fn claim_display() -> Result<(), u64> {
+    devices(|devices| {
+        if devices.display_claimed {
+            return Err(nova_abi::user::TASK_BUSY);
+        }
+        let (Some(screen), Some(keyboard)) = (&mut devices.screen, &mut devices.keyboard) else {
+            return Err(nova_abi::user::TASK_PLATFORM_UNAVAILABLE);
+        };
+        // The console discarded mouse bytes, possibly within a packet.
+        keyboard.reset_pointer();
+        screen.suspend();
+        devices.display_claimed = true;
+        Ok(())
+    })
+}
+
+/// Take the screen back from a retired display task and repaint the console.
+pub(crate) fn release_display() {
+    devices(|devices| {
+        if core::mem::take(&mut devices.display_claimed)
+            && let Some(screen) = &mut devices.screen
+        {
+            screen.resume();
+        }
+    });
+}
+
+/// Return the next keyboard or pointer event for the display task, encoded
+/// for its register. Read at most a few controller bytes per call.
+pub(crate) fn read_input() -> Option<u64> {
+    use nova_abi::display::{ESCAPE, InputEvent};
+    use nova_hal::keyboard::Input;
+    devices(|devices| {
+        if !devices.display_claimed {
+            return None;
+        }
+        let keyboard = devices.keyboard.as_mut()?;
+        for _ in 0..8 {
+            let event = match keyboard.poll_input() {
+                Some(Input::Key(Key::Byte(byte))) => InputEvent::Key(byte),
+                Some(Input::Key(Key::Escape)) => InputEvent::Key(ESCAPE),
+                Some(Input::Pointer(packet)) => InputEvent::Pointer(packet),
+                Some(Input::Key(_)) => continue,
+                None => continue,
+            };
+            return Some(event.encode());
+        }
+        None
+    })
 }
 
 pub fn mirror(text: &str) {
@@ -251,7 +307,6 @@ fn read_commands(
                  run launcher  Start hello through the user launcher\r\n\
                  run init  Start the user service supervisor\r\n\
                  run shell  Open the user shell\r\n\
-                 desktop  Open the pointer desktop prototype\r\n\
                  increment <number>  Ask the increment service\r\n\
                  binary <name>  Verify a saved binary\r\n\
                  block-cache  Show /data sector cache counters\r\n\
@@ -287,23 +342,6 @@ fn read_commands(
                         stats.hits, stats.misses, stats.writes, stats.errors,
                     )?,
                     None => terminal.write_str("Block cache: /data unavailable.\r\n")?,
-                }
-            }
-            "desktop" => {
-                let closed = devices(|devices| {
-                    desktop::run(
-                        terminal.0,
-                        devices.screen.as_mut(),
-                        devices.keyboard.as_mut(),
-                    )
-                });
-                match closed {
-                    Ok(closed) => write!(
-                        terminal,
-                        "Desktop closed: {} pointer packets, {} discarded.\r\n",
-                        closed.packets, closed.dropped
-                    )?,
-                    Err(reason) => write!(terminal, "Desktop unavailable: {reason}.\r\n")?,
                 }
             }
             "net" => report_network(terminal)?,
