@@ -796,7 +796,7 @@ fn test_fault(disk: &Path) -> Result<()> {
     Ok(())
 }
 
-fn test_shell(disk: &Path) -> Result<()> {
+pub fn test_shell(disk: &Path) -> Result<()> {
     let mut guest = Guest::start(disk, "shell")?;
     let root = release::bootstrap_root(&guest.prompt(1)?)?;
     guest.send(b"run shell\r\n")?;
@@ -934,6 +934,9 @@ fn test_shell(disk: &Path) -> Result<()> {
     {
         return Err("a user program did not report the missing disk".into());
     }
+    let lines =
+        guest.command_at_prompt(SHELL_PROMPT, b"run fault.elf lines\r", commands.len() + 14)?;
+    verify_whole_lines(&lines)?;
     guest.send(b"exit\r")?;
     let closed = guest.prompt(2)?;
     verify_reclaimed(&closed, 1, root, Some(shell.root))?;
@@ -964,6 +967,37 @@ impl Drop for Scratch {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+/// Milestone 089: each of the probe's 64 long lines arrives whole, and the
+/// kernel's reports during the run start their own lines.
+fn verify_whole_lines(trace: &str) -> Result<()> {
+    const PATTERN: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWX";
+    for number in 0..64 {
+        let line = format!("\nLine {number:02}: {PATTERN}\r\n");
+        if !trace.contains(&line) {
+            return Err(format!("console line {number} was split or lost").into());
+        }
+    }
+    for report in ["Task wait: ", "Task child: ", "Task 2 exit: "] {
+        if !trace.contains(report) {
+            return Err(format!("missing kernel report {report:?}").into());
+        }
+        if trace
+            .match_indices(report)
+            .any(|(index, _)| !trace[..index].ends_with('\n'))
+        {
+            return Err(format!("kernel report {report:?} split a console line").into());
+        }
+    }
+    // The kernel validates a whole piece before printing any of it.
+    if trace.contains("Unprinted") || !trace.contains("\nInvalid text was refused whole.\r\n") {
+        return Err("a rejected console write printed part of its text".into());
+    }
+    if !trace.contains("Task child: id=15 exited\n") || !trace.ends_with("Program exited.\r\n") {
+        return Err("the line probe did not exit cleanly".into());
+    }
+    Ok(())
 }
 
 fn test_storage(disk: &Path) -> Result<()> {

@@ -398,12 +398,9 @@ pub fn route_child_ipc(task: usize, context: &mut x86::UserContext) -> bool {
     }
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
-    assert!(context.is_user());
-    let (index, _) = current_task((context as *mut x86::UserContext).addr() as u64);
-    let program = with_runtime(|runtime| runtime.program);
-    let allowed = match program {
+/// Whether task `index` of `program` may write to the console.
+fn console_allowed(program: Program, index: usize) -> bool {
+    match program {
         Program::Demo => false,
         Program::Hello => index == 0,
         #[cfg(feature = "serial-console")]
@@ -412,8 +409,33 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
         Program::Launcher => index != children::PARENT_SLOT,
         #[cfg(feature = "serial-console")]
         Program::Init | Program::Buffers | Program::Shell | Program::Desktop => true,
+    }
+}
+
+/// Print one accepted console byte on COM1 and the screen console, with a
+/// newline as CR LF. The caller runs in a system-call gate, which masks
+/// interrupts on the BSP that owns both devices.
+fn emit_console_byte(byte: u8) -> Result<(), core::fmt::Error> {
+    // SAFETY: The gate masks interrupts on the BSP, which owns COM1. COM1
+    // was configured at boot. Leave its FIFOs intact during byte writes.
+    let mut serial = unsafe { Serial::use_initialized() };
+    let mut encoded = [0; 4];
+    let text = if byte == b'\n' {
+        "\r\n"
+    } else {
+        char::from(byte).encode_utf8(&mut encoded)
     };
-    if !allowed {
+    #[cfg(feature = "serial-console")]
+    crate::console::mirror(text);
+    serial.write_str(text)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
+    assert!(context.is_user());
+    let (index, _) = current_task((context as *mut x86::UserContext).addr() as u64);
+    let program = with_runtime(|runtime| runtime.program);
+    if !console_allowed(program, index) {
         context.set_status(DENIED);
         return;
     }
@@ -426,19 +448,38 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
         context.set_status(CONSOLE_INVALID_BYTE);
         return;
     }
-    // SAFETY: The ring-zero interrupt gate masks interrupts on the sole CPU.
-    // COM1 was configured at boot. Leave its FIFOs intact during byte writes.
-    let mut serial = unsafe { Serial::use_initialized() };
-    let mut encoded = [0; 4];
-    let text = if byte == u64::from(b'\n') {
-        "\r\n"
-    } else {
-        char::from(byte as u8).encode_utf8(&mut encoded)
-    };
-    #[cfg(feature = "serial-console")]
-    crate::console::mirror(text);
-    let result = serial.write_str(text);
+    let result = emit_console_byte(byte as u8);
     context.set_status(if result.is_ok() { OK } else { CONSOLE_IO_ERROR });
+}
+
+/// Print `length` bytes from the caller's stack at `address` as one piece.
+/// Validate every byte before printing any, so a rejected call prints
+/// nothing. Return the number of bytes printed.
+#[cfg(feature = "serial-console")]
+fn console_write(index: usize, root: u64, address: u64, length: u64) -> Result<u64, u64> {
+    use nova_abi::user::{CONSOLE_WRITE_MAX, TASK_BAD_ARGUMENT, TASK_DENIED};
+    if !console_allowed(with_runtime(|runtime| runtime.program), index) {
+        return Err(TASK_DENIED);
+    }
+    let length = usize::try_from(length)
+        .ok()
+        .filter(|length| (1..=CONSOLE_WRITE_MAX).contains(length))
+        .ok_or(TASK_BAD_ARGUMENT)?;
+    let mut bytes = [0; CONSOLE_WRITE_MAX];
+    let bytes = &mut bytes[..length];
+    children::read_user_stack(index, root, address, bytes)?;
+    if bytes
+        .iter()
+        .any(|&byte| nova_abi::user::console_byte(u64::from(byte)).is_none())
+    {
+        return Err(nova_abi::user::TASK_CONSOLE_INVALID_BYTE);
+    }
+    // The gate keeps interrupts masked until it returns, so no kernel
+    // report or other task's write can enter between these bytes.
+    for &byte in bytes.iter() {
+        emit_console_byte(byte).map_err(|_| nova_abi::user::TASK_CONSOLE_ERROR)?;
+    }
+    Ok(length as u64)
 }
 
 #[unsafe(no_mangle)]
@@ -516,6 +557,11 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
                 length,
                 context.value(),
             ))
+        }
+        #[cfg(feature = "serial-console")]
+        nova_abi::user::TASK_CONSOLE_WRITE => {
+            let (address, length) = context.arguments();
+            Some(console_write(index, root, address, length))
         }
         #[cfg(feature = "serial-console")]
         nova_abi::user::TASK_LIST_FILES => Some(children::list_files(

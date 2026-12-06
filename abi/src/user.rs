@@ -91,6 +91,11 @@ pub const TASK_DISPLAY_ATTACH: u64 = 50;
 /// Return the next keyboard or pointer event of the attached child, encoded by
 /// `display::InputEvent`, or TASK_NOT_FOUND when none is pending.
 pub const TASK_INPUT_READ: u64 = 51;
+/// Write console text from the caller's stack in one call, so no other
+/// console output can split it. Every byte must pass `console_byte`.
+pub const TASK_CONSOLE_WRITE: u64 = 52;
+/// The most bytes one TASK_CONSOLE_WRITE accepts.
+pub const CONSOLE_WRITE_MAX: usize = 256;
 pub const STAGE_BEGIN: u64 = 0;
 pub const STAGE_WRITE: u64 = 1;
 pub const STAGE_COMMIT: u64 = 2;
@@ -147,6 +152,8 @@ pub const TASK_VFS_IS_DIRECTORY: u64 = 34;
 pub const TASK_VFS_HANDLES_FULL: u64 = 35;
 pub const TASK_VFS_CROSS_MOUNT: u64 = 36;
 pub const TASK_VFS_NOT_EMPTY: u64 = 37;
+/// TASK_CONSOLE_WRITE found a byte the console rejects and printed nothing.
+pub const TASK_CONSOLE_INVALID_BYTE: u64 = 38;
 pub const TASK_VFS_CREATE_FILE: u64 = 1;
 pub const TASK_VFS_CREATE_DIRECTORY: u64 = 2;
 pub const STORAGE_BEGIN: u64 = 0;

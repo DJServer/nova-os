@@ -262,6 +262,20 @@ fn runtime_demo(args: nova_user::process::Args<'_>) -> u64 {
 
     match args.arguments() {
         ["heap"] => heap_demo::nova_heap_demo(),
+        // Milestone 089: long lines that must reach the console whole.
+        ["lines"] => {
+            const PATTERN: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWX";
+            for number in 0..64 {
+                if writeln!(Console, "Line {number:02}: {PATTERN}").is_err() {
+                    return 95;
+                }
+            }
+            // A piece with a rejected byte prints none of its bytes.
+            if console::write("Unprinted prefix\u{1}\n") != Err(Error::InvalidByte) {
+                return 96;
+            }
+            u64::from(console::write("Invalid text was refused whole.\n").is_err())
+        }
         ["file", name] => file_demo::show(name),
         ["list-files"] => list_demo::show(),
         ["read-range", name] => {

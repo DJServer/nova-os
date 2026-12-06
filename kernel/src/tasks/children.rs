@@ -547,6 +547,22 @@ fn take_stream(
         .map(|stream| stream.data)
 }
 
+/// Copy `bytes.len()` bytes from the caller's private stack at `address`.
+pub(super) fn read_user_stack(
+    index: usize,
+    caller_root: u64,
+    address: u64,
+    bytes: &mut [u8],
+) -> Result<(), u64> {
+    let offset = stack_offset(address, bytes.len()).ok_or(TASK_BAD_ARGUMENT)?;
+    with_user_stack(index, caller_root, |page| {
+        page.read_bytes(offset, bytes)
+            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        Ok(0)
+    })
+    .map(drop)
+}
+
 fn with_user_stack(
     index: usize,
     caller_root: u64,
