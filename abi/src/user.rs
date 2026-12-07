@@ -128,6 +128,26 @@ pub const TASK_DOMAIN_QUOTAS: u64 = 59;
 /// Empty the caller's capability slot RDI without destroying its domain.
 /// See ADR 0099.
 pub const TASK_DOMAIN_RELEASE: u64 = 60;
+/// Create a mailbox charged to the domain in capability slot RDI, which
+/// needs the create right. Return its handle; the caller may send, receive,
+/// grant and destroy. See ADR 0104.
+pub const TASK_MAILBOX_CREATE: u64 = 61;
+/// Grant the live child with ID RSI the rights RDX of the mailbox with
+/// handle RDI: send (1), receive (2) or both (3). Only the creator grants.
+pub const TASK_MAILBOX_GRANT: u64 = 62;
+/// Send the value RSI to the mailbox with handle RDI. A full mailbox
+/// returns TASK_BUSY.
+pub const TASK_MAILBOX_SEND: u64 = 63;
+/// Take the pending value of the mailbox with handle RDI. An empty mailbox
+/// returns TASK_EMPTY.
+pub const TASK_MAILBOX_RECEIVE: u64 = 64;
+/// Destroy the mailbox with handle RDI and revoke its grants. Only the
+/// creator destroys.
+pub const TASK_MAILBOX_DESTROY: u64 = 65;
+/// Mailbox send right (ADR 0104).
+pub const MAILBOX_SEND: u64 = 1;
+/// Mailbox receive right (ADR 0104).
+pub const MAILBOX_RECEIVE: u64 = 2;
 pub const STAGE_BEGIN: u64 = 0;
 pub const STAGE_WRITE: u64 = 1;
 pub const STAGE_COMMIT: u64 = 2;
@@ -192,6 +212,8 @@ pub const TASK_CONSOLE_INVALID_BYTE: u64 = 38;
 pub const TASK_OVER_LIMIT: u64 = 39;
 /// A domain setting its parent cannot back, or below what is already held.
 pub const TASK_OVERCOMMIT: u64 = 40;
+/// A mailbox holds no value to receive (ADR 0104).
+pub const TASK_EMPTY: u64 = 41;
 pub const TASK_VFS_CREATE_FILE: u64 = 1;
 pub const TASK_VFS_CREATE_DIRECTORY: u64 = 2;
 pub const STORAGE_BEGIN: u64 = 0;

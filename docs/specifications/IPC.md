@@ -23,3 +23,5 @@ The first successful request makes the worker runnable. `init` can then wait for
 ## Shared buffer grants
 
 The `buffers` supervisor owns up to two shared buffers and grants each to its children read-only or read-write. A grant maps the owner's frames into the child. Revocation, destruction, and the exit or fault of either side remove the mapping. A later access faults only the task that made it. Mailboxes carry no buffer references. A grantee learns its addresses from the query operation. See [ADR 0083](../adr/0083-revocable-shared-buffers.md).
+
+Tenant mailboxes follow [ADR 0104](../adr/0104-tenant-mailboxes.md). The domain supervisor's tasks create them in a tenant's domain through the task-control gate, not the IPC gate, and name them by never-reused handles. Each also holds at most one 64-bit word. Send to a full mailbox returns busy and receive from an empty one returns empty; neither blocks. The creator holds send and receive and grants either right to other tasks. A mailbox goes when its creator destroys it or retires, or when its domain is destroyed. A grantee's rights go when it retires.

@@ -28,8 +28,8 @@ use core::fmt::Write;
 use nova_abi::{
     domains::{Resource, rights},
     user::{
-        TASK_BAD_ARGUMENT, TASK_BUSY, TASK_CANCELLED, TASK_DENIED, TASK_EXITED, TASK_NO_MEMORY,
-        TASK_NOT_FOUND, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
+        MAILBOX_RECEIVE, MAILBOX_SEND, TASK_BAD_ARGUMENT, TASK_BUSY, TASK_CANCELLED, TASK_DENIED,
+        TASK_EMPTY, TASK_EXITED, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
     },
 };
 use nova_user::{
@@ -54,6 +54,7 @@ fn main(args: Args<'_>) -> u64 {
         ["breeder"] => breeder(),
         ["claimant"] => claimant(),
         ["tenant"] => tenant(),
+        ["echo", request, reply] => echo(request, reply),
         [] => supervise(),
         _ => Err("unknown role"),
     };
@@ -223,6 +224,8 @@ fn supervise() -> Result<(), &'static str> {
     scale(start)?;
     depth()?;
     crowd()?;
+    mail()?;
+    mail_guarantee()?;
     let end = memory(ROOT, "read the root's frames at the end")?;
     let _ = writeln!(Console, "Domains: root holds {} frames again.", end.total);
     if end != start {
@@ -703,6 +706,199 @@ fn crowd() -> Result<(), &'static str> {
         "Domains: teardown cancelled {spawned} children and returned their records."
     );
     Ok(())
+}
+
+/// The mailboxes the mail tenant may hold.
+const TENANT_MAILBOXES: u64 = 2;
+/// The request the supervisor sends through the tenant's mailboxes.
+const REQUEST: u64 = 41;
+
+/// Bounded text for a child's argument line.
+struct Line {
+    bytes: [u8; 64],
+    length: usize,
+}
+
+impl Line {
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.length]).unwrap_or("")
+    }
+}
+
+impl Write for Line {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let end = self.length + text.len();
+        self.bytes
+            .get_mut(self.length..end)
+            .ok_or(core::fmt::Error)?
+            .copy_from_slice(text.as_bytes());
+        self.length = end;
+        Ok(())
+    }
+}
+
+/// Create two mailboxes in a tenant limited to two, grant a tenant task
+/// the receive side of one and the send side of the other, carry a request
+/// and its reply through them, and check that destroying the tenant
+/// removes both mailboxes and their grants (ADR 0104).
+fn mail() -> Result<(), &'static str> {
+    let (tenant, _) = expect(domain::create(ROOT), "create the mail tenant")?;
+    expect(
+        domain::configure_resource(Resource::Mailboxes, tenant, 0, TENANT_MAILBOXES),
+        "limit the tenant's mailboxes",
+    )?;
+    let request = expect(domain::create_mailbox(tenant), "create the request mailbox")?;
+    let reply = expect(domain::create_mailbox(tenant), "create the reply mailbox")?;
+    refused(
+        domain::create_mailbox(tenant),
+        TASK_OVER_LIMIT,
+        "the tenant passed its mailbox limit",
+    )?;
+    if charged(Resource::Mailboxes, tenant, "count the tenant's mailboxes")? != TENANT_MAILBOXES
+        || memory(tenant, "read the tenant's frames")?.total != TENANT_MAILBOXES
+    {
+        return Err("the mailboxes are charged wrongly");
+    }
+    let mut line = Line {
+        bytes: [0; 64],
+        length: 0,
+    };
+    write!(line, "echo {request} {reply}").map_err(|_| "format the echo line")?;
+    let echo = expect(domain::spawn(tenant, line.as_str()), "spawn the echo task")?;
+    expect(
+        domain::grant_mailbox(request, echo, MAILBOX_RECEIVE),
+        "grant the request mailbox",
+    )?;
+    expect(
+        domain::grant_mailbox(reply, echo, MAILBOX_SEND),
+        "grant the reply mailbox",
+    )?;
+    refused(
+        domain::grant_mailbox(reply, echo, MAILBOX_RECEIVE),
+        TASK_BUSY,
+        "a second grant was accepted",
+    )?;
+    if charged(Resource::Grants, tenant, "count the tenant's grants")? != 2 {
+        return Err("the mailbox grants are charged wrongly");
+    }
+    expect(domain::send(request, REQUEST), "send the request")?;
+    refused(
+        domain::send(request, REQUEST),
+        TASK_BUSY,
+        "a full mailbox took a second value",
+    )?;
+    let answer = poll(reply)?;
+    let _ = writeln!(
+        Console,
+        "Domains: a tenant's mailboxes carried {REQUEST} and {answer}; it holds {TENANT_MAILBOXES} mailboxes and 2 grants."
+    );
+    if answer != REQUEST + 1 {
+        return Err("the echo task answered wrongly");
+    }
+    let (cancelled, removed) = expect(domain::destroy(tenant), "destroy the mail tenant")?;
+    if (cancelled, removed) != (1, 1)
+        || expect(domain::wait(echo), "collect the echo task")? != TASK_CANCELLED
+    {
+        return Err("the mail tenant was not torn down");
+    }
+    for handle in [request, reply] {
+        refused(
+            domain::send(handle, REQUEST),
+            TASK_NOT_FOUND,
+            "a destroyed mailbox took a value",
+        )?;
+    }
+    let _ = writeln!(
+        Console,
+        "Domains: teardown destroyed both mailboxes; their handles are unknown."
+    );
+    Ok(())
+}
+
+/// The mailboxes the guarantee phase's pool may hold.
+const POOL_MAILBOXES: u64 = 3;
+
+/// Inside a pool limited to three mailboxes, guarantee a victim one and
+/// let an adversary create mailboxes until the pool refuses; the victim
+/// must still get its mailbox (ADR 0097, ADR 0104).
+fn mail_guarantee() -> Result<(), &'static str> {
+    let (pool, _) = expect(domain::create(ROOT), "create the mailbox pool")?;
+    expect(
+        domain::configure_resource(Resource::Mailboxes, pool, 1, POOL_MAILBOXES),
+        "limit the pool's mailboxes",
+    )?;
+    let (victim, _) = expect(domain::create(pool), "create the mailbox victim")?;
+    let (adversary, _) = expect(domain::create(pool), "create the mailbox adversary")?;
+    expect(
+        domain::configure_resource(Resource::Mailboxes, victim, 1, 1),
+        "guarantee the victim a mailbox",
+    )?;
+    let mut created = 0;
+    let status = loop {
+        match domain::create_mailbox(adversary) {
+            Ok(_) if created < POOL_MAILBOXES => created += 1,
+            Ok(_) => return Err("the adversary passed the pool's mailbox limit"),
+            Err(status) => break status,
+        }
+    };
+    if status != TASK_BUSY || created != POOL_MAILBOXES - 1 {
+        return Err("the adversary took the victim's mailbox");
+    }
+    expect(
+        domain::create_mailbox(victim),
+        "the victim did not get its guaranteed mailbox",
+    )?;
+    let _ = writeln!(
+        Console,
+        "Domains: the adversary created {created} mailboxes; the victim still got its guaranteed one."
+    );
+    if expect(domain::destroy(pool), "destroy the mailbox pool")? != (0, 3)
+        || charged(Resource::Mailboxes, ROOT, "count the root's mailboxes")? != 0
+    {
+        return Err("the mailbox pool was not torn down");
+    }
+    Ok(())
+}
+
+/// Receive from mailbox `handle`, yielding while it is empty.
+fn poll(handle: u64) -> Result<u64, &'static str> {
+    for _ in 0..100_000 {
+        match domain::receive(handle) {
+            Ok(value) => return Ok(value),
+            Err(TASK_EMPTY) => domain::yield_now(),
+            Err(_) => return Err("receive from a mailbox"),
+        }
+    }
+    Err("no value arrived")
+}
+
+/// Answer one request on the mailbox `request` with its successor on the
+/// mailbox `reply`, check that the receive grant carries no send right,
+/// then wait to be cancelled.
+fn echo(request: &str, reply: &str) -> Result<(), &'static str> {
+    let request = request.parse().map_err(|_| "parse the request handle")?;
+    let reply = reply.parse().map_err(|_| "parse the reply handle")?;
+    // The supervisor grants the mailboxes after the spawn, so a receive may
+    // be denied until then.
+    let mut value = None;
+    for _ in 0..100_000 {
+        match domain::receive(request) {
+            Ok(received) => {
+                value = Some(received);
+                break;
+            }
+            Err(TASK_EMPTY | TASK_DENIED) => domain::yield_now(),
+            Err(_) => return Err("receive the request"),
+        }
+    }
+    let value: u64 = value.ok_or("no request arrived")?;
+    refused(
+        domain::send(request, value),
+        TASK_DENIED,
+        "a receive grant allowed a send",
+    )?;
+    expect(domain::send(reply, value + 1), "send the reply")?;
+    spin()
 }
 
 /// Create subdomains of the own domain until its pool refuses.

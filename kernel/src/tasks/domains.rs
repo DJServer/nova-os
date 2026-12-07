@@ -25,7 +25,7 @@ use nova_abi::{
         Capabilities, Capability, CapabilityError, Domains, Error, Id, MAX_DOMAINS, QuotaError,
         RESOURCES, ROOT, Record, Resource, SYSTEM, Store, rights,
     },
-    objects::{self, Filled, MAX_BUFFERS, MAX_TASKS},
+    objects::{self, Filled, MAX_BUFFERS, MAX_MAILBOXES, MAX_TASKS},
     user::{
         TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CREATE,
         TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS,
@@ -36,8 +36,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, Programs, Runtime, TASK_COUNT, buffers, children, enter_bootstrap_root, slots::Tasks,
-    switch_tracked_root, with_runtime, with_runtime_mut,
+    Program, Programs, Runtime, TASK_COUNT, buffers, children, enter_bootstrap_root, mailboxes,
+    slots::Tasks, switch_tracked_root, with_runtime, with_runtime_mut,
 };
 use crate::paging;
 
@@ -270,11 +270,19 @@ impl State {
             _ => 0,
         };
         let tasks_capacity = first_tasks + children as u64;
-        let (buffers, grants) = if program.shares_buffers() {
+        let (buffers, mut grants) = if program.shares_buffers() {
             let buffers = MAX_BUFFERS as u64;
             (buffers, buffers * buffers::GRANTS as u64)
         } else {
             (0, 0)
+        };
+        // Only the domain supervisor's tasks create mailboxes (ADR 0104).
+        let mailboxes = if program == Program::Domains {
+            let mailboxes = MAX_MAILBOXES as u64;
+            grants += mailboxes * mailboxes::GRANTS as u64;
+            mailboxes
+        } else {
+            0
         };
         let mut capacities = [0; RESOURCES];
         let mut system = [0; RESOURCES];
@@ -286,6 +294,7 @@ impl State {
             (Resource::Domains, (MAX_DOMAINS as u64 - 2, 0)),
             (Resource::Buffers, (buffers, 0)),
             (Resource::Grants, (grants, 0)),
+            (Resource::Mailboxes, (mailboxes, 0)),
         ] {
             capacities[resource.index()] = all;
             system[resource.index()] = guaranteed;
@@ -321,6 +330,21 @@ impl State {
     }
 
     /// Task slot `slot`'s capability table, which it must have.
+    /// The domain slot that task `slot`'s capability `capability` names,
+    /// if the capability carries the `needed` rights.
+    pub(super) fn checked(&self, slot: usize, capability: u64, needed: u8) -> Result<usize, u64> {
+        self.capabilities(slot)
+            .check(&self.tree, capability, needed)
+            .map(|capability| capability.domain.index())
+            .map_err(status)
+    }
+
+    /// Whether domain slot `domain` holds a domain that a destroy removed
+    /// and that is not yet freed.
+    pub(super) fn removed(&self, domain: usize) -> bool {
+        self.tree.removed(domain)
+    }
+
     fn capabilities(&self, slot: usize) -> &Capabilities {
         assert!(
             paging::object_mapped(table_index(slot)),
@@ -664,6 +688,7 @@ fn held(runtime: &Runtime, resource: Resource, top: usize) -> u64 {
                 + tables
                 + records
                 + buffers::charged_pages(runtime, inside)
+                + mailboxes::charged_mailboxes(runtime, inside)
                 + state.created_below(top)
         }
         Resource::Tasks => members()
@@ -671,7 +696,10 @@ fn held(runtime: &Runtime, resource: Resource, top: usize) -> u64 {
             .count() as u64,
         Resource::Domains => state.created_below(top),
         Resource::Buffers => buffers::charged_buffers(runtime, inside),
-        Resource::Grants => buffers::charged_grants(runtime, inside),
+        Resource::Grants => {
+            buffers::charged_grants(runtime, inside) + mailboxes::charged_grants(runtime, inside)
+        }
+        Resource::Mailboxes => mailboxes::charged_mailboxes(runtime, inside),
     }
 }
 
@@ -933,6 +961,8 @@ fn destroy(
     // their pages are scrubbed through the frame window.
     enter_bootstrap_root();
     with_runtime_mut(|runtime| {
+        // The removed domains' mailboxes go with them (ADR 0104).
+        mailboxes::destroy_removed(runtime, serial);
         let state = &mut runtime.domains;
         state.drop_record_charges(&mut runtime.tasks);
         state.free_removed(&mut runtime.programs, id.index());

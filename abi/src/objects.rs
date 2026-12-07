@@ -2,8 +2,8 @@
 //!
 //! The kernel maps one 4 KiB page per kernel object slot (ADR 0099). The
 //! region is split into fixed ranges by object kind: created domain records
-//! (ADR 0099), task records (ADR 0103), task capability tables (ADR 0100)
-//! and shared-buffer records (ADR 0101).
+//! (ADR 0099), task records (ADR 0103), task capability tables (ADR 0100),
+//! shared-buffer records (ADR 0101) and mailbox records (ADR 0104).
 
 use crate::domains::MAX_DOMAINS;
 
@@ -15,14 +15,19 @@ pub const MAX_TASKS: usize = 1024;
 pub const TABLE_PAGES: usize = MAX_TASKS;
 /// The most shared buffers the kernel keeps at once, one record page each.
 pub const MAX_BUFFERS: usize = 512;
+/// The most mailboxes the kernel keeps at once, one record page each.
+pub const MAX_MAILBOXES: usize = 512;
 /// Pages in the kernel object region.
-pub const PAGES: usize = BUFFER_FIRST + MAX_BUFFERS;
+pub const PAGES: usize = MAILBOX_FIRST + MAX_MAILBOXES;
 
 const TASK_FIRST: usize = MAX_DOMAINS;
 const TABLE_FIRST: usize = TASK_FIRST + MAX_TASKS;
 const BUFFER_FIRST: usize = TABLE_FIRST + TABLE_PAGES;
+const MAILBOX_FIRST: usize = BUFFER_FIRST + MAX_BUFFERS;
 
-const _: () = assert!(PAGES.is_multiple_of(512) && MAX_BUFFERS.is_multiple_of(64));
+const _: () = assert!(
+    PAGES.is_multiple_of(512) && MAX_BUFFERS.is_multiple_of(64) && MAX_MAILBOXES.is_multiple_of(64)
+);
 
 /// The object page of domain slot `index`.
 pub const fn domain_page(index: usize) -> Option<usize> {
@@ -55,6 +60,15 @@ pub const fn table_page(slot: usize) -> Option<usize> {
 pub const fn buffer_page(entry: usize) -> Option<usize> {
     if entry < MAX_BUFFERS {
         Some(BUFFER_FIRST + entry)
+    } else {
+        None
+    }
+}
+
+/// The object page of mailbox entry `entry`'s record.
+pub const fn mailbox_page(entry: usize) -> Option<usize> {
+    if entry < MAX_MAILBOXES {
+        Some(MAILBOX_FIRST + entry)
     } else {
         None
     }

@@ -51,12 +51,14 @@ pub enum Resource {
     Domains = 2,
     /// Shared buffers, charged to the creator's domain.
     Buffers = 3,
-    /// Buffer grants, charged to the grantee's domain.
+    /// Buffer and mailbox grants, charged to the grantee's domain.
     Grants = 4,
+    /// Mailboxes, charged to the domain they were created in (ADR 0104).
+    Mailboxes = 5,
 }
 
 /// The number of resources.
-pub const RESOURCES: usize = 5;
+pub const RESOURCES: usize = 6;
 
 impl Resource {
     pub const ALL: [Self; RESOURCES] = [
@@ -65,6 +67,7 @@ impl Resource {
         Self::Domains,
         Self::Buffers,
         Self::Grants,
+        Self::Mailboxes,
     ];
 
     /// The resource a domain operation names in bits 15–8 of its slot
@@ -90,6 +93,7 @@ impl Resource {
             Self::Domains => "domains",
             Self::Buffers => "buffers",
             Self::Grants => "grants",
+            Self::Mailboxes => "mailboxes",
         }
     }
 }

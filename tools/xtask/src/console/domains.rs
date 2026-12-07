@@ -1,11 +1,12 @@
-//! Milestones 094 to 103: run the resource-domain supervisor from the boot
+//! Milestones 094 to 104: run the resource-domain supervisor from the boot
 //! console and check the domain tree, spawns into domains, cancellation at
 //! teardown, stale capabilities, a tenant confined to its own domain, the
 //! frames charged to each domain, a victim's memory guarantee against an
 //! adversary that takes every other frame, the same for task slots and
 //! domains inside a limited pool, a tree that grows until its record pages
 //! fill memory, the depth limit, capability tables beyond four slots and
-//! task records in kernel object pages beyond the fixed slots.
+//! task records in kernel object pages beyond the fixed slots, and tenant
+//! mailboxes that carry a request and a reply.
 
 use std::path::Path;
 
@@ -154,6 +155,36 @@ fn verify(trace: &str) -> Result<()> {
             "Task cancel: id=13",
             "Domain destroy: id=2 domains=1 tasks=3 frames=36",
             "Domains: teardown cancelled 3 children and returned their records.",
+            "Domain create: id=2 parent=0 task=1",
+            "Domain configure: id=2 mailboxes guarantee=0 limit=2",
+            "Mailbox create: handle=1 domain=2 ",
+            "Mailbox create: handle=2 domain=2 ",
+            "Domain spawn: task=14 domain=2",
+            "Mailbox grant: handle=1 id=14 rights=r",
+            "Mailbox grant: handle=2 id=14 rights=s",
+            "Mailbox send: handle=1 value=41",
+            "Mailbox receive: handle=1 value=41",
+            "Mailbox send: handle=2 value=42",
+            "Mailbox receive: handle=2 value=42",
+            "Domains: a tenant's mailboxes carried 41 and 42; it holds 2 mailboxes and 2 grants.",
+            "Mailbox release: handle=1 id=14",
+            "Mailbox release: handle=2 id=14",
+            "Task cancel: id=14",
+            "Mailbox destroy: handle=1 revoked=0",
+            "Mailbox destroy: handle=2 revoked=0",
+            "Domain destroy: id=2 domains=1 tasks=1 frames=14",
+            "Domains: teardown destroyed both mailboxes; their handles are unknown.",
+            "Domain create: id=2 parent=0 task=1",
+            "Domain configure: id=2 mailboxes guarantee=1 limit=3",
+            "Domain configure: id=3 mailboxes guarantee=1 limit=1",
+            "Mailbox create: handle=3 domain=4 ",
+            "Mailbox create: handle=4 domain=4 ",
+            "Mailbox create: handle=5 domain=3 ",
+            "Domains: the adversary created 2 mailboxes; the victim still got its guaranteed one.",
+            "Mailbox destroy: handle=3 revoked=0",
+            "Mailbox destroy: handle=4 revoked=0",
+            "Mailbox destroy: handle=5 revoked=0",
+            "Domain destroy: id=2 domains=3 tasks=0 frames=5",
             "Domains: root holds ",
         ],
     )?;
@@ -209,7 +240,7 @@ fn verify(trace: &str) -> Result<()> {
             "Task cancel: id=5",
         ],
     )?;
-    if trace.matches("Task cancel: ").count() != 8 {
+    if trace.matches("Task cancel: ").count() != 9 {
         return Err("teardown cancelled the wrong number of tasks".into());
     }
     // The cancelled spinner's frames return, and tenant C takes them again.

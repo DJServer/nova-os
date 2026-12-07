@@ -1,8 +1,8 @@
 use nova_abi::{
     domains::MAX_DOMAINS,
     objects::{
-        Filled, MAX_BUFFERS, MAX_TASKS, PAGES, TABLE_PAGES, buffer_page, domain_page, table_page,
-        task_page,
+        Filled, MAX_BUFFERS, MAX_MAILBOXES, MAX_TASKS, PAGES, TABLE_PAGES, buffer_page,
+        domain_page, mailbox_page, table_page, task_page,
     },
 };
 
@@ -10,11 +10,12 @@ use nova_abi::{
 fn object_kinds_take_disjoint_pages_of_the_region() {
     let mut owner = vec![None; PAGES];
     type Page = fn(usize) -> Option<usize>;
-    let kinds: [(&str, usize, Page); 4] = [
+    let kinds: [(&str, usize, Page); 5] = [
         ("domain", MAX_DOMAINS, domain_page),
         ("task", MAX_TASKS, task_page),
         ("table", TABLE_PAGES, table_page),
         ("buffer", MAX_BUFFERS, buffer_page),
+        ("mailbox", MAX_MAILBOXES, mailbox_page),
     ];
     for (kind, count, page) in kinds {
         for slot in 0..count {
@@ -30,8 +31,8 @@ fn object_kinds_take_disjoint_pages_of_the_region() {
         "a page belongs to nobody"
     );
     assert_eq!(
-        (MAX_TASKS, TABLE_PAGES, MAX_BUFFERS, PAGES),
-        (1024, 1024, 512, 3584)
+        (MAX_TASKS, TABLE_PAGES, MAX_BUFFERS, MAX_MAILBOXES, PAGES),
+        (1024, 1024, 512, 512, 4096)
     );
 }
 

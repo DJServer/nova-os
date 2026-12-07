@@ -25,6 +25,8 @@ mod display;
 #[cfg(feature = "serial-console")]
 mod domains;
 #[cfg(feature = "serial-console")]
+mod mailboxes;
+#[cfg(feature = "serial-console")]
 mod objects;
 mod slots;
 #[cfg(feature = "serial-console")]
@@ -199,6 +201,8 @@ struct Runtime {
     children: children::Children,
     #[cfg(feature = "serial-console")]
     buffers: buffers::Buffers,
+    #[cfg(feature = "serial-console")]
+    mailboxes: mailboxes::Mailboxes,
     /// The task that holds the display grant.
     #[cfg(feature = "serial-console")]
     display_owner: Option<usize>,
@@ -381,6 +385,8 @@ pub unsafe fn start(
             children: children::Children::new(),
             #[cfg(feature = "serial-console")]
             buffers: buffers::Buffers::new(),
+            #[cfg(feature = "serial-console")]
+            mailboxes: mailboxes::Mailboxes::new(),
             #[cfg(feature = "serial-console")]
             display_owner: None,
             #[cfg(feature = "serial-console")]
@@ -652,7 +658,7 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     {
         let program = with_runtime(|runtime| runtime.program);
         let operation = context.operation();
-        if domains::control(context, index, root) {
+        if domains::control(context, index, root) || mailboxes::control(context, index, root) {
             return;
         }
         if matches!(
@@ -1146,6 +1152,8 @@ fn reclaim(serial: &mut Serial, index: usize) {
     // order verify_recycled expects.
     #[cfg(feature = "serial-console")]
     buffers::retire(runtime, serial, index);
+    #[cfg(feature = "serial-console")]
+    mailboxes::retire(runtime, serial, index);
     #[cfg(feature = "serial-console")]
     display::retire(runtime, serial, index);
     #[cfg(feature = "serial-console")]

@@ -196,3 +196,29 @@ pub fn wait(id: u64) -> Result<u64, u64> {
 pub fn yield_now() {
     let _ = control(user::TASK_YIELD, 0, 0, 0);
 }
+
+/// Create a mailbox charged to the domain in `slot`, and return its handle
+/// (ADR 0104).
+pub fn create_mailbox(slot: u64) -> Result<u64, u64> {
+    result(control(user::TASK_MAILBOX_CREATE, slot, 0, 0)).map(|(handle, _)| handle)
+}
+
+/// Grant the child `id` the `rights` of the mailbox `handle`.
+pub fn grant_mailbox(handle: u64, id: u64, rights: u64) -> Result<(), u64> {
+    result(control(user::TASK_MAILBOX_GRANT, handle, id, rights)).map(|_| ())
+}
+
+/// Send `value` to the mailbox `handle`.
+pub fn send(handle: u64, value: u64) -> Result<(), u64> {
+    result(control(user::TASK_MAILBOX_SEND, handle, value, 0)).map(|_| ())
+}
+
+/// Take the pending value of the mailbox `handle`.
+pub fn receive(handle: u64) -> Result<u64, u64> {
+    result(control(user::TASK_MAILBOX_RECEIVE, handle, 0, 0)).map(|(value, _)| value)
+}
+
+/// Destroy the mailbox `handle` and revoke its grants.
+pub fn destroy_mailbox(handle: u64) -> Result<(), u64> {
+    result(control(user::TASK_MAILBOX_DESTROY, handle, 0, 0)).map(|_| ())
+}
