@@ -244,7 +244,7 @@ core::arch::global_asm!(
     exit = const user::EXIT_VECTOR,
     heap_grow = const user::TASK_HEAP_GROW,
     heap_shrink = const user::TASK_HEAP_SHRINK,
-    heap_max = const user::HEAP_MAX_PAGES,
+    heap_max = const user::HEAP_REGION_PAGES,
     bad_argument = const user::TASK_BAD_ARGUMENT,
 );
 

@@ -57,6 +57,7 @@ fn main(args: Args<'_>) -> u64 {
         ["echo", request, reply] => echo(request, reply),
         ["tenants"] => tenants(),
         ["hoarder"] => hoarder(),
+        ["grower"] => grower(),
         [] => supervise(),
         _ => Err("unknown role"),
     };
@@ -90,6 +91,8 @@ fn memory(slot: u64, what: &'static str) -> Result<Memory, &'static str> {
 
 /// Pages a `heap` tenant task adds to its heap.
 const HEAP_PAGES: u64 = 3;
+/// The heap directory and leaf that map a small heap (ADR 0106).
+const HEAP_TABLES: u64 = 2;
 /// Pages of the supervisor's shared buffer.
 const BUFFER_PAGES: u64 = 2;
 /// The victim tenant's memory guarantee and limit, in frames.
@@ -180,7 +183,7 @@ fn supervise() -> Result<(), &'static str> {
     let (c, _) = expect(domain::create(ROOT), "create tenant C")?;
     let again = expect(domain::spawn(c, "heap"), "spawn into C")?;
     let mut grown = memory(c, "read tenant C's frames")?;
-    for _ in 0..1000 {
+    for _ in 0..100_000 {
         if grown.total != frames_a1.total {
             break;
         }
@@ -188,7 +191,7 @@ fn supervise() -> Result<(), &'static str> {
         grown = memory(c, "read tenant C's frames")?;
     }
     let _ = writeln!(Console, "Domains: tenant C grew to {} frames.", grown.total);
-    if grown.total != frames_a1.total + HEAP_PAGES || grown.own != grown.total {
+    if grown.total != frames_a1.total + HEAP_PAGES + HEAP_TABLES || grown.own != grown.total {
         return Err("tenant C's heap is not charged to it");
     }
     let (tasks, _) = expect(domain::destroy(c), "destroy tenant C")?;
@@ -303,7 +306,7 @@ fn guarantees(start: Memory) -> Result<(), &'static str> {
     let hog = expect(domain::spawn(adversary, "hog"), "spawn the adversary")?;
     let full = capacity - VICTIM_FRAMES;
     let mut used = memory(ROOT, "read the root's frames")?;
-    for _ in 0..1000 {
+    for _ in 0..100_000 {
         if used.total == full {
             break;
         }
@@ -988,7 +991,78 @@ fn tenants() -> Result<(), &'static str> {
     if end != start {
         return Err("frames remain charged after teardown");
     }
+    heap_quota(start)
+}
+
+/// The frame limit of the heap quota phase's tenant.
+const GROWER_FRAMES: u64 = 1024;
+
+/// A tenant's heap is bounded only by its domain's frame limit, not by a
+/// per-task constant: its task grows the heap a page at a time until the
+/// limit refuses, and teardown returns every page and table (ADR 0106).
+fn heap_quota(start: Memory) -> Result<(), &'static str> {
+    let (slot, _) = expect(domain::create(ROOT), "create the grower")?;
+    expect(
+        domain::configure_resource(Resource::Frames, slot, GROWER_FRAMES, GROWER_FRAMES),
+        "limit the grower's frames",
+    )?;
+    let id = expect(domain::spawn(slot, "grower"), "spawn the grower")?;
+    // A page that needs a new leaf takes two frames, so the last frame
+    // may stay unused.
+    let mut total = 0;
+    for _ in 0..100_000 {
+        total = memory(slot, "read the grower's frames")?.total;
+        if total + 1 >= GROWER_FRAMES {
+            break;
+        }
+        domain::yield_now();
+    }
+    if total + 1 < GROWER_FRAMES || total > GROWER_FRAMES {
+        return Err("the grower's heap did not reach its domain's limit");
+    }
+    let held = memory(ROOT, "read the root's frames with the grower")?.total;
+    if expect(domain::destroy(slot), "destroy the grower")? != (1, 1)
+        || expect(domain::wait(id), "collect the grower")? != TASK_CANCELLED
+    {
+        return Err("the grower was not torn down");
+    }
+    let end = memory(ROOT, "read the root's frames after the grower")?;
+    let _ = writeln!(
+        Console,
+        "Tenants: the grower's teardown returned {} frames; the root holds {} again.",
+        held - end.total,
+        end.total
+    );
+    if end != start {
+        return Err("frames remain charged after the grower");
+    }
     Ok(())
+}
+
+/// Grow the heap a page at a time until the own domain's frame limit
+/// refuses, check that the heap holds exactly the rest of the limit, then
+/// hold it until cancelled.
+fn grower() -> Result<(), &'static str> {
+    let before = memory(OWN, "read the grower's own frames")?.total;
+    let mut pages: u64 = 0;
+    let status = loop {
+        match domain::grow_heap(1) {
+            Ok(_) => pages += 1,
+            Err(status) => break status,
+        }
+    };
+    let own = memory(OWN, "read the grower's own frames")?.total;
+    let limit = quotas(OWN, "read the grower's quotas")?.limit;
+    // One directory and a leaf for every 512 pages map the heap.
+    let tables = 1 + pages.div_ceil(512);
+    let _ = writeln!(
+        Console,
+        "Tenants: the grower's heap reached {pages} pages and {tables} tables in {own} of {limit} frames."
+    );
+    if status != TASK_OVER_LIMIT || own != before + pages + tables || own + 1 < limit {
+        return Err("the grower's heap did not stop at its domain's limit");
+    }
+    spin()
 }
 
 /// Create mailboxes in the own domain until the kernel refuses, then hold
@@ -1161,11 +1235,12 @@ fn hog() -> Result<(), &'static str> {
 /// Allocate the whole guarantee of the own domain, then meet its limit.
 fn victim() -> Result<(), &'static str> {
     let own = quotas(OWN, "read the own quotas")?;
-    let held = memory(OWN, "read the own frames")?.total;
-    for _ in held..own.guarantee {
+    // The first page also takes the heap's directory and leaf.
+    let mut total = memory(OWN, "read the own frames")?.total;
+    while total < own.guarantee {
         expect(domain::grow_heap(1), "grow within the guarantee")?;
+        total = memory(OWN, "read the own frames")?.total;
     }
-    let total = memory(OWN, "read the own frames")?.total;
     refused(
         domain::grow_heap(1),
         TASK_OVER_LIMIT,

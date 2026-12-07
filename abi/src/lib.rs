@@ -115,6 +115,18 @@ impl PhysicalFrame {
     pub fn start(&self) -> u64 {
         self.0
     }
+
+    /// Name the frame at `start`, which the caller owns through a page
+    /// table entry. The kernel uses it for heap pages and tables, which only
+    /// their entries record (ADR 0106).
+    ///
+    /// # Safety
+    /// `start` is the frame-aligned address of a frame the caller owns, and
+    /// no other `PhysicalFrame` names it while the returned one lives, or
+    /// the returned one is dropped without being released or stored.
+    pub unsafe fn from_owned(start: u64) -> Self {
+        Self(start)
+    }
 }
 
 /// Uses returned frames first, then issues untouched usable frames in physical order.

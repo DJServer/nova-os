@@ -545,9 +545,6 @@ fn launch_binary<T>(
         bytes
     };
     let elf = UserElf::parse(executable).map_err(|_| TASK_INVALID_EXECUTABLE)?;
-    if elf.heap_base().is_none() {
-        return Err(TASK_INVALID_EXECUTABLE);
-    }
     launch(elf)
 }
 

@@ -14,7 +14,7 @@ A version-one `.npkg` file contains one statically linked NovaOS x86_64 executab
 | 18 | 4 | Executable length in bytes |
 | 22 | Variable | Name bytes followed immediately by the exact executable bytes |
 
-The name uses lowercase ASCII letters, digits and hyphens. It starts and ends with a letter or digit. The loader checks the package header, total length and the existing NovaOS user ELF rules, including the available heap window. The package contains no paths, scripts, resources, dependency declarations or signatures.
+The name uses lowercase ASCII letters, digits and hyphens. It starts and ends with a letter or digit. The loader checks the package header, total length and the existing NovaOS user ELF rules, including the available shared-buffer window and a heap region free of segments. The package contains no paths, scripts, resources, dependency declarations or signatures.
 
 Use `cargo xtask package NAME VERSION ELF OUTPUT.npkg` to build a package and `cargo xtask package-info FILE.npkg` to validate it and read its metadata. Identical inputs produce identical bytes. Building requires a new output path.
 

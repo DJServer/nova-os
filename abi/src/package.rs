@@ -172,10 +172,7 @@ impl<'a> Package<'a> {
         if !valid_name(name) {
             return Err("invalid package name");
         }
-        let elf = UserElf::parse(executable)?;
-        if elf.heap_base().is_none() {
-            return Err("no room for a user heap");
-        }
+        UserElf::parse(executable)?;
         Ok(Self {
             name,
             version,

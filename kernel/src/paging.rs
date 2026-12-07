@@ -6,11 +6,12 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 #[cfg(feature = "serial-console")]
+use nova_abi::buffers;
+#[cfg(feature = "serial-console")]
 use nova_abi::display;
 use nova_abi::{
     FRAME_SIZE, FrameAllocator, PhysicalFrame,
     args::InitialStack,
-    buffers,
     elf::{MAX_LOAD_PAGES, MAX_SEGMENTS, Permission, USER_END, UserElf},
     smp::Residency,
     user,
@@ -57,8 +58,26 @@ const MAX_DIRECTORIES: usize = (USER_END / DIRECTORY_SPAN) as usize;
 // A segment is shorter than one leaf span and can touch at most two leaves.
 const MAX_LEAVES: usize = 2 * MAX_SEGMENTS + 1;
 const _: () = assert!(MAX_LOAD_PAGES as u64 * FRAME_SIZE < LEAF_SPAN);
-pub const MAX_TASK_FRAMES: usize =
-    2 + MAX_DIRECTORIES + MAX_LEAVES + MAX_LOAD_PAGES + 1 + user::HEAP_MAX_PAGES;
+/// The frames of a task's image, tables and stack. The heap's pages and
+/// tables are not among them: only their page table entries record them
+/// (ADR 0106).
+pub const MAX_TASK_FRAMES: usize = 2 + MAX_DIRECTORIES + MAX_LEAVES + MAX_LOAD_PAGES + 1;
+/// The heap region's entry in a task's PDPT.
+const HEAP_DIRECTORY_INDEX: usize = (user::HEAP_BASE / DIRECTORY_SPAN) as usize;
+const _: () = assert!(
+    user::HEAP_BASE.is_multiple_of(DIRECTORY_SPAN)
+        && user::HEAP_REGION_PAGES as u64 * FRAME_SIZE == DIRECTORY_SPAN
+        && user::HEAP_BASE + DIRECTORY_SPAN <= USER_END
+);
+
+/// The directory and leaf tables a heap of `pages` pages needs.
+const fn heap_tables(pages: usize) -> usize {
+    if pages == 0 {
+        0
+    } else {
+        1 + pages.div_ceil(512)
+    }
+}
 pub type TaskFrames = [Option<PhysicalFrame>; MAX_TASK_FRAMES];
 
 unsafe extern "C" {
@@ -122,9 +141,10 @@ pub struct TaskAddressSpace {
     residency: Residency,
     stack: usize,
     data: Option<usize>,
-    heap_base: u64,
-    heap_pages: usize,
-    heap_leaf: usize,
+    heap: Heap,
+    /// The stack's leaf table, which also holds the shared-buffer window.
+    #[cfg(feature = "serial-console")]
+    stack_leaf: usize,
     /// The shared-buffer window, in the heap's leaf table, if the image left room.
     #[cfg(feature = "serial-console")]
     shared_base: Option<u64>,
@@ -183,47 +203,42 @@ impl TaskAddressSpace {
         self.stack + 1
     }
 
+    /// The frames that growing the heap by `count` pages takes: the pages
+    /// and the tables they add. None if the heap would leave its region.
+    pub fn heap_growth(&self, count: u64) -> Option<u64> {
+        let pages = self.heap.pages;
+        let end = pages
+            .checked_add(usize::try_from(count).ok()?)
+            .filter(|&end| end <= user::HEAP_REGION_PAGES)?;
+        Some((end - pages + heap_tables(end) - heap_tables(pages)) as u64)
+    }
+
+    /// Grow the heap by `count` zeroed pages and return the address of the
+    /// first. Only the region bounds the heap; the caller admits the frames
+    /// against the task's domain (ADR 0106).
     pub fn grow_heap(
         &mut self,
         count: u64,
         allocator: &mut FrameAllocator<'_>,
         window: &mut FrameWindow,
     ) -> Result<u64, u64> {
-        let count = usize::try_from(count).map_err(|_| user::TASK_BAD_ARGUMENT)?;
-        let end = self
-            .heap_pages
-            .checked_add(count)
-            .filter(|&pages| pages <= user::HEAP_MAX_PAGES)
-            .ok_or(user::TASK_BAD_ARGUMENT)?;
-        let base = self.heap_base + self.heap_pages as u64 * FRAME_SIZE;
+        self.heap_growth(count).ok_or(user::TASK_BAD_ARGUMENT)?;
+        let start = self.heap.pages;
+        let end = start + count as usize;
+        let base = user::HEAP_BASE + start as u64 * FRAME_SIZE;
         if count == 0 {
             return Ok(base);
         }
 
         let _exclusive = self.residency.edit().ok_or(user::TASK_BUSY)?;
-        let first = self.initial_frame_count() + self.heap_pages;
-        let (tables, rest) = self.frames.split_at_mut(first);
-        let slots = &mut rest[..count];
-        allocator.allocate_into(slots).ok_or(user::TASK_NO_MEMORY)?;
-        let prepared = slots
-            .iter_mut()
-            .try_for_each(|slot| initialize_bytes(window, slot, &[]));
-        let mapped = prepared.and_then(|()| {
-            let table = &mut tables[self.heap_leaf];
-            edit_leaf(
-                window,
-                table,
-                base,
-                addresses(slots, &mut [0; user::HEAP_MAX_PAGES]),
-                HEAP_FLAGS,
-                LeafEdit::Map,
-            )
-        });
-        if mapped.is_err() {
-            release_unmapped(allocator, slots.iter_mut().map(Option::take));
-            return Err(user::TASK_NO_MEMORY);
+        let pdpt = self.frames[1].as_ref().expect("task PDPT");
+        while self.heap.pages < end {
+            if self.heap.map_page(pdpt, allocator, window).is_none() {
+                // Return what this call mapped, so the heap is unchanged.
+                self.heap.release(pdpt, start, allocator, window);
+                return Err(user::TASK_NO_MEMORY);
+            }
         }
-        self.heap_pages = end;
         Ok(base)
     }
 
@@ -235,33 +250,18 @@ impl TaskAddressSpace {
     ) -> Result<u64, u64> {
         let count = usize::try_from(count).map_err(|_| user::TASK_BAD_ARGUMENT)?;
         let end = self
-            .heap_pages
+            .heap
+            .pages
             .checked_sub(count)
             .ok_or(user::TASK_BAD_ARGUMENT)?;
-        let base = self.heap_base + end as u64 * FRAME_SIZE;
+        let base = user::HEAP_BASE + end as u64 * FRAME_SIZE;
         if count == 0 {
             return Ok(base);
         }
 
         let _exclusive = self.residency.edit().ok_or(user::TASK_BUSY)?;
-        let first = self.initial_frame_count() + end;
-        let (tables, rest) = self.frames.split_at_mut(first);
-        let slots = &mut rest[..count];
-        edit_leaf(
-            window,
-            &mut tables[self.heap_leaf],
-            base,
-            addresses(slots, &mut [0; user::HEAP_MAX_PAGES]),
-            HEAP_FLAGS,
-            LeafEdit::Unmap,
-        )
-        .map_err(|_| user::TASK_INVALID_OPERATION)?;
-        self.heap_pages = end;
-        for slot in slots.iter_mut() {
-            // A mapped heap frame has already been validated by the scratch window.
-            initialize_bytes(window, slot, &[]).expect("scrub detached heap frame");
-        }
-        release_unmapped(allocator, slots.iter_mut().rev().map(Option::take));
+        let pdpt = self.frames[1].as_ref().expect("task PDPT");
+        self.heap.release(pdpt, end, allocator, window);
         Ok(base)
     }
 
@@ -281,7 +281,7 @@ impl TaskAddressSpace {
             .reserve(frames.len())
             .ok_or(user::TASK_NO_MEMORY)?;
         let address = base + first as u64 * FRAME_SIZE;
-        let table = &mut self.frames[self.heap_leaf];
+        let table = &mut self.frames[self.stack_leaf];
         if edit_leaf(
             window,
             table,
@@ -346,7 +346,7 @@ impl TaskAddressSpace {
         let first =
             usize::try_from(offset / FRAME_SIZE).map_err(|_| user::TASK_INVALID_OPERATION)?;
         let _exclusive = self.residency.edit().ok_or(user::TASK_BUSY)?;
-        let table = &mut self.frames[self.heap_leaf];
+        let table = &mut self.frames[self.stack_leaf];
         edit_leaf(
             window,
             table,
@@ -396,15 +396,25 @@ impl TaskAddressSpace {
 
     #[cfg(feature = "serial-console")]
     pub fn allocated_frames(&self) -> usize {
-        self.frames.iter().flatten().count()
+        self.frames.iter().flatten().count() + self.heap_frames()
+    }
+
+    /// The heap's pages and the tables that map them, which
+    /// [`Self::reclaim_frames`] returns before the frames it lists.
+    pub fn heap_frames(&self) -> usize {
+        self.heap.pages + heap_tables(self.heap.pages)
     }
 
     pub(crate) fn reclaim_frames(
-        self,
+        mut self,
         allocator: &mut FrameAllocator<'_>,
         window: &mut FrameWindow,
     ) -> [Option<u64>; MAX_TASK_FRAMES] {
         assert!(self.residency.is_retired());
+        // The heap goes first, so that the image, table and stack frames are
+        // the last returned, as the reuse checks expect.
+        let pdpt = self.frames[1].as_ref().expect("task PDPT");
+        self.heap.release(pdpt, 0, allocator, window);
         let addresses = self
             .frames
             .each_ref()
@@ -419,6 +429,120 @@ impl TaskAddressSpace {
             unsafe { allocator.release(mapped.into_physical()) }.expect("retired frame pool full");
         }
         addresses
+    }
+}
+
+/// A task's heap: its pages from `user::HEAP_BASE` on and the tables that
+/// map them. Only the page table entries record which frames these are
+/// (ADR 0106).
+struct Heap {
+    /// The heap region's directory table, linked into the PDPT while the
+    /// heap has a page. Its entries name the leaves, and theirs the pages.
+    directory: Option<PhysicalFrame>,
+    pages: usize,
+}
+
+impl Heap {
+    /// Map one zeroed page at the heap's end, with the directory and leaf
+    /// it needs. None if a frame is missing; nothing is then left half
+    /// mapped. The caller holds the root's edit guard or retired it.
+    fn map_page(
+        &mut self,
+        pdpt: &PhysicalFrame,
+        allocator: &mut FrameAllocator<'_>,
+        window: &mut FrameWindow,
+    ) -> Option<()> {
+        let page = self.pages;
+        if self.directory.is_none() {
+            let directory = zeroed_frame(allocator, window)?;
+            write_entry(
+                window,
+                pdpt,
+                HEAP_DIRECTORY_INDEX,
+                0,
+                directory.start() | BRANCH,
+            );
+            self.directory = Some(directory);
+        }
+        let directory = self.directory.as_ref().expect("linked heap directory");
+        let new_leaf = page.is_multiple_of(512);
+        let leaf = if new_leaf {
+            let Some(leaf) = zeroed_frame(allocator, window) else {
+                self.unlink_empty_directory(pdpt, allocator, window);
+                return None;
+            };
+            write_entry(window, directory, page / 512, 0, leaf.start() | BRANCH);
+            leaf
+        } else {
+            // SAFETY: The directory entry owns this leaf; the value is only
+            // a name for it and is dropped without being released.
+            unsafe { PhysicalFrame::from_owned(read_entry(window, directory, page / 512)) }
+        };
+        let Some(frame) = zeroed_frame(allocator, window) else {
+            if new_leaf {
+                write_entry(window, directory, page / 512, leaf.start() | BRANCH, 0);
+                release_scrubbed_frame(allocator, window, leaf);
+                self.unlink_empty_directory(pdpt, allocator, window);
+            }
+            return None;
+        };
+        // From here the leaf entry owns the page, and the directory the leaf.
+        write_entry(window, &leaf, page % 512, 0, frame.start() | HEAP_FLAGS);
+        self.pages += 1;
+        Some(())
+    }
+
+    /// Unmap, scrub and return the heap's pages from page `end` on, last
+    /// first, with every table they leave empty.
+    fn release(
+        &mut self,
+        pdpt: &PhysicalFrame,
+        end: usize,
+        allocator: &mut FrameAllocator<'_>,
+        window: &mut FrameWindow,
+    ) {
+        while self.pages > end {
+            let page = self.pages - 1;
+            let directory = self.directory.as_ref().expect("linked heap directory");
+            // SAFETY: The directory entry owns this leaf. The value names it
+            // until the leaf is released below or dropped unreleased.
+            let leaf =
+                unsafe { PhysicalFrame::from_owned(read_entry(window, directory, page / 512)) };
+            let address = read_entry(window, &leaf, page % 512);
+            write_entry(window, &leaf, page % 512, address | HEAP_FLAGS, 0);
+            // SAFETY: The leaf entry that owned this page was just cleared.
+            release_scrubbed_frame(allocator, window, unsafe {
+                PhysicalFrame::from_owned(address)
+            });
+            if page.is_multiple_of(512) {
+                write_entry(window, directory, page / 512, leaf.start() | BRANCH, 0);
+                release_scrubbed_frame(allocator, window, leaf);
+            }
+            self.pages = page;
+        }
+        self.unlink_empty_directory(pdpt, allocator, window);
+    }
+
+    /// Unlink and return the heap directory once the heap has no page.
+    fn unlink_empty_directory(
+        &mut self,
+        pdpt: &PhysicalFrame,
+        allocator: &mut FrameAllocator<'_>,
+        window: &mut FrameWindow,
+    ) {
+        if self.pages != 0 {
+            return;
+        }
+        if let Some(directory) = self.directory.take() {
+            write_entry(
+                window,
+                pdpt,
+                HEAP_DIRECTORY_INDEX,
+                directory.start() | BRANCH,
+                0,
+            );
+            release_scrubbed_frame(allocator, window, directory);
+        }
     }
 }
 
@@ -469,7 +593,6 @@ pub struct TaskTemplate<'a> {
     elf: UserElf<'a>,
     tables: UserTables,
     writable_pages: usize,
-    heap_base: u64,
 }
 
 impl<'a> TaskTemplate<'a> {
@@ -480,7 +603,6 @@ impl<'a> TaskTemplate<'a> {
         elf: UserElf<'a>,
     ) -> Result<Self, &'static str> {
         let tables = UserTables::for_elf(&elf);
-        let heap_base = elf.heap_base().ok_or("no room for a user heap")?;
         let writable_pages = elf
             .segments()
             .filter(|s| s.permission == Permission::Write)
@@ -510,7 +632,6 @@ impl<'a> TaskTemplate<'a> {
             elf,
             tables,
             writable_pages,
-            heap_base,
         })
     }
 
@@ -525,9 +646,9 @@ impl<'a> TaskTemplate<'a> {
         let mut template = TaskTemplate::load(self.upper, window, allocator, elf)?;
         match template.allocate_with_stack(allocator, window, Some(arguments)) {
             Ok(mut task) => {
-                // Leave the entire heap reservation between the private image
-                // and its executable pages. Retirement owns both.
-                let first = task.initial_frame_count() + user::HEAP_MAX_PAGES;
+                // The executable pages follow the private image; the heap
+                // has its own region. Retirement owns both.
+                let first = task.initial_frame_count();
                 for (slot, frame) in task.frames[first..]
                     .iter_mut()
                     .zip(template.shared.iter_mut().filter_map(Option::take))
@@ -587,10 +708,13 @@ impl<'a> TaskTemplate<'a> {
             residency: Residency::new(),
             stack,
             data: (self.writable_pages != 0).then_some(data_start),
-            heap_base: self.heap_base,
-            heap_pages: 0,
-            // The stack was the first region recorded, and the heap is in its leaf.
-            heap_leaf: 2 + self.tables.directory_count,
+            heap: Heap {
+                directory: None,
+                pages: 0,
+            },
+            // The stack was the first region recorded.
+            #[cfg(feature = "serial-console")]
+            stack_leaf: 2 + self.tables.directory_count,
             #[cfg(feature = "serial-console")]
             shared_base: self.elf.shared_base(),
             #[cfg(feature = "serial-console")]
@@ -689,6 +813,7 @@ impl<'a> TaskTemplate<'a> {
     }
 }
 
+#[cfg(feature = "serial-console")]
 enum LeafEdit {
     Map,
     Unmap,
@@ -705,22 +830,10 @@ fn shared_flags(writable: bool) -> u64 {
     }
 }
 
-/// Write the physical addresses of reserved frames for `edit_leaf` and
-/// return exactly one address per frame.
-fn addresses<'a>(
-    frames: &[Option<PhysicalFrame>],
-    buffer: &'a mut [u64; user::HEAP_MAX_PAGES],
-) -> &'a [u64] {
-    let addresses = &mut buffer[..frames.len()];
-    for (index, address) in addresses.iter_mut().enumerate() {
-        *address = frame_address(frames, index);
-    }
-    addresses
-}
-
 /// Map or unmap consecutive pages of the stack's leaf table. `frames` holds
-/// the physical address of each page, at most `HEAP_MAX_PAGES` of them. Every
+/// the physical address of each page, at most `buffers::MAX_PAGES` of them. Every
 /// entry is checked before any changes.
+#[cfg(feature = "serial-console")]
 fn edit_leaf(
     window: &mut FrameWindow,
     slot: &mut Option<PhysicalFrame>,
@@ -729,14 +842,13 @@ fn edit_leaf(
     flags: u64,
     edit: LeafEdit,
 ) -> Result<(), &'static str> {
-    const _: () = assert!(buffers::MAX_PAGES <= user::HEAP_MAX_PAGES);
-    let frame = slot.take().expect("missing stack and heap table");
+    let frame = slot.take().expect("missing stack leaf table");
     // SAFETY: This frame is the initialized, owned leaf of the inactive task root.
     // The scratch mapping must retain the stack and any previously mapped pages.
     let mut table = unsafe { WindowFrame::from_initialized(frame) };
     let result = window.with_frame(&mut table, |mapped| {
         let first = table_index(base, 12);
-        let mut replacement = [0; user::HEAP_MAX_PAGES];
+        let mut replacement = [0; buffers::MAX_PAGES];
         let entries = &mut replacement[..frames.len()];
         for (index, entry) in entries.iter_mut().enumerate() {
             let actual = mapped.read_word(first + index)?;
@@ -812,6 +924,75 @@ fn release_unmapped(
         // SAFETY: No live mapping references these frames and all scratch guards have dropped.
         unsafe { allocator.release(frame) }.expect("unmapped frames exceed recycled pool");
     }
+}
+
+/// The flags of a user table entry that names a lower table.
+const BRANCH: u64 = PRESENT | WRITE | USER;
+
+/// Take one frame and zero it through the window.
+fn zeroed_frame(
+    allocator: &mut FrameAllocator<'_>,
+    window: &mut FrameWindow,
+) -> Option<PhysicalFrame> {
+    let mut slot = [None];
+    allocator.allocate_into(&mut slot)?;
+    if initialize_bytes(window, &mut slot[0], &[]).is_err() {
+        release_unmapped(allocator, slot);
+        return None;
+    }
+    slot[0].take()
+}
+
+/// Scrub a frame that no entry maps any more and return it.
+fn release_scrubbed_frame(
+    allocator: &mut FrameAllocator<'_>,
+    window: &mut FrameWindow,
+    frame: PhysicalFrame,
+) {
+    let mut slot = Some(frame);
+    // The frame was mapped through the window before, so the scrub cannot fail.
+    initialize_bytes(window, &mut slot, &[]).expect("scrub detached frame");
+    release_unmapped(allocator, [slot]);
+}
+
+/// The frame address in entry `index` of the initialized table `table`.
+fn read_entry(window: &mut FrameWindow, table: &PhysicalFrame, index: usize) -> u64 {
+    // SAFETY: The table is an initialized frame that the caller owns; this
+    // second name for it lives only for the read and is never released.
+    let mut mapped =
+        unsafe { WindowFrame::from_initialized(PhysicalFrame::from_owned(table.start())) };
+    window
+        .with_frame(&mut mapped, |page| page.read_word(index))
+        .and_then(|word| word)
+        .expect("readable table entry")
+        & ADDRESS_MASK
+}
+
+/// Replace entry `index` of the initialized table `table`, which must hold
+/// `expected` apart from the accessed and dirty bits the CPU may set.
+fn write_entry(
+    window: &mut FrameWindow,
+    table: &PhysicalFrame,
+    index: usize,
+    expected: u64,
+    value: u64,
+) {
+    // SAFETY: As in `read_entry`; the caller owns the table and the frames
+    // its entries name, and the task is not running on any CPU.
+    let mut mapped =
+        unsafe { WindowFrame::from_initialized(PhysicalFrame::from_owned(table.start())) };
+    window
+        .with_frame(&mut mapped, |page| {
+            let actual = page.read_word(index)?;
+            assert_eq!(
+                actual & !(ACCESSED | DIRTY),
+                expected,
+                "unexpected table entry"
+            );
+            page.write_word(index, value)
+        })
+        .and_then(|written| written)
+        .expect("writable table entry");
 }
 
 fn page_bytes(bytes: &[u8], page: usize) -> &[u8] {

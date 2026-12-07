@@ -6,7 +6,12 @@ pub const STACK_GUARD: u64 = DATA_BASE + FRAME_SIZE;
 pub const STACK_BASE: u64 = STACK_GUARD + FRAME_SIZE;
 pub const STACK_TOP: u64 = STACK_BASE + FRAME_SIZE;
 pub const SMALL_PAGE_TABLE_SPAN: u64 = 512 * FRAME_SIZE;
-pub const HEAP_MAX_PAGES: usize = 16;
+/// The start of every task's heap region, the third GiB of the address
+/// space. Its directory and leaf tables are allocated as the heap grows,
+/// and only the domain's frame quota bounds the growth (ADR 0106).
+pub const HEAP_BASE: u64 = 0x8000_0000;
+/// The pages of the heap region: one GiB, one directory table.
+pub const HEAP_REGION_PAGES: usize = 512 * 512;
 pub const EXTENDED_TEXT_BASE: u64 = 0x41_0000;
 pub const EXTENDED_DATA_BASE: u64 = 0x41_4000;
 

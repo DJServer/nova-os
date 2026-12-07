@@ -907,11 +907,13 @@ pub fn test_shell(disk: &Path) -> Result<()> {
     {
         return Err("general ELF or heap resize did not complete successfully".into());
     }
-    verify_reclaimed_frames(&completed, 2, root, Some(task.root), 13)?;
+    // A heap page left at exit returns with its directory and leaf
+    // (ADR 0106): 12 fixed frames, the page and 2 tables.
+    verify_reclaimed_frames(&completed, 2, root, Some(task.root), 15)?;
     for (offset, error, address, frames) in [
-        (7, 0x15, nova_abi::user::STACK_TOP, 13),
-        (8, 0x4, nova_abi::user::STACK_TOP + nova_abi::FRAME_SIZE, 13),
-        (9, 0x4, nova_abi::user::STACK_TOP, 12),
+        (7, 0x15, nova_abi::user::HEAP_BASE, 15),
+        (8, 0x4, nova_abi::user::HEAP_BASE + nova_abi::FRAME_SIZE, 15),
+        (9, 0x4, nova_abi::user::HEAP_BASE, 12),
     ] {
         let trace =
             guest.command_at_prompt(SHELL_PROMPT, b"run fault.elf\r", commands.len() + offset)?;

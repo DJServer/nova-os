@@ -754,14 +754,20 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
             }
             return result;
         }
-        // The heap grows by exactly `pages` frames, which the domain must
-        // admit first.
+        // The heap grows by its pages and the tables they add, which the
+        // domain must admit first; nothing else bounds it (ADR 0106).
         #[cfg(feature = "serial-console")]
-        runtime.domains.admit(
-            nova_abi::domains::Resource::Frames,
-            domains::domain_of(&runtime.tasks, index),
-            pages,
-        )?;
+        let admitted = {
+            let frames = task
+                .heap_growth(pages)
+                .ok_or(nova_abi::user::TASK_BAD_ARGUMENT)?;
+            runtime.domains.admit(
+                nova_abi::domains::Resource::Frames,
+                domains::domain_of(&runtime.tasks, index),
+                frames,
+            )?;
+            frames
+        };
         let task = runtime
             .tasks
             .space_mut(index)
@@ -772,9 +778,14 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
         #[cfg(feature = "serial-console")]
         {
             let after = task.allocated_frames() as u64;
+            // The admission covered exactly the frames a growth takes.
+            assert!(
+                result.is_err() || after - before == admitted,
+                "heap growth took frames its domain did not admit"
+            );
             let returned = programs.allocator.recycled_frames();
             runtime.expected_returned_frames += if result.is_ok() {
-                pages as usize - (recycled - returned)
+                (after - before) as usize - (recycled - returned)
             } else {
                 returned - recycled
             };
@@ -1164,9 +1175,10 @@ fn reclaim(serial: &mut Serial, index: usize) {
     let retired = task.root();
     assert_ne!(retired, active);
     let initial_frames = task.initial_frame_count();
+    let heap_frames = task.heap_frames();
     let programs = &mut runtime.programs;
     let addresses = task.reclaim_frames(&mut programs.allocator, &mut programs.window);
-    let count = addresses.iter().flatten().count();
+    let count = addresses.iter().flatten().count() + heap_frames;
     // The task's domain was charged exactly the frames it returned.
     #[cfg(feature = "serial-console")]
     runtime
@@ -1184,6 +1196,8 @@ fn reclaim(serial: &mut Serial, index: usize) {
     )
     .unwrap();
     if cfg!(feature = "smoke") {
+        // The heap's frames were scrubbed as they returned, before the
+        // listed frames that verify_recycled takes back.
         verify_recycled(runtime, addresses);
         writeln!(serial, "Task {id} reuse: {count} zeroed frames").unwrap();
     }

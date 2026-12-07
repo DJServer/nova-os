@@ -8,12 +8,17 @@ use core::{
 };
 use nova_abi::{
     FRAME_SIZE,
-    user::{HEAP_MAX_PAGES, TASK_CONTROL_VECTOR, TASK_HEAP_GROW, TASK_HEAP_SHRINK, TASK_OK},
+    user::{TASK_CONTROL_VECTOR, TASK_HEAP_GROW, TASK_HEAP_SHRINK, TASK_OK},
 };
+
+/// The heap pages this allocator manages. The kernel bounds a task's heap
+/// only by its domain's frames (ADR 0106); this runtime keeps a small
+/// fixed bitmap.
+pub const RUNTIME_HEAP_PAGES: usize = 16;
 
 const BLOCK_BYTES: usize = 64;
 const PAGE_BYTES: usize = FRAME_SIZE as usize;
-const BLOCK_COUNT: usize = PAGE_BYTES * HEAP_MAX_PAGES / BLOCK_BYTES;
+const BLOCK_COUNT: usize = PAGE_BYTES * RUNTIME_HEAP_PAGES / BLOCK_BYTES;
 const BITMAP_WORDS: usize = BLOCK_COUNT / u64::BITS as usize;
 const _: () = assert!(BLOCK_COUNT.is_multiple_of(u64::BITS as usize));
 

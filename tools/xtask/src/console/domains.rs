@@ -236,7 +236,7 @@ fn verify(trace: &str) -> Result<()> {
         trace,
         &[
             "Domain spawn: task=5 domain=3",
-            "Domains: the adversary grew 3 heap pages before memory ran out.",
+            "Domains: the adversary grew 1 heap pages before memory ran out.",
             "Task cancel: id=5",
         ],
     )?;
@@ -255,6 +255,10 @@ fn verify(trace: &str) -> Result<()> {
 /// The frame of a supervised task's capability table, charged to its domain
 /// beside its address space (ADR 0100).
 const TABLE: u64 = 1;
+
+/// The heap directory and leaf that map tenant C's 3 heap pages, charged
+/// beside them (ADR 0106).
+const HEAP_TABLES: u64 = 2;
 
 /// The record page of a shared buffer, charged to its creator's domain
 /// beside the buffer's pages (ADR 0101).
@@ -304,7 +308,7 @@ fn verify_frames(trace: &str) -> Result<()> {
         .rfind("Task 5 reclaim: ")
         .ok_or("missing tenant C's reclaim")?;
     let reclaimed_c = number_after(&before_c[reclaim_c..], "Task 5 reclaim: ", " frames=")?;
-    if tenant_c != reclaimed_a + 3 + TABLE + TASK_RECORD
+    if tenant_c != reclaimed_a + 3 + HEAP_TABLES + TABLE + TASK_RECORD
         || destroyed_c != tenant_c
         || reclaimed_c + TABLE + TASK_RECORD != tenant_c
     {

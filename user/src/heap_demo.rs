@@ -2,8 +2,11 @@ extern crate alloc;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::hint::black_box;
-use nova_abi::{FRAME_SIZE, user::HEAP_MAX_PAGES};
-use nova_user::{console, heap::HeapAllocator};
+use nova_abi::FRAME_SIZE;
+use nova_user::{
+    console,
+    heap::{HeapAllocator, RUNTIME_HEAP_PAGES},
+};
 
 #[global_allocator]
 static HEAP: HeapAllocator = HeapAllocator;
@@ -43,7 +46,7 @@ fn exercise() -> bool {
         values.push(black_box(value));
     }
     let mut oversized = Vec::<u8>::new();
-    let limit = HEAP_MAX_PAGES * FRAME_SIZE as usize;
+    let limit = RUNTIME_HEAP_PAGES * FRAME_SIZE as usize;
     oversized.try_reserve_exact(limit + 1).is_err()
         && values.iter().copied().eq(0..1300)
         && aligned.0 == 29

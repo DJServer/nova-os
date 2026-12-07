@@ -69,15 +69,23 @@ fn verify(trace: &str) -> Result<()> {
             "Task cancel: id=65",
             "Domain destroy: id=65 domains=1 tasks=1 frames=15",
             "Tenants: teardown cancelled 65 tasks and returned ",
+            // A tenant's heap grows past the former 16-page constant until
+            // its domain's limit of 1024 frames: its task's 12 frames, a
+            // directory, two leaves and 1009 pages (ADR 0106).
+            "Domain spawn: task=67 domain=2",
+            "Tenants: the grower's heap reached 1009 pages and 3 tables in 1024 of 1024 frames.",
+            "Task cancel: id=67",
+            "Domain destroy: id=2 domains=1 tasks=1 frames=1024",
+            "Tenants: the grower's teardown returned 1025 frames; the root holds ",
         ],
     )?;
     // Every tenant answered, every one held a running task in its own paged
     // slot, and every tenant and the adversary were torn down.
     let checks = [
         ("Mailbox receive: ", 2 * TENANTS),
-        ("Domain spawn: ", TENANTS + 1),
-        ("Task cancel: ", TENANTS + 1),
-        ("Domain destroy: ", TENANTS + 1),
+        ("Domain spawn: ", TENANTS + 2),
+        ("Task cancel: ", TENANTS + 2),
+        ("Domain destroy: ", TENANTS + 2),
         ("Mailbox create: ", 3 * TENANTS + free),
         ("Mailbox destroy: ", 3 * TENANTS + free),
     ];
