@@ -3,11 +3,14 @@
 //! tenants with a subdomain, starts tasks in them, destroys a tenant with a
 //! running task and checks that each tenant reaches only its own domain.
 //! It also reads the frames charged to each domain as tasks start, grow
-//! their heaps and end and as buffers come and go (ADR 0095).
+//! their heaps and end and as buffers come and go (ADR 0095). Finally it
+//! guarantees a victim tenant memory, lets an adversary take every other
+//! frame and checks that the victim still gets its guarantee (ADR 0096).
 //!
 //! The same image runs as a tenant task: `spin` yields until it is
-//! cancelled, `heap` grows its heap and then spins, and `tenant` probes
-//! what its member capability allows.
+//! cancelled, `heap` grows its heap and then spins, `hog` grows its heap
+//! until memory runs out and then spins, `victim` allocates its domain's
+//! guarantee, and `tenant` probes what its member capability allows.
 
 #![no_std]
 #![no_main]
@@ -15,11 +18,14 @@
 use core::fmt::Write;
 use nova_abi::{
     domains::rights,
-    user::{TASK_BUSY, TASK_CANCELLED, TASK_DENIED, TASK_EXITED, TASK_NOT_FOUND},
+    user::{
+        TASK_BAD_ARGUMENT, TASK_BUSY, TASK_CANCELLED, TASK_DENIED, TASK_EXITED, TASK_NO_MEMORY,
+        TASK_NOT_FOUND, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
+    },
 };
 use nova_user::{
     console::Console,
-    domain::{self, Memory, Usage},
+    domain::{self, Memory, Quotas, Usage},
     process::{self, Args},
 };
 
@@ -34,6 +40,8 @@ fn main(args: Args<'_>) -> u64 {
     let result = match args.arguments() {
         ["spin"] => spin(),
         ["heap"] => heap(),
+        ["hog"] => hog(),
+        ["victim"] => victim(),
         ["tenant"] => tenant(),
         [] => supervise(),
         _ => Err("unknown role"),
@@ -70,6 +78,12 @@ fn memory(slot: u64, what: &'static str) -> Result<Memory, &'static str> {
 const HEAP_PAGES: u64 = 3;
 /// Pages of the supervisor's shared buffer.
 const BUFFER_PAGES: u64 = 2;
+/// The victim tenant's memory guarantee and limit, in frames.
+const VICTIM_FRAMES: u64 = 20;
+
+fn quotas(slot: u64, what: &'static str) -> Result<Quotas, &'static str> {
+    expect(domain::quotas(slot), what)
+}
 
 fn supervise() -> Result<(), &'static str> {
     // The supervisor runs in the system domain, below the root.
@@ -190,6 +204,7 @@ fn supervise() -> Result<(), &'static str> {
         Console,
         "Domains: the root is permanent; only the system domain remains."
     );
+    guarantees(start)?;
     let end = memory(ROOT, "read the root's frames at the end")?;
     let _ = writeln!(Console, "Domains: root holds {} frames again.", end.total);
     if end != start {
@@ -203,6 +218,156 @@ fn spin() -> Result<(), &'static str> {
     loop {
         domain::yield_now();
     }
+}
+
+/// Guarantee a victim memory, let an adversary take every other frame and
+/// check that the victim still gets its guarantee (ADR 0096). `start` is
+/// what the supervisor's own tasks hold, which the system domain is
+/// guaranteed.
+fn guarantees(start: Memory) -> Result<(), &'static str> {
+    let root = quotas(ROOT, "read the root's quotas")?;
+    let capacity = root.limit;
+    let _ = writeln!(
+        Console,
+        "Domains: the tree holds at most {capacity} frames."
+    );
+    if root.guarantee != capacity || capacity < start.total + VICTIM_FRAMES {
+        return Err("the root's quotas are not the capacity");
+    }
+    let (victim, _) = expect(domain::create(ROOT), "create the victim")?;
+    let (adversary, _) = expect(domain::create(ROOT), "create the adversary")?;
+    let defaults = quotas(adversary, "read a new domain's quotas")?;
+    if (defaults.guarantee, defaults.limit) != (0, capacity) {
+        return Err("a new domain has the wrong defaults");
+    }
+    refused(
+        domain::configure(victim, VICTIM_FRAMES + 1, VICTIM_FRAMES),
+        TASK_BAD_ARGUMENT,
+        "a guarantee above its limit was accepted",
+    )?;
+    expect(
+        domain::configure(victim, VICTIM_FRAMES, VICTIM_FRAMES),
+        "guarantee the victim",
+    )?;
+    // The system domain and the victim leave this much to guarantee.
+    let spare = capacity - start.total - VICTIM_FRAMES;
+    refused(
+        domain::configure(adversary, spare + 1, capacity),
+        TASK_OVERCOMMIT,
+        "an unbackable guarantee was accepted",
+    )?;
+    refused(
+        domain::configure(adversary, 0, capacity + 1),
+        TASK_OVERCOMMIT,
+        "a limit above the root's was accepted",
+    )?;
+    refused(
+        domain::configure(ROOT, 0, capacity),
+        TASK_DENIED,
+        "the root was configured",
+    )?;
+    let _ = writeln!(
+        Console,
+        "Domains: the victim is guaranteed {VICTIM_FRAMES} frames; {spare} remain to guarantee."
+    );
+
+    // The adversary takes every frame that no guarantee reserves.
+    let hog = expect(domain::spawn(adversary, "hog"), "spawn the adversary")?;
+    let full = capacity - VICTIM_FRAMES;
+    let mut used = memory(ROOT, "read the root's frames")?;
+    for _ in 0..1000 {
+        if used.total == full {
+            break;
+        }
+        domain::yield_now();
+        used = memory(ROOT, "read the root's frames")?;
+    }
+    let taken = memory(adversary, "read the adversary's frames")?.total;
+    let _ = writeln!(
+        Console,
+        "Domains: the adversary holds {taken} frames; only the victim's guarantee is free."
+    );
+    if used.total != full {
+        return Err("the adversary did not take the unreserved frames");
+    }
+    // Above its own guarantee, the system domain gets nothing either, and
+    // a second adversary task cannot start. Its address space returns.
+    refused(
+        domain::create_buffer(1),
+        TASK_NO_MEMORY,
+        "a buffer took a reserved frame",
+    )?;
+    refused(
+        domain::spawn(adversary, "spin"),
+        TASK_NO_MEMORY,
+        "a task started in reserved frames",
+    )?;
+    if memory(ROOT, "read the root after the refusals")?.total != full {
+        return Err("a refused request kept frames");
+    }
+
+    // The victim still allocates its whole guarantee.
+    let task = expect(domain::spawn(victim, "victim"), "spawn the victim")?;
+    if expect(domain::wait(task), "wait for the victim")? != TASK_EXITED {
+        return Err("the victim did not get its guarantee");
+    }
+    let (tasks, _) = expect(domain::destroy(adversary), "destroy the adversary")?;
+    if tasks != 1 || expect(domain::wait(hog), "collect the adversary")? != TASK_CANCELLED {
+        return Err("the adversary was not torn down");
+    }
+    expect(domain::destroy(victim), "destroy the victim")?;
+
+    // Teardown returned both domains' guarantees and frames.
+    let (whole, _) = expect(domain::create(ROOT), "create a tenant for the rest")?;
+    expect(
+        domain::configure(whole, capacity - start.total, capacity),
+        "guarantee everything but the system domain",
+    )?;
+    expect(domain::destroy(whole), "destroy that tenant")?;
+    let _ = writeln!(Console, "Domains: teardown returned every guarantee.");
+    Ok(())
+}
+
+/// Grow the heap a page at a time until memory runs out, then hold it.
+fn hog() -> Result<(), &'static str> {
+    let mut pages = 0;
+    let status = loop {
+        match domain::grow_heap(1) {
+            Ok(_) => pages += 1,
+            Err(status) => break status,
+        }
+    };
+    let _ = writeln!(
+        Console,
+        "Domains: the adversary grew {pages} heap pages before memory ran out."
+    );
+    if status != TASK_NO_MEMORY {
+        return Err("the adversary stopped for the wrong reason");
+    }
+    spin()
+}
+
+/// Allocate the whole guarantee of the own domain, then meet its limit.
+fn victim() -> Result<(), &'static str> {
+    let own = quotas(OWN, "read the own quotas")?;
+    let held = memory(OWN, "read the own frames")?.total;
+    for _ in held..own.guarantee {
+        expect(domain::grow_heap(1), "grow within the guarantee")?;
+    }
+    let total = memory(OWN, "read the own frames")?.total;
+    refused(
+        domain::grow_heap(1),
+        TASK_OVER_LIMIT,
+        "the victim passed its limit",
+    )?;
+    let _ = writeln!(
+        Console,
+        "Domains: the victim allocated its guarantee of {total} frames, then met its limit."
+    );
+    if total != own.guarantee || own.limit != own.guarantee {
+        return Err("the victim's frames do not match its guarantee");
+    }
+    Ok(())
 }
 
 /// Grow the heap, which charges the tenant's domain, then spin.
@@ -244,6 +409,19 @@ fn tenant() -> Result<(), &'static str> {
     if usage(OWN, "query after the subdomain")?.domains != 2 {
         return Err("the subdomain is not below the tenant");
     }
+    // It may limit that subdomain, but not guarantee it frames that its
+    // own domain is not guaranteed, nor configure its own domain.
+    expect(domain::configure(child, 0, 1), "limit the tenant subdomain")?;
+    refused(
+        domain::configure(child, 1, 1),
+        TASK_OVERCOMMIT,
+        "a tenant guaranteed what it does not have",
+    )?;
+    refused(
+        domain::configure(OWN, 0, 1),
+        TASK_DENIED,
+        "a tenant configured its own domain",
+    )?;
     expect(domain::destroy(child), "destroy the tenant subdomain")?;
     // Its capability slots and the domain table are bounded.
     let mut created = [0; 4];

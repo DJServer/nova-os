@@ -153,6 +153,10 @@ impl Report {
 
 fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Report), u64> {
     let pages = buffers::pages(pages).ok_or(TASK_BAD_ARGUMENT)?;
+    // The creator's domain pays for the buffer however many tasks map it,
+    // so it must admit the pages first.
+    let domain = runtime.domains.domain_of(owner);
+    runtime.domains.admit(domain, pages as u64)?;
     let entry = runtime
         .buffers
         .entries
@@ -190,8 +194,6 @@ fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Repor
     let reused = recycled - programs.allocator.recycled_frames();
     // Every frame returns to the pool when the buffer is freed.
     runtime.expected_returned_frames += pages - reused;
-    // The creator's domain pays for the buffer however many tasks map it.
-    let domain = runtime.domains.domain_of(owner);
     runtime.domains.charge(domain, pages as u64);
     runtime.buffers.entries[entry] = Some(Buffer {
         owner,

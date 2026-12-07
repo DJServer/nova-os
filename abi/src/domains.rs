@@ -21,7 +21,9 @@ pub mod rights {
     pub const SPAWN: u8 = 4;
     /// Destroy the domain with everything in it.
     pub const DESTROY: u8 = 8;
-    pub const ALL: u8 = READ | CREATE | SPAWN | DESTROY;
+    /// Set the domain's guarantees and limits (ADR 0096).
+    pub const CONFIGURE: u8 = 16;
+    pub const ALL: u8 = READ | CREATE | SPAWN | DESTROY | CONFIGURE;
     /// The rights a task receives for its own domain: it may use and divide
     /// it, but not destroy it.
     pub const MEMBER: u8 = READ | CREATE | SPAWN;
@@ -107,6 +109,16 @@ impl Domains {
         Ok(self
             .id(node.parent)
             .expect("a live domain's parent is live"))
+    }
+
+    /// The parent slot of live slot `index`; the root is its own parent.
+    pub fn parent_index(&self, index: usize) -> Option<usize> {
+        Some(self.nodes.get(index)?.as_ref()?.parent)
+    }
+
+    /// Whether slot `index` holds a live domain.
+    pub fn occupied(&self, index: usize) -> bool {
+        self.nodes.get(index).is_some_and(Option::is_some)
     }
 
     /// Create a child of `parent`.
@@ -303,4 +315,192 @@ impl Ledger {
             .map(|index| self.frames[index])
             .sum()
     }
+}
+
+/// Why a memory request or setting was refused (ADR 0096).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryError {
+    /// A guarantee above its limit.
+    Invalid,
+    /// The domain or a domain above it would pass its limit.
+    Limit,
+    /// No free frame is left outside the unused guarantees of others.
+    Unavailable,
+    /// The parent cannot back the setting, or it is below what the domain
+    /// or its children already hold.
+    Overcommit,
+}
+
+/// Memory guarantees and limits of each domain slot, in frames (ADR 0096).
+///
+/// The root's guarantee and limit are the capacity: every frame the domain
+/// tree may hold. A domain's children's guarantees are carved out of its
+/// own and never sum above it. Frames that guarantees reserve and nobody
+/// uses yet stay free for their domain, so the allocator admits a charge
+/// only while the frames in use and the unused reservations fit in the
+/// capacity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Quotas {
+    guarantee: [u64; MAX_DOMAINS],
+    limit: [u64; MAX_DOMAINS],
+}
+
+impl Quotas {
+    /// The quotas of a new tree with `capacity` frames, whose system
+    /// domain is guaranteed `system` of them.
+    pub const fn new(capacity: u64, system: u64) -> Self {
+        assert!(system <= capacity);
+        let mut guarantee = [0; MAX_DOMAINS];
+        let mut limit = [0; MAX_DOMAINS];
+        guarantee[ROOT] = capacity;
+        limit[ROOT] = capacity;
+        guarantee[SYSTEM] = system;
+        limit[SYSTEM] = capacity;
+        Self { guarantee, limit }
+    }
+
+    /// Every frame the tree may hold.
+    pub fn capacity(&self) -> u64 {
+        self.limit[ROOT]
+    }
+
+    pub fn guarantee(&self, index: usize) -> u64 {
+        self.guarantee[index]
+    }
+
+    pub fn limit(&self, index: usize) -> u64 {
+        self.limit[index]
+    }
+
+    /// Give the new domain in slot `index` no guarantee and its parent's
+    /// limit.
+    pub fn adopt(&mut self, tree: &Domains, index: usize) {
+        let parent = tree.parent_index(index).expect("an adopted domain is live");
+        self.guarantee[index] = 0;
+        self.limit[index] = self.limit[parent];
+    }
+
+    /// The frames that guarantees reserve and their domains do not use,
+    /// with `extra` frames charged to slot `at`.
+    pub fn reserved(&self, tree: &Domains, ledger: &Ledger, at: usize, extra: u64) -> u64 {
+        let mut unused = 0;
+        for child in children(tree, ROOT) {
+            self.spill(tree, ledger, child, at, extra, &mut unused);
+        }
+        unused
+    }
+
+    /// The frames that slot `index` and its subtree use beyond what their
+    /// guarantees cover, which fall to the parent. Adds the unused part of
+    /// each guarantee to `unused`.
+    fn spill(
+        &self,
+        tree: &Domains,
+        ledger: &Ledger,
+        index: usize,
+        at: usize,
+        extra: u64,
+        unused: &mut u64,
+    ) -> u64 {
+        let mut carved = 0;
+        let mut demand = ledger.own(index) + if index == at { extra } else { 0 };
+        for child in children(tree, index) {
+            carved += self.guarantee[child];
+            demand += self.spill(tree, ledger, child, at, extra, unused);
+        }
+        // The part of the guarantee not carved out for children covers the
+        // domain's own frames and what its children spill.
+        let pool = self.guarantee[index] - carved;
+        *unused += pool.saturating_sub(demand);
+        demand.saturating_sub(pool)
+    }
+
+    /// Whether the frames in use and the unused reservations fit.
+    pub fn fits(&self, tree: &Domains, ledger: &Ledger, at: usize, extra: u64) -> bool {
+        ledger.total(u32::MAX) + extra + self.reserved(tree, ledger, at, extra) <= self.capacity()
+    }
+
+    /// Admit `frames` more frames for slot `index`: within the limit of the
+    /// domain and every domain above it, and either from its own or an
+    /// ancestor's unused guarantee or from frames no guarantee reserves.
+    pub fn admit(
+        &self,
+        tree: &Domains,
+        ledger: &Ledger,
+        index: usize,
+        frames: u64,
+    ) -> Result<(), MemoryError> {
+        let mut current = index;
+        for _ in 0..MAX_DOMAINS {
+            let id = tree.id(current).expect("a charged domain is live");
+            let set = tree.subtree(id).expect("a live domain has a subtree");
+            if ledger.total(set) + frames > self.limit[current] {
+                return Err(MemoryError::Limit);
+            }
+            if current == ROOT {
+                break;
+            }
+            current = tree
+                .parent_index(current)
+                .expect("a live domain has a parent");
+        }
+        if self.fits(tree, ledger, index, frames) {
+            Ok(())
+        } else {
+            Err(MemoryError::Unavailable)
+        }
+    }
+
+    /// Set slot `index`'s guarantee and limit. The guarantee must come out
+    /// of the parent's uncarved guarantee and be backed by frames that are
+    /// free now. The limit may not pass the parent's, fall below a child's
+    /// or fall below what the subtree holds.
+    pub fn configure(
+        &mut self,
+        tree: &Domains,
+        ledger: &Ledger,
+        index: usize,
+        guarantee: u64,
+        limit: u64,
+    ) -> Result<(), MemoryError> {
+        assert!(index != ROOT, "the root's quotas are the capacity");
+        if guarantee > limit {
+            return Err(MemoryError::Invalid);
+        }
+        let parent = tree
+            .parent_index(index)
+            .expect("a configured domain is live");
+        let siblings: u64 = children(tree, parent)
+            .filter(|&child| child != index)
+            .map(|child| self.guarantee[child])
+            .sum();
+        let carved: u64 = children(tree, index)
+            .map(|child| self.guarantee[child])
+            .sum();
+        let id = tree.id(index).expect("a configured domain is live");
+        let held = ledger.total(tree.subtree(id).expect("a live domain has a subtree"));
+        if limit > self.limit[parent]
+            || siblings + guarantee > self.guarantee[parent]
+            || carved > guarantee
+            || children(tree, index).any(|child| self.limit[child] > limit)
+            || held > limit
+        {
+            return Err(MemoryError::Overcommit);
+        }
+        let old = *self;
+        self.guarantee[index] = guarantee;
+        self.limit[index] = limit;
+        if !self.fits(tree, ledger, index, 0) {
+            *self = old;
+            return Err(MemoryError::Overcommit);
+        }
+        Ok(())
+    }
+}
+
+/// The live children of slot `parent`.
+fn children(tree: &Domains, parent: usize) -> impl Iterator<Item = usize> + '_ {
+    (0..MAX_DOMAINS).filter(move |&index| {
+        index != ROOT && tree.parent_index(index) == Some(parent) && tree.occupied(index)
+    })
 }

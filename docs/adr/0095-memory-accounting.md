@@ -1,6 +1,6 @@
 # ADR 0095 — Memory accounting
 
-[ADR 0093](0093-tenant-resource-model.md) charges every frame to exactly one resource domain, and [ADR 0094](0094-resource-domains.md) added the domains. This milestone charges memory to them and reports it. Nothing is bounded yet: guarantees and limits follow in the next milestone and use these counters.
+[ADR 0093](0093-tenant-resource-model.md) charges every frame to exactly one resource domain, and [ADR 0094](0094-resource-domains.md) added the domains. This milestone charges memory to them and reports it. Nothing is bounded here: [ADR 0096](0096-memory-guarantees-and-limits.md) enforces guarantees and limits with these counters.
 
 ## What a frame is charged for
 

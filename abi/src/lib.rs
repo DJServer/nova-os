@@ -179,6 +179,19 @@ impl<'a> FrameAllocator<'a> {
         Some(())
     }
 
+    /// Every frame the allocator can still hand out.
+    pub fn available_frames(&self) -> u64 {
+        self.recycled_count as u64
+            + (self.end - self.next) / FRAME_SIZE
+            + self
+                .remaining
+                .as_slice()
+                .iter()
+                .filter(|region| region.kind == USABLE)
+                .map(|region| region.length / FRAME_SIZE)
+                .sum::<u64>()
+    }
+
     fn can_allocate(&self, count: usize) -> bool {
         let mut available = self.recycled_count as u64 + (self.end - self.next) / FRAME_SIZE;
         for region in self.remaining.as_slice() {

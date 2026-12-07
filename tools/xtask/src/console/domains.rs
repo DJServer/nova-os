@@ -1,7 +1,8 @@
-//! Milestones 094 and 095: run the resource-domain supervisor from the boot
+//! Milestones 094 to 096: run the resource-domain supervisor from the boot
 //! console and check the domain tree, spawns into domains, cancellation at
-//! teardown, stale capabilities, a tenant confined to its own domain, and
-//! the frames charged to each domain.
+//! teardown, stale capabilities, a tenant confined to its own domain, the
+//! frames charged to each domain, and a victim's memory guarantee against
+//! an adversary that takes every other frame.
 
 use std::path::Path;
 
@@ -63,6 +64,22 @@ fn verify(trace: &str) -> Result<()> {
             "Domains: a 2-page buffer raised the root to ",
             "Buffer destroy: ",
             "Domains: the root is permanent; only the system domain remains.",
+            "Domains: the tree holds at most 48 frames.",
+            "Domain configure refused: guarantee=21 limit=20 status=12",
+            "Domain configure: id=2 guarantee=20 limit=20",
+            "Domain configure refused: guarantee=19 limit=48 status=40",
+            "Domain configure refused: guarantee=0 limit=49 status=40",
+            "Domains: the victim is guaranteed 20 frames; 18 remain to guarantee.",
+            "Domain spawn: task=5 domain=3",
+            "Domains: the adversary holds 18 frames; only the victim's guarantee is free.",
+            "Domain spawn: task=6 domain=2",
+            "Domains: the victim allocated its guarantee of 20 frames, then met its limit.",
+            "Task child: id=6 exited",
+            "Task cancel: id=5",
+            "Domain destroy: id=3 domains=1 tasks=1 frames=18",
+            "Domain destroy: id=2 domains=1 tasks=0 frames=0",
+            "Domain configure: id=2 guarantee=38 limit=48",
+            "Domains: teardown returned every guarantee.",
             "Domains: root holds ",
         ],
     )?;
@@ -70,6 +87,8 @@ fn verify(trace: &str) -> Result<()> {
         trace,
         &[
             "Domain spawn: task=3 domain=3",
+            " guarantee=0 limit=1\n",
+            "Domain configure refused: guarantee=1 limit=1 status=40",
             "Domains: tenant B is confined to its domain.",
             "Task child: id=3 exited",
             "Domain destroy: id=3 domains=1 tasks=0",
@@ -81,7 +100,16 @@ fn verify(trace: &str) -> Result<()> {
             return Err(format!("the tenant created a domain outside its own: {line}").into());
         }
     }
-    if trace.matches("Task cancel: ").count() != 2 {
+    // The adversary stops only when memory runs out, beside the supervisor.
+    in_order(
+        trace,
+        &[
+            "Domain spawn: task=5 domain=3",
+            "Domains: the adversary grew 8 heap pages before memory ran out.",
+            "Task cancel: id=5",
+        ],
+    )?;
+    if trace.matches("Task cancel: ").count() != 3 {
         return Err("teardown cancelled the wrong number of tasks".into());
     }
     // The cancelled spinner's frames return, and tenant C takes them again.

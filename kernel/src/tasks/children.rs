@@ -856,6 +856,15 @@ fn spawn(
             }
         };
         let owned = task.allocated_frames();
+        // A child joins its spawner's domain, or the target of a domain
+        // spawn, with every frame of its address space, if that domain may
+        // hold them. Otherwise the unused address space returns at once.
+        if let Err(status) = runtime.domains.admit_task(slot, PARENT_SLOT, owned as u64) {
+            assert!(task.retire(), "a new address space is not in use");
+            task.reclaim_frames(&mut programs.allocator, &mut programs.window);
+            runtime.expected_returned_frames += programs.allocator.recycled_frames() - recycled;
+            return Err(status);
+        }
         let reused = recycled - programs.allocator.recycled_frames();
         assert!(runtime.tasks[slot].is_none() && runtime.runnable[slot].is_none());
         let stack_top = initial_stack
@@ -869,11 +878,6 @@ fn spawn(
             (_, _, Some(stack)) => context.with_startup_argument(0, stack.argv()),
             _ => context,
         };
-        // A child joins its spawner's domain with every frame of its address
-        // space; a domain spawn moves it after.
-        runtime
-            .domains
-            .inherit(slot, PARENT_SLOT, task.allocated_frames() as u64);
         runtime.tasks[slot] = Some(task);
         runtime.children.states[child] =
             if runtime.program == Program::Init && executable == EXECUTABLE_WORKER {

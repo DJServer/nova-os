@@ -115,6 +115,12 @@ pub const TASK_DOMAIN_QUERY: u64 = 56;
 /// it, with the frames charged to that domain itself in the auxiliary value.
 /// See ADR 0095.
 pub const TASK_DOMAIN_MEMORY: u64 = 57;
+/// Set the memory guarantee (RSI) and limit (RDX), in frames, of the domain
+/// in capability slot RDI. See ADR 0096.
+pub const TASK_DOMAIN_CONFIGURE: u64 = 58;
+/// Return the memory guarantee of the domain in capability slot RDI, with
+/// its limit in the auxiliary value. See ADR 0096.
+pub const TASK_DOMAIN_QUOTAS: u64 = 59;
 pub const STAGE_BEGIN: u64 = 0;
 pub const STAGE_WRITE: u64 = 1;
 pub const STAGE_COMMIT: u64 = 2;
@@ -173,6 +179,10 @@ pub const TASK_VFS_CROSS_MOUNT: u64 = 36;
 pub const TASK_VFS_NOT_EMPTY: u64 = 37;
 /// TASK_CONSOLE_WRITE found a byte the console rejects and printed nothing.
 pub const TASK_CONSOLE_INVALID_BYTE: u64 = 38;
+/// The caller's domain, or a domain above it, would pass its memory limit.
+pub const TASK_OVER_LIMIT: u64 = 39;
+/// A domain setting its parent cannot back, or below what is already held.
+pub const TASK_OVERCOMMIT: u64 = 40;
 pub const TASK_VFS_CREATE_FILE: u64 = 1;
 pub const TASK_VFS_CREATE_DIRECTORY: u64 = 2;
 pub const STORAGE_BEGIN: u64 = 0;

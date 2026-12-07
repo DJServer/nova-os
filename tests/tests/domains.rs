@@ -178,3 +178,145 @@ fn uncharging_more_than_charged_is_an_error() {
     ledger.charge(SYSTEM, 1);
     ledger.uncharge(SYSTEM, 2);
 }
+
+mod quotas {
+    use nova_abi::domains::{Domains, Id, Ledger, MemoryError, Quotas, ROOT, SYSTEM};
+
+    /// A 48-frame tree whose system domain holds and is guaranteed 10.
+    fn tree() -> (Domains, Ledger, Quotas) {
+        let mut ledger = Ledger::new();
+        ledger.charge(SYSTEM, 10);
+        (Domains::new(), ledger, Quotas::new(48, 10))
+    }
+
+    fn tenant(domains: &mut Domains, quotas: &mut Quotas, parent: usize) -> Id {
+        let parent = domains.id(parent).unwrap();
+        let id = domains.create(parent).unwrap();
+        quotas.adopt(domains, id.index());
+        id
+    }
+
+    #[test]
+    fn a_new_domain_has_no_guarantee_and_its_parents_limit() {
+        let (mut domains, _, mut quotas) = tree();
+        let a = tenant(&mut domains, &mut quotas, ROOT);
+        assert_eq!(quotas.guarantee(a.index()), 0);
+        assert_eq!(quotas.limit(a.index()), 48);
+        assert_eq!(quotas.capacity(), 48);
+    }
+
+    #[test]
+    fn guarantees_are_carved_out_and_never_overcommitted() {
+        let (mut domains, ledger, mut quotas) = tree();
+        let victim = tenant(&mut domains, &mut quotas, ROOT).index();
+        let other = tenant(&mut domains, &mut quotas, ROOT).index();
+        assert_eq!(
+            quotas.configure(&domains, &ledger, victim, 21, 20),
+            Err(MemoryError::Invalid)
+        );
+        assert_eq!(quotas.configure(&domains, &ledger, victim, 20, 20), Ok(()));
+        // 10 for the system and 20 for the victim leave 18 of 48.
+        assert_eq!(
+            quotas.configure(&domains, &ledger, other, 19, 48),
+            Err(MemoryError::Overcommit)
+        );
+        assert_eq!(quotas.configure(&domains, &ledger, other, 18, 48), Ok(()));
+        assert_eq!(
+            quotas.configure(&domains, &ledger, other, 0, 49),
+            Err(MemoryError::Overcommit)
+        );
+        // A child's limit and guarantee stay within its parent's.
+        let child = tenant(&mut domains, &mut quotas, victim).index();
+        assert_eq!(quotas.limit(child), 20);
+        assert_eq!(
+            quotas.configure(&domains, &ledger, child, 0, 21),
+            Err(MemoryError::Overcommit)
+        );
+        assert_eq!(quotas.configure(&domains, &ledger, child, 5, 20), Ok(()));
+        assert_eq!(
+            quotas.configure(&domains, &ledger, victim, 4, 20),
+            Err(MemoryError::Overcommit)
+        );
+        assert_eq!(
+            quotas.configure(&domains, &ledger, victim, 5, 19),
+            Err(MemoryError::Overcommit)
+        );
+    }
+
+    #[test]
+    fn spare_frames_go_only_where_no_guarantee_reserves_them() {
+        let (mut domains, mut ledger, mut quotas) = tree();
+        let victim = tenant(&mut domains, &mut quotas, ROOT).index();
+        let adversary = tenant(&mut domains, &mut quotas, ROOT).index();
+        quotas.configure(&domains, &ledger, victim, 20, 20).unwrap();
+        assert_eq!(quotas.reserved(&domains, &ledger, ROOT, 0), 20);
+        // The adversary takes the 18 unreserved frames and no more.
+        for _ in 0..18 {
+            quotas.admit(&domains, &ledger, adversary, 1).unwrap();
+            ledger.charge(adversary, 1);
+        }
+        assert_eq!(
+            quotas.admit(&domains, &ledger, adversary, 1),
+            Err(MemoryError::Unavailable)
+        );
+        // The system domain above its guarantee is refused too.
+        assert_eq!(
+            quotas.admit(&domains, &ledger, SYSTEM, 1),
+            Err(MemoryError::Unavailable)
+        );
+        // The victim gets its whole guarantee, then meets its limit.
+        quotas.admit(&domains, &ledger, victim, 20).unwrap();
+        ledger.charge(victim, 20);
+        assert_eq!(
+            quotas.admit(&domains, &ledger, victim, 1),
+            Err(MemoryError::Limit)
+        );
+        assert_eq!(quotas.reserved(&domains, &ledger, ROOT, 0), 0);
+        // A new guarantee needs free frames now.
+        let late = tenant(&mut domains, &mut quotas, ROOT).index();
+        assert_eq!(quotas.configure(&domains, &ledger, late, 0, 48), Ok(()));
+        ledger.uncharge(adversary, 18);
+        assert_eq!(quotas.configure(&domains, &ledger, late, 18, 48), Ok(()));
+    }
+
+    #[test]
+    fn a_reserve_below_a_parent_is_not_spent_by_its_sibling() {
+        let (mut domains, mut ledger, mut quotas) = tree();
+        let parent = tenant(&mut domains, &mut quotas, ROOT).index();
+        quotas.configure(&domains, &ledger, parent, 10, 48).unwrap();
+        let reserved = tenant(&mut domains, &mut quotas, parent).index();
+        let busy = tenant(&mut domains, &mut quotas, parent).index();
+        quotas
+            .configure(&domains, &ledger, reserved, 10, 48)
+            .unwrap();
+        // The busy sibling has no guarantee, so its frames come from the 28
+        // that no guarantee reserves, not from its sibling's 10.
+        for _ in 0..28 {
+            quotas.admit(&domains, &ledger, busy, 1).unwrap();
+            ledger.charge(busy, 1);
+        }
+        assert_eq!(
+            quotas.admit(&domains, &ledger, busy, 1),
+            Err(MemoryError::Unavailable)
+        );
+        assert_eq!(quotas.reserved(&domains, &ledger, ROOT, 0), 10);
+        quotas.admit(&domains, &ledger, reserved, 10).unwrap();
+    }
+
+    #[test]
+    fn destroying_a_domain_returns_its_guarantee() {
+        let (mut domains, ledger, mut quotas) = tree();
+        let a = tenant(&mut domains, &mut quotas, ROOT);
+        quotas
+            .configure(&domains, &ledger, a.index(), 38, 38)
+            .unwrap();
+        let b = tenant(&mut domains, &mut quotas, ROOT).index();
+        assert_eq!(
+            quotas.configure(&domains, &ledger, b, 1, 1),
+            Err(MemoryError::Overcommit)
+        );
+        domains.destroy(a).unwrap();
+        assert_eq!(quotas.reserved(&domains, &ledger, ROOT, 0), 0);
+        assert_eq!(quotas.configure(&domains, &ledger, b, 38, 38), Ok(()));
+    }
+}

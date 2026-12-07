@@ -370,6 +370,8 @@ pub unsafe fn start(
     let first_frames = spaces
         .each_ref()
         .map(|task| task.as_ref().map(|task| task.allocated_frames() as u64));
+    #[cfg(feature = "serial-console")]
+    let available_frames = programs.allocator.available_frames();
     // SAFETY: The runtime slot is empty and tasks cannot execute before publication.
     unsafe {
         slot.write(Some(Runtime {
@@ -388,7 +390,7 @@ pub unsafe fn start(
             #[cfg(feature = "serial-console")]
             vfs: nova_abi::vfs::Handles::new(),
             #[cfg(feature = "serial-console")]
-            domains: domains::State::new(program, first_frames),
+            domains: domains::State::new(program, first_frames, available_frames),
             tasks: spaces,
             current: None,
             runnable,
@@ -723,6 +725,12 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
                 .shrink(index, before - task.allocated_frames() as u64);
             return result;
         }
+        // The heap grows by exactly `pages` frames, which the domain must
+        // admit first.
+        #[cfg(feature = "serial-console")]
+        runtime
+            .domains
+            .admit(runtime.domains.domain_of(index), pages)?;
         #[cfg(feature = "serial-console")]
         let recycled = programs.allocator.recycled_frames();
         let result = task.grow_heap(pages, &mut programs.allocator, &mut programs.window);

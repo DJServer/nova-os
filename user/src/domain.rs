@@ -4,8 +4,8 @@
 
 use core::arch::asm;
 use nova_abi::user::{
-    self, TASK_CONTROL_VECTOR, TASK_DOMAIN_CREATE, TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY,
-    TASK_DOMAIN_QUERY, TASK_DOMAIN_SPAWN, TASK_OK,
+    self, TASK_CONTROL_VECTOR, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CREATE, TASK_DOMAIN_DESTROY,
+    TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS, TASK_DOMAIN_SPAWN, TASK_OK,
 };
 
 /// What a domain capability shows.
@@ -84,6 +84,24 @@ pub struct Memory {
 pub fn memory(slot: u64) -> Result<Memory, u64> {
     let (total, own) = result(control(TASK_DOMAIN_MEMORY, slot, 0, 0))?;
     Ok(Memory { total, own })
+}
+
+/// A domain's memory guarantee and limit, in frames.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Quotas {
+    pub guarantee: u64,
+    pub limit: u64,
+}
+
+/// Set the memory guarantee and limit of the domain in `slot` (ADR 0096).
+pub fn configure(slot: u64, guarantee: u64, limit: u64) -> Result<(), u64> {
+    result(control(TASK_DOMAIN_CONFIGURE, slot, guarantee, limit)).map(|_| ())
+}
+
+/// Read the memory guarantee and limit of the domain in `slot`.
+pub fn quotas(slot: u64) -> Result<Quotas, u64> {
+    let (guarantee, limit) = result(control(TASK_DOMAIN_QUOTAS, slot, 0, 0))?;
+    Ok(Quotas { guarantee, limit })
 }
 
 /// Create a zero-filled shared buffer of `pages`, charged to this task's
