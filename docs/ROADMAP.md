@@ -101,7 +101,8 @@ NovaOS is a server operating system for hosting, built to control and isolate ea
 | 095 Memory accounting | Charge every frame of an address space and every shared-buffer frame to one domain, report a domain's frames through its capability, and check the counters against the frames held and at teardown. See the [acceptance record](milestones/095-memory-accounting.md). |
 | 096 Memory guarantees and limits | Give every domain a memory guarantee and limit with admission control, admit every charge against the limits and the unused guarantees, and show that a victim gets its whole guarantee while an adversary takes every other frame. See the [acceptance record](milestones/096-memory-guarantees-and-limits.md). |
 | 097 Kernel object limits | Charge task slots, domain table entries, buffers and grants to domains with the guarantees and limits of memory, and show that an adversary cannot take a victim's guaranteed task slot or domain entry. See the [acceptance record](milestones/097-kernel-object-limits.md). |
-| Following milestones | Implement per-domain CPU and disk control in the order of the [Tenant Isolation Preview roadmap](ROADMAP-TENANT-ISOLATION.md). |
+| 098 Target server profile | Record the server class NovaOS is designed for and the 0.2.0 release target, the design rules that keep structures on that path, and add kernel object scale and a scalable volume format to the roadmap. See the [acceptance record](milestones/098-target-server-profile.md). |
+| Following milestones | Implement kernel object scale and per-domain CPU and disk control in the order of the [Tenant Isolation Preview roadmap](ROADMAP-TENANT-ISOLATION.md). |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
 

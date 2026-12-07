@@ -68,6 +68,6 @@ The kernel's reports name the resource: `Domain configure: id=2 tasks guarantee=
 ## Consequences
 
 - A tenant that creates domains without end cannot deny another tenant a guaranteed domain entry, and spawns into one tenant cannot take another's guaranteed task slot.
-- The tables stay tiny: three tasks, six domains and two buffers per program. Guarantees can be exercised, but no workload of real size fits yet. Larger tables come with the work that needs them.
+- The tables stay tiny: three tasks, six domains and two buffers per program. Guarantees can be exercised, but no workload of real size fits yet. [ADR 0098](0098-target-server-profile.md) moves the tables to run-time allocation in the next roadmap item.
 - Tenant tasks still cannot spawn, so only the supervisor fills task slots on a tenant's behalf. The limits apply the same way when tenants gain that right.
 - Mailboxes have no separate counter while each is tied to a task slot. A mailbox a tenant could create on its own would need one.
