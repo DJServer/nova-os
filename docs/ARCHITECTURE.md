@@ -2,7 +2,7 @@
 
 On QEMU's q35 PC, EDK II opens the fallback EFI executable from a FAT volume. Limine locates kernel.elf, maps its higher-half ELF segments, writes its responses into the request area and invokes the ELF entry point on the bootstrap CPU. No Linux kernel participates.
 
-NovaOS is a server operating system for hosting tenants. [ADR 0093](adr/0093-tenant-resource-model.md) defines the resource domains that will charge and bound every tenant's CPU time, memory, disk space and disk I/O. They are not implemented yet: the sections below describe the current system, in which every task runs with fixed per-task limits and no resource accounting.
+NovaOS is a server operating system for hosting tenants. [ADR 0093](adr/0093-tenant-resource-model.md) defines the resource domains that will charge and bound every tenant's CPU time, memory, disk space and disk I/O. Milestone 094 adds the domain tree, membership of every task, per-task domain capabilities and teardown that cancels and reclaims every task in a destroyed domain ([ADR 0094](adr/0094-resource-domains.md)). Domains charge and bound nothing yet: the sections below describe a system in which every task runs with fixed per-task limits and no resource accounting.
 
 | Component | Responsibility |
 | --- | --- |

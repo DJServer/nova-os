@@ -7,6 +7,7 @@ pub mod args;
 pub mod buffers;
 pub mod desktop;
 pub mod display;
+pub mod domains;
 pub mod elf;
 pub mod framebuffer;
 pub mod glyphs;

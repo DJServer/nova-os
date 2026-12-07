@@ -96,6 +96,21 @@ pub const TASK_INPUT_READ: u64 = 51;
 pub const TASK_CONSOLE_WRITE: u64 = 52;
 /// The most bytes one TASK_CONSOLE_WRITE accepts.
 pub const CONSOLE_WRITE_MAX: usize = 256;
+/// Create a child of the domain in the caller's capability slot RDI. Return
+/// the slot of the new domain's capability, with its domain index in the
+/// auxiliary value. See ADR 0094.
+pub const TASK_DOMAIN_CREATE: u64 = 53;
+/// Destroy the domain in capability slot RDI and everything below it, and
+/// cancel their tasks. Return the tasks cancelled, with the domains removed
+/// in the auxiliary value.
+pub const TASK_DOMAIN_DESTROY: u64 = 54;
+/// Spawn a child from the caller's own image in the domain in capability
+/// slot RDI, with the argument text at RSI of RDX bytes. Return its task ID.
+pub const TASK_DOMAIN_SPAWN: u64 = 55;
+/// Return the live tasks in the domain in capability slot RDI and below it,
+/// with the domains in that subtree in bits 7–0 of the auxiliary value and
+/// the capability's rights in bits 15–8.
+pub const TASK_DOMAIN_QUERY: u64 = 56;
 pub const STAGE_BEGIN: u64 = 0;
 pub const STAGE_WRITE: u64 = 1;
 pub const STAGE_COMMIT: u64 = 2;
@@ -171,6 +186,8 @@ pub const FILES_APPEND: u64 = 11;
 pub const TASK_EXITED: u64 = 0;
 pub const TASK_FAULTED: u64 = 1;
 pub const TASK_FAILED: u64 = 2;
+/// The child was cancelled with its domain.
+pub const TASK_CANCELLED: u64 = 3;
 pub const HELLO_EXIT_MARKER: u64 = 0x4e4f5648;
 pub const CHILD_IPC_BASE: u64 = 1 << 32;
 pub const CHILD_IPC_STRIDE: u64 = 4;

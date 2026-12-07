@@ -11,12 +11,20 @@ use nova_abi::{
 
 use crate::{OUTPUT, Result, artifact, freestanding, package, read_regular};
 
-pub fn image(user_feature: Option<&str>, applications: &[PathBuf], probe: bool) -> Result<PathBuf> {
+pub fn image(
+    user_feature: Option<&str>,
+    applications: &[PathBuf],
+    probe: bool,
+    domains: bool,
+) -> Result<PathBuf> {
     // Console images without other applications also carry the desktop and
-    // its notes application.
-    let desktop = !probe && applications.is_empty();
+    // its notes application. The domains image carries the domain supervisor
+    // instead.
+    let desktop = !probe && !domains && applications.is_empty();
     let count = 2 + if probe || desktop {
         2
+    } else if domains {
+        1
     } else {
         applications.len()
     };
@@ -33,6 +41,12 @@ pub fn image(user_feature: Option<&str>, applications: &[PathBuf], probe: bool) 
         freestanding("build", "nova-user", feature)?;
         append_file(&mut bytes, "fault.elf", &artifact("nova-app", feature))?;
         append(&mut bytes, "broken.elf", b"invalid ELF")?;
+    } else if domains {
+        append_file(
+            &mut bytes,
+            "domains.elf",
+            &artifact("nova-domains", user_feature),
+        )?;
     } else if desktop {
         append_file(
             &mut bytes,

@@ -154,7 +154,8 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
             | "serial-console-tcp-probe"
             | "serial-console-tcp-stream-probe"
             | "serial-console-https-probe"
-            | "serial-console-repository-probe",
+            | "serial-console-repository-probe"
+            | "serial-console-domains-probe",
         ) => (Some("serial-console-probe"), None),
         Some("serial-console-desktop-probe") => {
             (Some("serial-console-probe"), Some("desktop-fault-probe"))
@@ -231,6 +232,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
             user_feature,
             applications,
             feature == Some("serial-console-probe"),
+            feature == Some("serial-console-domains-probe"),
         )?;
         mtool(
             "mcopy",
@@ -1258,6 +1260,7 @@ fn main() -> Result<()> {
             "test-fpu-context" => test_fpu_context(),
             "test-desktop" => console::test_desktop(&image(Some("serial-console-desktop-probe"))?),
             "test-shell" => console::test_shell(&image(Some("serial-console-probe"))?),
+            "test-domains" => console::test_domains(&image(Some("serial-console-domains-probe"))?),
             "test-cpu-topology" => console::test_cpu_topology(
                 &image(Some("serial-console-probe"))?,
                 &image(Some("serial-console-no-rsdp-probe"))?,
@@ -1367,6 +1370,7 @@ fn main() -> Result<()> {
                 )?;
                 console::test_keyboard(&console_image)?;
                 console::test_desktop(&image(Some("serial-console-desktop-probe"))?)?;
+                console::test_domains(&image(Some("serial-console-domains-probe"))?)?;
                 console::test_cpu_topology(
                     &console_image,
                     &image(Some("serial-console-no-rsdp-probe"))?,
@@ -1418,7 +1422,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-desktop, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-desktop, test-domains, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
         },
         [task, root, output] if task == "https-client" => {
             https::build(&invoked_from.join(root), &invoked_from.join(output))

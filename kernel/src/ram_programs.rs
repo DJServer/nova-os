@@ -66,6 +66,17 @@ impl RamPrograms {
             .position(|file| file.name == "desktop.elf")
     }
 
+    /// The domain supervisor, if the catalog carries `domains.elf`.
+    pub fn domains(&self) -> Option<&TaskTemplate<'static>> {
+        self.executable(self.domains_index()?).ok()
+    }
+
+    pub fn domains_index(&self) -> Option<usize> {
+        self.mount
+            .files()
+            .position(|file| file.name == "domains.elf")
+    }
+
     pub fn mount(&self) -> &BootMount<'static> {
         &self.mount
     }

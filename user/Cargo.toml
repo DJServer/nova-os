@@ -135,3 +135,9 @@ path = "src/https.rs"
 test = false
 bench = false
 required-features = ["https"]
+
+[[bin]]
+name = "nova-domains"
+path = "src/domains.rs"
+test = false
+bench = false

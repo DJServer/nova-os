@@ -261,6 +261,8 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         (Program::Shell, false) => "Shell finished with errors.",
         (Program::Desktop, true) => "Desktop closed.",
         (Program::Desktop, false) => "Desktop finished with errors.",
+        (Program::Domains, true) => "Domains completed.",
+        (Program::Domains, false) => "Domains finished with errors.",
     };
     write!(Terminal(&mut serial), "\r\n{status}\r\n").expect("serial console output failed");
     read_and_start(&mut serial, programs)
@@ -273,6 +275,7 @@ fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
         programs.has_hello(),
         programs.has_shell(),
         programs.has_desktop(),
+        programs.has_domains(),
     )
     .expect("serial console output failed");
     if program == Program::Desktop {
@@ -291,7 +294,8 @@ fn start(serial: &mut Serial, programs: Programs, program: Program) -> ! {
         | Program::Init
         | Program::Buffers
         | Program::Shell
-        | Program::Desktop => 1,
+        | Program::Desktop
+        | Program::Domains => 1,
         Program::Increment(_) => 2,
     };
     // SAFETY: The console only runs under the bootstrap root, with the TSS
@@ -342,6 +346,7 @@ fn read_commands(
     has_hello: bool,
     has_shell: bool,
     has_desktop: bool,
+    has_domains: bool,
 ) -> Result<Program, fmt::Error> {
     let mut buffer = [0; LINE_LIMIT];
     let mut skip_lf = false;
@@ -362,6 +367,7 @@ fn read_commands(
                  run init  Start the user service supervisor\r\n\
                  run shell  Open the user shell\r\n\
                  run desktop  Open the desktop with two client windows\r\n\
+                 run domains  Exercise resource domains\r\n\
                  increment <number>  Ask the increment service\r\n\
                  binary <name>  Verify a saved binary\r\n\
                  block-cache  Show /data sector cache counters\r\n\
@@ -449,6 +455,11 @@ fn read_commands(
                 return Ok(Program::Desktop);
             }
             "run desktop" => terminal.write_str("Desktop program is unavailable.\r\n")?,
+            "run domains" if has_domains => {
+                terminal.write_str("Starting domains.\r\n")?;
+                return Ok(Program::Domains);
+            }
+            "run domains" => terminal.write_str("Domain programs are unavailable.\r\n")?,
             command if command == "increment" || command.starts_with("increment ") => {
                 let argument = command["increment".len()..].trim_matches(' ');
                 if let Ok(value) = argument.parse::<u64>() {

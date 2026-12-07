@@ -14,8 +14,8 @@ use nova_abi::{
         BUFFER_WORKER_MODE, EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER,
         HEALTH_SERVICE_MODE, PACKAGE_INSTALL, PACKAGE_LIST, PACKAGE_REMOVE, PACKAGE_UPDATE,
         STACK_TOP, TASK_BAD_ARGUMENT, TASK_BUFFER_CREATE, TASK_BUFFER_DESTROY, TASK_BUFFER_GRANT,
-        TASK_BUFFER_REVOKE, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CONSOLE_ERROR, TASK_DENIED,
-        TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME,
+        TASK_BUFFER_REVOKE, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CANCELLED, TASK_CONSOLE_ERROR,
+        TASK_DENIED, TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME,
         TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
         TASK_NETWORK_TIMEOUT, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE,
         TASK_READ_CONSOLE, TASK_READ_FILE, TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE,
@@ -690,6 +690,8 @@ fn spawn(
             Program::Shell => true,
             // The desktop server starts clients from its own image.
             Program::Desktop => arguments,
+            // The domain supervisor starts tenants from its own image.
+            Program::Domains => arguments,
             _ => matches!(payload, SpawnPayload::Legacy(_)),
         };
         if !allowed {
@@ -720,6 +722,18 @@ fn spawn(
                     0 => fs.desktop_index().ok_or(TASK_NOT_FOUND)?,
                     index => usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?,
                 };
+                let template = fs.executable(index)?;
+                let name = fs
+                    .executable_name(index)
+                    .expect("validated catalog executable");
+                (CHILD_CAPACITY, None, Some((template, name)))
+            }
+            (Program::Domains, 0) => {
+                let fs = runtime
+                    .programs
+                    .ramfs
+                    .expect("domains has a RAM filesystem");
+                let index = fs.domains_index().ok_or(TASK_NOT_FOUND)?;
                 let template = fs.executable(index)?;
                 let name = fs
                     .executable_name(index)
@@ -871,6 +885,8 @@ fn spawn(
             };
         runtime.children.next_id += 1;
         runtime.expected_returned_frames += owned - reused;
+        // A child joins its spawner's domain; a domain spawn moves it after.
+        runtime.domains.inherit(slot, PARENT_SLOT);
         Ok((reused, runtime.children.grants[child].take()))
     });
     switch_tracked_root(caller_root);
@@ -891,6 +907,73 @@ fn spawn(
     }
     report_task(serial, slot);
     Ok(id)
+}
+
+/// Spawn a child from the program's own image with an argument line on the
+/// caller's stack.
+pub(super) fn spawn_arguments(
+    serial: &mut Serial,
+    caller_root: u64,
+    address: u64,
+    length: u64,
+) -> Result<u64, u64> {
+    spawn(
+        serial,
+        caller_root,
+        0,
+        SpawnPayload::Arguments {
+            address,
+            length,
+            access: Access::Ordinary,
+        },
+    )
+}
+
+/// Cancel the child in task slot `slot` with its domain. A waiting parent
+/// collects it as cancelled. The caller restores its own root afterwards.
+pub(super) fn cancel(serial: &mut Serial, slot: usize) {
+    assert_ne!(
+        slot, PARENT_SLOT,
+        "the program's first task is never cancelled"
+    );
+    let child = slot - FIRST_CHILD_SLOT;
+    let (id, grant, stream) = with_runtime_mut(|runtime| {
+        let id = match runtime.children.states[child] {
+            State::Pending { id, .. } | State::Running { id, .. } => id,
+            _ => panic!("cancelled child must be live"),
+        };
+        let completion = Completion {
+            outcome: TASK_CANCELLED,
+            detail: 0,
+        };
+        runtime.children.states[child] = if let Some(Waiter {
+            mut context,
+            detailed,
+            ..
+        }) = runtime
+            .children
+            .waiter
+            .take_if(|waiter| waiter.child == child)
+        {
+            assert!(runtime.runnable[PARENT_SLOT].is_none());
+            completion.reply(&mut context, detailed);
+            runtime.runnable[PARENT_SLOT] = Some(context);
+            State::Empty
+        } else {
+            State::Finished { id, completion }
+        };
+        let stream = runtime
+            .children
+            .stream
+            .take_if(|stream| stream.slot == slot);
+        (id, runtime.children.grants[child].take(), stream)
+    });
+    if let Some(stream) = stream {
+        let _ = stream.data.close();
+    }
+    report_revocation(serial, grant);
+    reclaim(serial, slot);
+    writeln!(serial, "Task cancel: id={id}").unwrap();
 }
 
 /// The task slot of a pending or running child.
@@ -1142,7 +1225,7 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
         context.set_value(task_id);
         assert!(runtime.runnable[current].is_none());
         runtime.runnable[current] = Some(*context);
-        let quiet = runtime.program == Program::Desktop;
+        let quiet = matches!(runtime.program, Program::Desktop | Program::Domains);
         Some((task_id, root, next, quiet))
     });
     if let Some((task_id, root, next, quiet)) = next {

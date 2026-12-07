@@ -11,7 +11,7 @@ NovaOS is a server operating system for hosting. Each hosting client, a tenant, 
 - **Isolation mechanisms.** Separate address spaces, exact frame ownership with scrubbing, cross-CPU TLB shootdown, task residency and execution ownership, clean FPU state per task, capability-checked IPC and revocable shared buffers. [Architecture](ARCHITECTURE.md)
 - **Execution.** The BSP schedules ordinary tasks in turn from a PIT tick. Application processors start, take timer interrupts and run startup probes from a shared queue, but they do not yet run ordinary tasks.
 - **Storage.** A writable hierarchical volume with GPT discovery, Virtio-blk and ATA, a fixed-budget block cache, and a recoverable package registry.
-- **Resource control.** None. No kernel object stands for a tenant. Per-task limits are fixed constants, CPU time is not measured, and disk limits are global.
+- **Resource control.** None at the baseline. No kernel object stood for a tenant; Milestone 094 adds resource domains without charging anything to them. Per-task limits are fixed constants, CPU time is not measured, and disk limits are global.
 - **Desktop.** A user-space display server with client applications, frozen at Milestone 092 and outside the 0.2.0 gates.
 
 ## Delivery order
@@ -19,7 +19,7 @@ NovaOS is a server operating system for hosting. Each hosting client, a tenant, 
 Milestone numbers are assigned when each milestone's acceptance test is agreed. Each resource milestone has its own ADR within ADR 0093. It ends with a QEMU scenario that pits an adversarial domain against a victim domain and checks full reclamation at teardown.
 
 1. **Milestone 093 — Tenant resource model.** Record the purpose, the domain tree, guarantees, limits and weights, the resource semantics and the threat model in ADR 0093. Replace the 0.2.0 roadmap. See the [acceptance record](milestones/093-tenant-resource-model.md).
-2. **Resource domains.** Add the domain object, the domain capability and the root and system domains. Make every task a member of one domain and let a holder spawn tasks into a domain. Teardown must cancel every task in the domain and its children and reclaim everything.
+2. **Milestone 094 — Resource domains.** Add the domain tree with a permanent root and system domain, per-task domain capabilities with rights, membership of every task and spawning into a domain. Teardown cancels every task below the destroyed domain and reclaims its frames and grants. See the [acceptance record](milestones/094-resource-domains.md).
 3. **Memory accounting.** Charge every frame, including page tables, kernel stacks, contexts, mailboxes and shared buffers, to the domain that caused it. Report usage through the capability. Verify that the counters return to zero at teardown.
 4. **Memory guarantees and limits.** Reserve guaranteed frames, refuse allocations above the limit, and lend only unreserved frames above the guarantee. Admission control must reject guarantees the machine cannot back. Verify that a tenant that exhausts memory fails alone, while the victim allocates its whole guarantee.
 5. **Kernel object limits.** Bound tasks, mailboxes, buffers and grants per domain, and allocate per-domain kernel objects from the domain's charge. Verify that a tenant that spawns and allocates without end cannot deny another tenant a task or a mailbox.

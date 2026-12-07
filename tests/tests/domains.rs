@@ -1,0 +1,150 @@
+use nova_abi::domains::{
+    Capabilities, Capability, CapabilityError, Domains, Error, MAX_DOMAINS, ROOT, SLOTS, SYSTEM,
+    rights,
+};
+
+fn all(domains: &Domains, index: usize) -> Capability {
+    Capability {
+        domain: domains.id(index).unwrap(),
+        rights: rights::ALL,
+    }
+}
+
+#[test]
+fn the_tree_starts_with_the_root_and_the_system_domain() {
+    let domains = Domains::new();
+    let root = domains.id(ROOT).unwrap();
+    let system = domains.id(SYSTEM).unwrap();
+    assert_eq!(domains.parent(system), Ok(root));
+    assert_eq!(domains.parent(root), Ok(root));
+    assert!(domains.within(SYSTEM, ROOT));
+    assert!(!domains.within(ROOT, SYSTEM));
+    assert_eq!(domains.subtree(root), Ok(0b11));
+    assert!(domains.id(2).is_none());
+}
+
+#[test]
+fn destroying_a_domain_removes_its_subtree_only() {
+    let mut domains = Domains::new();
+    let root = domains.id(ROOT).unwrap();
+    let a = domains.create(root).unwrap();
+    let b = domains.create(root).unwrap();
+    let a1 = domains.create(a).unwrap();
+    let a2 = domains.create(a1).unwrap();
+    assert!(domains.within(a2.index(), a.index()));
+    assert!(!domains.within(b.index(), a.index()));
+    let removed = domains.destroy(a).unwrap();
+    assert_eq!(removed, 1 << a.index() | 1 << a1.index() | 1 << a2.index());
+    for id in [a, a1, a2] {
+        assert!(!domains.is_live(id));
+        assert_eq!(domains.subtree(id), Err(Error::Stale));
+        assert_eq!(domains.destroy(id), Err(Error::Stale));
+    }
+    assert!(domains.is_live(b));
+    assert_eq!(domains.parent(b), Ok(root));
+}
+
+#[test]
+fn reused_slots_get_new_generations() {
+    let mut domains = Domains::new();
+    let root = domains.id(ROOT).unwrap();
+    let first = domains.create(root).unwrap();
+    domains.destroy(first).unwrap();
+    let second = domains.create(root).unwrap();
+    assert_eq!(first.index(), second.index());
+    assert_ne!(first, second);
+    assert!(!domains.is_live(first) && domains.is_live(second));
+    assert_eq!(domains.create(first), Err(Error::Stale));
+}
+
+#[test]
+fn the_root_and_the_system_domain_are_permanent() {
+    let mut domains = Domains::new();
+    for index in [ROOT, SYSTEM] {
+        let id = domains.id(index).unwrap();
+        assert_eq!(domains.destroy(id), Err(Error::Permanent));
+        assert!(domains.is_live(id));
+    }
+}
+
+#[test]
+fn the_table_is_bounded() {
+    let mut domains = Domains::new();
+    let root = domains.id(ROOT).unwrap();
+    for _ in 2..MAX_DOMAINS {
+        domains.create(root).unwrap();
+    }
+    assert_eq!(domains.create(root), Err(Error::Full));
+}
+
+#[test]
+fn capabilities_check_slots_rights_and_liveness() {
+    let mut domains = Domains::new();
+    let root = domains.id(ROOT).unwrap();
+    let tenant = domains.create(root).unwrap();
+    let mut table = Capabilities::with(Capability {
+        domain: tenant,
+        rights: rights::MEMBER,
+    });
+    assert_eq!(
+        table
+            .check(&domains, 0, rights::READ | rights::SPAWN)
+            .map(|c| c.domain),
+        Ok(tenant)
+    );
+    assert_eq!(
+        table.check(&domains, 0, rights::DESTROY),
+        Err(CapabilityError::Denied)
+    );
+    for slot in [1, SLOTS as u64, u64::MAX] {
+        assert_eq!(
+            table.check(&domains, slot, rights::READ),
+            Err(CapabilityError::NotFound)
+        );
+    }
+    // A child created through the member capability comes with every right.
+    let child = domains.create(tenant).unwrap();
+    let slot = table
+        .insert(
+            &domains,
+            Capability {
+                domain: child,
+                rights: rights::ALL,
+            },
+        )
+        .unwrap();
+    assert_eq!(slot, 1);
+    assert!(table.check(&domains, 1, rights::DESTROY).is_ok());
+    // Destroying the domain leaves the capability stale, and its slot free.
+    domains.destroy(child).unwrap();
+    assert_eq!(
+        table.check(&domains, 1, rights::READ),
+        Err(CapabilityError::NotFound)
+    );
+    let again = domains.create(tenant).unwrap();
+    assert_eq!(again.index(), child.index());
+    assert_eq!(
+        table.check(&domains, 1, rights::READ),
+        Err(CapabilityError::NotFound),
+        "a reused domain slot does not revive an old capability"
+    );
+    assert_eq!(table.insert(&domains, all(&domains, again.index())), Ok(1));
+    table.remove(1);
+    assert_eq!(
+        table.check(&domains, 1, rights::READ),
+        Err(CapabilityError::NotFound)
+    );
+}
+
+#[test]
+fn a_full_capability_table_is_refused() {
+    let domains = Domains::new();
+    let mut table = Capabilities::new();
+    for slot in 0..SLOTS {
+        assert_eq!(table.insert(&domains, all(&domains, ROOT)), Ok(slot));
+    }
+    assert_eq!(
+        table.insert(&domains, all(&domains, ROOT)),
+        Err(CapabilityError::Full)
+    );
+}

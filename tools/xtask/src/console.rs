@@ -27,8 +27,10 @@ use crate::{
 };
 
 mod desktop;
+mod domains;
 
 pub use desktop::test as test_desktop;
+pub use domains::test as test_domains;
 
 const PROMPT: &str = "nova> ";
 const SHELL_PROMPT: &str = "nova$ ";

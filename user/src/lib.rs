@@ -10,6 +10,8 @@ pub mod console;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod display;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod domain;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod net;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod process;
