@@ -35,7 +35,7 @@ pub(crate) const SHARED_PROBE_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + 2 * FRAME_SI
 /// Kernel object memory: one page per object slot (ADR 0099). The region has
 /// its own top-level entry, which every task root copies with the rest of
 /// the kernel half, so a page mapped later is visible in every address space.
-pub const OBJECT_PAGES: usize = 2048;
+pub const OBJECT_PAGES: usize = nova_abi::objects::PAGES;
 const OBJECT_REGION_ADDRESS: u64 = 0xffff_fd00_0000_0000;
 const OBJECT_TABLES: usize = OBJECT_PAGES / 512;
 /// The region's leaf tables, mapped after the window's own entries so that

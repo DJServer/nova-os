@@ -712,6 +712,32 @@ fn verify_buffers(trace: &str, kernel_root: u64) -> Result<()> {
             "Buffer create: address=0x{:x} pages=1 reused=1",
             base + 0x2000
         ),
+        // Three largest buffers fill the 16-page window, which refuses a
+        // fourth (ADR 0101). Their reuse depends on the recycled pool.
+        format!(
+            "Buffer create: address=0x{:x} pages=4 reused=",
+            base + 0x3000
+        ),
+        format!(
+            "Buffer create: address=0x{:x} pages=4 reused=",
+            base + 0x7000
+        ),
+        format!(
+            "Buffer create: address=0x{:x} pages=4 reused=",
+            base + 0xb000
+        ),
+        format!(
+            "Buffer destroy: address=0x{:x} revoked=0 frames=4",
+            base + 0x3000
+        ),
+        format!(
+            "Buffer destroy: address=0x{:x} revoked=0 frames=4",
+            base + 0x7000
+        ),
+        format!(
+            "Buffer destroy: address=0x{:x} revoked=0 frames=4",
+            base + 0xb000
+        ),
         format!(
             "Buffer destroy: address=0x{:x} revoked=0 frames=1",
             base + 0x2000
@@ -725,13 +751,17 @@ fn verify_buffers(trace: &str, kernel_root: u64) -> Result<()> {
     ];
     let mut remaining = lines.iter();
     for line in &expected {
-        if !remaining.any(|actual| actual == line) {
+        // A line that ends with "reused=" leaves the count open.
+        let matches = |actual: &&String| {
+            *actual == line || line.ends_with("reused=") && actual.starts_with(line.as_str())
+        };
+        if !remaining.any(|actual| matches(&actual)) {
             return Err(format!("missing ordered buffer line {line:?}").into());
         }
     }
     if trace.matches("Buffer release:").count() != 2
         || trace.matches("Buffer revoke:").count() != 1
-        || trace.matches("Buffer destroy:").count() != 3
+        || trace.matches("Buffer destroy:").count() != 6
     {
         return Err("unexpected buffer revocations".into());
     }

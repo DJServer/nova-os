@@ -64,6 +64,19 @@ fn verify(trace: &str) -> Result<()> {
             "Domains: tenant C reused the freed resources.",
             "Buffer create: ",
             "Domains: a 2-page buffer raised the root to ",
+            "Buffer create: ",
+            "Buffer create: ",
+            "Buffer create: ",
+            "Buffer create: ",
+            "Buffer create: ",
+            "Buffer create: ",
+            "Domains: the supervisor holds 7 buffers; their records raised the root to ",
+            "Buffer destroy: ",
+            "Buffer destroy: ",
+            "Buffer destroy: ",
+            "Buffer destroy: ",
+            "Buffer destroy: ",
+            "Buffer destroy: ",
             "Buffer destroy: ",
             "Domains: the root is permanent; only the system domain remains.",
             "Domains: the tree holds at most 48 frames.",
@@ -201,6 +214,10 @@ fn verify(trace: &str) -> Result<()> {
 /// beside its address space (ADR 0100).
 const TABLE: u64 = 1;
 
+/// The record page of a shared buffer, charged to its creator's domain
+/// beside the buffer's pages (ADR 0101).
+const RECORD: u64 = 1;
+
 /// Each domain is charged exactly the frames its tasks and buffers hold, and
 /// teardown returns all of them (ADR 0095).
 fn verify_frames(trace: &str) -> Result<()> {
@@ -251,10 +268,22 @@ fn verify_frames(trace: &str) -> Result<()> {
         "Domains: a 2-page buffer raised the root to ",
         " frames.",
     )?;
-    let returned = number_after(trace, "Buffer destroy: ", "frames=")?;
-    if buffered != start + 2 || returned != 2 {
+    // Each buffer's record page is charged beside its pages (ADR 0101).
+    let more = reported(
+        trace,
+        "Domains: the supervisor holds 7 buffers; their records raised the root to ",
+        " frames.",
+    )?;
+    let (before_end, _) = trace
+        .split_once("Domains: the root is permanent")
+        .ok_or("missing the end of the buffer phase")?;
+    let last = before_end
+        .rfind("Buffer destroy: ")
+        .ok_or("missing the first buffer's destruction")?;
+    let returned = number_after(&before_end[last..], "Buffer destroy: ", "frames=")?;
+    if buffered != start + 2 + RECORD || more != buffered + 6 * (1 + RECORD) || returned != 2 {
         return Err(format!(
-            "the buffer raised the root to {buffered} of {start} frames and returned {returned}"
+            "the buffer raised the root to {buffered} of {start} frames, six more to {more}, and returned {returned}"
         )
         .into());
     }

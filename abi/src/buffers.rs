@@ -2,14 +2,14 @@
 //!
 //! A supervisor owns each buffer and maps it read-write. It can grant a child
 //! read-only or read-write access, which maps the same frames into the child,
-//! and revoke that access again. See ADR 0083.
+//! and revoke that access again. See ADR 0083. The kernel keeps each
+//! buffer's record in kernel object memory, up to
+//! [`MAX_BUFFERS`](crate::objects::MAX_BUFFERS) at once (ADR 0101).
 
 /// The largest buffer, in 4 KiB pages.
 pub const MAX_PAGES: usize = 4;
 /// Pages in each task's shared window, which holds the buffers it can access.
 pub const WINDOW_PAGES: usize = 16;
-/// Buffers the kernel keeps at once.
-pub const CAPACITY: usize = 2;
 /// Grant rights. Write access requires read access.
 pub const READ: u64 = 1;
 pub const WRITE: u64 = 2;

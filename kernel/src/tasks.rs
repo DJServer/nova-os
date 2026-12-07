@@ -25,6 +25,8 @@ mod display;
 #[cfg(feature = "serial-console")]
 mod domains;
 #[cfg(feature = "serial-console")]
+mod objects;
+#[cfg(feature = "serial-console")]
 mod vfs;
 
 pub const SERVICE_COUNT: usize = 2;

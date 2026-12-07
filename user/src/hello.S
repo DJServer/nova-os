@@ -121,11 +121,14 @@ _start:
     mov qword ptr [rbx + 4096], rax
     BUFFER_CALL {buffer_grant}, r12, rbx, {buffer_write}, {task_bad_argument}
 
-    mov qword ptr [rbx + 16], 1
+    // The go flag is set only after the grant checks, so that a preempted
+    // supervisor never checks a worker that already exited.
+    mov qword ptr [rbx + 16], 0
     SPAWN_WORKER {buffer_read} | {buffer_write}
     BUFFER_CALL {buffer_grant}, r13, rbx, {buffer_read}, {task_busy}
     lea rcx, [rbx + 4096]
     BUFFER_CALL {buffer_grant}, r13, rcx, {buffer_read}, {task_not_found}
+    mov qword ptr [rbx + 16], 1
     EXPECT_CHILD {task_exited}
     movabs rax, {buffer_marker} + 1
     cmp qword ptr [rbx + 8], rax
@@ -155,8 +158,8 @@ _start:
     TASK_CONTROL {buffer_destroy}, rbx, {task_not_found}
     EXPECT_CHILD {task_faulted}
 
-    // Freed frames come back scrubbed. Fill the table, then leave one
-    // buffer for retirement to free.
+    // Freed frames come back scrubbed. Fill the shared window, then leave
+    // one buffer for retirement to free.
     TASK_CONTROL {buffer_create}, 2, {task_ok}
     mov rbx, rdx
     cmp qword ptr [rbx], 0
@@ -167,7 +170,18 @@ _start:
     jne .Lfailure
     TASK_CONTROL {buffer_create}, 1, {task_ok}
     mov r13, rdx
-    TASK_CONTROL {buffer_create}, 1, {task_busy}
+    // The kernel keeps 512 buffer records (ADR 0101), so the 16-page window
+    // bounds this task: three more largest buffers fit and a fourth does not.
+    TASK_CONTROL {buffer_create}, {buffer_max_pages}, {task_ok}
+    TASK_CONTROL {buffer_create}, {buffer_max_pages}, {task_ok}
+    TASK_CONTROL {buffer_create}, {buffer_max_pages}, {task_ok}
+    TASK_CONTROL {buffer_create}, {buffer_max_pages}, {task_no_memory}
+    lea r14, [r13 + 0x1000]
+    TASK_CONTROL {buffer_destroy}, r14, {task_ok}
+    lea r14, [r13 + 0x5000]
+    TASK_CONTROL {buffer_destroy}, r14, {task_ok}
+    lea r14, [r13 + 0x9000]
+    TASK_CONTROL {buffer_destroy}, r14, {task_ok}
     TASK_CONTROL {buffer_destroy}, r13, {task_ok}
     TASK_CONTROL {task_yield}, 0, {task_ok}
     cmp rdx, r12

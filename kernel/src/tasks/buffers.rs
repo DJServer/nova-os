@@ -3,27 +3,51 @@
 //! The supervisor owns each buffer and maps it read-write. A grant maps the
 //! same frames into one child, read-only or read-write. Revocation, buffer
 //! destruction and task retirement remove the mappings, and the frames are
-//! scrubbed and returned only after no page table maps them. The BSP owns the
-//! table as part of the runtime. See ADR 0083.
+//! scrubbed and returned only after no page table maps them. See ADR 0083.
+//!
+//! Each buffer's record, with its grants, lives in its own page of kernel
+//! object memory, charged to the creator's domain as one frame beside the
+//! buffer's pages (ADR 0101). The BSP owns the records as part of the
+//! runtime and changes them only in task gates with interrupts masked.
 
-use core::fmt::Write;
+use core::{fmt::Write, ptr};
 use nova_abi::{
     PhysicalFrame,
     buffers::{self, MAX_PAGES},
     domains::Resource,
+    objects::{self, Filled, MAX_BUFFERS},
     user::{TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_NOT_FOUND},
 };
 use nova_hal::{Serial, x86};
 
 use super::{
-    Runtime, TASK_COUNT, children, enter_bootstrap_root, switch_tracked_root, with_runtime_mut,
+    Programs, Runtime, TASK_COUNT, children, enter_bootstrap_root, switch_tracked_root,
+    with_runtime_mut,
 };
 use crate::paging;
 
-pub(super) use nova_abi::buffers::CAPACITY;
-
+/// The buffers of the running program. An entry is filled from
+/// [`Buffers::put`] to [`Buffers::take`], and a filled entry's object page is
+/// mapped and holds its record.
 pub(super) struct Buffers {
-    entries: [Option<Buffer>; CAPACITY],
+    filled: Filled<{ MAX_BUFFERS / 64 }>,
+}
+
+/// A buffer's page of kernel object memory: the frame that backs it, owned
+/// by the page itself, and the record.
+struct Page {
+    frame: PhysicalFrame,
+    buffer: Buffer,
+}
+
+const _: () = assert!(size_of::<Page>() <= 4096);
+
+fn object_page(entry: usize) -> usize {
+    objects::buffer_page(entry).expect("a buffer entry has an object page")
+}
+
+fn page(entry: usize) -> *mut Page {
+    ptr::with_exposed_provenance_mut(paging::object_address(object_page(entry)) as usize)
 }
 
 struct Buffer {
@@ -59,16 +83,85 @@ impl Buffer {
 impl Buffers {
     pub(super) const fn new() -> Self {
         Self {
-            entries: [const { None }; CAPACITY],
+            filled: Filled::new(),
         }
     }
 
-    fn owned(&mut self, owner: usize, address: u64) -> Result<&mut Buffer, u64> {
-        self.entries
-            .iter_mut()
-            .flatten()
-            .find(|buffer| buffer.owner == owner && buffer.address == address)
+    fn get(&self, entry: usize) -> Option<&Buffer> {
+        self.filled.contains(entry).then(|| {
+            // SAFETY: A filled entry's page is mapped and holds an initialized
+            // record that only this table, owned by the BSP runtime, reaches.
+            unsafe { &(*page(entry)).buffer }
+        })
+    }
+
+    fn get_mut(&mut self, entry: usize) -> Option<&mut Buffer> {
+        self.filled.contains(entry).then(|| {
+            // SAFETY: As in `get`, and `&mut self` makes this access unique.
+            unsafe { &mut (*page(entry)).buffer }
+        })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Buffer> + '_ {
+        self.filled.iter().filter_map(|entry| self.get(entry))
+    }
+
+    /// The entry of the buffer that `owner` maps at `address`.
+    fn find(&self, owner: usize, address: u64) -> Result<usize, u64> {
+        self.filled
+            .iter()
+            .find(|&entry| {
+                self.get(entry)
+                    .is_some_and(|buffer| buffer.owner == owner && buffer.address == address)
+            })
             .ok_or(TASK_NOT_FOUND)
+    }
+
+    fn owned(&mut self, owner: usize, address: u64) -> Result<&mut Buffer, u64> {
+        let entry = self.find(owner, address)?;
+        Ok(self.get_mut(entry).expect("a found buffer is filled"))
+    }
+
+    /// Allocate and map the object page of a free entry. Return the entry
+    /// and how many recycled frames the page reused.
+    fn reserve(&self, programs: &mut Programs) -> Result<(usize, usize), u64> {
+        let entry = self.filled.first_empty().ok_or(TASK_BUSY)?;
+        let (frame, reused) = super::objects::map(programs, object_page(entry))?;
+        // SAFETY: The page was just mapped for this empty entry, and keeps its
+        // frame until `release` takes it back.
+        unsafe { ptr::addr_of_mut!((*page(entry)).frame).write(frame) };
+        Ok((entry, reused))
+    }
+
+    /// Store `buffer` in reserved entry `entry`.
+    fn put(&mut self, entry: usize, buffer: Buffer) {
+        assert!(
+            paging::object_mapped(object_page(entry)),
+            "a buffer needs its page"
+        );
+        assert!(self.filled.fill(entry), "buffer entry already filled");
+        // SAFETY: The page was mapped for this empty entry; Buffer has no drop.
+        unsafe { ptr::addr_of_mut!((*page(entry)).buffer).write(buffer) };
+    }
+
+    /// Empty entry `entry` and return its record. Its page stays mapped until
+    /// [`release`].
+    fn take(&mut self, entry: usize) -> Buffer {
+        assert!(self.filled.empty(entry), "buffer entry is empty");
+        // SAFETY: The emptied entry's mapped page holds its record, which is
+        // copied out before the page is unmapped.
+        unsafe { ptr::addr_of!((*page(entry)).buffer).read() }
+    }
+}
+
+/// Unmap the object page of entry `entry`, which is reserved or was just
+/// taken, and return its frame scrubbed.
+fn release(programs: &mut Programs, entry: usize) {
+    // SAFETY: The page holds the frame `reserve` stored, and nothing refers
+    // into it once its record is taken or before it is put.
+    unsafe {
+        let frame = ptr::addr_of!((*page(entry)).frame).read();
+        super::objects::unmap(programs, object_page(entry), frame);
     }
 }
 
@@ -159,19 +252,16 @@ impl Report {
 
 fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Report), u64> {
     let pages = buffers::pages(pages).ok_or(TASK_BAD_ARGUMENT)?;
-    // The creator's domain pays for the buffer however many tasks map it,
-    // so it must admit a buffer and the pages first.
+    // The creator's domain pays for the buffer and its record page however
+    // many tasks map it, so it must admit a buffer and the frames first.
     let domain = runtime.domains.domain_of(owner);
     runtime.domains.admit(Resource::Buffers, domain, 1)?;
     runtime
         .domains
-        .admit(Resource::Frames, domain, pages as u64)?;
-    let entry = runtime
-        .buffers
-        .entries
-        .iter()
-        .position(Option::is_none)
-        .ok_or(TASK_BUSY)?;
+        .admit(Resource::Frames, domain, pages as u64 + 1)?;
+    if runtime.buffers.filled.first_empty().is_none() {
+        return Err(TASK_BUSY);
+    }
     let programs = &mut runtime.programs;
     let recycled = programs.allocator.recycled_frames();
     let mut frames = [const { None }; MAX_PAGES];
@@ -201,20 +291,45 @@ fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Repor
         }
     };
     let reused = recycled - programs.allocator.recycled_frames();
+    // The record page comes after the buffer's own frames, so that they
+    // reuse recycled frames first.
+    let (entry, record_reused) = match runtime.buffers.reserve(programs) {
+        Ok(reserved) => reserved,
+        Err(status) => {
+            let addresses = frames
+                .each_ref()
+                .map(|frame| frame.as_ref().map_or(0, PhysicalFrame::start));
+            runtime.tasks[owner]
+                .as_mut()
+                .expect("buffer owner must be live")
+                .unmap_shared(&mut programs.window, address, &addresses[..pages], true)
+                .expect("a new mapping can be removed");
+            // SAFETY: The owner's mapping was just removed, and the BSP reloads
+            // a user root before the owner runs again.
+            unsafe {
+                paging::release_scrubbed(&mut programs.allocator, &mut programs.window, &mut frames)
+            };
+            runtime.expected_returned_frames += programs.allocator.recycled_frames() - recycled;
+            return Err(status);
+        }
+    };
     // Every frame returns to the pool when the buffer is freed.
-    runtime.expected_returned_frames += pages - reused;
+    runtime.expected_returned_frames += pages + 1 - reused - record_reused;
     runtime.domains.charge(Resource::Buffers, domain, 1);
     runtime
         .domains
-        .charge(Resource::Frames, domain, pages as u64);
-    runtime.buffers.entries[entry] = Some(Buffer {
-        owner,
-        domain,
-        address,
-        frames,
-        pages,
-        grants: [None; TASK_COUNT],
-    });
+        .charge(Resource::Frames, domain, pages as u64 + 1);
+    runtime.buffers.put(
+        entry,
+        Buffer {
+            owner,
+            domain,
+            address,
+            frames,
+            pages,
+            grants: [None; TASK_COUNT],
+        },
+    );
     Ok((
         address,
         Report::Create {
@@ -293,16 +408,7 @@ fn revoke(
 }
 
 fn destroy(runtime: &mut Runtime, owner: usize, address: u64) -> Result<(u64, Report), u64> {
-    let entry = runtime
-        .buffers
-        .entries
-        .iter()
-        .position(|buffer| {
-            buffer
-                .as_ref()
-                .is_some_and(|buffer| buffer.owner == owner && buffer.address == address)
-        })
-        .ok_or(TASK_NOT_FOUND)?;
+    let entry = runtime.buffers.find(owner, address)?;
     let (frames, revoked) = free(runtime, entry, true);
     Ok((
         0,
@@ -315,12 +421,10 @@ fn destroy(runtime: &mut Runtime, owner: usize, address: u64) -> Result<(u64, Re
 }
 
 /// Revoke every grant of a buffer, unmap it from its owner unless the owner
-/// already retired, and return its frames. Return the frames freed and the
-/// grants revoked.
+/// already retired, and return its frames and then its record page. Return
+/// the buffer's own frames freed and the grants revoked.
 fn free(runtime: &mut Runtime, entry: usize, owner_live: bool) -> (usize, usize) {
-    let mut buffer = runtime.buffers.entries[entry]
-        .take()
-        .expect("freed buffer exists");
+    let mut buffer = runtime.buffers.take(entry);
     let mut revoked = 0;
     for slot in 0..TASK_COUNT {
         if let Some(grant) = buffer.grants[slot].take() {
@@ -367,25 +471,25 @@ fn free(runtime: &mut Runtime, entry: usize, owner_live: bool) -> (usize, usize)
     }
     runtime
         .domains
-        .uncharge(Resource::Frames, buffer.domain, buffer.pages as u64);
+        .uncharge(Resource::Frames, buffer.domain, buffer.pages as u64 + 1);
     runtime
         .domains
         .uncharge(Resource::Buffers, buffer.domain, 1);
     if cfg!(feature = "smoke") {
         super::verify_recycled(runtime, addresses);
     }
+    release(&mut runtime.programs, entry);
     (buffer.pages, revoked)
 }
 
-/// The buffer frames charged to the domain slots that `inside` accepts.
+/// The buffer frames, record pages included, charged to the domain slots
+/// that `inside` accepts.
 pub(super) fn charged_pages(runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
     runtime
         .buffers
-        .entries
         .iter()
-        .flatten()
         .filter(|buffer| inside(buffer.domain))
-        .map(|buffer| buffer.pages as u64)
+        .map(|buffer| buffer.pages as u64 + 1)
         .sum()
 }
 
@@ -393,9 +497,7 @@ pub(super) fn charged_pages(runtime: &Runtime, inside: impl Fn(usize) -> bool) -
 pub(super) fn charged_buffers(runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
     runtime
         .buffers
-        .entries
         .iter()
-        .flatten()
         .filter(|buffer| inside(buffer.domain))
         .count() as u64
 }
@@ -404,9 +506,7 @@ pub(super) fn charged_buffers(runtime: &Runtime, inside: impl Fn(usize) -> bool)
 pub(super) fn charged_grants(runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
     runtime
         .buffers
-        .entries
         .iter()
-        .flatten()
         .flat_map(|buffer| buffer.grants.iter().flatten())
         .filter(|grant| inside(grant.domain))
         .count() as u64
@@ -441,9 +541,7 @@ pub(super) fn query(slot: usize, index: u64) -> Result<(u64, u64), u64> {
         let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
         runtime
             .buffers
-            .entries
             .iter()
-            .flatten()
             .filter_map(|buffer| Some((buffer.pages, buffer.grants[slot]?)))
             .nth(index)
             .map(|(pages, grant)| (grant.address, buffers::detail(pages, grant.writable)))
@@ -454,8 +552,8 @@ pub(super) fn query(slot: usize, index: u64) -> Result<(u64, u64), u64> {
 /// Drop the buffers and grants of a task that just retired. Its own page
 /// tables are already scrubbed, so only other tasks' mappings are removed.
 pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
-    for entry in 0..CAPACITY {
-        let Some(buffer) = runtime.buffers.entries[entry].as_mut() else {
+    for entry in 0..MAX_BUFFERS {
+        let Some(buffer) = runtime.buffers.get_mut(entry) else {
             continue;
         };
         if buffer.owner == slot {

@@ -10,7 +10,9 @@
 //! limits on grants (ADR 0097). Each created domain's record takes a frame
 //! charged to its parent, so the tree grows until memory runs out, and no
 //! deeper than its depth limit (ADR 0099). Each task's capability table
-//! takes a frame charged to its domain and holds 256 slots (ADR 0100).
+//! takes a frame charged to its domain and holds 256 slots (ADR 0100), and
+//! each shared buffer's record takes a frame beside its pages, so the
+//! supervisor holds more buffers than the former table of two (ADR 0101).
 //!
 //! The same image runs as a tenant task: `spin` yields until it is
 //! cancelled, `heap` grows its heap and then spins, `hog` grows its heap
@@ -192,7 +194,8 @@ fn supervise() -> Result<(), &'static str> {
     }
     let _ = writeln!(Console, "Domains: tenant C reused the freed resources.");
 
-    // A shared buffer is charged to its creator's domain.
+    // A shared buffer and its record page are charged to its creator's
+    // domain.
     let buffer = expect(domain::create_buffer(BUFFER_PAGES), "create a buffer")?;
     let with_buffer = memory(ROOT, "read the root with a buffer")?;
     let _ = writeln!(
@@ -200,9 +203,10 @@ fn supervise() -> Result<(), &'static str> {
         "Domains: a {BUFFER_PAGES}-page buffer raised the root to {} frames.",
         with_buffer.total
     );
-    if with_buffer.total != start.total + BUFFER_PAGES {
+    if with_buffer.total != start.total + BUFFER_PAGES + 1 {
         return Err("the buffer is not charged to the system domain");
     }
+    buffers(with_buffer.total)?;
     expect(domain::destroy_buffer(buffer), "destroy the buffer")?;
 
     refused(domain::destroy(ROOT), TASK_DENIED, "the root was destroyed")?;
@@ -351,6 +355,35 @@ fn guarantees(start: Memory) -> Result<(), &'static str> {
 const VICTIM_DOMAINS: u64 = 2;
 /// The domains the pool may hold below itself.
 const POOL_DOMAINS: u64 = 6;
+
+/// One-page buffers the supervisor holds beside its first buffer, more than
+/// the kernel's former table of two.
+const MORE_BUFFERS: u64 = 6;
+
+/// Create more buffers than the kernel's former fixed table held, each with
+/// a record page charged beside its page (ADR 0101), and destroy them.
+fn buffers(before: u64) -> Result<(), &'static str> {
+    let mut addresses = [0; MORE_BUFFERS as usize];
+    for address in &mut addresses {
+        *address = expect(domain::create_buffer(1), "create another buffer")?;
+    }
+    let held = charged(Resource::Buffers, ROOT, "count the buffers")?;
+    let frames = memory(ROOT, "read the root with the buffers")?.total;
+    let _ = writeln!(
+        Console,
+        "Domains: the supervisor holds {held} buffers; their records raised the root to {frames} frames."
+    );
+    if held != MORE_BUFFERS + 1 || frames != before + 2 * MORE_BUFFERS {
+        return Err("the buffers or their records are charged wrongly");
+    }
+    for address in addresses {
+        expect(domain::destroy_buffer(address), "destroy another buffer")?;
+    }
+    if memory(ROOT, "read the root without the buffers")?.total != before {
+        return Err("destroyed buffers kept frames");
+    }
+    Ok(())
+}
 
 fn charged(resource: Resource, slot: u64, what: &'static str) -> Result<u64, &'static str> {
     Ok(expect(domain::charged(resource, slot), what)?.total)

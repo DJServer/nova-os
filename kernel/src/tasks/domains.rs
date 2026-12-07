@@ -25,6 +25,7 @@ use nova_abi::{
         Capabilities, Capability, CapabilityError, Domains, Error, Id, MAX_DOMAINS, QuotaError,
         RESOURCES, ROOT, Record, Resource, SYSTEM, Store, rights,
     },
+    objects::{self, Filled, MAX_BUFFERS},
     user::{
         TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CREATE,
         TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS,
@@ -40,7 +41,7 @@ use super::{
 };
 use crate::paging;
 
-const _: () = assert!(MAX_DOMAINS <= paging::OBJECT_PAGES && MAX_DOMAINS.is_multiple_of(64));
+const _: () = assert!(MAX_DOMAINS.is_multiple_of(64));
 
 /// A created domain's page of kernel object memory: the frame that backs
 /// it, owned by the page itself, and the record.
@@ -51,8 +52,12 @@ struct Page {
 
 const _: () = assert!(size_of::<Page>() <= 4096);
 
+fn record_page(index: usize) -> usize {
+    objects::domain_page(index).expect("a domain slot has an object page")
+}
+
 fn page(index: usize) -> *mut Page {
-    ptr::with_exposed_provenance_mut(paging::object_address(index) as usize)
+    ptr::with_exposed_provenance_mut(paging::object_address(record_page(index)) as usize)
 }
 
 /// The records of one tree: the permanent ones here, created ones in object
@@ -62,14 +67,8 @@ fn page(index: usize) -> *mut Page {
 /// [`unmap_record_page`] after it is emptied.
 struct Records {
     permanent: [Option<Record>; 2],
-    /// One bit per created slot that holds a record.
-    filled: [u64; MAX_DOMAINS / 64],
-}
-
-impl Records {
-    fn filled(&self, index: usize) -> bool {
-        index < MAX_DOMAINS && self.filled[index / 64] & 1 << (index % 64) != 0
-    }
+    /// The created slots that hold a record.
+    filled: Filled<{ MAX_DOMAINS / 64 }>,
 }
 
 impl Store for Records {
@@ -77,7 +76,7 @@ impl Store for Records {
         if index <= SYSTEM {
             return self.permanent[index].as_ref();
         }
-        self.filled(index).then(|| {
+        self.filled.contains(index).then(|| {
             // SAFETY: A filled slot's page is mapped and holds an initialized
             // record that only this tree, owned by the BSP runtime, reaches.
             unsafe { &(*page(index)).record }
@@ -88,7 +87,7 @@ impl Store for Records {
         if index <= SYSTEM {
             return self.permanent[index].as_mut();
         }
-        self.filled(index).then(|| {
+        self.filled.contains(index).then(|| {
             // SAFETY: As in `get`, and `&mut self` makes this access unique.
             unsafe { &mut (*page(index)).record }
         })
@@ -99,63 +98,52 @@ impl Store for Records {
             assert!(self.permanent[index].replace(record).is_none());
             return;
         }
-        assert!(!self.filled(index), "slot already filled");
-        assert!(paging::object_mapped(index), "a record needs its page");
+        assert!(
+            paging::object_mapped(record_page(index)),
+            "a record needs its page"
+        );
+        assert!(self.filled.fill(index), "slot already filled");
         // SAFETY: The page was mapped for this empty slot; Record has no drop.
         unsafe { ptr::addr_of_mut!((*page(index)).record).write(record) };
-        self.filled[index / 64] |= 1 << (index % 64);
     }
 
     fn take(&mut self, index: usize) -> Record {
         assert!(index > SYSTEM, "the permanent records stay");
-        assert!(self.filled(index), "slot is empty");
-        self.filled[index / 64] &= !(1 << (index % 64));
+        assert!(self.filled.empty(index), "slot is empty");
         // SAFETY: The filled slot's mapped page holds its record, which is
         // copied out before the page is unmapped.
         unsafe { ptr::addr_of!((*page(index)).record).read() }
     }
 }
 
-/// Allocate and map a zeroed frame as the object page of slot `index`.
-/// Return how many recycled frames it reused.
+/// Allocate and map the object page of slot `index`. Return how many
+/// recycled frames it reused.
 fn map_record_page(programs: &mut Programs, index: usize) -> Result<usize, u64> {
-    let recycled = programs.allocator.recycled_frames();
-    let mut frames = [None];
-    paging::allocate_zeroed(&mut programs.allocator, &mut programs.window, &mut frames)?;
-    let frame = frames[0].take().expect("an allocated frame");
-    // SAFETY: The BSP owns the unmapped slot and the new frame, which the
-    // page keeps until `unmap_record_page` takes it back.
-    unsafe {
-        paging::map_object(index, frame.start());
-        ptr::addr_of_mut!((*page(index)).frame).write(frame);
-    }
-    Ok(recycled - programs.allocator.recycled_frames())
+    let (frame, reused) = super::objects::map(programs, record_page(index))?;
+    // SAFETY: The page was just mapped for this empty slot, and keeps its
+    // frame until `unmap_record_page` takes it back.
+    unsafe { ptr::addr_of_mut!((*page(index)).frame).write(frame) };
+    Ok(reused)
 }
 
 /// Unmap slot `index`'s object page, whose record was taken, and return its
 /// frame scrubbed.
 fn unmap_record_page(programs: &mut Programs, index: usize) {
-    // SAFETY: The page holds the frame `map_record_page` stored. Nothing
-    // refers into the page once its record is taken, and the frame is
-    // released only after the entry is cleared and flushed.
-    let frame = unsafe {
+    // SAFETY: The page holds the frame `map_record_page` stored, and nothing
+    // refers into the page once its record is taken.
+    unsafe {
         let frame = ptr::addr_of!((*page(index)).frame).read();
-        let physical = paging::unmap_object(index);
-        assert_eq!(physical, frame.start(), "an object page moved");
-        frame
-    };
-    let mut frames = [Some(frame)];
-    // SAFETY: The frame was mapped only as this object page, now unmapped.
-    unsafe { paging::release_scrubbed(&mut programs.allocator, &mut programs.window, &mut frames) };
+        super::objects::unmap(programs, record_page(index), frame);
+    }
 }
 
 /// The object page of task slot `slot`'s capability table, after the
 /// domain records.
-const fn table_index(slot: usize) -> usize {
-    MAX_DOMAINS + slot
+fn table_index(slot: usize) -> usize {
+    objects::table_page(slot).expect("a task slot has a table page")
 }
 
-const _: () = assert!(table_index(TASK_COUNT) <= paging::OBJECT_PAGES);
+const _: () = assert!(objects::table_page(TASK_COUNT - 1).is_some());
 const _: () = assert!(size_of::<Capabilities>() <= 4096);
 
 fn table(slot: usize) -> *mut Capabilities {
@@ -170,29 +158,18 @@ fn map_table(
     slot: usize,
     capabilities: Capabilities,
 ) -> Result<(PhysicalFrame, usize), u64> {
-    let recycled = programs.allocator.recycled_frames();
-    let mut frames = [None];
-    paging::allocate_zeroed(&mut programs.allocator, &mut programs.window, &mut frames)?;
-    let frame = frames[0].take().expect("an allocated frame");
-    // SAFETY: The BSP owns the unmapped table page of this task slot and the
-    // new frame, which the state keeps until `unmap_table` takes it back.
-    unsafe {
-        paging::map_object(table_index(slot), frame.start());
-        table(slot).write(capabilities);
-    }
-    Ok((frame, recycled - programs.allocator.recycled_frames()))
+    let mapped = super::objects::map(programs, table_index(slot))?;
+    // SAFETY: The table page was just mapped for this task slot, whose state
+    // keeps the frame until `unmap_table` takes it back.
+    unsafe { table(slot).write(capabilities) };
+    Ok(mapped)
 }
 
 /// Unmap task slot `slot`'s capability table and return `frame`, which
 /// backs it, scrubbed.
 fn unmap_table(programs: &mut Programs, slot: usize, frame: PhysicalFrame) {
-    // SAFETY: No reference into the table outlives a domain operation, and
-    // the frame is released only after the entry is cleared and flushed.
-    let physical = unsafe { paging::unmap_object(table_index(slot)) };
-    assert_eq!(physical, frame.start(), "a capability table moved");
-    let mut frames = [Some(frame)];
-    // SAFETY: The frame was mapped only as this table page, now unmapped.
-    unsafe { paging::release_scrubbed(&mut programs.allocator, &mut programs.window, &mut frames) };
+    // SAFETY: No reference into the table outlives a domain operation.
+    unsafe { super::objects::unmap(programs, table_index(slot), frame) };
 }
 
 pub(super) struct State {
@@ -254,7 +231,7 @@ impl State {
             .count() as u64;
         let first_tasks = frames.iter().flatten().count() as u64;
         let (buffers, grants) = if program.shares_buffers() {
-            let buffers = buffers::CAPACITY as u64;
+            let buffers = MAX_BUFFERS as u64;
             (buffers, buffers * children::CHILD_CAPACITY as u64)
         } else {
             (0, 0)
@@ -276,7 +253,7 @@ impl State {
         let tree = Domains::new(
             Records {
                 permanent: [None; 2],
-                filled: [0; MAX_DOMAINS / 64],
+                filled: Filled::new(),
             },
             capacities,
             system,

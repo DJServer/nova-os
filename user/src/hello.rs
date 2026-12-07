@@ -28,6 +28,7 @@ core::arch::global_asm!(
     task_ok = const user::TASK_OK,
     task_not_found = const user::TASK_NOT_FOUND,
     task_busy = const user::TASK_BUSY,
+    task_no_memory = const user::TASK_NO_MEMORY,
     task_bad_argument = const user::TASK_BAD_ARGUMENT,
     task_exited = const user::TASK_EXITED,
     task_faulted = const user::TASK_FAULTED,
