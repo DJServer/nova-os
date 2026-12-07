@@ -187,6 +187,8 @@ struct Runtime {
     services: [ServiceState; SERVICE_COUNT],
     retired_services: [Option<[Option<u64>; MAX_TASK_FRAMES]>; SERVICE_COUNT],
     clients_clean: bool,
+    /// Whether the program's first task ended with an exception.
+    parent_faulted: bool,
 }
 
 // The BSP owns this from program startup until the last task retires.
@@ -355,6 +357,7 @@ pub unsafe fn start(
             services: [const { ServiceState::Ready }; SERVICE_COUNT],
             retired_services: [None; SERVICE_COUNT],
             clients_clean: true,
+            parent_faulted: false,
         }))
     };
     // SAFETY: The IRQ gates are installed and the BSP keeps IF clear in ring zero.
@@ -1181,6 +1184,9 @@ pub fn terminal_trap(
         if !managed_child {
             runtime.clients_clean &= clean;
         }
+        if index == 0 && !exited {
+            runtime.parent_faulted = true;
+        }
         let next = runtime.take_next(index);
         assert!(next.is_some() || runtime.tasks.iter().all(Option::is_none));
         (next, runtime.clients_clean)
@@ -1199,7 +1205,11 @@ pub fn terminal_trap(
         );
         // SAFETY: The active root is the bootstrap root and no user task remains.
         unsafe { x86::mask_timer() };
-        crate::console::resume(runtime.programs, program, clients_clean);
+        let outcome = crate::console::Outcome {
+            clean: clients_clean,
+            faulted: runtime.parent_faulted,
+        };
+        crate::console::resume(runtime.programs, program, outcome);
     }
     #[cfg(not(feature = "serial-console"))]
     finish_terminal(clean, address.is_some(), clients_clean)

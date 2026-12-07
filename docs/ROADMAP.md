@@ -93,6 +93,7 @@ See the [NovaOS 0.2.0 Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) for p
 | 087 Versioned client protocol with focus and pointer events | Version the surface header and replace the key ring with an event ring. Send focus changes, and presses on a surface in surface coordinates, only to the client of the focused window. See the [acceptance record](milestones/087-client-events.md). |
 | 088 Off-screen composition in the desktop server | Compose each repaint off-screen in bands from the task heap and copy finished pixels to the framebuffer, so every damaged pixel is written once. See the [acceptance record](milestones/088-off-screen-composition.md). |
 | 089 Whole console writes from user tasks | Print up to 256 bytes from a task's stack in one call, validated before printing, so kernel reports cannot split a Rust program's line. See the [acceptance record](milestones/089-whole-console-writes.md). |
+| 090 Desktop restart after a server fault | Let the boot console restart a faulting desktop server twice per `run desktop`, with every grant released between runs, and return to the prompt after a third fault. See the [acceptance record](milestones/090-desktop-restart.md). |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

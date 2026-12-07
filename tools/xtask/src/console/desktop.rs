@@ -157,6 +157,9 @@ pub fn test(disk: &Path) -> Result<()> {
     type_line(&mut guest, "exit")?;
     guest.prompt(2)?;
     let (clients, isolated) = test_clients(&mut guest, disk)?;
+    // Three desktop runs follow; give them their own time.
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(90);
+    test_restart(&mut guest)?;
     type_line(&mut guest, "halt")?;
     guest.exit(59)?;
     check_clients(&clients, &isolated, &layout)?;
@@ -358,6 +361,116 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
         .into());
     }
     Ok((clients, isolated))
+}
+
+/// Milestone 090: the console restarts a desktop server that faults twice,
+/// then returns to the prompt when it faults a third time.
+fn test_restart(guest: &mut Guest) -> Result<()> {
+    type_line(guest, "run desktop")?;
+    for run in 0..=2 {
+        // Each run opens with both clients' first frames.
+        guest
+            .prompt_text("Escape closes.\r\n", 3 + run)
+            .map_err(|_| {
+                format!(
+                    "desktop run {run} did not open. See {}",
+                    guest.log.display()
+                )
+            })?;
+        for window in 1..=2 {
+            wait_after(
+                guest,
+                "Escape closes.",
+                3 + run,
+                &format!("Desktop: window {window} frame 1\r\n"),
+            )?;
+        }
+        guest.keys(&["grave_accent"])?;
+        let next = if run < 2 {
+            format!("\r\nDesktop faulted; restarting ({} of 2).\r\n", run + 1)
+        } else {
+            "\r\nDesktop faulted and could not restart.\r\n".to_owned()
+        };
+        wait_after(guest, "Escape closes.", 3 + run, &next)?;
+    }
+    let trace = guest.prompt(4)?;
+    let runs = trace
+        .rsplit_once("Starting desktop.")
+        .ok_or("missing desktop restart run")?
+        .1;
+    // Every fault retires the server and frees what it held before the
+    // next run, and nothing else ends.
+    let faults = runs.matches("User FAULT: task=1 vector=6").count();
+    let releases = runs.matches("Display release: task=1").count();
+    let cancels = runs.matches("Task cancel: ").count();
+    let destroyed = runs.matches("Buffer destroy: ").count();
+    if (faults, releases, cancels, destroyed) != (3, 3, 6, 6) {
+        return Err(format!(
+            "unexpected restart cleanup: {faults} faults, {releases} releases, {cancels} cancellations, {destroyed} buffers. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    for line in [
+        "Desktop closed.",
+        "Desktop finished with errors.",
+        "Desktop faulted; restarting (3",
+    ] {
+        if runs.contains(line) {
+            return Err(format!("unexpected {line:?} after the restarts").into());
+        }
+    }
+
+    // A new run starts with a fresh budget, and a restarted server closes
+    // normally.
+    type_line(guest, "run desktop")?;
+    wait_after(guest, "Starting desktop.", 3, "Escape closes.\r\n")?;
+    wait_after(guest, "Escape closes.", 6, "Desktop: window 2 frame 1\r\n")?;
+    guest.keys(&["grave_accent"])?;
+    wait_after(
+        guest,
+        "Escape closes.",
+        6,
+        "\r\nDesktop faulted; restarting (1 of 2).\r\n",
+    )?;
+    wait_after(guest, "Escape closes.", 7, "Desktop: window 2 frame 1\r\n")?;
+    guest.keys(&["esc"])?;
+    let trace = guest.prompt(5)?;
+    if !trace
+        .rsplit_once("Desktop faulted; restarting (1 of 2).")
+        .is_some_and(|(_, rest)| rest.contains("\r\nDesktop closed.\r\n"))
+    {
+        return Err(format!(
+            "the restarted desktop did not close normally. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Wait until `text` appears after occurrence `count`, from one, of
+/// `marker` in the trace.
+fn wait_after(guest: &mut Guest, marker: &str, count: usize, text: &str) -> Result<()> {
+    loop {
+        let trace = guest.trace()?;
+        if trace
+            .match_indices(marker)
+            .nth(count - 1)
+            .is_some_and(|(index, _)| trace[index..].contains(text))
+        {
+            return Ok(());
+        }
+        if guest.child.try_wait()?.is_some() || std::time::Instant::now() >= guest.deadline {
+            return Err(format!(
+                "the desktop did not report {:?}. See {}",
+                text.trim(),
+                guest.log.display()
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// Check the client frames in both captures. Each window shows its client's

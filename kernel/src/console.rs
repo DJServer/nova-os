@@ -162,11 +162,26 @@ impl Write for Terminal<'_> {
     }
 }
 
+/// How a program ended.
+#[derive(Clone, Copy)]
+pub struct Outcome {
+    /// Every task the program counts ended as expected.
+    pub clean: bool,
+    /// The program's first task ended with an exception.
+    pub faulted: bool,
+}
+
 struct ReturnedProgram {
     programs: Programs,
     program: Program,
-    clean: bool,
+    outcome: Outcome,
 }
+
+/// Restarts of the desktop server since `run desktop`.
+static mut DESKTOP_RESTARTS: u32 = 0;
+
+/// Restarts the console allows a desktop server that keeps faulting.
+const DESKTOP_RESTART_LIMIT: u32 = 2;
 
 // Only the BSP uses this handoff. The trampoline abandons the old trap stack.
 static mut RETURNED_PROGRAM: MaybeUninit<ReturnedProgram> = MaybeUninit::uninit();
@@ -178,7 +193,7 @@ pub fn enter(serial: &mut Serial, programs: Programs) -> ! {
     read_and_start(serial, programs)
 }
 
-pub fn resume(programs: Programs, program: Program, clean: bool) -> ! {
+pub fn resume(programs: Programs, program: Program, outcome: Outcome) -> ! {
     let root = programs.kernel_root;
     let state = (&raw mut RETURNED_PROGRAM).cast::<ReturnedProgram>();
     // SAFETY: All tasks are retired, the BSP owns this slot, and the new stack
@@ -187,7 +202,7 @@ pub fn resume(programs: Programs, program: Program, clean: bool) -> ! {
         state.write(ReturnedProgram {
             programs,
             program,
-            clean,
+            outcome,
         });
         x86::enter_address_space(
             root,
@@ -203,11 +218,32 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
     let ReturnedProgram {
         programs,
         program,
-        clean,
+        outcome: Outcome { clean, faulted },
     } = unsafe { state.cast::<ReturnedProgram>().read() };
     assert_eq!(root, programs.kernel_root);
     // SAFETY: This is the BSP with interrupts masked and no live tasks.
     let mut serial = unsafe { Serial::init() };
+    if program == Program::Desktop && faulted {
+        let restarts = &raw mut DESKTOP_RESTARTS;
+        // SAFETY: Only the BSP console touches the counter, with interrupts
+        // masked and no live task.
+        let count = unsafe { restarts.read() };
+        if count < DESKTOP_RESTART_LIMIT {
+            // SAFETY: As above.
+            unsafe { restarts.write(count + 1) };
+            write!(
+                Terminal(&mut serial),
+                "\r\nDesktop faulted; restarting ({} of {DESKTOP_RESTART_LIMIT}).\r\n",
+                count + 1
+            )
+            .expect("serial console output failed");
+            start(&mut serial, programs, Program::Desktop);
+        }
+        Terminal(&mut serial)
+            .write_str("\r\nDesktop faulted and could not restart.\r\n")
+            .expect("serial console output failed");
+        read_and_start(&mut serial, programs)
+    }
     let status = match (program, clean) {
         (Program::Demo, true) => "Task demo completed.",
         (Program::Demo, false) => "Task demo finished with errors.",
@@ -239,6 +275,15 @@ fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
         programs.has_desktop(),
     )
     .expect("serial console output failed");
+    if program == Program::Desktop {
+        // SAFETY: Only the BSP console touches the counter, with interrupts
+        // masked and no live task.
+        unsafe { (&raw mut DESKTOP_RESTARTS).write(0) };
+    }
+    start(serial, programs, program)
+}
+
+fn start(serial: &mut Serial, programs: Programs, program: Program) -> ! {
     let count = match program {
         Program::Demo => tasks::TASK_COUNT,
         Program::Hello

@@ -147,6 +147,13 @@ fn server() -> u64 {
     loop {
         let (update, key) = match display::read_input() {
             Some(InputEvent::Key(ESCAPE)) => break,
+            // Test images fault the server on a grave accent (ADR 0090).
+            #[cfg(feature = "desktop-fault-probe")]
+            Some(InputEvent::Key(b'`')) => {
+                // SAFETY: UD2 raises an invalid-opcode exception; the kernel
+                // retires this task and nothing runs after it.
+                unsafe { core::arch::asm!("ud2", options(nomem, nostack, noreturn)) }
+            }
             Some(InputEvent::Key(byte)) => match &mut clients {
                 Some(clients) => {
                     let focus = model.focus();

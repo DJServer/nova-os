@@ -154,9 +154,11 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
             | "serial-console-tcp-probe"
             | "serial-console-tcp-stream-probe"
             | "serial-console-https-probe"
-            | "serial-console-repository-probe"
-            | "serial-console-desktop-probe",
+            | "serial-console-repository-probe",
         ) => (Some("serial-console-probe"), None),
+        Some("serial-console-desktop-probe") => {
+            (Some("serial-console-probe"), Some("desktop-fault-probe"))
+        }
         Some("serial-console-launch-fault-probe") => {
             (Some("serial-console-probe"), Some("launch-fault-probe"))
         }

@@ -59,6 +59,8 @@ ipc-wait-cancel-probe = []
 multi-service-probe = []
 launch-fault-probe = []
 shell-app-fault-probe = []
+# The desktop server faults on a grave accent, so tests can check restarts.
+desktop-fault-probe = []
 
 [[bin]]
 name = "nova-heap"
