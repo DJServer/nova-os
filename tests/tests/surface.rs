@@ -112,7 +112,7 @@ fn events_round_trip_through_one_word() {
         0x1000_0100,
         0x2000_0002,
         0x3100_0000,
-        0x4000_0000,
+        0x6000_0000,
         u32::MAX,
     ] {
         assert_eq!(Event::decode(word), None, "{word:#x}");
@@ -126,9 +126,9 @@ fn clients_check_the_protocol_and_size() {
     assert!(!surface.compatible());
     surface.initialize();
     assert!(surface.compatible());
-    assert_eq!(words[PROTOCOL_WORD].load(Ordering::Relaxed), 0x4e53_0001);
+    assert_eq!(words[PROTOCOL_WORD].load(Ordering::Relaxed), 0x4e53_0002);
     assert_eq!(words[SIZE_WORD].load(Ordering::Relaxed), 40 << 16 | 96);
-    words[PROTOCOL_WORD].store(0x4e53_0002, Ordering::Relaxed);
+    words[PROTOCOL_WORD].store(0x4e53_0001, Ordering::Relaxed);
     assert!(!surface.compatible());
     surface.initialize();
     words[SIZE_WORD].store(40 << 16 | 95, Ordering::Relaxed);
@@ -312,4 +312,101 @@ fn surface_points_follow_the_rendered_surface() {
     let (pixels, _) = render(1280, 800, 2, [None, Some(&image)]);
     assert_eq!(pixels.at(left + 121, top + 61), 0x77);
     assert_eq!(pixels.at(left + 119, top + 61), 0);
+}
+
+#[test]
+fn surface_points_clamp_to_the_shown_surface() {
+    let desktop = Desktop::new(desktop::geometry(1280, 800, 2)).unwrap();
+    let title = desktop.geometry().title;
+    let frame = desktop.window(0).frame;
+    let (left, top) = (frame.x + 2, frame.y + title);
+    let clamp = |x, y| desktop::surface_clamp(&desktop, 0, x, y, 2);
+    assert_eq!(clamp(left + 121, top + 61), Some((60, 30)));
+    assert_eq!(clamp(left + 240, top + 21), Some((95, 10)));
+    assert_eq!(clamp(0, 0), Some((0, 0)));
+    assert_eq!(clamp(usize::MAX, usize::MAX), Some((95, 39)));
+    assert_eq!(desktop::surface_clamp(&desktop, 0, left, top, 0), None);
+}
+
+#[test]
+fn a_surface_grab_reports_each_new_pixel_until_release() {
+    let desktop = Desktop::new(desktop::geometry(1280, 800, 2)).unwrap();
+    let title = desktop.geometry().title;
+    let frame = desktop.window(0).frame;
+    let (left, top) = (frame.x + 2, frame.y + title);
+    // A press off the surface grabs nothing.
+    assert_eq!(
+        desktop::SurfaceGrab::press(&desktop, 0, left + 300, top + 1, 2),
+        None
+    );
+    let (mut grab, pressed) =
+        desktop::SurfaceGrab::press(&desktop, 0, left + 21, top + 61, 2).unwrap();
+    assert_eq!((grab.window(), pressed), (0, (10, 30)));
+    // Moving within the same pixel reports nothing.
+    assert_eq!(grab.motion(&desktop, left + 20, top + 60, 2), None);
+    assert_eq!(
+        grab.motion(&desktop, left + 81, top + 61, 2),
+        Some((40, 30))
+    );
+    assert_eq!(
+        grab.motion(&desktop, left + 81, top + 21, 2),
+        Some((40, 10))
+    );
+    // Off the surface the pixel is clamped, and stays put until it changes.
+    assert_eq!(
+        grab.motion(&desktop, left + 241, top + 21, 2),
+        Some((95, 10))
+    );
+    assert_eq!(grab.motion(&desktop, left + 301, top + 21, 2), None);
+    assert_eq!(grab.release(&desktop, left + 301, top + 21, 2), (95, 10));
+}
+
+#[test]
+fn moves_and_releases_round_trip() {
+    for event in [
+        Event::Move { x: 0, y: 0 },
+        Event::Move { x: 95, y: 39 },
+        Event::Release { x: 4095, y: 4095 },
+        Event::Release { x: 60, y: 30 },
+    ] {
+        assert_eq!(Event::decode(event.encode()), Some(event));
+    }
+    assert_eq!(Event::Move { x: 60, y: 30 }.encode(), 0x4003_c01e);
+    assert_eq!(Event::Release { x: 60, y: 30 }.encode(), 0x5003_c01e);
+    for word in [0x4100_0000, 0x5100_0000, 0x6000_0000] {
+        assert_eq!(Event::decode(word), None, "{word:#x}");
+    }
+}
+
+#[test]
+fn a_trail_joins_each_move_with_a_line() {
+    use nova_abi::trail::Trail;
+    let mut trail = Trail::new();
+    trail.press(10, 30);
+    trail.extend(40, 30);
+    trail.extend(40, 10);
+    trail.release(95, 10);
+    for x in 10..=40 {
+        assert!(trail.contains(x, 30), "{x},30");
+    }
+    for y in 10..=30 {
+        assert!(trail.contains(40, y), "40,{y}");
+    }
+    for x in 40..=95 {
+        assert!(trail.contains(x, 10), "{x},10");
+    }
+    assert!(!trail.contains(25, 20));
+    assert!(!trail.contains(9, 30));
+    assert!(!trail.contains(96, 10));
+    // A diagonal stroke crosses one pixel per column.
+    let mut diagonal = Trail::new();
+    diagonal.press(0, 0);
+    diagonal.release(5, 5);
+    for step in 0..=5 {
+        assert!(diagonal.contains(step, step));
+    }
+    assert!(!diagonal.contains(1, 0) && !diagonal.contains(0, 1));
+    // After a release, a move without a press marks only its pixel.
+    diagonal.extend(50, 20);
+    assert!(diagonal.contains(50, 20) && !diagonal.contains(30, 12));
 }

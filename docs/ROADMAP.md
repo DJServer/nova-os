@@ -95,6 +95,7 @@ See the [NovaOS 0.2.0 Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) for p
 | 089 Whole console writes from user tasks | Print up to 256 bytes from a task's stack in one call, validated before printing, so kernel reports cannot split a Rust program's line. See the [acceptance record](milestones/089-whole-console-writes.md). |
 | 090 Desktop restart after a server fault | Let the boot console restart a faulting desktop server twice per `run desktop`, with every grant released between runs, and return to the prompt after a third fault. See the [acceptance record](milestones/090-desktop-restart.md). |
 | 091 Window applications from the RAM filesystem | Give window applications a client library and run a notes editor, a separate executable that the desktop server finds by name and starts by catalog index, in the second window. See the [acceptance record](milestones/091-window-applications.md). |
+| 092 Pointer drags in client surfaces | Let a press on a surface hold the pointer for its client, which receives coalesced moves in surface pixels and the release, clamped to its surface, in protocol version 2. See the [acceptance record](milestones/092-surface-drags.md). |
 | Following milestones | Extend the window interface, storage and capability handling as applications require. |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

@@ -156,13 +156,14 @@ pub fn test(disk: &Path) -> Result<()> {
     capture(&mut guest, &restored)?;
     type_line(&mut guest, "exit")?;
     guest.prompt(2)?;
-    let (clients, isolated) = test_clients(&mut guest, disk)?;
+    let (clients, dragged_surface, isolated) = test_clients(&mut guest, disk)?;
     // Three desktop runs follow; give them their own time.
     guest.deadline = std::time::Instant::now() + Duration::from_secs(90);
     test_restart(&mut guest)?;
     type_line(&mut guest, "halt")?;
     guest.exit(59)?;
     check_clients(&clients, &isolated, &layout)?;
+    check_drag(&dragged_surface, &layout)?;
 
     // A point on the second window's title bar, above its label, that lies
     // over the first window's body.
@@ -261,7 +262,7 @@ const CLIENT_TEXT: [[u8; 3]; 2] = [[0xff, 0xff, 0xff], [0xff, 0xe0, 0x80]];
 /// boot console. Type into the second client, focus the first, make it
 /// fault, then press on the second client's surface and type into it again.
 /// Return the captures before and after the fault.
-fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
+fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
     type_line(guest, "run desktop")?;
     let trace = guest.prompt_text("Escape closes.\r\n", 2).map_err(|_| {
         format!(
@@ -300,12 +301,26 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
     )?;
     // The first client draws its focus bar before it faults.
     wait_for(guest, "Desktop: window 1 frame 2\r\n")?;
+    // Drag across the first client's surface from pixel 10,30 to 40,30 and
+    // 40,10, then off its right edge, and release there.
+    let scale = layout.title / 12;
+    let pixel = |(x, y): (i64, i64)| (a + scale + x * scale + 1, b + layout.title + y * scale + 1);
+    move_to(guest, &mut cursor, pixel((10, 30)))?;
+    guest.send(b"mouse_button 1\n")?;
+    wait_for(guest, "Desktop: window 1 surface press at 10,30\r\n")?;
+    for point in [(40, 30), (40, 10), (120, 10)] {
+        move_to(guest, &mut cursor, pixel(point))?;
+    }
+    guest.send(b"mouse_button 0\n")?;
+    wait_for(guest, "Desktop: window 1 surface release at 95,10 after ")?;
+    settle(guest)?;
+    let dragged = disk.with_extension("desktop-drag.ppm");
+    capture(guest, &dragged)?;
     guest.keys(&["shift-1"])?;
     wait_for(guest, " faulted\n")?;
     wait_for(guest, "Buffer release: ")?;
     // The desktop and the other client keep working. Press on the second
     // client's surface pixel 60,30.
-    let scale = layout.title / 12;
     let second = (
         c + scale + 60 * scale + 1,
         d + layout.title + 30 * scale + 1,
@@ -365,15 +380,27 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
     if closed.contains("dropped an event") {
         return Err("the desktop dropped an event".into());
     }
-    // Only the press on a surface reaches a client.
-    if closed.matches("surface press at").count() != 1 {
+    // Only the presses on a surface reach a client, and each grab ends with
+    // its release.
+    let drag = closed
+        .split_once("Desktop: window 1 surface release at 95,10 after ")
+        .and_then(|(_, rest)| rest.split_once(" moves"))
+        .and_then(|(moves, _)| moves.parse::<u32>().ok())
+        .ok_or("the drag reported no move count")?;
+    if !(1..=60).contains(&drag) {
+        return Err(format!("the drag queued {drag} moves").into());
+    }
+    if closed.matches("surface press at").count() != 2
+        || closed.matches("surface release at").count() != 2
+        || !closed.contains("Desktop: window 2 surface release at 60,30 after 0 moves")
+    {
         return Err(format!(
             "the desktop routed other presses to a client. See {}",
             guest.log.display()
         )
         .into());
     }
-    Ok((clients, isolated))
+    Ok((clients, dragged, isolated))
 }
 
 /// Milestone 090: the console restarts a desktop server that faults twice,
@@ -609,6 +636,36 @@ fn check_clients(clients: &Path, isolated: &Path, layout: &Layout) -> Result<()>
         ],
     )?;
     Ok(())
+}
+
+/// Milestone 092: the first client draws the moves and the release of the
+/// drag it held: a line from pixel 10,30 to 40,30, 40,10 and 95,10, the
+/// release clamped to the right edge, with squares on the press and release.
+fn check_drag(dragged: &Path, layout: &Layout) -> Result<()> {
+    let scale = layout.title / 12;
+    let first = layout.first;
+    let body = |(x, y): (i64, i64)| {
+        (
+            first.0 + scale + x * scale,
+            first.1 + layout.title + y * scale,
+        )
+    };
+    let (line, background) = (CLIENT_TEXT[0], CLIENT_BACKGROUNDS[0]);
+    check(
+        dragged,
+        &[
+            (body((25, 30)), line, "the first leg of the drag"),
+            (body((40, 20)), line, "the second leg of the drag"),
+            (body((70, 10)), line, "the drag past the surface edge"),
+            (body((95, 9)), line, "the release square at the edge"),
+            (body((94, 11)), line, "the release square below the line"),
+            (body((9, 29)), line, "the press square"),
+            (body((25, 20)), background, "the surface away from the drag"),
+            (body((41, 20)), background, "the side of the second leg"),
+            (body((92, 9)), background, "the side of the release square"),
+            (body((50, 39)), line, "the first client's focus bar"),
+        ],
+    )
 }
 
 /// Wait until `text` appears after the latest start of the desktop program.

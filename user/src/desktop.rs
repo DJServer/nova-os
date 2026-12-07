@@ -3,15 +3,17 @@
 //! - **Server with clients.** Started by the boot console's `run desktop`, it
 //!   may share buffers. It gives each of two clients a surface buffer,
 //!   composites their presented frames into the windows and sends keys,
-//!   focus changes and presses only to the client of the focused window.
-//!   See ADR 0086 and ADR 0087.
+//!   focus changes and presses only to the client of the focused window. A
+//!   press on a surface holds the pointer for its client, which then receives
+//!   moves and the release. See ADR 0086, ADR 0087 and ADR 0092.
 //! - **Standalone server.** Started by the shell's `run-desktop`, it cannot
 //!   share buffers and keeps the typed text in its own windows. See ADR 0085.
 //! - **Test client.** Started by the server with `client N`, it draws into
 //!   its surface through the window library and presents a frame after each
 //!   change. It marks its last press and draws a bar along its bottom edge
-//!   while its window has focus. Window 1 always runs one; window 2 runs the
-//!   notes application from the RAM filesystem when it is there (ADR 0091).
+//!   while its window has focus, and draws the stroke of each drag. Window 1
+//!   always runs one; window 2 runs the notes application from the RAM
+//!   filesystem when it is there (ADR 0091).
 //!
 //! The server reports presses, releases, typed text and composited frames on
 //! the console after painting them, and returns the screen on Escape. It
@@ -29,11 +31,12 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 use nova_abi::{
-    desktop::{self, Desktop, Event, Rect, Target, WINDOWS},
+    desktop::{self, Desktop, Event, Rect, SurfaceGrab, Target, WINDOWS},
     display::{ESCAPE, InputEvent},
     paint::{self, Canvas, draw_text},
     surface::Event as ClientEvent,
     surface::{self, Image, Surface, SurfaceCanvas},
+    trail::Trail,
     user::{TASK_BUSY, TASK_DENIED},
 };
 use nova_user::{
@@ -75,17 +78,46 @@ struct Client {
     frame: u32,
     /// Whether the last event was dropped, so a full ring is reported once.
     dropping: bool,
+    /// The latest move not yet queued: a newer move replaces it.
+    pending: Option<(u16, u16)>,
+    /// Moves queued during the current grab.
+    moves: u32,
 }
 
 impl Client {
-    /// Queue an event and report the first one dropped by a full ring.
+    /// Queue an event after any pending move and report the first event
+    /// dropped by a full ring. A move that does not fit is dropped silently:
+    /// the event behind it carries a newer position.
     fn send(&mut self, window: usize, event: ClientEvent) {
+        if !self.flush() {
+            self.pending = None;
+        }
         if self.surface.send_event(event) {
             self.dropping = false;
         } else if !self.dropping {
             self.dropping = true;
             let _ = writeln!(Console, "Desktop: window {} dropped an event", window + 1);
         }
+    }
+
+    /// Replace the pending move and try to queue it.
+    fn move_to(&mut self, (x, y): (usize, usize)) {
+        self.pending = Some((x as u16, y as u16));
+        self.flush();
+    }
+
+    /// Queue the pending move if the ring has room. Return false when it
+    /// stays pending.
+    fn flush(&mut self) -> bool {
+        let Some((x, y)) = self.pending else {
+            return true;
+        };
+        let queued = self.surface.send_event(ClientEvent::Move { x, y });
+        if queued {
+            self.pending = None;
+            self.moves += 1;
+        }
+        queued
     }
 }
 
@@ -146,6 +178,8 @@ fn server() -> u64 {
     let mut damage = Rect::default();
     // The focus before the latest pointer packet.
     let mut previous = model.focus();
+    // The client surface that a press holds the pointer for.
+    let mut grab = None;
     loop {
         let (update, key) = match display::read_input() {
             Some(InputEvent::Key(ESCAPE)) => break,
@@ -170,7 +204,11 @@ fn server() -> u64 {
                 (model.pointer(packet), false)
             }
             None => {
-                // Input is idle: take new frames, then paint what changed.
+                // Input is idle: queue held moves, take new frames, then
+                // paint what changed.
+                for client in clients.iter_mut().flatten() {
+                    client.flush();
+                }
                 let presented = clients.as_mut().map_or([None; WINDOWS], collect_frames);
                 for &(window, _) in presented.iter().flatten() {
                     damage = damage.union(model.window(window).frame);
@@ -203,7 +241,7 @@ fn server() -> u64 {
         if let Some(clients) = &mut clients
             && !key
         {
-            route(clients, &model, previous, update.event, scale);
+            route(clients, &mut grab, &model, previous, update.event, scale);
         }
     }
     let _ = writeln!(
@@ -239,6 +277,8 @@ fn start_clients(focus: usize) -> Result<Option<[Client; WINDOWS]>, &'static str
         surface: unsafe { window::surface_at(address) },
         frame: 0,
         dropping: false,
+        pending: None,
+        moves: 0,
     });
     for (index, (client, &address)) in clients.iter().zip(&addresses).enumerate() {
         // The client sees the header and its first events with the grant.
@@ -257,10 +297,13 @@ fn start_clients(focus: usize) -> Result<Option<[Client; WINDOWS]>, &'static str
     Ok(Some(clients))
 }
 
-/// Tell the clients about a focus change and send a press on a surface to
-/// its client, which the press has just focused.
+/// Tell the clients about a focus change. Send a press on a surface to its
+/// client, which the press has just focused, and hold the pointer for that
+/// client: send it each new surface pixel under the cursor and the release
+/// that ends the press, clamped to its surface (ADR 0092).
 fn route(
     clients: &mut [Client; WINDOWS],
+    grab: &mut Option<SurfaceGrab>,
     model: &Desktop,
     previous: usize,
     event: Option<Event>,
@@ -271,22 +314,50 @@ fn route(
         clients[previous].send(previous, ClientEvent::Focus(false));
         clients[focus].send(focus, ClientEvent::Focus(true));
     }
-    let Some(Event::Press {
-        x,
-        y,
-        target: Target::Body(window),
-    }) = event
-    else {
-        return;
-    };
-    if let Some((column, row)) = desktop::surface_point(model, window, x, y, scale) {
-        let (x, y) = (column as u16, row as u16);
-        clients[window].send(window, ClientEvent::Press { x, y });
-        let _ = writeln!(
-            Console,
-            "Desktop: window {} surface press at {x},{y}",
-            window + 1
-        );
+    let (cursor_x, cursor_y) = model.cursor();
+    match (event, grab.take()) {
+        (
+            Some(Event::Press {
+                x,
+                y,
+                target: Target::Body(window),
+            }),
+            _,
+        ) => {
+            if let Some((held, (column, row))) = SurfaceGrab::press(model, window, x, y, scale) {
+                let (x, y) = (column as u16, row as u16);
+                let client = &mut clients[window];
+                client.moves = 0;
+                client.send(window, ClientEvent::Press { x, y });
+                *grab = Some(held);
+                let _ = writeln!(
+                    Console,
+                    "Desktop: window {} surface press at {x},{y}",
+                    window + 1
+                );
+            }
+        }
+        (Some(Event::Release { x, y, .. }), Some(held)) => {
+            let window = held.window();
+            let (column, row) = held.release(model, x, y, scale);
+            let (x, y) = (column as u16, row as u16);
+            let client = &mut clients[window];
+            client.send(window, ClientEvent::Release { x, y });
+            let _ = writeln!(
+                Console,
+                "Desktop: window {} surface release at {x},{y} after {} moves",
+                window + 1,
+                client.moves
+            );
+        }
+        (_, Some(mut held)) => {
+            let window = held.window();
+            if let Some(point) = held.motion(model, cursor_x, cursor_y, scale) {
+                clients[window].move_to(point);
+            }
+            *grab = Some(held);
+        }
+        (_, None) => {}
     }
 }
 
@@ -401,6 +472,8 @@ fn client(number: &str) -> u64 {
         length: 0,
         focused: false,
         mark: None,
+        trail: Trail::new(),
+        release: None,
     })
 }
 
@@ -412,6 +485,10 @@ struct TestClient {
     focused: bool,
     /// The surface pixel of the last press.
     mark: Option<(usize, usize)>,
+    /// The pixels crossed by drags on the surface.
+    trail: Trail,
+    /// The surface pixel of the last release.
+    release: Option<(usize, usize)>,
 }
 
 impl Application for TestClient {
@@ -429,7 +506,17 @@ impl Application for TestClient {
                 self.length += 1;
             }
             ClientEvent::Focus(focused) => self.focused = focused,
-            ClientEvent::Press { x, y } => self.mark = Some((usize::from(x), usize::from(y))),
+            ClientEvent::Press { x, y } => {
+                let point = (usize::from(x), usize::from(y));
+                self.mark = Some(point);
+                self.trail.press(point.0, point.1);
+            }
+            ClientEvent::Move { x, y } => self.trail.extend(usize::from(x), usize::from(y)),
+            ClientEvent::Release { x, y } => {
+                let point = (usize::from(x), usize::from(y));
+                self.release = Some(point);
+                self.trail.release(point.0, point.1);
+            }
             _ => return false,
         }
         true
@@ -459,8 +546,14 @@ impl Application for TestClient {
                 foreground,
             );
         }
-        if let Some((x, y)) = self.mark {
-            // A 3 by 3 square centered on the press, clipped by the canvas.
+        for y in 0..surface::HEIGHT {
+            for x in (0..surface::WIDTH).filter(|&x| self.trail.contains(x, y)) {
+                canvas.fill_rect(x, y, 1, 1, foreground);
+            }
+        }
+        // 3 by 3 squares centered on the press and the release, clipped by
+        // the canvas.
+        for (x, y) in self.mark.into_iter().chain(self.release) {
             canvas.fill_rect(x.saturating_sub(1), y.saturating_sub(1), 3, 3, foreground);
         }
     }

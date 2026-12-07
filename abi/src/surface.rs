@@ -28,7 +28,7 @@ pub const WIDTH: usize = 96;
 pub const HEIGHT: usize = 40;
 
 /// The protocol this module implements.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// "NS" in the high half of the protocol word, the version in the low half.
 pub const PROTOCOL: u32 = 0x4e53 << 16 | VERSION;
 
@@ -64,24 +64,35 @@ pub enum Event {
     Focus(bool),
     /// A primary-button press at a surface pixel.
     Press { x: u16, y: u16 },
+    /// The pointer moved to another surface pixel while a press on this
+    /// surface holds it. Points off the surface are clamped to its edge.
+    Move { x: u16, y: u16 },
+    /// The primary button was released, ending the press, at a surface pixel
+    /// clamped like a move.
+    Release { x: u16, y: u16 },
 }
 
 const KEY: u32 = 1;
 const FOCUS: u32 = 2;
 const PRESS: u32 = 3;
+const MOVE: u32 = 4;
+const RELEASE: u32 = 5;
 const COORDINATE: u32 = 0xfff;
 
 impl Event {
     /// The kind in bits 31–28. A key carries its byte in bits 7–0, a focus
-    /// change its state in bit 0, and a press X in bits 23–12 and Y in bits
-    /// 11–0.
+    /// change its state in bit 0, and a press, move or release X in bits
+    /// 23–12 and Y in bits 11–0.
     pub fn encode(self) -> u32 {
+        let point = |kind: u32, x: u16, y: u16| {
+            kind << 28 | (u32::from(x) & COORDINATE) << 12 | u32::from(y) & COORDINATE
+        };
         match self {
             Self::Key(byte) => KEY << 28 | u32::from(byte),
             Self::Focus(gained) => FOCUS << 28 | u32::from(gained),
-            Self::Press { x, y } => {
-                PRESS << 28 | (u32::from(x) & COORDINATE) << 12 | u32::from(y) & COORDINATE
-            }
+            Self::Press { x, y } => point(PRESS, x, y),
+            Self::Move { x, y } => point(MOVE, x, y),
+            Self::Release { x, y } => point(RELEASE, x, y),
         }
     }
 
@@ -91,10 +102,14 @@ impl Event {
         match word >> 28 {
             KEY if payload <= 0xff => Some(Self::Key(payload as u8)),
             FOCUS if payload <= 1 => Some(Self::Focus(payload == 1)),
-            PRESS if payload >> 24 == 0 => Some(Self::Press {
-                x: (payload >> 12) as u16,
-                y: (payload & COORDINATE) as u16,
-            }),
+            kind @ (PRESS | MOVE | RELEASE) if payload >> 24 == 0 => {
+                let (x, y) = ((payload >> 12) as u16, (payload & COORDINATE) as u16);
+                Some(match kind {
+                    PRESS => Self::Press { x, y },
+                    MOVE => Self::Move { x, y },
+                    _ => Self::Release { x, y },
+                })
+            }
             _ => None,
         }
     }

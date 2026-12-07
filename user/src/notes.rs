@@ -37,6 +37,7 @@ impl Application for NotesWindow {
             Event::Key(byte) => return self.notes.key(byte),
             Event::Focus(focused) => self.focused = focused,
             Event::Press { x, y } => self.mark = Some((usize::from(x), usize::from(y))),
+            Event::Move { .. } | Event::Release { .. } => return false,
         }
         true
     }

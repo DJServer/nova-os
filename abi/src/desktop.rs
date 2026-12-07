@@ -392,19 +392,91 @@ pub fn surface_point(
     y: usize,
     scale: usize,
 ) -> Option<(usize, usize)> {
+    let (left, top, columns, rows) = surface_area(desktop, window, scale)?;
+    let (column, row) = (x.checked_sub(left)? / scale, y.checked_sub(top)? / scale);
+    (column < columns && row < rows).then_some((column, row))
+}
+
+/// Like [`surface_point`], but clamp a point off the surface to the nearest
+/// pixel of the part the body shows. Return `None` only when the body shows
+/// no pixel.
+pub fn surface_clamp(
+    desktop: &Desktop,
+    window: usize,
+    x: usize,
+    y: usize,
+    scale: usize,
+) -> Option<(usize, usize)> {
+    let (left, top, columns, rows) = surface_area(desktop, window, scale)?;
+    Some((
+        (x.saturating_sub(left) / scale).min(columns - 1),
+        (y.saturating_sub(top) / scale).min(rows - 1),
+    ))
+}
+
+/// The screen corner of `window`'s surface and the columns and rows of it
+/// that the body shows, at least one each.
+fn surface_area(
+    desktop: &Desktop,
+    window: usize,
+    scale: usize,
+) -> Option<(usize, usize, usize, usize)> {
     let frame = desktop.window(window).frame;
     let title = desktop.geometry().title;
-    let body = Rect::new(
-        frame.x + scale,
-        frame.y + title,
-        frame.width.checked_sub(2 * scale)?,
-        frame.height.checked_sub(title + scale)?,
-    );
-    if scale == 0 || !body.contains(x, y) {
-        return None;
+    let width = frame.width.checked_sub(2 * scale)?;
+    let height = frame.height.checked_sub(title + scale)?;
+    let columns = width.checked_div(scale)?.min(surface::WIDTH);
+    let rows = (height / scale).min(surface::HEIGHT);
+    (columns != 0 && rows != 0).then_some((frame.x + scale, frame.y + title, columns, rows))
+}
+
+/// A press on a client surface, which holds the pointer for that surface
+/// until the button is released. The holder receives each new surface pixel
+/// under the cursor, clamped to the surface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SurfaceGrab {
+    window: usize,
+    last: (usize, usize),
+}
+
+impl SurfaceGrab {
+    /// Start a grab with a press at screen point `x`, `y`. Return the grab
+    /// and the pressed pixel, or `None` when the point is off the surface.
+    pub fn press(
+        desktop: &Desktop,
+        window: usize,
+        x: usize,
+        y: usize,
+        scale: usize,
+    ) -> Option<(Self, (usize, usize))> {
+        let last = surface_point(desktop, window, x, y, scale)?;
+        Some((Self { window, last }, last))
     }
-    let (column, row) = ((x - body.x) / scale, (y - body.y) / scale);
-    (column < surface::WIDTH && row < surface::HEIGHT).then_some((column, row))
+
+    pub fn window(&self) -> usize {
+        self.window
+    }
+
+    /// The pixel under the cursor at screen point `x`, `y`, when it differs
+    /// from the last one the holder received.
+    pub fn motion(
+        &mut self,
+        desktop: &Desktop,
+        x: usize,
+        y: usize,
+        scale: usize,
+    ) -> Option<(usize, usize)> {
+        let point = surface_clamp(desktop, self.window, x, y, scale)?;
+        (point != self.last).then(|| {
+            self.last = point;
+            point
+        })
+    }
+
+    /// End the grab at screen point `x`, `y` and return the release pixel.
+    pub fn release(self, desktop: &Desktop, x: usize, y: usize, scale: usize) -> (usize, usize) {
+        surface_clamp(desktop, self.window, x, y, scale).unwrap_or(self.last)
+    }
 }
 
 /// Like [`render`], but show a client surface in the body of each window
