@@ -1107,6 +1107,15 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     {
         return Err("invalid private address-space transition".into());
     }
+    // The recycled pool holds every usable frame (ADR 0102).
+    let pages = nova_abi::recycled_storage_pages(frames);
+    let pool = format!(
+        "Frame pool: {} returned frames, {pages} storage pages",
+        nova_abi::RECYCLED_FRAME_CAPACITY as u64 + pages * nova_abi::RECYCLED_PER_PAGE
+    );
+    if !after_switch.lines().any(|line| line == pool) {
+        return Err(format!("missing or inconsistent recycled pool report {pool:?}").into());
+    }
     let emergency = verify_emergency_stack(after_switch)?;
     let window = verify_frame_window(after_switch)?;
     if mode != Probe::InvalidUserElf {
@@ -1130,7 +1139,10 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     }
     match mode {
         Probe::Frames => {
-            let report = format!("{frames} frames, exhausted");
+            // Every frame after the tables, the pool's storage and the two
+            // window frames goes back to the pool and is reissued.
+            let returned = frames - table_frames - pages - 2;
+            let report = format!("{frames} frames, exhausted, {returned} returned and reissued");
             if serial_value(after_switch, "Frame probe: ")? != report {
                 return Err("inconsistent frame probe report".into());
             }

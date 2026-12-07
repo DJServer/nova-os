@@ -4,7 +4,7 @@ Run `cargo xtask check` to enforce rustfmt and Clippy with warnings denied on ho
 
 | Guest | Expected evidence | QEMU exit |
 | --- | --- | --- |
-| Smoke, 128 MiB | Matching banner and map, exact frame sequence across usable ranges and exhaustion after the reported count | 33 |
+| Smoke, 128 MiB | Matching banner and map, exact frame sequence across usable ranges and exhaustion after the reported count; since Milestone 102 the recycled pool report, and every probed frame returned to the pool and reissued highest first | 33 |
 | Same smoke image, 256 MiB | Same checks, with usable memory growing by 128 MiB within a 1 MiB allowance for firmware overhead | 33 |
 | Panic probe, 128 MiB | Panic diagnostic with the probe's specific reason after switching CR3 | 35 |
 | Text write, 128 MiB | Page fault with error `0x3` and CR2 matching the protected text address | 37 |

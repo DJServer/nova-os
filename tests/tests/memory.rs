@@ -1,6 +1,6 @@
 use nova_abi::{
-    BOOTLOADER_RECLAIMABLE, FRAME_SIZE, FrameAllocator, RECYCLED_FRAME_CAPACITY, Region, Summary,
-    USABLE, summarize,
+    BOOTLOADER_RECLAIMABLE, FRAME_SIZE, FrameAllocator, RECYCLED_FRAME_CAPACITY, RECYCLED_PER_PAGE,
+    Region, Summary, USABLE, recycled_storage_pages, summarize,
 };
 
 #[test]
@@ -103,6 +103,76 @@ fn full_pool_returns_the_unconsumed_frame() {
     // SAFETY: The rejected frame remained owned by this test and was never mapped.
     unsafe { allocator.release(returned) }.unwrap();
     assert_eq!(allocator.allocate().unwrap().start(), address);
+}
+
+#[test]
+fn storage_pages_cover_every_frame_beyond_the_inline_pool() {
+    let inline = RECYCLED_FRAME_CAPACITY as u64;
+    assert_eq!(RECYCLED_PER_PAGE, 512);
+    assert_eq!(recycled_storage_pages(0), 0);
+    assert_eq!(recycled_storage_pages(inline), 0);
+    assert_eq!(recycled_storage_pages(inline + 1), 1);
+    assert_eq!(recycled_storage_pages(inline + 512), 1);
+    assert_eq!(recycled_storage_pages(inline + 513), 2);
+    // 128 MiB of frames, as in the QEMU guests.
+    assert_eq!(recycled_storage_pages(32768), 64);
+    // 1 TiB keeps one word per frame, 1/512 of memory.
+    assert_eq!(recycled_storage_pages(1 << 28), (1 << 28) / 512);
+}
+
+#[test]
+fn extended_pool_holds_every_frame_in_one_stack() {
+    let count = 3 * RECYCLED_FRAME_CAPACITY;
+    let regions = [Region {
+        base: FRAME_SIZE,
+        length: count as u64 * FRAME_SIZE,
+        kind: USABLE,
+    }];
+    let kernel_start = regions[0].base + regions[0].length;
+    let mut allocator =
+        FrameAllocator::new(&regions, kernel_start..kernel_start + FRAME_SIZE).unwrap();
+    let pages = recycled_storage_pages(count as u64) as usize;
+    let storage: &'static mut [u64] =
+        Box::leak(vec![0; pages * RECYCLED_PER_PAGE as usize].into_boxed_slice());
+    let words = storage.len();
+    assert!(allocator.extend_recycled(storage));
+    assert!(!allocator.extend_recycled(Box::leak(Box::new([0u64; 1]))));
+    assert_eq!(
+        allocator.recycled_capacity(),
+        RECYCLED_FRAME_CAPACITY + words
+    );
+    assert!(allocator.recycled_capacity() >= count);
+
+    let frames = (0..count)
+        .map(|_| allocator.allocate().unwrap())
+        .collect::<Vec<_>>();
+    assert!(allocator.allocate().is_none());
+    let addresses = frames.iter().map(|frame| frame.start()).collect::<Vec<_>>();
+    for frame in frames {
+        // SAFETY: This handle came from this allocator and was never mapped.
+        unsafe { allocator.release(frame) }.unwrap();
+    }
+    assert_eq!(allocator.recycled_frames(), count);
+    assert_eq!(allocator.available_frames(), count as u64);
+
+    // Take one inline frame and one spilled frame out of the middle.
+    let inline = addresses[7];
+    let spilled = addresses[RECYCLED_FRAME_CAPACITY + 9];
+    assert_eq!(allocator.take_recycled(inline).unwrap().start(), inline);
+    assert_eq!(allocator.take_recycled(spilled).unwrap().start(), spilled);
+    assert!(allocator.take_recycled(spilled).is_none());
+
+    // The rest come back last in, first out, across the inline boundary.
+    let expected = addresses
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&address| address != inline && address != spilled);
+    for address in expected {
+        assert_eq!(allocator.allocate().unwrap().start(), address);
+    }
+    assert!(allocator.allocate().is_none());
+    assert_eq!(allocator.recycled_frames(), 0);
 }
 
 #[test]

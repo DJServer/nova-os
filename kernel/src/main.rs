@@ -272,10 +272,24 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     } = unsafe { state.cast::<PrivateState>().read() };
     let loader_alias = tables.loader_alias;
     let table_frames = tables.used_frames;
+    let recycled_pages = tables.recycled_pages;
     #[cfg(feature = "serial-console")]
     let display = tables.display;
     // SAFETY: This CPU stays on the verified root with interrupts masked through this entry.
     let mut window = unsafe { tables.activate() }.expect("cannot activate paging");
+    // SAFETY: The private root that maps the storage is active on the BSP,
+    // and this is the storage's only hand-out.
+    let storage = unsafe { tables.recycled_storage() };
+    assert!(
+        allocator.extend_recycled(storage),
+        "recycled storage attached twice"
+    );
+    writeln!(
+        serial,
+        "Frame pool: {} returned frames, {recycled_pages} storage pages",
+        allocator.recycled_capacity()
+    )
+    .unwrap();
     let topology = cpu::discover(&mut window, regions, rsdp, &mut serial);
     // SAFETY: This is the BSP's only release point, with the private root
     // active and the loader's handoff and stacks still permanently reserved.
@@ -351,8 +365,18 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     .unwrap();
     if FRAME_PROBE {
         let frames = allocator.summary().usable_bytes / FRAME_SIZE;
-        probe_frames(&mut allocator, regions, frames, table_frames, window_frames);
-        writeln!(serial, "Frame probe: {frames} frames, exhausted").unwrap();
+        let returned = probe_frames(
+            &mut allocator,
+            regions,
+            frames,
+            table_frames + recycled_pages,
+            window_frames,
+        );
+        writeln!(
+            serial,
+            "Frame probe: {frames} frames, exhausted, {returned} returned and reissued"
+        )
+        .unwrap();
     }
     if cfg!(feature = "fault-double-probe") {
         let stack_top = emergency.start;
@@ -531,7 +555,7 @@ fn probe_frames(
     frames: u64,
     bootstrap_frames: u64,
     window_frames: [u64; 2],
-) {
+) -> u64 {
     let mut remaining = regions
         .iter()
         .filter(|region| region.kind == nova_abi::USABLE)
@@ -542,14 +566,41 @@ fn probe_frames(
         assert_eq!(remaining.next(), Some(physical));
         issued += 1;
     }
+    // Every frame the probe takes goes straight back to the recycled pool,
+    // which must hold all of them (ADR 0102). The probe never maps them.
+    let mut probed = 0;
     for expected in remaining {
-        let frame = allocator.allocate().expect("premature frame exhaustion");
+        let frame = allocator
+            .allocate_untouched()
+            .expect("premature frame exhaustion");
         assert_eq!(frame.start(), expected);
+        // SAFETY: The allocator just issued this frame, and nothing maps or
+        // refers to it.
+        unsafe { allocator.release(frame) }.unwrap_or_else(|_| panic!("recycled pool full"));
         issued += 1;
+        probed += 1;
     }
     assert_eq!(issued, frames);
+    assert!(allocator.allocate_untouched().is_none());
+    assert_eq!(allocator.recycled_frames() as u64, probed);
+    // They come back last in, first out: the highest usable frames first.
+    let descending = regions
+        .iter()
+        .rev()
+        .filter(|region| region.kind == nova_abi::USABLE)
+        .flat_map(|region| {
+            (0..region.length / FRAME_SIZE)
+                .rev()
+                .map(move |page| region.base + page * FRAME_SIZE)
+        })
+        .take(probed as usize);
+    for expected in descending {
+        let frame = allocator.allocate().expect("a returned frame");
+        assert_eq!(frame.start(), expected);
+    }
     assert!(allocator.allocate().is_none());
     assert!(allocator.allocate().is_none());
+    probed
 }
 
 #[unsafe(no_mangle)]

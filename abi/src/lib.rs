@@ -30,7 +30,20 @@ pub mod user;
 pub mod vfs;
 
 pub const FRAME_SIZE: u64 = 4096;
+/// Returned frames the allocator keeps inline, before the kernel extends the
+/// pool with storage for every usable frame (ADR 0102).
 pub const RECYCLED_FRAME_CAPACITY: usize = 416;
+/// Returned-frame addresses that one 4 KiB storage page holds.
+pub const RECYCLED_PER_PAGE: u64 = FRAME_SIZE / size_of::<u64>() as u64;
+
+/// Pages of storage that extend the recycled pool so that it holds every
+/// one of `frames` usable frames: one address word per frame beyond the
+/// inline part (ADR 0102).
+pub const fn recycled_storage_pages(frames: u64) -> u64 {
+    frames
+        .saturating_sub(RECYCLED_FRAME_CAPACITY as u64)
+        .div_ceil(RECYCLED_PER_PAGE)
+}
 pub const USABLE: u64 = 0;
 pub const BOOTLOADER_RECLAIMABLE: u64 = 5;
 
@@ -106,12 +119,19 @@ impl PhysicalFrame {
 
 /// Uses returned frames first, then issues untouched usable frames in physical order.
 /// The kernel creates a single allocator for its boot memory map.
+///
+/// Returned frames form one last-in, first-out stack. Its first
+/// [`RECYCLED_FRAME_CAPACITY`] positions are inline, and the rest live in
+/// storage that the kernel attaches once its own mappings exist, sized for
+/// every usable frame (ADR 0102).
 pub struct FrameAllocator<'a> {
     remaining: slice::Iter<'a, Region>,
     next: u64,
     end: u64,
     summary: Summary,
     recycled: [Option<PhysicalFrame>; RECYCLED_FRAME_CAPACITY],
+    /// Frame addresses at stack positions from `RECYCLED_FRAME_CAPACITY` on.
+    spill: &'a mut [u64],
     recycled_count: usize,
 }
 
@@ -133,8 +153,50 @@ impl<'a> FrameAllocator<'a> {
             end: 0,
             summary,
             recycled: [const { None }; RECYCLED_FRAME_CAPACITY],
+            spill: &mut [],
             recycled_count: 0,
         })
+    }
+
+    /// Extend the recycled pool with `storage`, one address word per stack
+    /// position beyond the inline part. Return false, attaching nothing, if
+    /// storage is already attached.
+    pub fn extend_recycled(&mut self, storage: &'a mut [u64]) -> bool {
+        if !self.spill.is_empty() {
+            return false;
+        }
+        self.spill = storage;
+        true
+    }
+
+    /// The returned frames the pool can hold.
+    pub fn recycled_capacity(&self) -> usize {
+        RECYCLED_FRAME_CAPACITY + self.spill.len()
+    }
+
+    fn take_position(&mut self, position: usize) -> PhysicalFrame {
+        match position.checked_sub(RECYCLED_FRAME_CAPACITY) {
+            None => self.recycled[position]
+                .take()
+                .expect("recycled slot filled"),
+            Some(spilled) => PhysicalFrame(core::mem::take(&mut self.spill[spilled])),
+        }
+    }
+
+    fn put_position(&mut self, position: usize, frame: PhysicalFrame) {
+        match position.checked_sub(RECYCLED_FRAME_CAPACITY) {
+            None => self.recycled[position] = Some(frame),
+            Some(spilled) => self.spill[spilled] = frame.0,
+        }
+    }
+
+    fn position_address(&self, position: usize) -> u64 {
+        match position.checked_sub(RECYCLED_FRAME_CAPACITY) {
+            None => self.recycled[position]
+                .as_ref()
+                .map_or(0, PhysicalFrame::start),
+            Some(spilled) => self.spill[spilled],
+        }
     }
 
     pub fn summary(&self) -> &Summary {
@@ -149,6 +211,12 @@ impl<'a> FrameAllocator<'a> {
         if let Some(frame) = self.allocate_recycled() {
             return Some(frame);
         }
+        self.allocate_untouched()
+    }
+
+    /// Issue the next untouched usable frame, in physical order, even while
+    /// returned frames wait in the recycled pool.
+    pub fn allocate_untouched(&mut self) -> Option<PhysicalFrame> {
         if self.next == self.end {
             let region = self.remaining.find(|r| r.kind == USABLE)?;
             self.next = region.base;
@@ -161,7 +229,7 @@ impl<'a> FrameAllocator<'a> {
 
     pub fn allocate_recycled(&mut self) -> Option<PhysicalFrame> {
         self.recycled_count = self.recycled_count.checked_sub(1)?;
-        self.recycled[self.recycled_count].take()
+        Some(self.take_position(self.recycled_count))
     }
 
     /// Allocate the whole batch or leave the allocator untouched.
@@ -208,14 +276,15 @@ impl<'a> FrameAllocator<'a> {
 
     /// Reissue one previously returned frame while preserving the other frames' order.
     pub fn take_recycled(&mut self, address: u64) -> Option<PhysicalFrame> {
-        let frames = &mut self.recycled[..self.recycled_count];
-        let index = frames
-            .iter()
-            .position(|frame| frame.as_ref().is_some_and(|frame| frame.start() == address))?;
-        let frame = frames[index].take();
-        frames[index..].rotate_left(1);
+        let index = (0..self.recycled_count)
+            .find(|&position| self.position_address(position) == address)?;
+        let frame = self.take_position(index);
+        for position in index + 1..self.recycled_count {
+            let moved = self.take_position(position);
+            self.put_position(position - 1, moved);
+        }
         self.recycled_count -= 1;
-        frame
+        Some(frame)
     }
 
     /// Returns the frame to the caller if the recycled pool is full.
@@ -224,10 +293,10 @@ impl<'a> FrameAllocator<'a> {
     /// The frame must come from this allocator, with its prior mappings,
     /// hardware references and software borrows ended.
     pub unsafe fn release(&mut self, frame: PhysicalFrame) -> Result<(), PhysicalFrame> {
-        if self.recycled_count == self.recycled.len() {
+        if self.recycled_count == self.recycled_capacity() {
             return Err(frame);
         }
-        self.recycled[self.recycled_count] = Some(frame);
+        self.put_position(self.recycled_count, frame);
         self.recycled_count += 1;
         Ok(())
     }

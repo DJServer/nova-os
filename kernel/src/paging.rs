@@ -37,6 +37,10 @@ pub(crate) const SHARED_PROBE_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + 2 * FRAME_SI
 /// the kernel half, so a page mapped later is visible in every address space.
 pub const OBJECT_PAGES: usize = nova_abi::objects::PAGES;
 const OBJECT_REGION_ADDRESS: u64 = 0xffff_fd00_0000_0000;
+/// Storage that extends the allocator's recycled-frame stack, one address
+/// word per usable frame (ADR 0102). It has its own top-level entry, so
+/// every task root shares it through the copied kernel half.
+const RECYCLED_STORAGE_ADDRESS: u64 = 0xffff_fc00_0000_0000;
 const OBJECT_TABLES: usize = OBJECT_PAGES / 512;
 /// The region's leaf tables, mapped after the window's own entries so that
 /// the BSP writes object entries directly.
@@ -90,6 +94,9 @@ pub struct KernelPageTables {
     upper: [u64; 256],
     pub loader_alias: u64,
     pub used_frames: u64,
+    /// Zeroed pages mapped at the recycled-frame storage address, issued by
+    /// the allocator during the build after or among the table frames.
+    pub recycled_pages: u64,
     /// User-accessible tables that map the framebuffer for a display grant.
     #[cfg(feature = "serial-console")]
     pub display: Option<DisplayMapping>,
@@ -939,6 +946,17 @@ impl KernelPageTables {
                 WRITE | NO_EXECUTE,
             )?;
         }
+        let usable = builder.allocator.summary().usable_bytes / FRAME_SIZE;
+        let recycled_pages = nova_abi::recycled_storage_pages(usable);
+        for page in 0..recycled_pages {
+            let frame = builder.new_zeroed_frame()?;
+            builder.map(
+                root,
+                RECYCLED_STORAGE_ADDRESS + page * FRAME_SIZE,
+                frame.start(),
+                WRITE | NO_EXECUTE,
+            )?;
+        }
         if let Some(framebuffer) = framebuffer {
             let pages = framebuffer
                 .layout
@@ -976,9 +994,27 @@ impl KernelPageTables {
             upper,
             loader_alias: root.entries.addr() as u64,
             used_frames: builder.used_frames,
+            recycled_pages,
             #[cfg(feature = "serial-console")]
             display,
         })
+    }
+
+    /// The recycled-frame storage that this root maps, as address words.
+    ///
+    /// # Safety
+    /// Call once, on the BSP, with this root active. The words stay mapped
+    /// and owned by the frame allocator for the kernel's lifetime.
+    pub unsafe fn recycled_storage(&self) -> &'static mut [u64] {
+        let words = self.recycled_pages * nova_abi::RECYCLED_PER_PAGE;
+        // SAFETY: `build` mapped these zeroed, exclusively owned pages
+        // writable in every root, and the caller hands them out once.
+        unsafe {
+            core::slice::from_raw_parts_mut(
+                ptr::with_exposed_provenance_mut(RECYCLED_STORAGE_ADDRESS as usize),
+                words as usize,
+            )
+        }
     }
 
     pub fn root(&self) -> u64 {
