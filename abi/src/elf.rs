@@ -5,8 +5,14 @@ use crate::{FRAME_SIZE, user};
 const HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
 pub const MAX_SEGMENTS: usize = 8;
-pub const MAX_LOAD_PAGES: usize = 64;
 pub const MAX_FILE_SIZE: usize = 320 * 1024;
+/// The most pages an image may need that hold file bytes or are shared from
+/// the kernel's template: every page of a read-only or executable segment
+/// and the file-backed pages of a writable one. Segments cover disjoint file
+/// ranges, so the file size bounds them, with a partial page per segment.
+/// The zero-filled tail of a writable segment is not among them: only the
+/// task's domain quota bounds it (ADR 0107).
+pub const MAX_IMAGE_PAGES: usize = MAX_FILE_SIZE / FRAME_SIZE as usize + MAX_SEGMENTS;
 const MIN_LOAD_ADDRESS: u64 = 0x1_0000;
 pub const USER_END: u64 = 1 << 32;
 
@@ -32,6 +38,27 @@ impl Segment<'_> {
 
     pub fn page_end(&self) -> u64 {
         self.base + self.pages() as u64 * FRAME_SIZE
+    }
+
+    /// The pages that hold file bytes or are shared: all of a read-only or
+    /// executable segment, and the file-backed head of a writable one.
+    pub fn image_pages(&self) -> usize {
+        if self.permission == Permission::Write {
+            self.bytes.len().div_ceil(FRAME_SIZE as usize)
+        } else {
+            self.pages()
+        }
+    }
+
+    /// The zero-filled pages after a writable segment's file bytes, which
+    /// a task maps from frames of its own (ADR 0107).
+    pub fn zero_pages(&self) -> usize {
+        self.pages() - self.image_pages()
+    }
+
+    /// The first zero-filled page.
+    pub fn zero_base(&self) -> u64 {
+        self.base + self.image_pages() as u64 * FRAME_SIZE
     }
 }
 
@@ -115,9 +142,9 @@ impl<'a> UserElf<'a> {
             {
                 return Err("overlapping ELF segments");
             }
-            pages += segment.pages();
-            if pages > MAX_LOAD_PAGES {
-                return Err("ELF exceeds the load page budget");
+            pages += segment.image_pages();
+            if pages > MAX_IMAGE_PAGES {
+                return Err("ELF exceeds the image page budget");
             }
             segments[index] = Some(segment);
             extents[index] = extent;
@@ -155,7 +182,7 @@ fn segment<'a>(
         || !base.is_multiple_of(FRAME_SIZE)
         || !offset.is_multiple_of(FRAME_SIZE)
         || (align > 1 && (!align.is_power_of_two() || base % align != offset % align))
-        || !(1..=MAX_LOAD_PAGES as u64 * FRAME_SIZE).contains(&memory)
+        || !(1..USER_END).contains(&memory)
         || size > memory
     {
         return Err("unsupported ELF load segment");

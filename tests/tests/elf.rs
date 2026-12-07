@@ -1,6 +1,6 @@
 use nova_abi::{
     FRAME_SIZE,
-    elf::{MAX_LOAD_PAGES, Permission, USER_END, UserElf},
+    elf::{MAX_IMAGE_PAGES, Permission, USER_END, UserElf},
     user,
 };
 
@@ -111,7 +111,7 @@ fn rejects_wrong_machine_permissions_mappings_and_entry() {
 }
 
 #[test]
-fn loads_sparse_segments_with_independent_permissions_under_one_page_budget() {
+fn loads_sparse_segments_with_independent_permissions_under_one_image_budget() {
     const RODATA_HEADER: usize = DATA_HEADER + 56;
     let mut bytes = elf();
     let text_base = 0x5ff000;
@@ -126,10 +126,7 @@ fn loads_sparse_segments_with_independent_permissions_under_one_page_budget() {
         (TEXT_HEADER + 16, text_base),
         (TEXT_HEADER + 40, FRAME_SIZE * text_pages),
         (DATA_HEADER + 16, data_base),
-        (
-            DATA_HEADER + 40,
-            FRAME_SIZE * (MAX_LOAD_PAGES as u64 - text_pages - 1),
-        ),
+        (DATA_HEADER + 40, FRAME_SIZE * 43),
     ] {
         write(&mut bytes, offset, &value.to_le_bytes());
     }
@@ -150,10 +147,8 @@ fn loads_sparse_segments_with_independent_permissions_under_one_page_budget() {
         (DATA_HEADER + 16, USER_END - FRAME_SIZE),
         (DATA_HEADER + 16, USER_END),
         (DATA_HEADER + 16, data_base + 1),
-        (
-            DATA_HEADER + 40,
-            FRAME_SIZE * (MAX_LOAD_PAGES as u64 - text_pages - 1) + 1,
-        ),
+        // The text and read-only pages pass the image budget.
+        (TEXT_HEADER + 40, FRAME_SIZE * MAX_IMAGE_PAGES as u64),
     ] {
         let mut malformed = bytes.clone();
         write(&mut malformed, offset, &value.to_le_bytes());
@@ -207,4 +202,28 @@ fn rejects_segments_in_the_heap_region() {
     let mut bytes = elf();
     write(&mut bytes, DATA_HEADER + 16, &heap_end.to_le_bytes());
     assert!(UserElf::parse(&bytes).is_ok());
+}
+
+#[test]
+fn bounds_only_the_image_pages_of_a_writable_segment() {
+    let mut bytes = elf();
+    let data_base = 0x4200_0000;
+    // A writable segment's zero-filled tail may reach the heap region.
+    let tail = user::HEAP_BASE - data_base;
+    write(&mut bytes, DATA_HEADER + 16, &data_base.to_le_bytes());
+    write(&mut bytes, DATA_HEADER + 40, &tail.to_le_bytes());
+    let parsed = UserElf::parse(&bytes).unwrap();
+    let data = parsed.segments().nth(1).unwrap();
+    assert_eq!(data.image_pages(), 1);
+    assert_eq!(data.zero_pages(), (tail / FRAME_SIZE) as usize - 1);
+    assert_eq!(data.zero_base(), data_base + FRAME_SIZE);
+    assert_eq!(parsed.segments().next().unwrap().zero_pages(), 0);
+
+    // One page more overlaps the heap region.
+    write(
+        &mut bytes,
+        DATA_HEADER + 40,
+        &(tail + FRAME_SIZE).to_le_bytes(),
+    );
+    assert!(UserElf::parse(&bytes).is_err());
 }

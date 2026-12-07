@@ -2312,6 +2312,39 @@ pub fn test_disk_launch(disk: &Path, echo: &Path, fault: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The frames of the large-BSS program's address space (ADR 0107): 14
+/// listed ones (root, PDPT, 2 directories, 5 leaves, a data page, the stack
+/// and 3 image pages: two of text, which crosses into a second leaf, and one
+/// of read-only data) and its zero-filled tail: the data segment's 1024
+/// pages beyond its file bytes and the leaf that holds only them.
+const ZERO_FILLED_FRAMES: usize = 14 + 1024 + 1;
+
+/// A program whose BSS passes the former 64-page image budget starts from
+/// the data disk, finds its 1024 pages zero-filled and returns every frame.
+pub fn test_zero_filled_data(disk: &Path, bss: &Path) -> Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let path = disk.with_extension(format!("disk-bss-{}-{nonce}.img", std::process::id()));
+    let _scratch = Scratch::new(&path);
+    let backing = storage::prepare(&path)?;
+    storage::store_binary(&backing, "bss.elf", &fs::read(bss)?)?;
+    let mut guest = open_storage_shell(disk, "disk-bss", &backing)?;
+    let root = release::bootstrap_root(&guest.trace()?)?;
+    let trace = guest.command_at_prompt(SHELL_PROMPT, b"run-disk bss.elf\r", 1)?;
+    let trace = without_child_wait(&trace, 2);
+    if !trace
+        .contains("Zero-filled data: 1024 pages at 0x42000038 read zero and hold their values.\r\n")
+        || !trace.ends_with("Program exited.\r\n")
+    {
+        return Err(format!("the large-BSS program failed: {trace:?}").into());
+    }
+    verify_reclaimed_frames(&trace, 2, root, None, ZERO_FILLED_FRAMES)?;
+    halt_storage_shell(guest)?;
+    fs::remove_file(backing)?;
+    Ok(())
+}
+
 type PackageCommandCheck = (&'static [u8], &'static str);
 
 fn check_package_commands(

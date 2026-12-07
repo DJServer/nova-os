@@ -1,6 +1,6 @@
 use core::{fmt::Write, mem};
 use nova_abi::{
-    FrameAllocator, RECYCLED_FRAME_CAPACITY,
+    FrameAllocator,
     ipc::{CLOSED, DENIED, OK, Reply},
     user::{
         CONSOLE_INVALID_BYTE, CONSOLE_IO_ERROR, DISPATCH, HELLO_EXIT_MARKER, RESTART, STACK_TOP,
@@ -37,7 +37,9 @@ pub const TASK_COUNT: usize = 2 * SERVICE_COUNT;
 const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642, 0x4e4f5643, 0x4e4f5644];
 pub(crate) const BOOTSTRAP_CPU_SLOT: usize = 0;
 
-const _: () = assert!(RECYCLED_FRAME_CAPACITY >= TASK_COUNT * MAX_TASK_FRAMES);
+// The recycled-frame pool needs no room reserved for these tasks: its
+// storage holds every usable frame and is attached at boot, before the
+// first task starts (ADR 0102, ADR 0107).
 
 pub const fn service_group(task: usize) -> usize {
     task / 2
@@ -1175,10 +1177,10 @@ fn reclaim(serial: &mut Serial, index: usize) {
     let retired = task.root();
     assert_ne!(retired, active);
     let initial_frames = task.initial_frame_count();
-    let heap_frames = task.heap_frames();
+    let unlisted = task.unlisted_frames();
     let programs = &mut runtime.programs;
     let addresses = task.reclaim_frames(&mut programs.allocator, &mut programs.window);
-    let count = addresses.iter().flatten().count() + heap_frames;
+    let count = addresses.iter().flatten().count() + unlisted;
     // The task's domain was charged exactly the frames it returned.
     #[cfg(feature = "serial-console")]
     runtime
@@ -1196,7 +1198,7 @@ fn reclaim(serial: &mut Serial, index: usize) {
     )
     .unwrap();
     if cfg!(feature = "smoke") {
-        // The heap's frames were scrubbed as they returned, before the
+        // The unlisted frames were scrubbed as they returned, before the
         // listed frames that verify_recycled takes back.
         verify_recycled(runtime, addresses);
         writeln!(serial, "Task {id} reuse: {count} zeroed frames").unwrap();

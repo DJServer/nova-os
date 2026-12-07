@@ -141,3 +141,9 @@ name = "nova-domains"
 path = "src/domains.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "nova-bss"
+path = "src/bss.rs"
+test = false
+bench = false

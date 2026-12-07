@@ -53,6 +53,7 @@ fn main() {
         "nova-desktop",
         "nova-notes",
         "nova-domains",
+        "nova-bss",
     ] {
         let layout = if bin == "nova-shell" {
             "link-extended.ld"
@@ -71,6 +72,7 @@ fn main() {
                 | "nova-desktop"
                 | "nova-notes"
                 | "nova-domains"
+                | "nova-bss"
         ) || (bin == "nova-app" && cfg!(feature = "shell-app-fault-probe"))
         {
             "link-general.ld"

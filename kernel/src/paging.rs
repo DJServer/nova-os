@@ -12,7 +12,7 @@ use nova_abi::display;
 use nova_abi::{
     FRAME_SIZE, FrameAllocator, PhysicalFrame,
     args::InitialStack,
-    elf::{MAX_LOAD_PAGES, MAX_SEGMENTS, Permission, USER_END, UserElf},
+    elf::{MAX_IMAGE_PAGES, MAX_SEGMENTS, Permission, USER_END, UserElf},
     smp::Residency,
     user,
 };
@@ -55,13 +55,19 @@ const PAGE_BYTES: usize = FRAME_SIZE as usize;
 const LEAF_SPAN: u64 = user::SMALL_PAGE_TABLE_SPAN;
 const DIRECTORY_SPAN: u64 = 1 << 30;
 const MAX_DIRECTORIES: usize = (USER_END / DIRECTORY_SPAN) as usize;
-// A segment is shorter than one leaf span and can touch at most two leaves.
-const MAX_LEAVES: usize = 2 * MAX_SEGMENTS + 1;
-const _: () = assert!(MAX_LOAD_PAGES as u64 * FRAME_SIZE < LEAF_SPAN);
-/// The frames of a task's image, tables and stack. The heap's pages and
-/// tables are not among them: only their page table entries record them
-/// (ADR 0106).
-pub const MAX_TASK_FRAMES: usize = 2 + MAX_DIRECTORIES + MAX_LEAVES + MAX_LOAD_PAGES + 1;
+// A segment's image pages are shorter than one leaf span, so they touch at
+// most two leaves: those of its first and last image page. Its last page's
+// leaf is the third. The leaves between hold only zero-filled pages and
+// belong to the segment's zero tail (ADR 0107).
+const MAX_LEAVES: usize = 3 * MAX_SEGMENTS + 1;
+const _: () = assert!(MAX_IMAGE_PAGES as u64 * FRAME_SIZE < LEAF_SPAN);
+/// The frames of a task's image, tables and stack. The heap's and the zero
+/// tails' pages and tables are not among them: only their page table
+/// entries record them (ADR 0106, ADR 0107).
+pub const MAX_TASK_FRAMES: usize = 2 + MAX_DIRECTORIES + MAX_LEAVES + MAX_IMAGE_PAGES + 1;
+/// A leaf entry bit, ignored by the CPU, that marks a leaf table a zero
+/// tail allocated and owns, as opposed to one of the listed tables.
+const OWNED_TABLE: u64 = 1 << 9;
 /// The heap region's entry in a task's PDPT.
 const HEAP_DIRECTORY_INDEX: usize = (user::HEAP_BASE / DIRECTORY_SPAN) as usize;
 const _: () = assert!(
@@ -142,6 +148,7 @@ pub struct TaskAddressSpace {
     stack: usize,
     data: Option<usize>,
     heap: Heap,
+    zero: ZeroTails,
     /// The stack's leaf table, which also holds the shared-buffer window.
     #[cfg(feature = "serial-console")]
     stack_leaf: usize,
@@ -396,13 +403,13 @@ impl TaskAddressSpace {
 
     #[cfg(feature = "serial-console")]
     pub fn allocated_frames(&self) -> usize {
-        self.frames.iter().flatten().count() + self.heap_frames()
+        self.frames.iter().flatten().count() + self.unlisted_frames()
     }
 
-    /// The heap's pages and the tables that map them, which
-    /// [`Self::reclaim_frames`] returns before the frames it lists.
-    pub fn heap_frames(&self) -> usize {
-        self.heap.pages + heap_tables(self.heap.pages)
+    /// The heap's and the zero tails' pages and the tables that map them,
+    /// which [`Self::reclaim_frames`] returns before the frames it lists.
+    pub fn unlisted_frames(&self) -> usize {
+        self.heap.pages + heap_tables(self.heap.pages) + self.zero.frames
     }
 
     pub(crate) fn reclaim_frames(
@@ -415,6 +422,7 @@ impl TaskAddressSpace {
         // the last returned, as the reuse checks expect.
         let pdpt = self.frames[1].as_ref().expect("task PDPT");
         self.heap.release(pdpt, 0, allocator, window);
+        self.zero.release(pdpt, allocator, window);
         let addresses = self
             .frames
             .each_ref()
@@ -546,6 +554,168 @@ impl Heap {
     }
 }
 
+/// The zero-filled tails of a task's writable segments: frames of the task's
+/// own, mapped when the address space is built and recorded only in page
+/// table entries, with every leaf that holds nothing else (ADR 0107).
+struct ZeroTails {
+    /// The first page of each tail and the pages mapped from it.
+    tails: [(u64, usize); MAX_SEGMENTS],
+    count: usize,
+    /// The pages and owned leaves mapped.
+    frames: usize,
+}
+
+impl ZeroTails {
+    const fn new() -> Self {
+        Self {
+            tails: [(0, 0); MAX_SEGMENTS],
+            count: 0,
+            frames: 0,
+        }
+    }
+
+    /// Map every zero-filled page of `elf`'s writable segments. None if a
+    /// frame is missing; what was mapped stays recorded for [`Self::release`].
+    /// The address space is not yet live.
+    fn map(
+        &mut self,
+        elf: &UserElf<'_>,
+        pdpt: &PhysicalFrame,
+        allocator: &mut FrameAllocator<'_>,
+        window: &mut FrameWindow,
+    ) -> Option<()> {
+        for segment in elf.segments().filter(|segment| segment.zero_pages() != 0) {
+            let index = self.count;
+            self.tails[index] = (segment.zero_base(), 0);
+            self.count += 1;
+            for _ in 0..segment.zero_pages() {
+                self.map_page(index, pdpt, allocator, window)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Map the next page of tail `index`, with a new leaf if its leaf
+    /// entry is empty. Nothing is left half mapped if a frame is missing.
+    fn map_page(
+        &mut self,
+        index: usize,
+        pdpt: &PhysicalFrame,
+        allocator: &mut FrameAllocator<'_>,
+        window: &mut FrameWindow,
+    ) -> Option<()> {
+        let (base, pages) = self.tails[index];
+        let address = base + pages as u64 * FRAME_SIZE;
+        let directory = tail_directory(window, pdpt, address);
+        let slot = table_index(address, 21);
+        let entry = read_raw_entry(window, &directory, slot);
+        let new_leaf = entry == 0;
+        let leaf = if new_leaf {
+            let leaf = zeroed_frame(allocator, window)?;
+            write_entry(
+                window,
+                &directory,
+                slot,
+                0,
+                leaf.start() | BRANCH | OWNED_TABLE,
+            );
+            self.frames += 1;
+            leaf
+        } else {
+            // SAFETY: The directory entry owns this leaf, a listed or an
+            // owned one; the value is only a name and is never released.
+            unsafe { PhysicalFrame::from_owned(entry & ADDRESS_MASK) }
+        };
+        let Some(frame) = zeroed_frame(allocator, window) else {
+            if new_leaf {
+                write_entry(
+                    window,
+                    &directory,
+                    slot,
+                    leaf.start() | BRANCH | OWNED_TABLE,
+                    0,
+                );
+                release_scrubbed_frame(allocator, window, leaf);
+                self.frames -= 1;
+            }
+            return None;
+        };
+        // From here the leaf entry owns the page.
+        write_entry(
+            window,
+            &leaf,
+            table_index(address, 12),
+            0,
+            frame.start() | HEAP_FLAGS,
+        );
+        self.tails[index].1 += 1;
+        self.frames += 1;
+        Some(())
+    }
+
+    /// Unmap, scrub and return every tail page, last first, with the leaves
+    /// the tails own.
+    fn release(
+        &mut self,
+        pdpt: &PhysicalFrame,
+        allocator: &mut FrameAllocator<'_>,
+        window: &mut FrameWindow,
+    ) {
+        while let Some(index) = self.count.checked_sub(1) {
+            while let Some(page) = self.tails[index].1.checked_sub(1) {
+                let address = self.tails[index].0 + page as u64 * FRAME_SIZE;
+                let directory = tail_directory(window, pdpt, address);
+                let slot = table_index(address, 21);
+                let entry = read_raw_entry(window, &directory, slot) & !ACCESSED;
+                // SAFETY: The directory entry owns this leaf. The value names
+                // it until it is released below or dropped unreleased.
+                let leaf = unsafe { PhysicalFrame::from_owned(entry & ADDRESS_MASK) };
+                let page_slot = table_index(address, 12);
+                let frame = read_entry(window, &leaf, page_slot);
+                write_entry(window, &leaf, page_slot, frame | HEAP_FLAGS, 0);
+                // SAFETY: The leaf entry that owned this page was just cleared.
+                release_scrubbed_frame(allocator, window, unsafe {
+                    PhysicalFrame::from_owned(frame)
+                });
+                self.frames -= 1;
+                // An owned leaf holds pages of this tail alone and begins
+                // at a leaf boundary, so it is empty once that page goes.
+                if entry & OWNED_TABLE != 0 && address.is_multiple_of(LEAF_SPAN) {
+                    write_entry(window, &directory, slot, entry, 0);
+                    release_scrubbed_frame(allocator, window, leaf);
+                    self.frames -= 1;
+                }
+                self.tails[index].1 = page;
+            }
+            self.count = index;
+        }
+        assert_eq!(self.frames, 0, "zero tail frames left mapped");
+    }
+}
+
+/// The listed directory that maps `address` of a zero tail. A segment
+/// lies in the lowest two directories or in the fourth, since it may not
+/// overlap the heap's, so each directory it spans holds one of its listed
+/// leaves.
+fn tail_directory(window: &mut FrameWindow, pdpt: &PhysicalFrame, address: u64) -> PhysicalFrame {
+    let directory = read_entry(window, pdpt, table_index(address, 30));
+    assert_ne!(directory, 0, "a zero tail lies in a listed directory");
+    // SAFETY: The PDPT entry owns this listed directory; the value is only a
+    // name and is never released.
+    unsafe { PhysicalFrame::from_owned(directory) }
+}
+
+/// Entry `index` of the initialized table `table`, flags included.
+fn read_raw_entry(window: &mut FrameWindow, table: &PhysicalFrame, index: usize) -> u64 {
+    // SAFETY: As in `read_entry`.
+    let mut mapped =
+        unsafe { WindowFrame::from_initialized(PhysicalFrame::from_owned(table.start())) };
+    window
+        .with_frame(&mut mapped, |page| page.read_word(index))
+        .and_then(|word| word)
+        .expect("readable table entry")
+}
+
 struct UserTables {
     directories: [u64; MAX_DIRECTORIES],
     directory_count: usize,
@@ -564,9 +734,29 @@ impl UserTables {
         tables.add(user::STACK_BASE);
         for segment in elf.segments() {
             tables.add(segment.base);
+            if let Some(last) = segment.image_pages().checked_sub(1) {
+                tables.add(segment.base + last as u64 * FRAME_SIZE);
+            }
             tables.add(segment.page_end() - FRAME_SIZE);
         }
         tables
+    }
+
+    /// The frames the zero tails of `elf` take: their pages, and every leaf
+    /// their pages cover that is not listed.
+    fn zero_frames(&self, elf: &UserElf<'_>) -> usize {
+        let leaves = &self.leaves[..self.leaf_count];
+        elf.segments()
+            .filter(|segment| segment.zero_pages() != 0)
+            .map(|segment| {
+                let first = segment.zero_base() & !(LEAF_SPAN - 1);
+                let owned = (first..segment.page_end())
+                    .step_by(LEAF_SPAN as usize)
+                    .filter(|leaf| !leaves.contains(leaf))
+                    .count();
+                segment.zero_pages() + owned
+            })
+            .sum()
     }
 
     fn add(&mut self, address: u64) {
@@ -589,10 +779,11 @@ impl UserTables {
 
 pub struct TaskTemplate<'a> {
     upper: [u64; 256],
-    shared: [Option<PhysicalFrame>; MAX_LOAD_PAGES],
+    shared: [Option<PhysicalFrame>; MAX_IMAGE_PAGES],
     elf: UserElf<'a>,
     tables: UserTables,
     writable_pages: usize,
+    zero_frames: usize,
 }
 
 impl<'a> TaskTemplate<'a> {
@@ -603,14 +794,18 @@ impl<'a> TaskTemplate<'a> {
         elf: UserElf<'a>,
     ) -> Result<Self, &'static str> {
         let tables = UserTables::for_elf(&elf);
+        let zero_frames = tables.zero_frames(&elf);
         let writable_pages = elf
             .segments()
             .filter(|s| s.permission == Permission::Write)
-            .map(|segment| segment.pages())
+            .map(|segment| segment.image_pages())
             .sum::<usize>();
-        let shared_pages =
-            elf.segments().map(|segment| segment.pages()).sum::<usize>() - writable_pages;
-        let mut shared = [const { None }; MAX_LOAD_PAGES];
+        let shared_pages = elf
+            .segments()
+            .map(|segment| segment.image_pages())
+            .sum::<usize>()
+            - writable_pages;
+        let mut shared = [const { None }; MAX_IMAGE_PAGES];
         allocator
             .allocate_into(&mut shared[..shared_pages])
             .ok_or("out of shared ELF frames")?;
@@ -632,6 +827,7 @@ impl<'a> TaskTemplate<'a> {
             elf,
             tables,
             writable_pages,
+            zero_frames,
         })
     }
 
@@ -665,7 +861,15 @@ impl<'a> TaskTemplate<'a> {
         }
     }
 
+    /// The frames a task's address space takes from the allocator: those
+    /// it lists and those of its zero tails.
     pub fn owned_frames(&self) -> usize {
+        self.listed_frames() + self.zero_frames
+    }
+
+    /// The frames a task's address space lists: its tables, private image
+    /// pages and stack.
+    fn listed_frames(&self) -> usize {
         self.tables.data_start() + self.writable_pages + 1
     }
 
@@ -685,7 +889,7 @@ impl<'a> TaskTemplate<'a> {
     ) -> Result<TaskAddressSpace, &'static str> {
         let mut frames = [const { None }; MAX_TASK_FRAMES];
         allocator
-            .allocate_into(&mut frames[..self.owned_frames()])
+            .allocate_into(&mut frames[..self.listed_frames()])
             .ok_or("out of address-space frames")?;
         self.rebuild(window, allocator, frames, arguments)
     }
@@ -703,6 +907,14 @@ impl<'a> TaskTemplate<'a> {
             release_unmapped(allocator, frames);
             return Err(error);
         }
+        let mut zero = ZeroTails::new();
+        let pdpt = frames[1].as_ref().expect("task PDPT");
+        if zero.map(&self.elf, pdpt, allocator, window).is_none() {
+            zero.release(pdpt, allocator, window);
+            release_unmapped(allocator, frames);
+            return Err("out of zero-filled frames");
+        }
+        assert_eq!(zero.frames, self.zero_frames);
         Ok(TaskAddressSpace {
             frames,
             residency: Residency::new(),
@@ -712,6 +924,7 @@ impl<'a> TaskTemplate<'a> {
                 directory: None,
                 pages: 0,
             },
+            zero,
             // The stack was the first region recorded.
             #[cfg(feature = "serial-console")]
             stack_leaf: 2 + self.tables.directory_count,
@@ -736,7 +949,7 @@ impl<'a> TaskTemplate<'a> {
             .segments()
             .filter(|s| s.permission == Permission::Write)
         {
-            for page in 0..segment.pages() {
+            for page in 0..segment.image_pages() {
                 initialize_bytes(
                     window,
                     &mut frames[writable],
@@ -782,12 +995,12 @@ impl<'a> TaskTemplate<'a> {
                 let (backing, offset, flags) = match segment.permission {
                     Permission::Write => {
                         let offset = writable;
-                        writable += segment.pages();
+                        writable += segment.image_pages();
                         (&frames[..], offset, PRESENT | USER | WRITE | NO_EXECUTE)
                     }
                     Permission::Execute | Permission::ReadOnly => {
                         let offset = shared;
-                        shared += segment.pages();
+                        shared += segment.image_pages();
                         let nx = if segment.permission == Permission::ReadOnly {
                             NO_EXECUTE
                         } else {
@@ -796,8 +1009,10 @@ impl<'a> TaskTemplate<'a> {
                         (&self.shared[..], offset, PRESENT | USER | nx)
                     }
                 };
+                // The zero tail is mapped after the tables are built.
+                let image_end = segment.base + segment.image_pages() as u64 * FRAME_SIZE;
                 let first = segment.base.max(leaf);
-                let end = segment.page_end().min(leaf + LEAF_SPAN);
+                let end = image_end.min(leaf + LEAF_SPAN);
                 for address in (first..end).step_by(PAGE_BYTES) {
                     let page = ((address - segment.base) / FRAME_SIZE) as usize;
                     words[table_index(address, 12)] = frame_address(backing, offset + page) | flags;

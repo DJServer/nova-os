@@ -1283,6 +1283,11 @@ fn main() -> Result<()> {
             "test-gpt" => test_gpt(),
             "test-block-cache" => test_block_cache(),
             "test-package-reclamation" => test_package_reclamation(),
+            "test-zero-filled" => {
+                let image = image(Some("serial-console-probe"))?;
+                freestanding("build", "nova-user", None)?;
+                console::test_zero_filled_data(&image, &artifact("nova-bss", None))
+            }
             "test-vfs-packages" => {
                 freestanding("build", "nova-user", None)?;
                 console::test_repository_dependencies(&artifact("nova-echo", None), true)
@@ -1412,6 +1417,7 @@ fn main() -> Result<()> {
                     &artifact("nova-echo", None),
                     &artifact("nova-app", writer_feature),
                 )?;
+                console::test_zero_filled_data(&console_image, &artifact("nova-bss", None))?;
                 console::test_package_install(&console_image, &artifact("nova-echo", None))?;
                 console::test_package_update(&console_image, &artifact("nova-echo", None), &artifact("nova-ls", None))?;
                 console::test_package_dependencies(&console_image, &artifact("nova-echo", None))?;
