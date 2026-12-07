@@ -172,7 +172,7 @@ fn the_ledger_sums_a_subtree_and_returns_to_zero() {
 }
 
 #[test]
-#[should_panic(expected = "uncharged more frames")]
+#[should_panic(expected = "uncharged more units")]
 fn uncharging_more_than_charged_is_an_error() {
     let mut ledger = nova_abi::domains::Ledger::new();
     ledger.charge(SYSTEM, 1);
@@ -180,7 +180,7 @@ fn uncharging_more_than_charged_is_an_error() {
 }
 
 mod quotas {
-    use nova_abi::domains::{Domains, Id, Ledger, MemoryError, Quotas, ROOT, SYSTEM};
+    use nova_abi::domains::{Domains, Id, Ledger, QuotaError, Quotas, ROOT, SYSTEM};
 
     /// A 48-frame tree whose system domain holds and is guaranteed 10.
     fn tree() -> (Domains, Ledger, Quotas) {
@@ -212,34 +212,34 @@ mod quotas {
         let other = tenant(&mut domains, &mut quotas, ROOT).index();
         assert_eq!(
             quotas.configure(&domains, &ledger, victim, 21, 20),
-            Err(MemoryError::Invalid)
+            Err(QuotaError::Invalid)
         );
         assert_eq!(quotas.configure(&domains, &ledger, victim, 20, 20), Ok(()));
         // 10 for the system and 20 for the victim leave 18 of 48.
         assert_eq!(
             quotas.configure(&domains, &ledger, other, 19, 48),
-            Err(MemoryError::Overcommit)
+            Err(QuotaError::Overcommit)
         );
         assert_eq!(quotas.configure(&domains, &ledger, other, 18, 48), Ok(()));
         assert_eq!(
             quotas.configure(&domains, &ledger, other, 0, 49),
-            Err(MemoryError::Overcommit)
+            Err(QuotaError::Overcommit)
         );
         // A child's limit and guarantee stay within its parent's.
         let child = tenant(&mut domains, &mut quotas, victim).index();
         assert_eq!(quotas.limit(child), 20);
         assert_eq!(
             quotas.configure(&domains, &ledger, child, 0, 21),
-            Err(MemoryError::Overcommit)
+            Err(QuotaError::Overcommit)
         );
         assert_eq!(quotas.configure(&domains, &ledger, child, 5, 20), Ok(()));
         assert_eq!(
             quotas.configure(&domains, &ledger, victim, 4, 20),
-            Err(MemoryError::Overcommit)
+            Err(QuotaError::Overcommit)
         );
         assert_eq!(
             quotas.configure(&domains, &ledger, victim, 5, 19),
-            Err(MemoryError::Overcommit)
+            Err(QuotaError::Overcommit)
         );
     }
 
@@ -257,19 +257,19 @@ mod quotas {
         }
         assert_eq!(
             quotas.admit(&domains, &ledger, adversary, 1),
-            Err(MemoryError::Unavailable)
+            Err(QuotaError::Unavailable)
         );
         // The system domain above its guarantee is refused too.
         assert_eq!(
             quotas.admit(&domains, &ledger, SYSTEM, 1),
-            Err(MemoryError::Unavailable)
+            Err(QuotaError::Unavailable)
         );
         // The victim gets its whole guarantee, then meets its limit.
         quotas.admit(&domains, &ledger, victim, 20).unwrap();
         ledger.charge(victim, 20);
         assert_eq!(
             quotas.admit(&domains, &ledger, victim, 1),
-            Err(MemoryError::Limit)
+            Err(QuotaError::Limit)
         );
         assert_eq!(quotas.reserved(&domains, &ledger, ROOT, 0), 0);
         // A new guarantee needs free frames now.
@@ -297,7 +297,7 @@ mod quotas {
         }
         assert_eq!(
             quotas.admit(&domains, &ledger, busy, 1),
-            Err(MemoryError::Unavailable)
+            Err(QuotaError::Unavailable)
         );
         assert_eq!(quotas.reserved(&domains, &ledger, ROOT, 0), 10);
         quotas.admit(&domains, &ledger, reserved, 10).unwrap();
@@ -313,10 +313,121 @@ mod quotas {
         let b = tenant(&mut domains, &mut quotas, ROOT).index();
         assert_eq!(
             quotas.configure(&domains, &ledger, b, 1, 1),
-            Err(MemoryError::Overcommit)
+            Err(QuotaError::Overcommit)
         );
         domains.destroy(a).unwrap();
         assert_eq!(quotas.reserved(&domains, &ledger, ROOT, 0), 0);
         assert_eq!(quotas.configure(&domains, &ledger, b, 38, 38), Ok(()));
+    }
+}
+
+mod objects {
+    use nova_abi::domains::{
+        Domains, Id, Ledger, MAX_DOMAINS, QuotaError, Quotas, RESOURCES, ROOT, Resource,
+    };
+
+    #[test]
+    fn a_resource_and_a_slot_share_one_argument() {
+        assert_eq!(Resource::ALL.len(), RESOURCES);
+        for (index, resource) in Resource::ALL.into_iter().enumerate() {
+            assert_eq!(resource.index(), index);
+            assert_eq!(Resource::decode(resource.encode(3)), Some((resource, 3)));
+        }
+        // A plain slot names frames, as before ADR 0097.
+        assert_eq!(Resource::decode(2), Some((Resource::Frames, 2)));
+        assert_eq!(Resource::decode((RESOURCES as u64) << 8), None);
+        assert_eq!(Resource::decode(u64::MAX), None);
+    }
+
+    fn create(
+        domains: &mut Domains,
+        quotas: &mut Quotas,
+        ledger: &mut Ledger,
+        parent: usize,
+    ) -> Id {
+        quotas.admit(domains, ledger, parent, 1).unwrap();
+        let id = domains.create(domains.id(parent).unwrap()).unwrap();
+        quotas.adopt(domains, id.index());
+        ledger.charge(parent, 1);
+        id
+    }
+
+    /// The domain table as the supervisor's scenario uses it: six entries
+    /// below the permanent root and system domain, each charged to its
+    /// parent.
+    #[test]
+    fn a_guaranteed_table_entry_stays_free_for_its_domain() {
+        let mut domains = Domains::new();
+        let mut ledger = Ledger::new();
+        let mut quotas = Quotas::new(MAX_DOMAINS as u64 - 2, 0);
+        let victim = create(&mut domains, &mut quotas, &mut ledger, ROOT).index();
+        let adversary = create(&mut domains, &mut quotas, &mut ledger, ROOT).index();
+        quotas.configure(&domains, &ledger, victim, 2, 2).unwrap();
+        // The adversary gets two entries; the last two are the victim's.
+        create(&mut domains, &mut quotas, &mut ledger, adversary);
+        create(&mut domains, &mut quotas, &mut ledger, adversary);
+        assert_eq!(
+            quotas.admit(&domains, &ledger, adversary, 1),
+            Err(QuotaError::Unavailable)
+        );
+        create(&mut domains, &mut quotas, &mut ledger, victim);
+        create(&mut domains, &mut quotas, &mut ledger, victim);
+        assert_eq!(
+            quotas.admit(&domains, &ledger, victim, 1),
+            Err(QuotaError::Limit)
+        );
+        // Every entry of the table is in use, and none was overcommitted.
+        assert_eq!(
+            domains.create(domains.id(victim).unwrap()),
+            Err(nova_abi::domains::Error::Full)
+        );
+        assert!(quotas.fits(&domains, &ledger, ROOT, 0));
+    }
+
+    #[test]
+    fn a_full_tree_has_no_unit_left_rather_than_a_limit() {
+        let mut domains = Domains::new();
+        let mut ledger = Ledger::new();
+        let mut quotas = Quotas::new(2, 0);
+        let tenant = create(&mut domains, &mut quotas, &mut ledger, ROOT).index();
+        create(&mut domains, &mut quotas, &mut ledger, tenant);
+        assert_eq!(
+            quotas.admit(&domains, &ledger, tenant, 1),
+            Err(QuotaError::Unavailable)
+        );
+        assert_eq!(
+            quotas.admit(&domains, &ledger, ROOT, 1),
+            Err(QuotaError::Unavailable)
+        );
+        // The system domain's default limit is the capacity too.
+        assert_eq!(
+            quotas.admit(&domains, &ledger, nova_abi::domains::SYSTEM, 1),
+            Err(QuotaError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn task_slots_follow_the_same_guarantees() {
+        // Three slots, one of them the system domain's first task.
+        let mut domains = Domains::new();
+        let mut ledger = Ledger::new();
+        ledger.charge(nova_abi::domains::SYSTEM, 1);
+        let mut quotas = Quotas::new(3, 1);
+        let victim = domains.create(domains.id(ROOT).unwrap()).unwrap().index();
+        quotas.adopt(&domains, victim);
+        let adversary = domains.create(domains.id(ROOT).unwrap()).unwrap().index();
+        quotas.adopt(&domains, adversary);
+        quotas.configure(&domains, &ledger, victim, 1, 1).unwrap();
+        assert_eq!(
+            quotas.configure(&domains, &ledger, adversary, 2, 3),
+            Err(QuotaError::Overcommit)
+        );
+        quotas.admit(&domains, &ledger, adversary, 1).unwrap();
+        ledger.charge(adversary, 1);
+        assert_eq!(
+            quotas.admit(&domains, &ledger, adversary, 1),
+            Err(QuotaError::Unavailable)
+        );
+        quotas.admit(&domains, &ledger, victim, 1).unwrap();
     }
 }

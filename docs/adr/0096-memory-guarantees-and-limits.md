@@ -77,6 +77,6 @@ Tenant B's task may limit a subdomain it creates. It cannot guarantee that subdo
 ## Consequences
 
 - A tenant that exhausts memory fails alone, and every guarantee holds whatever the other tenants allocate.
-- Per-domain counts of kernel objects are still unbounded. They follow in the next milestone, item 5 of the [roadmap](../ROADMAP-TENANT-ISOLATION.md).
+- Per-domain counts of kernel objects are still unbounded. [ADR 0097](0097-kernel-object-limits.md) bounds them with the same quotas. It also leaves limits at the capacity, the root's and the defaults, to the reservation check, so a full tree returns no memory rather than over limit, and it names the resource in the configure reports.
 - Frames above a guarantee are not lent and reclaimed later. A domain keeps what it was admitted until it frees it. Reclaimable caches with their own bound come with the storage milestones.
 - The reserve walk costs a pass over at most eight domains per charge.

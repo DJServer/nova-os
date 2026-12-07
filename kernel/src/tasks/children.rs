@@ -38,9 +38,14 @@ mod repository;
 use channel::Grant;
 
 pub(super) const PARENT_SLOT: usize = 0;
-const CHILD_CAPACITY: usize = 2;
+pub(super) const CHILD_CAPACITY: usize = 2;
 const FIRST_CHILD_SLOT: usize = 1;
 const _: () = assert!(FIRST_CHILD_SLOT + CHILD_CAPACITY <= super::TASK_COUNT);
+
+/// Whether task slot `slot` can hold a child.
+pub(super) fn is_child_slot(slot: usize) -> bool {
+    (FIRST_CHILD_SLOT..FIRST_CHILD_SLOT + CHILD_CAPACITY).contains(&slot)
+}
 
 pub(super) struct Children {
     next_id: u64,

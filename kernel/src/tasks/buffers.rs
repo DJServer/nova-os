@@ -9,7 +9,8 @@
 use core::fmt::Write;
 use nova_abi::{
     PhysicalFrame,
-    buffers::{self, CAPACITY, MAX_PAGES},
+    buffers::{self, MAX_PAGES},
+    domains::Resource,
     user::{TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_NOT_FOUND},
 };
 use nova_hal::{Serial, x86};
@@ -18,6 +19,8 @@ use super::{
     Runtime, TASK_COUNT, children, enter_bootstrap_root, switch_tracked_root, with_runtime_mut,
 };
 use crate::paging;
+
+pub(super) use nova_abi::buffers::CAPACITY;
 
 pub(super) struct Buffers {
     entries: [Option<Buffer>; CAPACITY],
@@ -40,6 +43,9 @@ struct Grant {
     id: u64,
     address: u64,
     writable: bool,
+    /// The domain slot charged for the grant: the grantee's domain when it
+    /// was granted (ADR 0097).
+    domain: usize,
 }
 
 impl Buffer {
@@ -154,9 +160,12 @@ impl Report {
 fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Report), u64> {
     let pages = buffers::pages(pages).ok_or(TASK_BAD_ARGUMENT)?;
     // The creator's domain pays for the buffer however many tasks map it,
-    // so it must admit the pages first.
+    // so it must admit a buffer and the pages first.
     let domain = runtime.domains.domain_of(owner);
-    runtime.domains.admit(domain, pages as u64)?;
+    runtime.domains.admit(Resource::Buffers, domain, 1)?;
+    runtime
+        .domains
+        .admit(Resource::Frames, domain, pages as u64)?;
     let entry = runtime
         .buffers
         .entries
@@ -194,7 +203,10 @@ fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Repor
     let reused = recycled - programs.allocator.recycled_frames();
     // Every frame returns to the pool when the buffer is freed.
     runtime.expected_returned_frames += pages - reused;
-    runtime.domains.charge(domain, pages as u64);
+    runtime.domains.charge(Resource::Buffers, domain, 1);
+    runtime
+        .domains
+        .charge(Resource::Frames, domain, pages as u64);
     runtime.buffers.entries[entry] = Some(Buffer {
         owner,
         domain,
@@ -226,6 +238,10 @@ fn grant(
     if buffer.grants[slot].is_some() {
         return Err(TASK_BUSY);
     }
+    // The grantee's domain holds the grant.
+    let domain = runtime.domains.domain_of(slot);
+    runtime.domains.admit(Resource::Grants, domain, 1)?;
+    let buffer = runtime.buffers.owned(owner, address)?;
     let frames = buffer.addresses();
     let programs = &mut runtime.programs;
     let mapped = runtime.tasks[slot]
@@ -236,7 +252,9 @@ fn grant(
         id,
         address: mapped,
         writable,
+        domain,
     });
+    runtime.domains.charge(Resource::Grants, domain, 1);
     Ok((
         mapped,
         Report::Grant {
@@ -264,6 +282,7 @@ fn revoke(
         grant,
     );
     buffer.grants[slot] = None;
+    runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
     Ok((
         0,
         Report::Revoke {
@@ -312,6 +331,7 @@ fn free(runtime: &mut Runtime, entry: usize, owner_live: bool) -> (usize, usize)
                 slot,
                 grant,
             );
+            runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
             revoked += 1;
         }
     }
@@ -320,6 +340,7 @@ fn free(runtime: &mut Runtime, entry: usize, owner_live: bool) -> (usize, usize)
             id: 0,
             address: buffer.address,
             writable: true,
+            domain: buffer.domain,
         };
         unmap(
             &mut runtime.tasks,
@@ -344,7 +365,12 @@ fn free(runtime: &mut Runtime, entry: usize, owner_live: bool) -> (usize, usize)
             &mut buffer.frames,
         );
     }
-    runtime.domains.uncharge(buffer.domain, buffer.pages as u64);
+    runtime
+        .domains
+        .uncharge(Resource::Frames, buffer.domain, buffer.pages as u64);
+    runtime
+        .domains
+        .uncharge(Resource::Buffers, buffer.domain, 1);
     if cfg!(feature = "smoke") {
         super::verify_recycled(runtime, addresses);
     }
@@ -361,6 +387,29 @@ pub(super) fn charged_pages(runtime: &Runtime, set: u32) -> u64 {
         .filter(|buffer| set & 1 << buffer.domain != 0)
         .map(|buffer| buffer.pages as u64)
         .sum()
+}
+
+/// The buffers charged to the domain slots in `set`.
+pub(super) fn charged_buffers(runtime: &Runtime, set: u32) -> u64 {
+    runtime
+        .buffers
+        .entries
+        .iter()
+        .flatten()
+        .filter(|buffer| set & 1 << buffer.domain != 0)
+        .count() as u64
+}
+
+/// The grants charged to the domain slots in `set`.
+pub(super) fn charged_grants(runtime: &Runtime, set: u32) -> u64 {
+    runtime
+        .buffers
+        .entries
+        .iter()
+        .flatten()
+        .flat_map(|buffer| buffer.grants.iter().flatten())
+        .filter(|grant| set & 1 << grant.domain != 0)
+        .count() as u64
 }
 
 fn unmap(
@@ -419,6 +468,7 @@ pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
             }
             .write(serial);
         } else if let Some(grant) = buffer.grants[slot].take() {
+            runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
             writeln!(
                 serial,
                 "Buffer release: id={} address=0x{:x}",

@@ -111,15 +111,19 @@ pub const TASK_DOMAIN_SPAWN: u64 = 55;
 /// with the domains in that subtree in bits 7–0 of the auxiliary value and
 /// the capability's rights in bits 15–8.
 pub const TASK_DOMAIN_QUERY: u64 = 56;
-/// Return the frames charged to the domain in capability slot RDI and below
-/// it, with the frames charged to that domain itself in the auxiliary value.
-/// See ADR 0095.
+/// Return the units of one resource charged to the domain in capability
+/// slot RDI and below it, with the units charged to that domain itself in
+/// the auxiliary value. RDI holds the slot in bits 7–0 and the resource,
+/// from `domains::Resource`, in bits 15–8; resource 0 is frames. See ADR
+/// 0095 and ADR 0097.
 pub const TASK_DOMAIN_MEMORY: u64 = 57;
-/// Set the memory guarantee (RSI) and limit (RDX), in frames, of the domain
-/// in capability slot RDI. See ADR 0096.
+/// Set the guarantee (RSI) and limit (RDX) of one resource of the domain in
+/// capability slot RDI, encoded as for TASK_DOMAIN_MEMORY. See ADR 0096 and
+/// ADR 0097.
 pub const TASK_DOMAIN_CONFIGURE: u64 = 58;
-/// Return the memory guarantee of the domain in capability slot RDI, with
-/// its limit in the auxiliary value. See ADR 0096.
+/// Return the guarantee of one resource of the domain in capability slot
+/// RDI, encoded as for TASK_DOMAIN_MEMORY, with its limit in the auxiliary
+/// value. See ADR 0096 and ADR 0097.
 pub const TASK_DOMAIN_QUOTAS: u64 = 59;
 pub const STAGE_BEGIN: u64 = 0;
 pub const STAGE_WRITE: u64 = 1;
@@ -179,7 +183,9 @@ pub const TASK_VFS_CROSS_MOUNT: u64 = 36;
 pub const TASK_VFS_NOT_EMPTY: u64 = 37;
 /// TASK_CONSOLE_WRITE found a byte the console rejects and printed nothing.
 pub const TASK_CONSOLE_INVALID_BYTE: u64 = 38;
-/// The caller's domain, or a domain above it, would pass its memory limit.
+/// The caller's domain, or a domain above it, would pass its limit of the
+/// resource. When no unit is free outside other domains' unused guarantees,
+/// memory requests return TASK_NO_MEMORY and kernel objects TASK_BUSY.
 pub const TASK_OVER_LIMIT: u64 = 39;
 /// A domain setting its parent cannot back, or below what is already held.
 pub const TASK_OVERCOMMIT: u64 = 40;

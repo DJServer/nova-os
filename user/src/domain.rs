@@ -3,6 +3,7 @@
 //! domain, or the root for the domain supervisor.
 
 use core::arch::asm;
+use nova_abi::domains::Resource;
 use nova_abi::user::{
     self, TASK_CONTROL_VECTOR, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CREATE, TASK_DOMAIN_DESTROY,
     TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS, TASK_DOMAIN_SPAWN, TASK_OK,
@@ -71,36 +72,65 @@ pub fn query(slot: u64) -> Result<Usage, u64> {
     })
 }
 
-/// The frames charged to the domain in `slot`.
+/// The units of one resource, frames by default, charged to the domain in
+/// `slot`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Memory {
-    /// Frames charged to the domain and every domain below it.
+    /// Units charged to the domain and every domain below it.
     pub total: u64,
-    /// Frames charged to the domain itself.
+    /// Units charged to the domain itself.
     pub own: u64,
 }
 
 /// Read the frames charged to the domain in `slot` (ADR 0095).
 pub fn memory(slot: u64) -> Result<Memory, u64> {
-    let (total, own) = result(control(TASK_DOMAIN_MEMORY, slot, 0, 0))?;
+    charged(Resource::Frames, slot)
+}
+
+/// Read the units of `resource` charged to the domain in `slot` (ADR 0097).
+pub fn charged(resource: Resource, slot: u64) -> Result<Memory, u64> {
+    let (total, own) = result(control(TASK_DOMAIN_MEMORY, resource.encode(slot), 0, 0))?;
     Ok(Memory { total, own })
 }
 
-/// A domain's memory guarantee and limit, in frames.
+/// A domain's guarantee and limit of one resource.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Quotas {
     pub guarantee: u64,
     pub limit: u64,
 }
 
-/// Set the memory guarantee and limit of the domain in `slot` (ADR 0096).
+/// Set the memory guarantee and limit, in frames, of the domain in `slot`
+/// (ADR 0096).
 pub fn configure(slot: u64, guarantee: u64, limit: u64) -> Result<(), u64> {
-    result(control(TASK_DOMAIN_CONFIGURE, slot, guarantee, limit)).map(|_| ())
+    configure_resource(Resource::Frames, slot, guarantee, limit)
+}
+
+/// Set the guarantee and limit of `resource` for the domain in `slot` (ADR
+/// 0097).
+pub fn configure_resource(
+    resource: Resource,
+    slot: u64,
+    guarantee: u64,
+    limit: u64,
+) -> Result<(), u64> {
+    result(control(
+        TASK_DOMAIN_CONFIGURE,
+        resource.encode(slot),
+        guarantee,
+        limit,
+    ))
+    .map(|_| ())
 }
 
 /// Read the memory guarantee and limit of the domain in `slot`.
 pub fn quotas(slot: u64) -> Result<Quotas, u64> {
-    let (guarantee, limit) = result(control(TASK_DOMAIN_QUOTAS, slot, 0, 0))?;
+    quotas_of(Resource::Frames, slot)
+}
+
+/// Read the guarantee and limit of `resource` for the domain in `slot`.
+pub fn quotas_of(resource: Resource, slot: u64) -> Result<Quotas, u64> {
+    let (guarantee, limit) = result(control(TASK_DOMAIN_QUOTAS, resource.encode(slot), 0, 0))?;
     Ok(Quotas { guarantee, limit })
 }
 
@@ -108,6 +138,18 @@ pub fn quotas(slot: u64) -> Result<Quotas, u64> {
 /// domain, and return its address.
 pub fn create_buffer(pages: u64) -> Result<u64, u64> {
     result(control(user::TASK_BUFFER_CREATE, pages, 0, 0)).map(|(address, _)| address)
+}
+
+/// Grant the buffer at `address` read-only to the live child `id`, charged
+/// to the child's domain, and return its address there.
+pub fn grant_buffer(id: u64, address: u64) -> Result<u64, u64> {
+    result(control(
+        user::TASK_BUFFER_GRANT,
+        id,
+        address,
+        nova_abi::buffers::READ,
+    ))
+    .map(|(address, _)| address)
 }
 
 /// Destroy the buffer at `address` and return its frames.

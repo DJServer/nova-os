@@ -28,7 +28,7 @@ A capability carries rights:
 - **Create (2).** Create a child domain.
 - **Spawn (4).** Start tasks in the domain.
 - **Destroy (8).** Destroy the domain with everything in it.
-- **Configure (16).** Set the domain's memory guarantee and limit, added by [ADR 0096](0096-memory-guarantees-and-limits.md).
+- **Configure (16).** Set the domain's guarantees and limits, added by [ADR 0096](0096-memory-guarantees-and-limits.md) for memory and extended by [ADR 0097](0097-kernel-object-limits.md) to kernel tables.
 
 The capabilities a task receives:
 

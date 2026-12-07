@@ -1,8 +1,9 @@
-//! Milestones 094 to 096: run the resource-domain supervisor from the boot
+//! Milestones 094 to 097: run the resource-domain supervisor from the boot
 //! console and check the domain tree, spawns into domains, cancellation at
 //! teardown, stale capabilities, a tenant confined to its own domain, the
-//! frames charged to each domain, and a victim's memory guarantee against
-//! an adversary that takes every other frame.
+//! frames charged to each domain, a victim's memory guarantee against an
+//! adversary that takes every other frame, and the same for task slots and
+//! domain table entries.
 
 use std::path::Path;
 
@@ -65,10 +66,10 @@ fn verify(trace: &str) -> Result<()> {
             "Buffer destroy: ",
             "Domains: the root is permanent; only the system domain remains.",
             "Domains: the tree holds at most 48 frames.",
-            "Domain configure refused: guarantee=21 limit=20 status=12",
-            "Domain configure: id=2 guarantee=20 limit=20",
-            "Domain configure refused: guarantee=19 limit=48 status=40",
-            "Domain configure refused: guarantee=0 limit=49 status=40",
+            "Domain configure refused: frames guarantee=21 limit=20 status=12",
+            "Domain configure: id=2 frames guarantee=20 limit=20",
+            "Domain configure refused: frames guarantee=19 limit=48 status=40",
+            "Domain configure refused: frames guarantee=0 limit=49 status=40",
             "Domains: the victim is guaranteed 20 frames; 18 remain to guarantee.",
             "Domain spawn: task=5 domain=3",
             "Domains: the adversary holds 18 frames; only the victim's guarantee is free.",
@@ -78,24 +79,66 @@ fn verify(trace: &str) -> Result<()> {
             "Task cancel: id=5",
             "Domain destroy: id=3 domains=1 tasks=1 frames=18",
             "Domain destroy: id=2 domains=1 tasks=0 frames=0",
-            "Domain configure: id=2 guarantee=38 limit=48",
+            "Domain configure: id=2 frames guarantee=38 limit=48",
             "Domains: teardown returned every guarantee.",
+            "Domains: the tree holds at most 3 tasks and 6 domains.",
+            "Domain create: id=2 parent=0 task=1",
+            "Domain create: id=3 parent=0 task=1",
+            "Domain configure: id=2 tasks guarantee=1 limit=1",
+            "Domain configure: id=2 domains guarantee=2 limit=2",
+            "Domain configure: id=2 grants guarantee=0 limit=0",
+            "Domain configure refused: tasks guarantee=2 limit=3 status=40",
+            "Domains: the victim is guaranteed 1 task and 2 domains.",
+            "Domain spawn: task=7 domain=3",
+            "Domain create: id=4 parent=3 ",
+            "Domain create: id=5 parent=3 ",
+            "Domains: the adversary created 2 subdomains before the table refused.",
+            "Task child: id=7 exited",
+            "Domains: the adversary holds 2 subdomains; 2 domain entries stay free.",
+            "Domain spawn: task=8 domain=3",
+            "Buffer create: ",
+            "Buffer grant: id=8 ",
+            "Domain spawn: task=9 domain=2",
+            "Domain create: id=6 parent=2 ",
+            "Domain create: id=7 parent=2 ",
+            "Domains: the victim created its 2 guaranteed subdomains, then met its limit.",
+            "Task child: id=9 exited",
+            "Domain spawn: task=10 domain=2",
+            "Domains: the victim holds its task and 2 domains; its grant limit holds.",
+            "Buffer release: id=8 ",
+            "Task cancel: id=8",
+            "Domain destroy: id=3 domains=3 tasks=1 ",
+            "Task cancel: id=10",
+            "Domain destroy: id=2 domains=3 tasks=1 ",
+            "Buffer destroy: ",
+            "Domains: teardown returned every task slot, domain entry and grant.",
             "Domains: root holds ",
         ],
     )?;
+    // Only the victim's guaranteed entries stopped the adversary: no other
+    // domain was created between its last subdomain and the victim's.
+    let (_, objects) = trace
+        .split_once("Domains: teardown returned every guarantee.")
+        .ok_or("missing the object phase")?;
+    if objects.contains("Domain create: id=6 parent=3 ") {
+        return Err("the adversary took a domain entry the victim was guaranteed".into());
+    }
     in_order(
         trace,
         &[
             "Domain spawn: task=3 domain=3",
-            " guarantee=0 limit=1\n",
-            "Domain configure refused: guarantee=1 limit=1 status=40",
+            " frames guarantee=0 limit=1\n",
+            "Domain configure refused: frames guarantee=1 limit=1 status=40",
             "Domains: tenant B is confined to its domain.",
             "Task child: id=3 exited",
             "Domain destroy: id=3 domains=1 tasks=0",
         ],
     )?;
     // The tenant's subdomains come from its own domain, never the root.
-    for line in trace.lines().filter(|line| line.contains("task=3")) {
+    let (tenant_b, _) = trace
+        .split_once("Domain destroy: id=3 domains=1 tasks=0")
+        .ok_or("missing tenant B's teardown")?;
+    for line in tenant_b.lines().filter(|line| line.contains("task=3")) {
         if line.starts_with("Domain create:") && !line.contains(" parent=3 ") {
             return Err(format!("the tenant created a domain outside its own: {line}").into());
         }
@@ -109,7 +152,7 @@ fn verify(trace: &str) -> Result<()> {
             "Task cancel: id=5",
         ],
     )?;
-    if trace.matches("Task cancel: ").count() != 3 {
+    if trace.matches("Task cancel: ").count() != 5 {
         return Err("teardown cancelled the wrong number of tasks".into());
     }
     // The cancelled spinner's frames return, and tenant C takes them again.

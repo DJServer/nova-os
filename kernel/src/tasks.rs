@@ -728,9 +728,11 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
         // The heap grows by exactly `pages` frames, which the domain must
         // admit first.
         #[cfg(feature = "serial-console")]
-        runtime
-            .domains
-            .admit(runtime.domains.domain_of(index), pages)?;
+        runtime.domains.admit(
+            nova_abi::domains::Resource::Frames,
+            runtime.domains.domain_of(index),
+            pages,
+        )?;
         #[cfg(feature = "serial-console")]
         let recycled = programs.allocator.recycled_frames();
         let result = task.grow_heap(pages, &mut programs.allocator, &mut programs.window);
