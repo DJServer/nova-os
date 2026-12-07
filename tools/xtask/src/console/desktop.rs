@@ -324,7 +324,8 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
         guest,
         &format!("Desktop: release at {},{}\r\n", second.0, second.1),
     )?;
-    guest.keys(&["x"])?;
+    // Notes keeps a second line: Enter moves to it.
+    guest.keys(&["x", "ret", "o", "k"])?;
     settle(guest)?;
     let isolated = disk.with_extension("desktop-isolated.ppm");
     capture(guest, &isolated)?;
@@ -349,6 +350,18 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf)> {
         }
     }
     check_painted(closed)?;
+    // Window 2 runs the notes application, catalog entry 3, with the window
+    // library; window 1 runs a test client from the server's own image.
+    if closed.matches("Task spawn: ").count() != 2
+        || !closed.contains("Task spawn: id=2 executable=0 ")
+        || !closed.contains("Task spawn: id=3 executable=3 ")
+    {
+        return Err(format!(
+            "the desktop did not start a test client and notes.elf. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
     if closed.contains("dropped an event") {
         return Err("the desktop dropped an event".into());
     }
@@ -499,10 +512,12 @@ fn check_clients(clients: &Path, isolated: &Path, layout: &Layout) -> Result<()>
             CLIENT_BACKGROUNDS[1],
             "the second client's background",
         ),
+        // N lights the first column of its first row, and not the second.
+        (body(second, (4, 4)), CLIENT_TEXT[1], "the notes label"),
         (
             body(second, (5, 4)),
-            CLIENT_TEXT[1],
-            "the second client's label",
+            CLIENT_BACKGROUNDS[1],
+            "the gap in the notes label",
         ),
         (
             body(second, (4, 16)),
@@ -546,6 +561,24 @@ fn check_clients(clients: &Path, isolated: &Path, layout: &Layout) -> Result<()>
                 body(second, (4 + 12, 18)),
                 CLIENT_TEXT[1],
                 "the text typed after the fault",
+            ),
+            // Enter moved the notes cursor to the second line, 10 rows
+            // down: o lights the first column of its fourth row and k the
+            // first column of its first row in the second cell.
+            (
+                body(second, (4, 26)),
+                CLIENT_BACKGROUNDS[1],
+                "the top of o on the second notes line",
+            ),
+            (
+                body(second, (4, 29)),
+                CLIENT_TEXT[1],
+                "o on the second notes line",
+            ),
+            (
+                body(second, (10, 26)),
+                CLIENT_TEXT[1],
+                "k on the second notes line",
             ),
             (
                 body(second, (50, 39)),

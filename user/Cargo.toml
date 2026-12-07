@@ -105,6 +105,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "nova-notes"
+path = "src/notes.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "nova-udp"
 path = "src/udp.rs"
 test = false

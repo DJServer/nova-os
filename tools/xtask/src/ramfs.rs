@@ -12,12 +12,13 @@ use nova_abi::{
 use crate::{OUTPUT, Result, artifact, freestanding, package, read_regular};
 
 pub fn image(user_feature: Option<&str>, applications: &[PathBuf], probe: bool) -> Result<PathBuf> {
-    // Console images without other applications also carry the desktop.
+    // Console images without other applications also carry the desktop and
+    // its notes application.
     let desktop = !probe && applications.is_empty();
-    let count = 2 + if probe {
+    let count = 2 + if probe || desktop {
         2
     } else {
-        applications.len().max(usize::from(desktop))
+        applications.len()
     };
     if count > MAX_FILES {
         return Err(format!("expected at most {} additional applications", MAX_FILES - 2).into());
@@ -37,6 +38,11 @@ pub fn image(user_feature: Option<&str>, applications: &[PathBuf], probe: bool) 
             &mut bytes,
             "desktop.elf",
             &artifact("nova-desktop", user_feature),
+        )?;
+        append_file(
+            &mut bytes,
+            "notes.elf",
+            &artifact("nova-notes", user_feature),
         )?;
     } else {
         for path in applications {

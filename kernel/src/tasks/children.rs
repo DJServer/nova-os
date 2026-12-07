@@ -639,7 +639,8 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
 
 fn file_name(index: u64, offset: u64) -> Result<u64, u64> {
     with_runtime(|runtime| {
-        if runtime.program != Program::Shell {
+        // The desktop server looks up its window applications by name.
+        if !matches!(runtime.program, Program::Shell | Program::Desktop) {
             return Err(TASK_DENIED);
         }
         let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
@@ -707,12 +708,18 @@ fn spawn(
                 (CHILD_CAPACITY, Some(BUFFER_WORKER_MODE), None)
             }
             (Program::Shell, _) if matches!(payload, SpawnPayload::Disk { .. }) => (1, None, None),
-            (Program::Desktop, 0) => {
+            // Selection 0 is the server's own image; any other selection is
+            // a catalog index, so the server can start window applications
+            // but never the shell, which is catalog entry 0.
+            (Program::Desktop, selection) => {
                 let fs = runtime
                     .programs
                     .ramfs
                     .expect("desktop has a RAM filesystem");
-                let index = fs.desktop_index().ok_or(TASK_NOT_FOUND)?;
+                let index = match selection {
+                    0 => fs.desktop_index().ok_or(TASK_NOT_FOUND)?,
+                    index => usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?,
+                };
                 let template = fs.executable(index)?;
                 let name = fs
                     .executable_name(index)

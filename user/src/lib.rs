@@ -15,3 +15,5 @@ pub mod net;
 pub mod process;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod vfs;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub mod window;

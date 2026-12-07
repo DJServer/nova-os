@@ -190,6 +190,25 @@ pub fn query_grant(index: u64) -> Result<(u64, u64), u64> {
 /// Start a client from the desktop's own image with these argument bytes and
 /// return its task identifier.
 pub fn spawn_client(arguments: &str) -> Result<u64, u64> {
+    spawn(0, arguments)
+}
+
+/// Return the RAM filesystem catalog index of the executable `name`. Catalog
+/// entries start at index 1.
+pub fn find_executable(name: &str) -> Option<u64> {
+    (1..nova_abi::ramfs::MAX_FILES as u64).find(|&index| {
+        let bytes = name.as_bytes();
+        (0..=bytes.len()).all(|offset| {
+            let (status, value, _) = control(user::TASK_FILE_NAME, index, offset as u64, 0);
+            status == TASK_OK && value == bytes.get(offset).map_or(0, |&byte| u64::from(byte))
+        })
+    })
+}
+
+/// Start executable `selection` with these argument bytes and return its
+/// task identifier. For the desktop server, selection 0 is its own image and
+/// any other selection a catalog index.
+pub fn spawn(selection: u64, arguments: &str) -> Result<u64, u64> {
     let mut line = [0_u8; nova_abi::args::MAX_ARGUMENT_BYTES];
     let bytes = arguments.as_bytes();
     let line = line.get_mut(..bytes.len()).ok_or(user::TASK_BAD_ARGUMENT)?;
@@ -197,7 +216,7 @@ pub fn spawn_client(arguments: &str) -> Result<u64, u64> {
     let address = line.as_ptr().addr() as u64;
     let result = reply(control(
         user::TASK_SPAWN_ARGS,
-        0,
+        selection,
         address,
         bytes.len() as u64,
     ));

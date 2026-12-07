@@ -13,6 +13,7 @@ pub mod glyphs;
 pub mod ipc;
 pub mod keyboard;
 pub mod net;
+pub mod notes;
 pub mod package;
 pub mod paint;
 pub mod pointer;
