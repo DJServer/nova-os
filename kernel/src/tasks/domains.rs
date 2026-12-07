@@ -226,8 +226,9 @@ pub(super) struct State {
 }
 
 /// The frames the domain supervisor's tree may hold: a small machine, so
-/// that the test can exhaust it (ADR 0096). Other programs' trees hold
-/// every frame the allocator can supply.
+/// that the test can exhaust it (ADR 0096). Other programs' trees, the
+/// supervisor's scale scenario among them (ADR 0105), hold every frame the
+/// allocator can supply.
 const DOMAINS_CAPACITY: u64 = 48;
 
 impl State {
@@ -247,7 +248,7 @@ impl State {
         programs: &mut Programs,
     ) -> (Self, usize) {
         let mut fresh = 0;
-        if program == Program::Domains {
+        if program.supervises_domains() {
             let (frame, reused) = map_table(programs, children::PARENT_SLOT, Capabilities::new())
                 .expect("cannot allocate the supervisor's capability table");
             tasks.task_mut(children::PARENT_SLOT).charge.table = Some(frame);
@@ -256,7 +257,7 @@ impl State {
         let frames: [Option<u64>; TASK_COUNT] = core::array::from_fn(|slot| {
             tasks.space(slot).map(|task| task.allocated_frames() as u64)
         });
-        let table_frames = u64::from(program == Program::Domains);
+        let table_frames = u64::from(program.supervises_domains());
         let available = programs.allocator.available_frames();
         let first = frames.iter().flatten().sum::<u64>() + table_frames;
         let mut capacity = first + available;
@@ -265,7 +266,7 @@ impl State {
         }
         let first_tasks = frames.iter().flatten().count() as u64;
         let children = match program {
-            Program::Domains => children::PAGED_CHILDREN,
+            Program::Domains | Program::Tenants => children::PAGED_CHILDREN,
             _ if program.manages_children() => children::CHILD_CAPACITY,
             _ => 0,
         };
@@ -277,7 +278,7 @@ impl State {
             (0, 0)
         };
         // Only the domain supervisor's tasks create mailboxes (ADR 0104).
-        let mailboxes = if program == Program::Domains {
+        let mailboxes = if program.supervises_domains() {
             let mailboxes = MAX_MAILBOXES as u64;
             grants += mailboxes * mailboxes::GRANTS as u64;
             mailboxes
@@ -313,7 +314,7 @@ impl State {
                 state.place(tasks, slot, SYSTEM, frames);
             }
         }
-        if program == Program::Domains {
+        if program.supervises_domains() {
             let root = state.tree.id(ROOT).expect("the root is permanent");
             let (table, tree) = state.capabilities_mut(children::PARENT_SLOT);
             table
@@ -732,7 +733,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
     let mut serial = unsafe { Serial::use_initialized() };
     let (slot, argument) = context.arguments();
     let length = context.value();
-    let result = if with_runtime(|runtime| runtime.program) != Program::Domains {
+    let result = if !with_runtime(|runtime| runtime.program).supervises_domains() {
         Err(TASK_DENIED)
     } else {
         match operation {

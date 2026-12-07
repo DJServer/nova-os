@@ -26,8 +26,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, Programs, Runtime, children, domains, enter_bootstrap_root, switch_tracked_root,
-    with_runtime, with_runtime_mut,
+    Programs, Runtime, children, domains, enter_bootstrap_root, switch_tracked_root, with_runtime,
+    with_runtime_mut,
 };
 use crate::paging;
 
@@ -188,7 +188,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
     let mut serial = unsafe { Serial::use_initialized() };
     let (first, second) = context.arguments();
     let third = context.value();
-    let result = if with_runtime(|runtime| runtime.program) != Program::Domains {
+    let result = if !with_runtime(|runtime| runtime.program).supervises_domains() {
         Err(TASK_DENIED)
     } else {
         match operation {

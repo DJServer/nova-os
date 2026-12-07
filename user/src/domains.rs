@@ -55,6 +55,8 @@ fn main(args: Args<'_>) -> u64 {
         ["claimant"] => claimant(),
         ["tenant"] => tenant(),
         ["echo", request, reply] => echo(request, reply),
+        ["tenants"] => tenants(),
+        ["hoarder"] => hoarder(),
         [] => supervise(),
         _ => Err("unknown role"),
     };
@@ -813,6 +815,200 @@ fn mail() -> Result<(), &'static str> {
         "Domains: teardown destroyed both mailboxes; their handles are unknown."
     );
     Ok(())
+}
+
+/// The tenants of the scale scenario (ADR 0105).
+const TENANTS: usize = 64;
+/// Each scale tenant's frame guarantee and limit.
+const SCALE_FRAMES: (u64, u64) = (16, 32);
+/// Each scale tenant's guaranteed and limited mailboxes; it holds two and
+/// keeps the third free.
+const SCALE_MAILBOXES: u64 = 3;
+/// The request base of the scale scenario; tenant `i` gets `BASE + i`.
+const BASE: u64 = 1000;
+
+/// Run 64 tenants, each with a guaranteed task, frames and mailboxes, an
+/// echo task and two mailboxes; carry a request to every tenant and back;
+/// let an adversary take every mailbox entry no guarantee reserves; check
+/// that every tenant still gets its guaranteed mailbox; then tear all of
+/// them down (ADR 0105).
+fn tenants() -> Result<(), &'static str> {
+    let start = memory(ROOT, "read the root's frames")?;
+    let frames = quotas(ROOT, "read the root's frame quotas")?.limit;
+    let capacity = |resource| {
+        expect(domain::quotas_of(resource, ROOT), "read the root's quotas").map(|q| q.limit)
+    };
+    let (tasks, mailboxes) = (capacity(Resource::Tasks)?, capacity(Resource::Mailboxes)?);
+    let _ = writeln!(
+        Console,
+        "Tenants: the tree holds {frames} frames, {tasks} tasks and {mailboxes} mailboxes."
+    );
+    let mut slots = [0; TENANTS];
+    let mut ids = [0; TENANTS];
+    let mut requests = [0; TENANTS];
+    let mut replies = [0; TENANTS];
+    for tenant in 0..TENANTS {
+        let (slot, _) = expect(domain::create(ROOT), "create a tenant")?;
+        expect(
+            domain::configure_resource(Resource::Frames, slot, SCALE_FRAMES.0, SCALE_FRAMES.1),
+            "guarantee a tenant frames",
+        )?;
+        expect(
+            domain::configure_resource(Resource::Tasks, slot, 1, 1),
+            "guarantee a tenant a task",
+        )?;
+        expect(
+            domain::configure_resource(Resource::Mailboxes, slot, SCALE_MAILBOXES, SCALE_MAILBOXES),
+            "guarantee a tenant mailboxes",
+        )?;
+        let request = expect(domain::create_mailbox(slot), "create a request mailbox")?;
+        let reply = expect(domain::create_mailbox(slot), "create a reply mailbox")?;
+        let mut line = Line {
+            bytes: [0; 64],
+            length: 0,
+        };
+        write!(line, "echo {request} {reply}").map_err(|_| "format the echo line")?;
+        let id = expect(domain::spawn(slot, line.as_str()), "spawn a tenant task")?;
+        expect(
+            domain::grant_mailbox(request, id, MAILBOX_RECEIVE),
+            "grant a request mailbox",
+        )?;
+        expect(
+            domain::grant_mailbox(reply, id, MAILBOX_SEND),
+            "grant a reply mailbox",
+        )?;
+        (slots[tenant], ids[tenant]) = (slot, id);
+        (requests[tenant], replies[tenant]) = (request, reply);
+    }
+    let _ = writeln!(
+        Console,
+        "Tenants: {TENANTS} tenants each run a task with 2 mailboxes."
+    );
+    for (tenant, &request) in requests.iter().enumerate() {
+        expect(
+            domain::send(request, BASE + tenant as u64),
+            "send a tenant its request",
+        )?;
+    }
+    for (tenant, &reply) in replies.iter().enumerate() {
+        if poll(reply)? != BASE + tenant as u64 + 1 {
+            return Err("a tenant answered wrongly");
+        }
+    }
+    let _ = writeln!(Console, "Tenants: every tenant answered its request.");
+
+    // Every tenant is charged the same: its task's address space, table and
+    // record and its two mailbox records; the root also pays each tenant's
+    // domain record.
+    let each = memory(slots[0], "read a tenant's frames")?.total;
+    for &slot in &slots {
+        if memory(slot, "read a tenant's frames")?.total != each
+            || charged(Resource::Tasks, slot, "count a tenant's tasks")? != 1
+            || charged(Resource::Mailboxes, slot, "count a tenant's mailboxes")? != 2
+            || charged(Resource::Grants, slot, "count a tenant's grants")? != 2
+        {
+            return Err("a tenant is charged wrongly");
+        }
+    }
+    let held = memory(ROOT, "read the root's frames with the tenants")?.total;
+    let _ = writeln!(
+        Console,
+        "Tenants: each tenant holds {each} frames, 1 task, 2 mailboxes and 2 grants; the root holds {held} frames."
+    );
+    if held != start.total + TENANTS as u64 * (each + 1) {
+        return Err("the root's frames do not add up");
+    }
+
+    // The adversary takes every mailbox entry that no guarantee reserves.
+    let (adversary, _) = expect(domain::create(ROOT), "create the adversary")?;
+    let hoarder = expect(domain::spawn(adversary, "hoarder"), "spawn the hoarder")?;
+    let free = mailboxes - TENANTS as u64 * SCALE_MAILBOXES;
+    let mut taken = 0;
+    for _ in 0..100_000 {
+        taken = charged(
+            Resource::Mailboxes,
+            adversary,
+            "count the adversary's mailboxes",
+        )?;
+        if taken >= free {
+            break;
+        }
+        domain::yield_now();
+    }
+    if taken != free || usage(adversary, "query the adversary")?.tasks != 1 {
+        return Err("the adversary did not take exactly the free mailboxes");
+    }
+    refused(
+        domain::create_mailbox(adversary),
+        TASK_BUSY,
+        "the adversary passed the free mailboxes",
+    )?;
+    for &slot in &slots {
+        expect(
+            domain::create_mailbox(slot),
+            "a tenant did not get its guaranteed mailbox",
+        )?;
+    }
+    let _ = writeln!(
+        Console,
+        "Tenants: the adversary holds {taken} mailboxes; every tenant still created its guaranteed third."
+    );
+
+    // Teardown cancels every task and returns every frame.
+    if expect(domain::destroy(adversary), "destroy the adversary")? != (1, 1)
+        || expect(domain::wait(hoarder), "collect the hoarder")? != TASK_CANCELLED
+    {
+        return Err("the adversary was not torn down");
+    }
+    for (&slot, &id) in slots.iter().zip(&ids) {
+        if expect(domain::destroy(slot), "destroy a tenant")? != (1, 1)
+            || expect(domain::wait(id), "collect a tenant task")? != TASK_CANCELLED
+        {
+            return Err("a tenant was not torn down");
+        }
+    }
+    let end = memory(ROOT, "read the root's frames after teardown")?;
+    for (resource, start) in [
+        (Resource::Tasks, 1),
+        (Resource::Domains, 0),
+        (Resource::Mailboxes, 0),
+        (Resource::Grants, 0),
+    ] {
+        if charged(resource, ROOT, "count the root's objects")? != start {
+            return Err("objects remain charged after teardown");
+        }
+    }
+    let _ = writeln!(
+        Console,
+        "Tenants: teardown cancelled {} tasks and returned {} frames; the root holds {} again.",
+        TENANTS + 1,
+        held - end.total,
+        end.total
+    );
+    if end != start {
+        return Err("frames remain charged after teardown");
+    }
+    Ok(())
+}
+
+/// Create mailboxes in the own domain until the kernel refuses, then hold
+/// them until cancelled.
+fn hoarder() -> Result<(), &'static str> {
+    let mut created = 0;
+    let status = loop {
+        match domain::create_mailbox(OWN) {
+            Ok(_) => created += 1,
+            Err(status) => break status,
+        }
+    };
+    let _ = writeln!(
+        Console,
+        "Tenants: the adversary created {created} mailboxes before the kernel refused."
+    );
+    if status != TASK_BUSY {
+        return Err("the hoarder stopped for the wrong reason");
+    }
+    spin()
 }
 
 /// The mailboxes the guarantee phase's pool may hold.

@@ -51,7 +51,7 @@ pub(super) const PAGED_CHILDREN: usize = MAX_TASKS - super::TASK_COUNT;
 /// supervisor's children use the paged slots; every other program's use
 /// the fixed child slots.
 pub(super) fn is_child_slot(program: Program, slot: usize) -> bool {
-    if program == Program::Domains {
+    if program.supervises_domains() {
         (super::TASK_COUNT..MAX_TASKS).contains(&slot)
     } else {
         (FIRST_CHILD_SLOT..FIRST_CHILD_SLOT + CHILD_CAPACITY).contains(&slot)
@@ -715,7 +715,7 @@ fn spawn(
             // The desktop server starts clients from its own image.
             Program::Desktop => arguments,
             // The domain supervisor starts tenants from its own image.
-            Program::Domains => arguments,
+            Program::Domains | Program::Tenants => arguments,
             _ => matches!(payload, SpawnPayload::Legacy(_)),
         };
         if !allowed {
@@ -752,7 +752,7 @@ fn spawn(
                     .expect("validated catalog executable");
                 (CHILD_CAPACITY, None, Some((template, name)))
             }
-            (Program::Domains, 0) => {
+            (Program::Domains | Program::Tenants, 0) => {
                 // The domain supervisor's children use paged slots.
                 let fs = runtime
                     .programs
@@ -780,7 +780,7 @@ fn spawn(
         if id == u64::MAX {
             return Err(TASK_BUSY);
         }
-        let slot = if runtime.program == Program::Domains {
+        let slot = if runtime.program.supervises_domains() {
             runtime.tasks.free_paged().ok_or(TASK_BUSY)?
         } else {
             (FIRST_CHILD_SLOT..FIRST_CHILD_SLOT + limit)
@@ -1321,7 +1321,10 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
         context.set_value(task_id);
         assert!(runtime.tasks.task_mut(current).runnable.is_none());
         runtime.tasks.task_mut(current).runnable = Some(*context);
-        let quiet = matches!(runtime.program, Program::Desktop | Program::Domains);
+        let quiet = matches!(
+            runtime.program,
+            Program::Desktop | Program::Domains | Program::Tenants
+        );
         Some((task_id, root, next, quiet))
     });
     if let Some((task_id, root, next, quiet)) = next {

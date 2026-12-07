@@ -71,6 +71,10 @@ pub enum Program {
     /// The resource-domain supervisor from the RAM filesystem (ADR 0094).
     #[cfg(feature = "serial-console")]
     Domains,
+    /// The same supervisor in its scale scenario, with the argument
+    /// `tenants` and a tree that holds every frame (ADR 0105).
+    #[cfg(feature = "serial-console")]
+    Tenants,
 }
 
 impl Program {
@@ -86,7 +90,8 @@ impl Program {
             | Self::Buffers
             | Self::Shell
             | Self::Desktop
-            | Self::Domains => false,
+            | Self::Domains
+            | Self::Tenants => false,
         }
     }
 
@@ -102,26 +107,28 @@ impl Program {
             Self::Shell => "Shell",
             Self::Desktop => "Desktop",
             Self::Domains => "Domains",
+            Self::Tenants => "Tenants",
         }
+    }
+
+    /// Programs run by the resource-domain supervisor.
+    #[cfg(feature = "serial-console")]
+    pub(crate) fn supervises_domains(self) -> bool {
+        matches!(self, Self::Domains | Self::Tenants)
     }
 
     /// Programs whose parent may share buffers with its children.
     #[cfg(feature = "serial-console")]
     fn shares_buffers(self) -> bool {
-        matches!(self, Self::Buffers | Self::Desktop | Self::Domains)
+        matches!(self, Self::Buffers | Self::Desktop) || self.supervises_domains()
     }
 
     #[cfg(feature = "serial-console")]
     fn manages_children(self) -> bool {
         matches!(
             self,
-            Self::Launcher
-                | Self::Init
-                | Self::Buffers
-                | Self::Shell
-                | Self::Desktop
-                | Self::Domains
-        )
+            Self::Launcher | Self::Init | Self::Buffers | Self::Shell | Self::Desktop
+        ) || self.supervises_domains()
     }
 }
 
@@ -327,7 +334,7 @@ pub unsafe fn start(
                 .expect("missing desktop ELF")
         }
         #[cfg(feature = "serial-console")]
-        Program::Domains => {
+        Program::Domains | Program::Tenants => {
             assert_eq!(count, 1);
             programs
                 .ramfs
@@ -341,10 +348,18 @@ pub unsafe fn start(
     };
     #[cfg(feature = "serial-console")]
     let owned = count * template.owned_frames();
+    #[cfg(feature = "serial-console")]
+    let stack = startup_stack(program);
+    #[cfg(not(feature = "serial-console"))]
+    let stack = None;
     for slot in 0..count {
         tasks.task_mut(slot).space = Some(
             template
-                .allocate(&mut programs.allocator, &mut programs.window)
+                .allocate_with_stack(
+                    &mut programs.allocator,
+                    &mut programs.window,
+                    stack.as_ref(),
+                )
                 .expect("cannot create task"),
         );
     }
@@ -455,9 +470,12 @@ fn console_allowed(program: Program, index: usize) -> bool {
         #[cfg(feature = "serial-console")]
         Program::Launcher => index != children::PARENT_SLOT,
         #[cfg(feature = "serial-console")]
-        Program::Init | Program::Buffers | Program::Shell | Program::Desktop | Program::Domains => {
-            true
-        }
+        Program::Init
+        | Program::Buffers
+        | Program::Shell
+        | Program::Desktop
+        | Program::Domains
+        | Program::Tenants => true,
     }
 }
 
@@ -663,7 +681,11 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
         }
         if matches!(
             program,
-            Program::Init | Program::Buffers | Program::Desktop | Program::Domains
+            Program::Init
+                | Program::Buffers
+                | Program::Desktop
+                | Program::Domains
+                | Program::Tenants
         ) && operation == nova_abi::user::TASK_YIELD
         {
             children::yield_task(context, index);
@@ -767,6 +789,16 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
     result
 }
 
+/// The argument vector of a program's first task, if it has one: the
+/// supervisor's scale scenario is the domain supervisor with the argument
+/// `tenants`.
+#[cfg(feature = "serial-console")]
+fn startup_stack(program: Program) -> Option<nova_abi::args::InitialStack> {
+    (program == Program::Tenants)
+        .then(|| nova_abi::args::InitialStack::build("domains", b"tenants"))
+        .flatten()
+}
+
 fn task_context(entry: u64, index: usize) -> x86::UserContext {
     x86::UserContext::initial(entry, STACK_TOP, (index + 1) as u64, ipc::generation(index))
 }
@@ -806,6 +838,13 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
         (0, Program::Buffers) => context.with_startup_argument(nova_abi::user::BUFFERS_MODE, 0),
         // A Rust process without an argument vector expects a zero RSI.
         (0, Program::Desktop | Program::Domains) => context.with_startup_argument(0, 0),
+        // The scale scenario's supervisor starts with its argument vector
+        // on its stack (ADR 0105).
+        (0, Program::Tenants) => {
+            let stack = startup_stack(Program::Tenants).expect("tenants has arguments");
+            x86::UserContext::initial(entry, stack.pointer(), 1, 0)
+                .with_startup_argument(0, stack.argv())
+        }
         _ => context,
     };
     resume_task(root, &context)
@@ -1214,7 +1253,7 @@ pub fn terminal_trap(
     #[cfg(feature = "serial-console")]
     let shell = matches!(
         program,
-        Program::Shell | Program::Desktop | Program::Domains
+        Program::Shell | Program::Desktop | Program::Domains | Program::Tenants
     );
     #[cfg(not(feature = "serial-console"))]
     let shell = false;

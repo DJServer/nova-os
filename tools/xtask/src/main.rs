@@ -1273,6 +1273,7 @@ fn main() -> Result<()> {
             "test-desktop" => console::test_desktop(&image(Some("serial-console-desktop-probe"))?),
             "test-shell" => console::test_shell(&image(Some("serial-console-probe"))?),
             "test-domains" => console::test_domains(&image(Some("serial-console-domains-probe"))?),
+            "test-tenants" => console::test_tenants(&image(Some("serial-console-domains-probe"))?),
             "test-cpu-topology" => console::test_cpu_topology(
                 &image(Some("serial-console-probe"))?,
                 &image(Some("serial-console-no-rsdp-probe"))?,
@@ -1383,6 +1384,7 @@ fn main() -> Result<()> {
                 console::test_keyboard(&console_image)?;
                 console::test_desktop(&image(Some("serial-console-desktop-probe"))?)?;
                 console::test_domains(&image(Some("serial-console-domains-probe"))?)?;
+                console::test_tenants(&image(Some("serial-console-domains-probe"))?)?;
                 console::test_cpu_topology(
                     &console_image,
                     &image(Some("serial-console-no-rsdp-probe"))?,
@@ -1434,7 +1436,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-desktop, test-domains, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-desktop, test-domains, test-tenants, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
         },
         [task, root, output] if task == "https-client" => {
             https::build(&invoked_from.join(root), &invoked_from.join(output))

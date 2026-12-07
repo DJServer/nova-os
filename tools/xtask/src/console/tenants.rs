@@ -1,0 +1,132 @@
+//! Milestone 105: run the resource-domain supervisor's scale scenario from
+//! the boot console. 64 tenants each run a task with two mailboxes and
+//! answer a request, an adversary takes every mailbox entry that no
+//! guarantee reserves, every tenant still gets its guaranteed mailbox, and
+//! teardown returns every frame and entry.
+
+use std::{path::Path, time::Duration};
+
+use super::Guest;
+use crate::Result;
+
+/// The tenants of the scenario.
+const TENANTS: usize = 64;
+/// The mailboxes the supervisor's tree offers, of which each tenant is
+/// guaranteed three.
+const MAILBOXES: usize = 512;
+const GUARANTEED: usize = 3;
+
+pub fn test(disk: &Path) -> Result<()> {
+    let mut guest = Guest::start(disk, "tenants")?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(240);
+    guest.prompt(1)?;
+    // Each run starts from a fresh tree, so a second run repeats the first.
+    for run in 1..=2 {
+        let trace = guest.command(b"run tenants\r", run)?;
+        verify(&trace)
+            .map_err(|error| format!("run {run}: {error}. See {}", guest.log.display()))?;
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
+fn verify(trace: &str) -> Result<()> {
+    if !trace.starts_with("run tenants\r\nStarting tenants.\r\n")
+        || !trace.ends_with("\r\nTenants completed.\r\n")
+        || trace.contains("FAILED")
+        || trace.contains("User FAULT")
+        || trace.contains("PANIC")
+    {
+        return Err("the scale scenario did not complete".into());
+    }
+    let free = MAILBOXES - TENANTS * GUARANTEED;
+    in_order(
+        trace,
+        &[
+            "Tenants: the tree holds ",
+            " frames, 1021 tasks and 512 mailboxes.",
+            "Domain create: id=2 parent=0 task=1",
+            "Domain spawn: task=2 domain=2",
+            "Domain create: id=65 parent=0 task=1",
+            "Domain spawn: task=65 domain=65",
+            "Tenants: 64 tenants each run a task with 2 mailboxes.",
+            "Tenants: every tenant answered its request.",
+            "Tenants: each tenant holds 14 frames, 1 task, 2 mailboxes and 2 grants; the root holds ",
+            "Domain create: id=66 parent=0 task=1",
+            "Domain spawn: task=66 domain=66",
+            &format!("Tenants: the adversary created {free} mailboxes before the kernel refused."),
+            &format!(
+                "Tenants: the adversary holds {free} mailboxes; every tenant still created its guaranteed third."
+            ),
+            "Task cancel: id=66",
+            &format!(
+                "Domain destroy: id=66 domains=1 tasks=1 frames={}",
+                free + 12
+            ),
+            "Task cancel: id=2",
+            "Domain destroy: id=2 domains=1 tasks=1 frames=15",
+            "Task cancel: id=65",
+            "Domain destroy: id=65 domains=1 tasks=1 frames=15",
+            "Tenants: teardown cancelled 65 tasks and returned ",
+        ],
+    )?;
+    // Every tenant answered, every one held a running task in its own paged
+    // slot, and every tenant and the adversary were torn down.
+    let checks = [
+        ("Mailbox receive: ", 2 * TENANTS),
+        ("Domain spawn: ", TENANTS + 1),
+        ("Task cancel: ", TENANTS + 1),
+        ("Domain destroy: ", TENANTS + 1),
+        ("Mailbox create: ", 3 * TENANTS + free),
+        ("Mailbox destroy: ", 3 * TENANTS + free),
+    ];
+    for (prefix, expected) in checks {
+        let count = trace
+            .lines()
+            .filter(|line| line.starts_with(prefix))
+            .count();
+        if count != expected {
+            return Err(format!("{count} lines start with {prefix:?}, not {expected}").into());
+        }
+    }
+    let held = number_after(trace, "Tenants: each tenant holds ", "the root holds ")?;
+    let returned = number_after(trace, "Tenants: teardown cancelled ", "returned ")?;
+    let start = number_after(trace, "Tenants: teardown cancelled ", "the root holds ")?;
+    if held != start + TENANTS as u64 * 15 || returned != held - start {
+        return Err(format!(
+            "the root held {held} frames with the tenants, {start} without, and teardown returned {returned}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Require `lines` to appear in order, each after the previous one.
+fn in_order(trace: &str, lines: &[&str]) -> Result<()> {
+    let mut rest = trace;
+    for line in lines {
+        let (_, after) = rest
+            .split_once(line)
+            .ok_or_else(|| format!("missing {line:?} in order"))?;
+        rest = after;
+    }
+    Ok(())
+}
+
+/// The decimal number after `key` on the first line that starts with
+/// `prefix`.
+fn number_after(trace: &str, prefix: &str, key: &str) -> Result<u64> {
+    let line = trace
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .ok_or_else(|| format!("missing {prefix:?}"))?;
+    let digits: String = line
+        .split_once(key)
+        .ok_or_else(|| format!("missing {key:?} in {line:?}"))?
+        .1
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Ok(digits.parse()?)
+}

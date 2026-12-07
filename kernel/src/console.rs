@@ -263,6 +263,8 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         (Program::Desktop, false) => "Desktop finished with errors.",
         (Program::Domains, true) => "Domains completed.",
         (Program::Domains, false) => "Domains finished with errors.",
+        (Program::Tenants, true) => "Tenants completed.",
+        (Program::Tenants, false) => "Tenants finished with errors.",
     };
     write!(Terminal(&mut serial), "\r\n{status}\r\n").expect("serial console output failed");
     read_and_start(&mut serial, programs)
@@ -295,7 +297,8 @@ fn start(serial: &mut Serial, programs: Programs, program: Program) -> ! {
         | Program::Buffers
         | Program::Shell
         | Program::Desktop
-        | Program::Domains => 1,
+        | Program::Domains
+        | Program::Tenants => 1,
         Program::Increment(_) => 2,
     };
     // SAFETY: The console only runs under the bootstrap root, with the TSS
@@ -368,6 +371,7 @@ fn read_commands(
                  run shell  Open the user shell\r\n\
                  run desktop  Open the desktop with two client windows\r\n\
                  run domains  Exercise resource domains\r\n\
+                 run tenants  Run 64 tenants with guarantees\r\n\
                  increment <number>  Ask the increment service\r\n\
                  binary <name>  Verify a saved binary\r\n\
                  block-cache  Show /data sector cache counters\r\n\
@@ -460,6 +464,11 @@ fn read_commands(
                 return Ok(Program::Domains);
             }
             "run domains" => terminal.write_str("Domain programs are unavailable.\r\n")?,
+            "run tenants" if has_domains => {
+                terminal.write_str("Starting tenants.\r\n")?;
+                return Ok(Program::Tenants);
+            }
+            "run tenants" => terminal.write_str("Domain programs are unavailable.\r\n")?,
             command if command == "increment" || command.starts_with("increment ") => {
                 let argument = command["increment".len()..].trim_matches(' ');
                 if let Ok(value) = argument.parse::<u64>() {
