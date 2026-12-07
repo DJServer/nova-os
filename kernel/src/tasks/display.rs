@@ -31,8 +31,9 @@ pub(super) fn attach(
     crate::console::claim_display()?;
     enter_bootstrap_root();
     let result: Result<u64, u64> = with_runtime_mut(|runtime| {
-        let address = runtime.tasks[index]
-            .as_mut()
+        let address = runtime
+            .tasks
+            .space_mut(index)
             .expect("display child is live")
             .attach_display(&mut runtime.programs.window, &mapping)?;
         runtime.display_owner = Some(index);

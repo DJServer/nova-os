@@ -26,6 +26,7 @@ mod display;
 mod domains;
 #[cfg(feature = "serial-console")]
 mod objects;
+mod slots;
 #[cfg(feature = "serial-console")]
 mod vfs;
 
@@ -207,9 +208,8 @@ struct Runtime {
     vfs: nova_abi::vfs::Handles<'static, TASK_COUNT>,
     #[cfg(feature = "serial-console")]
     domains: domains::State,
-    tasks: [Option<TaskAddressSpace>; TASK_COUNT],
+    tasks: slots::Tasks,
     current: Option<usize>,
-    runnable: [Option<x86::UserContext>; TASK_COUNT],
     waiting_ipc: [Option<IpcWait>; TASK_COUNT],
     services: [ServiceState; SERVICE_COUNT],
     retired_services: [Option<[Option<u64>; MAX_TASK_FRAMES]>; SERVICE_COUNT],
@@ -240,13 +240,13 @@ struct IpcWait {
 impl Runtime {
     fn index_for_root(&self, root: u64) -> usize {
         self.tasks
-            .iter()
-            .position(|task| task.as_ref().is_some_and(|task| task.root() == root))
+            .live()
+            .find(|&slot| self.task(slot).root() == root)
             .expect("unknown task root")
     }
 
     fn task(&self, index: usize) -> &TaskAddressSpace {
-        self.tasks[index].as_ref().expect("missing live task")
+        self.tasks.space(index).expect("missing live task")
     }
 
     fn release_current(&mut self) {
@@ -258,19 +258,19 @@ impl Runtime {
     }
 
     fn take_runnable(&mut self, index: usize) -> Option<(u64, x86::UserContext)> {
-        let context = self.runnable[index].take()?;
-        let task = self.tasks[index].as_ref().expect("missing runnable task");
+        let record = self.tasks.get_mut(index)?;
+        let context = record.runnable.take()?;
+        let task = record.space.as_ref().expect("missing runnable task");
         Some((task.root(), context))
     }
 
     fn take_next(&mut self, current: usize) -> Option<(usize, u64, x86::UserContext)> {
-        for offset in 1..TASK_COUNT {
-            let index = (current + offset) % TASK_COUNT;
-            if let Some((root, context)) = self.take_runnable(index) {
-                return Some((index, root, context));
-            }
-        }
-        None
+        let index = self
+            .tasks
+            .after(current)
+            .find(|&slot| self.tasks.task(slot).runnable.is_some())?;
+        let (root, context) = self.take_runnable(index).expect("a runnable task");
+        Some((index, root, context))
     }
 }
 
@@ -286,7 +286,7 @@ pub unsafe fn start(
     let slot = &raw mut RUNTIME;
     // SAFETY: The BSP has exclusive use of the slot before allocating tasks.
     assert!(unsafe { (&*slot).is_none() });
-    let mut spaces = [const { None }; TASK_COUNT];
+    let mut tasks = slots::Tasks::new();
     #[cfg(feature = "serial-console")]
     let recycled = programs.allocator.recycled_frames();
     let template = match program {
@@ -337,8 +337,8 @@ pub unsafe fn start(
     };
     #[cfg(feature = "serial-console")]
     let owned = count * template.owned_frames();
-    for space in &mut spaces[..count] {
-        *space = Some(
+    for slot in 0..count {
+        tasks.task_mut(slot).space = Some(
             template
                 .allocate(&mut programs.allocator, &mut programs.window)
                 .expect("cannot create task"),
@@ -359,23 +359,17 @@ pub unsafe fn start(
     };
     // SAFETY: No task or old saved frame is live. Bootstrap execution serializes IPC reset.
     unsafe { ipc::reset(active_pairs) };
-    let mut runnable = [None; TASK_COUNT];
-    for (index, task) in spaces.iter().enumerate().skip(1) {
-        if is_client(index)
-            && let Some(task) = task
-        {
-            runnable[index] = Some(task_context(task.entry, index));
+    for index in (1..TASK_COUNT).filter(|&index| is_client(index)) {
+        let record = tasks.task_mut(index);
+        if let Some(entry) = record.space.as_ref().map(|task| task.entry) {
+            record.runnable = Some(task_context(entry, index));
         }
     }
-    let multi = spaces[2].is_some();
-    #[cfg(feature = "serial-console")]
-    let first_frames = spaces
-        .each_ref()
-        .map(|task| task.as_ref().map(|task| task.allocated_frames() as u64));
+    let multi = tasks.space(2).is_some();
     // The domain supervisor's capability table comes after its address
     // space (ADR 0100).
     #[cfg(feature = "serial-console")]
-    let (domains, table_frames) = domains::State::new(program, first_frames, &mut programs);
+    let (domains, table_frames) = domains::State::new(program, &mut tasks, &mut programs);
     // SAFETY: The runtime slot is empty and tasks cannot execute before publication.
     unsafe {
         slot.write(Some(Runtime {
@@ -395,9 +389,8 @@ pub unsafe fn start(
             vfs: nova_abi::vfs::Handles::new(),
             #[cfg(feature = "serial-console")]
             domains,
-            tasks: spaces,
+            tasks,
             current: None,
-            runnable,
             waiting_ipc: [const { None }; TASK_COUNT],
             services: [const { ServiceState::Ready }; SERVICE_COUNT],
             retired_services: [None; SERVICE_COUNT],
@@ -715,8 +708,9 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
         let programs = &mut runtime.programs;
-        let task = runtime.tasks[index]
-            .as_mut()
+        let task = runtime
+            .tasks
+            .space_mut(index)
             .expect("heap caller must be live");
         #[cfg(feature = "serial-console")]
         let before = task.allocated_frames() as u64;
@@ -724,9 +718,12 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
             let result = task.shrink_heap(pages, &mut programs.allocator, &mut programs.window);
             // The heap's frames leave the task's domain with it.
             #[cfg(feature = "serial-console")]
-            runtime
-                .domains
-                .shrink(index, before - task.allocated_frames() as u64);
+            {
+                let after = task.allocated_frames() as u64;
+                runtime
+                    .domains
+                    .shrink(&mut runtime.tasks, index, before - after);
+            }
             return result;
         }
         // The heap grows by exactly `pages` frames, which the domain must
@@ -734,14 +731,19 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
         #[cfg(feature = "serial-console")]
         runtime.domains.admit(
             nova_abi::domains::Resource::Frames,
-            runtime.domains.domain_of(index),
+            domains::domain_of(&runtime.tasks, index),
             pages,
         )?;
+        let task = runtime
+            .tasks
+            .space_mut(index)
+            .expect("heap caller must be live");
         #[cfg(feature = "serial-console")]
         let recycled = programs.allocator.recycled_frames();
         let result = task.grow_heap(pages, &mut programs.allocator, &mut programs.window);
         #[cfg(feature = "serial-console")]
         {
+            let after = task.allocated_frames() as u64;
             let returned = programs.allocator.recycled_frames();
             runtime.expected_returned_frames += if result.is_ok() {
                 pages as usize - (recycled - returned)
@@ -751,7 +753,7 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
             // Every frame the heap gained is charged to the task's domain.
             runtime
                 .domains
-                .grow(index, task.allocated_frames() as u64 - before);
+                .grow(&mut runtime.tasks, index, after - before);
         }
         result
     });
@@ -765,8 +767,9 @@ fn task_context(entry: u64, index: usize) -> x86::UserContext {
 
 fn report_task(serial: &mut Serial, index: usize) -> (u64, u64) {
     let (root, frame, data, entry) = with_runtime(|runtime| {
-        let task = runtime.tasks[index]
-            .as_ref()
+        let task = runtime
+            .tasks
+            .space(index)
             .expect("missing task address space");
         (
             task.root(),
@@ -881,7 +884,7 @@ pub fn block_for_ipc(
 ) -> bool {
     let Some((root, next)) = with_runtime_mut(|runtime| {
         let peer = runtime.take_runnable(peer(task))?;
-        assert!(runtime.waiting_ipc[task].is_none() && runtime.runnable[task].is_none());
+        assert!(runtime.waiting_ipc[task].is_none() && runtime.tasks.task(task).runnable.is_none());
         runtime.waiting_ipc[task] = Some(IpcWait {
             mailbox,
             context: *context,
@@ -898,12 +901,13 @@ pub fn block_for_ipc(
 pub fn wake_ipc(task: usize, mailbox: usize, receive: impl FnOnce() -> Reply) -> Option<Reply> {
     with_runtime_mut(|runtime| {
         let mut waiter = runtime.waiting_ipc[task].take_if(|wait| wait.mailbox == mailbox)?;
-        assert!(runtime.tasks[task].is_some() && runtime.runnable[task].is_none());
+        let record = runtime.tasks.task(task);
+        assert!(record.space.is_some() && record.runnable.is_none());
         // The callback consumes the ready word or observes closure from this mailbox.
         let reply = receive();
         assert!(matches!(reply.status, OK | CLOSED));
         waiter.context.set_ipc_reply(reply);
-        runtime.runnable[task] = Some(waiter.context);
+        runtime.tasks.task_mut(task).runnable = Some(waiter.context);
         Some(reply)
     })
 }
@@ -917,8 +921,10 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
 
     let Some((next_task, next_root, next)) = with_runtime_mut(|runtime| {
         let next = runtime.take_next(current)?;
-        assert!(runtime.waiting_ipc[current].is_none() && runtime.runnable[current].is_none());
-        runtime.runnable[current] = Some(*context);
+        let waiting = current < TASK_COUNT && runtime.waiting_ipc[current].is_some();
+        let record = runtime.tasks.task_mut(current);
+        assert!(!waiting && record.runnable.is_none());
+        record.runnable = Some(*context);
         Some(next)
     }) else {
         return;
@@ -979,11 +985,10 @@ extern "C" fn nova_run_service_handler(context: &mut x86::UserContext) {
     context.set_status(OK);
     if operation == START_ASYNC {
         with_runtime_mut(|runtime| {
-            let task = runtime.tasks[service]
-                .as_ref()
-                .expect("missing ready service");
-            assert!(runtime.runnable[service].is_none());
-            runtime.runnable[service] = Some(task_context(task.entry, service));
+            let record = runtime.tasks.task_mut(service);
+            let entry = record.space.as_ref().expect("missing ready service").entry;
+            assert!(record.runnable.is_none());
+            record.runnable = Some(task_context(entry, service));
             runtime.services[group] = ServiceState::RunningAsync;
         });
         writeln!(serial, "Service async: queued task={}", service + 1).unwrap();
@@ -1002,15 +1007,15 @@ fn resume_client(serial: &mut Serial, service: usize, clean: bool) -> ! {
             ServiceState::Finished,
         ) {
             ServiceState::BlockingClient(context) => context,
-            ServiceState::RunningAsync => runtime.runnable[client]
+            ServiceState::RunningAsync => runtime
+                .tasks
+                .task_mut(client)
+                .runnable
                 .take()
                 .expect("missing runnable client"),
             _ => panic!("missing active service"),
         };
-        let root = runtime.tasks[client]
-            .as_ref()
-            .expect("missing client")
-            .root();
+        let root = runtime.tasks.space(client).expect("missing client").root();
         (root, context)
     });
     let outcome = if clean { "exited" } else { "faulted" };
@@ -1038,7 +1043,7 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
         let slot = &raw mut RUNTIME;
         // SAFETY: Only the BSP mutates the runtime, with interrupts masked.
         let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
-        assert!(runtime.tasks[service].is_none());
+        assert!(runtime.tasks.space(service).is_none());
         let expected = runtime.retired_services[service_group(service)]
             .take()
             .expect("missing retired service frames");
@@ -1068,11 +1073,12 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
         );
         #[cfg(feature = "serial-console")]
         runtime.domains.place(
+            &mut runtime.tasks,
             service,
             nova_abi::domains::SYSTEM,
             task.allocated_frames() as u64,
         );
-        runtime.tasks[service] = Some(task);
+        runtime.tasks.task_mut(service).space = Some(task);
         addresses
     };
     let generation = ipc::restart(service);
@@ -1094,11 +1100,14 @@ fn reclaim(serial: &mut Serial, index: usize) {
         runtime.release_current();
     }
     assert!(runtime.task(index).retire(), "task root still in use");
-    let task = runtime.tasks[index].take().expect("task already retired");
+    let record = runtime.tasks.task_mut(index);
+    let task = record.space.take().expect("task already retired");
+    record.runnable = None;
     #[cfg(feature = "serial-console")]
-    runtime.vfs.retire(index);
-    runtime.runnable[index] = None;
-    if let Some(wait) = runtime.waiting_ipc[index].take() {
+    if index < TASK_COUNT {
+        runtime.vfs.retire(index);
+    }
+    if let Some(wait) = runtime.waiting_ipc.get_mut(index).and_then(Option::take) {
         writeln!(
             serial,
             "IPC cancel: task={} mailbox={}",
@@ -1115,7 +1124,9 @@ fn reclaim(serial: &mut Serial, index: usize) {
     let count = addresses.iter().flatten().count();
     // The task's domain was charged exactly the frames it returned.
     #[cfg(feature = "serial-console")]
-    runtime.domains.retire(index, count as u64);
+    runtime
+        .domains
+        .retire(&mut runtime.tasks, index, count as u64);
     if runtime.program.uses_services() && !is_client(index) {
         let mut restart_frames = addresses;
         restart_frames[initial_frames..].fill(None);
@@ -1138,7 +1149,9 @@ fn reclaim(serial: &mut Serial, index: usize) {
     #[cfg(feature = "serial-console")]
     display::retire(runtime, serial, index);
     #[cfg(feature = "serial-console")]
-    runtime.domains.release_table(&mut runtime.programs, index);
+    runtime
+        .domains
+        .release_table(&mut runtime.programs, &mut runtime.tasks, index);
 }
 
 fn verify_recycled(runtime: &mut Runtime, addresses: [Option<u64>; MAX_TASK_FRAMES]) {
@@ -1200,7 +1213,12 @@ pub fn terminal_trap(
     let expected_marker = if program == Program::Hello || managed_child {
         HELLO_EXIT_MARKER
     } else {
-        EXIT_MARKERS[index]
+        // Paged slots hold only the domain supervisor's children, which
+        // report a status instead of a marker.
+        EXIT_MARKERS
+            .get(index)
+            .copied()
+            .unwrap_or(HELLO_EXIT_MARKER)
     };
     let exited = vector == x86::USER_EXIT_VECTOR;
     let clean = exited && marker == if shell { 0 } else { expected_marker };
@@ -1231,7 +1249,7 @@ pub fn terminal_trap(
     let service = peer(index);
     let cancel_service = program.uses_services()
         && is_client(index)
-        && with_runtime(|runtime| runtime.tasks[service].is_some());
+        && with_runtime(|runtime| runtime.tasks.space(service).is_some());
     if cancel_service {
         ipc::revoke(service, serial);
     }
@@ -1274,7 +1292,7 @@ pub fn terminal_trap(
             runtime.parent_faulted = true;
         }
         let next = runtime.take_next(index);
-        assert!(next.is_some() || runtime.tasks.iter().all(Option::is_none));
+        assert!(next.is_some() || runtime.tasks.live().next().is_none());
         (next, runtime.clients_clean)
     });
     if let Some((_, root, next)) = next {

@@ -21,7 +21,7 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Programs, Runtime, TASK_COUNT, children, enter_bootstrap_root, switch_tracked_root,
+    Programs, Runtime, children, domains, enter_bootstrap_root, slots::Tasks, switch_tracked_root,
     with_runtime_mut,
 };
 use crate::paging;
@@ -59,11 +59,20 @@ struct Buffer {
     address: u64,
     frames: [Option<PhysicalFrame>; MAX_PAGES],
     pages: usize,
-    grants: [Option<Grant>; TASK_COUNT],
+    /// The live grants, each naming its grantee's task slot. A slot holds
+    /// at most one grant of a buffer.
+    grants: [Option<Grant>; GRANTS],
 }
+
+/// The most tasks one buffer may be granted to at once. Grantees are task
+/// slots, which since ADR 0103 range over every task record, so a buffer
+/// keeps a short slot-keyed list instead of one entry per slot.
+pub(super) const GRANTS: usize = 16;
 
 #[derive(Clone, Copy)]
 struct Grant {
+    /// The grantee's task slot.
+    slot: usize,
     id: u64,
     address: u64,
     writable: bool,
@@ -73,6 +82,20 @@ struct Grant {
 }
 
 impl Buffer {
+    fn grant_of(&self, slot: usize) -> Option<Grant> {
+        self.grants
+            .iter()
+            .flatten()
+            .find(|grant| grant.slot == slot)
+            .copied()
+    }
+
+    fn take_grant(&mut self, slot: usize) -> Option<Grant> {
+        self.grants
+            .iter_mut()
+            .find(|grant| grant.is_some_and(|grant| grant.slot == slot))?
+            .take()
+    }
     fn addresses(&self) -> [u64; MAX_PAGES] {
         self.frames
             .each_ref()
@@ -254,7 +277,7 @@ fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Repor
     let pages = buffers::pages(pages).ok_or(TASK_BAD_ARGUMENT)?;
     // The creator's domain pays for the buffer and its record page however
     // many tasks map it, so it must admit a buffer and the frames first.
-    let domain = runtime.domains.domain_of(owner);
+    let domain = domains::domain_of(&runtime.tasks, owner);
     runtime.domains.admit(Resource::Buffers, domain, 1)?;
     runtime
         .domains
@@ -274,8 +297,9 @@ fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Repor
         let addresses = frames
             .each_ref()
             .map(|frame| frame.as_ref().map_or(0, PhysicalFrame::start));
-        runtime.tasks[owner]
-            .as_mut()
+        runtime
+            .tasks
+            .space_mut(owner)
             .expect("buffer owner must be live")
             .map_shared(&mut programs.window, &addresses[..pages], true)
     });
@@ -299,8 +323,9 @@ fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Repor
             let addresses = frames
                 .each_ref()
                 .map(|frame| frame.as_ref().map_or(0, PhysicalFrame::start));
-            runtime.tasks[owner]
-                .as_mut()
+            runtime
+                .tasks
+                .space_mut(owner)
                 .expect("buffer owner must be live")
                 .unmap_shared(&mut programs.window, address, &addresses[..pages], true)
                 .expect("a new mapping can be removed");
@@ -327,7 +352,7 @@ fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Repor
             address,
             frames,
             pages,
-            grants: [None; TASK_COUNT],
+            grants: [None; GRANTS],
         },
     );
     Ok((
@@ -350,20 +375,28 @@ fn grant(
     let writable = buffers::writable(rights).ok_or(TASK_BAD_ARGUMENT)?;
     let slot = children::live_slot(runtime, id).ok_or(TASK_NOT_FOUND)?;
     let buffer = runtime.buffers.owned(owner, address)?;
-    if buffer.grants[slot].is_some() {
+    // A slot holds one grant of a buffer, and the list has room for more.
+    if buffer.grant_of(slot).is_some() || buffer.grants.iter().all(Option::is_some) {
         return Err(TASK_BUSY);
     }
     // The grantee's domain holds the grant.
-    let domain = runtime.domains.domain_of(slot);
+    let domain = domains::domain_of(&runtime.tasks, slot);
     runtime.domains.admit(Resource::Grants, domain, 1)?;
     let buffer = runtime.buffers.owned(owner, address)?;
     let frames = buffer.addresses();
     let programs = &mut runtime.programs;
-    let mapped = runtime.tasks[slot]
-        .as_mut()
+    let mapped = runtime
+        .tasks
+        .space_mut(slot)
         .expect("live child has an address space")
         .map_shared(&mut programs.window, &frames[..buffer.pages], writable)?;
-    buffer.grants[slot] = Some(Grant {
+    let free = buffer
+        .grants
+        .iter_mut()
+        .find(|grant| grant.is_none())
+        .expect("grant list has room");
+    *free = Some(Grant {
+        slot,
         id,
         address: mapped,
         writable,
@@ -388,15 +421,13 @@ fn revoke(
 ) -> Result<(u64, Report), u64> {
     let slot = children::live_slot(runtime, id).ok_or(TASK_NOT_FOUND)?;
     let buffer = runtime.buffers.owned(owner, address)?;
-    let grant = buffer.grants[slot].ok_or(TASK_NOT_FOUND)?;
+    let grant = buffer.take_grant(slot).ok_or(TASK_NOT_FOUND)?;
     unmap(
         &mut runtime.tasks,
         &mut runtime.programs.window,
         buffer,
-        slot,
         grant,
     );
-    buffer.grants[slot] = None;
     runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
     Ok((
         0,
@@ -426,13 +457,12 @@ fn destroy(runtime: &mut Runtime, owner: usize, address: u64) -> Result<(u64, Re
 fn free(runtime: &mut Runtime, entry: usize, owner_live: bool) -> (usize, usize) {
     let mut buffer = runtime.buffers.take(entry);
     let mut revoked = 0;
-    for slot in 0..TASK_COUNT {
-        if let Some(grant) = buffer.grants[slot].take() {
+    for entry in 0..GRANTS {
+        if let Some(grant) = buffer.grants[entry].take() {
             unmap(
                 &mut runtime.tasks,
                 &mut runtime.programs.window,
                 &buffer,
-                slot,
                 grant,
             );
             runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
@@ -441,6 +471,7 @@ fn free(runtime: &mut Runtime, entry: usize, owner_live: bool) -> (usize, usize)
     }
     if owner_live {
         let owner = Grant {
+            slot: buffer.owner,
             id: 0,
             address: buffer.address,
             writable: true,
@@ -450,7 +481,6 @@ fn free(runtime: &mut Runtime, entry: usize, owner_live: bool) -> (usize, usize)
             &mut runtime.tasks,
             &mut runtime.programs.window,
             &buffer,
-            buffer.owner,
             owner,
         );
     }
@@ -512,16 +542,10 @@ pub(super) fn charged_grants(runtime: &Runtime, inside: impl Fn(usize) -> bool) 
         .count() as u64
 }
 
-fn unmap(
-    tasks: &mut [Option<paging::TaskAddressSpace>; TASK_COUNT],
-    window: &mut paging::FrameWindow,
-    buffer: &Buffer,
-    slot: usize,
-    grant: Grant,
-) {
+fn unmap(tasks: &mut Tasks, window: &mut paging::FrameWindow, buffer: &Buffer, grant: Grant) {
     let frames = buffer.addresses();
-    tasks[slot]
-        .as_mut()
+    tasks
+        .space_mut(grant.slot)
         .expect("a mapped task is live")
         .unmap_shared(
             window,
@@ -542,7 +566,7 @@ pub(super) fn query(slot: usize, index: u64) -> Result<(u64, u64), u64> {
         runtime
             .buffers
             .iter()
-            .filter_map(|buffer| Some((buffer.pages, buffer.grants[slot]?)))
+            .filter_map(|buffer| Some((buffer.pages, buffer.grant_of(slot)?)))
             .nth(index)
             .map(|(pages, grant)| (grant.address, buffers::detail(pages, grant.writable)))
             .ok_or(TASK_NOT_FOUND)
@@ -565,7 +589,7 @@ pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
                 revoked,
             }
             .write(serial);
-        } else if let Some(grant) = buffer.grants[slot].take() {
+        } else if let Some(grant) = buffer.take_grant(slot) {
             runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
             writeln!(
                 serial,

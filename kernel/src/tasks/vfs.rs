@@ -22,6 +22,10 @@ pub(super) fn control(
     length: u64,
     value: u64,
 ) -> Result<u64, u64> {
+    // File handles exist only for fixed task slots (ADR 0103).
+    if owner >= TASK_COUNT {
+        return Err(TASK_DENIED);
+    }
     let boot = with_runtime(|runtime| {
         if runtime.program != Program::Shell {
             return Err(TASK_DENIED);
@@ -83,8 +87,9 @@ pub(super) fn control(
     let offset = stack_offset(packet, byte_count).ok_or(TASK_BAD_ARGUMENT)?;
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
-        let task = runtime.tasks[owner]
-            .as_mut()
+        let task = runtime
+            .tasks
+            .space_mut(owner)
             .expect("VFS caller must be live");
         let handles = &mut runtime.vfs;
         task.with_stack(&mut runtime.programs.window, |page| {

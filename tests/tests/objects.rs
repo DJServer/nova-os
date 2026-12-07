@@ -1,14 +1,18 @@
 use nova_abi::{
     domains::MAX_DOMAINS,
-    objects::{Filled, MAX_BUFFERS, PAGES, TABLE_PAGES, buffer_page, domain_page, table_page},
+    objects::{
+        Filled, MAX_BUFFERS, MAX_TASKS, PAGES, TABLE_PAGES, buffer_page, domain_page, table_page,
+        task_page,
+    },
 };
 
 #[test]
 fn object_kinds_take_disjoint_pages_of_the_region() {
     let mut owner = vec![None; PAGES];
     type Page = fn(usize) -> Option<usize>;
-    let kinds: [(&str, usize, Page); 3] = [
+    let kinds: [(&str, usize, Page); 4] = [
         ("domain", MAX_DOMAINS, domain_page),
+        ("task", MAX_TASKS, task_page),
         ("table", TABLE_PAGES, table_page),
         ("buffer", MAX_BUFFERS, buffer_page),
     ];
@@ -25,7 +29,10 @@ fn object_kinds_take_disjoint_pages_of_the_region() {
         owner.iter().all(Option::is_some),
         "a page belongs to nobody"
     );
-    assert_eq!(MAX_BUFFERS, 512);
+    assert_eq!(
+        (MAX_TASKS, TABLE_PAGES, MAX_BUFFERS, PAGES),
+        (1024, 1024, 512, 3584)
+    );
 }
 
 #[test]
@@ -55,4 +62,7 @@ fn filled_slots_fill_and_empty_once() {
     }
     assert!(filled.is_empty());
     assert_eq!(filled.iter().next(), None);
+    assert!(filled.fill(0) && filled.fill(1) && filled.fill(3));
+    assert_eq!(filled.iter_empty().take(2).collect::<Vec<_>>(), [2, 4]);
+    assert_eq!(filled.iter_empty().count(), MAX_BUFFERS - 3);
 }

@@ -160,6 +160,12 @@ extern "C" fn nova_ipc_handler(context: &mut x86::UserContext) {
     if tasks::route_child_ipc(task, context) {
         return;
     }
+    // Service connections exist only between fixed task slots; a task in a
+    // paged slot (ADR 0103) has none.
+    if task >= tasks::TASK_COUNT {
+        context.set_ipc_reply(Reply::status(DENIED));
+        return;
+    }
     let operation = context.operation();
     let (handle, value) = context.arguments();
     let states = &raw mut CONNECTIONS;

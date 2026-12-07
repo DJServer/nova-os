@@ -2,27 +2,41 @@
 //!
 //! The kernel maps one 4 KiB page per kernel object slot (ADR 0099). The
 //! region is split into fixed ranges by object kind: created domain records
-//! (ADR 0099), task capability tables (ADR 0100) and shared-buffer records
-//! (ADR 0101).
+//! (ADR 0099), task records (ADR 0103), task capability tables (ADR 0100)
+//! and shared-buffer records (ADR 0101).
 
 use crate::domains::MAX_DOMAINS;
 
-/// Pages in the kernel object region.
-pub const PAGES: usize = 2048;
+/// Task slots of a program, the release target of ADR 0098. The fixed
+/// slots keep their records in the runtime; every other slot's record has
+/// its own page.
+pub const MAX_TASKS: usize = 1024;
 /// Pages reserved for task capability tables, one per task slot.
-pub const TABLE_PAGES: usize = 512;
+pub const TABLE_PAGES: usize = MAX_TASKS;
 /// The most shared buffers the kernel keeps at once, one record page each.
-pub const MAX_BUFFERS: usize = PAGES - BUFFER_FIRST;
+pub const MAX_BUFFERS: usize = 512;
+/// Pages in the kernel object region.
+pub const PAGES: usize = BUFFER_FIRST + MAX_BUFFERS;
 
-const TABLE_FIRST: usize = MAX_DOMAINS;
+const TASK_FIRST: usize = MAX_DOMAINS;
+const TABLE_FIRST: usize = TASK_FIRST + MAX_TASKS;
 const BUFFER_FIRST: usize = TABLE_FIRST + TABLE_PAGES;
 
-const _: () = assert!(BUFFER_FIRST < PAGES && MAX_BUFFERS.is_multiple_of(64));
+const _: () = assert!(PAGES.is_multiple_of(512) && MAX_BUFFERS.is_multiple_of(64));
 
 /// The object page of domain slot `index`.
 pub const fn domain_page(index: usize) -> Option<usize> {
     if index < MAX_DOMAINS {
         Some(index)
+    } else {
+        None
+    }
+}
+
+/// The object page of task slot `slot`'s record.
+pub const fn task_page(slot: usize) -> Option<usize> {
+    if slot < MAX_TASKS {
+        Some(TASK_FIRST + slot)
     } else {
         None
     }
@@ -101,6 +115,11 @@ impl<const WORDS: usize> Filled<WORDS> {
 
     pub fn is_empty(&self) -> bool {
         self.0.iter().all(|word| *word == 0)
+    }
+
+    /// The empty slots in ascending order.
+    pub fn iter_empty(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..Self::SLOTS).filter(|&slot| !self.contains(slot))
     }
 
     /// The filled slots in ascending order.

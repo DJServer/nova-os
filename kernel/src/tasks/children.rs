@@ -3,6 +3,7 @@ use core::{fmt::Write, mem};
 use nova_abi::{
     args::{InitialStack, MAX_ARGUMENT_BYTES},
     ipc::{DENIED, OK, Reply, SEND},
+    objects::MAX_TASKS,
     ramfs::{MAX_NAME, valid_name},
     storage::{
         files::{MAX_FILE_READ_CHUNK, MAX_FILE_TEXT, MAX_FILE_WRITE_CHUNK},
@@ -38,18 +39,42 @@ mod repository;
 use channel::Grant;
 
 pub(super) const PARENT_SLOT: usize = 0;
+/// Children of the programs that use the fixed slots.
 pub(super) const CHILD_CAPACITY: usize = 2;
 const FIRST_CHILD_SLOT: usize = 1;
 const _: () = assert!(FIRST_CHILD_SLOT + CHILD_CAPACITY <= super::TASK_COUNT);
+/// Children of the domain supervisor, in paged slots above the fixed ones
+/// (ADR 0103).
+pub(super) const PAGED_CHILDREN: usize = MAX_TASKS - super::TASK_COUNT;
 
-/// Whether task slot `slot` can hold a child.
-pub(super) fn is_child_slot(slot: usize) -> bool {
-    (FIRST_CHILD_SLOT..FIRST_CHILD_SLOT + CHILD_CAPACITY).contains(&slot)
+/// Whether task slot `slot` can hold a child of `program`. The domain
+/// supervisor's children use the paged slots; every other program's use
+/// the fixed child slots.
+pub(super) fn is_child_slot(program: Program, slot: usize) -> bool {
+    if program == Program::Domains {
+        (super::TASK_COUNT..MAX_TASKS).contains(&slot)
+    } else {
+        (FIRST_CHILD_SLOT..FIRST_CHILD_SLOT + CHILD_CAPACITY).contains(&slot)
+    }
+}
+
+/// The slots that hold a child record of the running program.
+fn child_slots(runtime: &super::Runtime) -> impl Iterator<Item = usize> + '_ {
+    let program = runtime.program;
+    runtime
+        .tasks
+        .slots()
+        .filter(move |&slot| is_child_slot(program, slot))
+}
+
+/// The child state of slot `slot`, or none for a slot without a record.
+fn child_state(runtime: &super::Runtime, slot: usize) -> Option<&State> {
+    runtime.tasks.get(slot).map(|task| &task.child)
 }
 
 pub(super) struct Children {
     next_id: u64,
-    states: [State; CHILD_CAPACITY],
+    /// Channel grants of the fixed child slots.
     grants: [Option<Grant>; CHILD_CAPACITY],
     waiter: Option<Waiter>,
     stream: Option<OwnedStream>,
@@ -65,9 +90,9 @@ struct OwnedStream {
 
 #[expect(
     clippy::large_enum_variant,
-    reason = "Each pending child keeps its initial context in a fixed slot"
+    reason = "Each pending child keeps its initial context in its record"
 )]
-enum State {
+pub(super) enum State {
     Empty,
     Pending { id: u64, context: x86::UserContext },
     Running { id: u64, access: Access },
@@ -75,7 +100,7 @@ enum State {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Access {
+pub(super) enum Access {
     Ordinary,
     FileWriter,
     Udp,
@@ -111,7 +136,8 @@ impl Completion {
 }
 
 struct Waiter {
-    child: usize,
+    /// The task slot of the child the parent waits for.
+    slot: usize,
     detailed: bool,
     context: x86::UserContext,
 }
@@ -120,7 +146,6 @@ impl Children {
     pub(super) const fn new() -> Self {
         Self {
             next_id: 2,
-            states: [const { State::Empty }; CHILD_CAPACITY],
             grants: [const { None }; CHILD_CAPACITY],
             waiter: None,
             stream: None,
@@ -209,10 +234,7 @@ fn set_reply(context: &mut x86::UserContext, status: u64, value: u64) {
 
 fn read_console(serial: &mut Serial) -> Result<u64, u64> {
     let allowed = with_runtime(|runtime| {
-        runtime.program == Program::Shell
-            && runtime.tasks[FIRST_CHILD_SLOT..]
-                .iter()
-                .all(Option::is_none)
+        runtime.program == Program::Shell && runtime.tasks.live().all(|slot| slot == PARENT_SLOT)
     });
     if !allowed {
         return Err(TASK_DENIED);
@@ -225,10 +247,7 @@ fn read_console(serial: &mut Serial) -> Result<u64, u64> {
 
 fn storage(operation: u64, argument: u64) -> Result<u64, u64> {
     with_runtime_mut(|runtime| {
-        if runtime.program != Program::Shell
-            || runtime.tasks[FIRST_CHILD_SLOT..]
-                .iter()
-                .any(Option::is_some)
+        if runtime.program != Program::Shell || runtime.tasks.live().any(|slot| slot != PARENT_SLOT)
         {
             return Err(TASK_DENIED);
         }
@@ -352,11 +371,11 @@ pub(super) fn list_files(
 }
 
 pub(super) fn check_file_access(index: usize, writing: bool) -> Result<(), u64> {
-    let child = index.checked_sub(FIRST_CHILD_SLOT).ok_or(TASK_DENIED)?;
     with_runtime(|runtime| {
         (runtime.program == Program::Shell
+            && index != PARENT_SLOT
             && matches!(
-                runtime.children.states.get(child),
+                child_state(runtime, index),
                 Some(State::Running { access, .. }) if !writing || *access == Access::FileWriter
             ))
         .then_some(())
@@ -370,15 +389,16 @@ pub(super) fn check_display_access(index: usize) -> Result<(), u64> {
     with_runtime(|runtime| {
         let allowed = match runtime.program {
             Program::Desktop => index == PARENT_SLOT,
-            Program::Shell => index.checked_sub(FIRST_CHILD_SLOT).is_some_and(|child| {
-                matches!(
-                    runtime.children.states.get(child),
-                    Some(State::Running {
-                        access: Access::Display,
-                        ..
-                    })
-                )
-            }),
+            Program::Shell => {
+                index != PARENT_SLOT
+                    && matches!(
+                        child_state(runtime, index),
+                        Some(State::Running {
+                            access: Access::Display,
+                            ..
+                        })
+                    )
+            }
             _ => false,
         };
         allowed.then_some(()).ok_or(TASK_DENIED)
@@ -386,11 +406,11 @@ pub(super) fn check_display_access(index: usize) -> Result<(), u64> {
 }
 
 fn check_network_access(index: usize, access: Access) -> Result<(), u64> {
-    let child = index.checked_sub(FIRST_CHILD_SLOT).ok_or(TASK_DENIED)?;
     with_runtime(|runtime| {
         (runtime.program == Program::Shell
+            && index != PARENT_SLOT
             && matches!(
-                runtime.children.states.get(child),
+                child_state(runtime, index),
                 Some(State::Running { access: grant, .. }) if *grant == access || (*grant == Access::Repository && access == Access::Tcp)
             ))
         .then_some(())
@@ -575,8 +595,9 @@ fn with_user_stack(
 ) -> Result<u64, u64> {
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
-        let task = runtime.tasks[index]
-            .as_mut()
+        let task = runtime
+            .tasks
+            .space_mut(index)
             .expect("stack caller must be live");
         task.with_stack(&mut runtime.programs.window, operation)
     });
@@ -586,10 +607,7 @@ fn with_user_stack(
 
 fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) -> Result<u64, u64> {
     let allowed = with_runtime(|runtime| {
-        runtime.program == Program::Shell
-            && runtime.tasks[FIRST_CHILD_SLOT..]
-                .iter()
-                .all(Option::is_none)
+        runtime.program == Program::Shell && runtime.tasks.live().all(|slot| slot == PARENT_SLOT)
     });
     if !allowed {
         return Err(TASK_DENIED);
@@ -599,8 +617,9 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
         let window = &mut runtime.programs.window;
-        let shell = runtime.tasks[PARENT_SLOT]
-            .as_mut()
+        let shell = runtime
+            .tasks
+            .space_mut(PARENT_SLOT)
             .expect("package caller must be live");
         match operation {
             PACKAGE_LIST if matches!(size, PACKAGE_LIST_BYTES | LEGACY_PACKAGE_LIST_BYTES) => {
@@ -683,7 +702,7 @@ fn spawn(
     executable: u64,
     payload: SpawnPayload,
 ) -> Result<u64, u64> {
-    let (id, child, mode, file) = with_runtime(|runtime| {
+    let (id, slot, mode, file) = with_runtime(|runtime| {
         let arguments = matches!(
             payload,
             SpawnPayload::Arguments {
@@ -734,6 +753,7 @@ fn spawn(
                 (CHILD_CAPACITY, None, Some((template, name)))
             }
             (Program::Domains, 0) => {
+                // The domain supervisor's children use paged slots.
                 let fs = runtime
                     .programs
                     .ramfs
@@ -760,13 +780,15 @@ fn spawn(
         if id == u64::MAX {
             return Err(TASK_BUSY);
         }
-        let child = runtime.children.states[..limit]
-            .iter()
-            .position(|state| matches!(state, State::Empty))
-            .ok_or(TASK_BUSY)?;
-        Ok((id, child, mode, file))
+        let slot = if runtime.program == Program::Domains {
+            runtime.tasks.free_paged().ok_or(TASK_BUSY)?
+        } else {
+            (FIRST_CHILD_SLOT..FIRST_CHILD_SLOT + limit)
+                .find(|&slot| matches!(child_state(runtime, slot), Some(State::Empty)))
+                .ok_or(TASK_BUSY)?
+        };
+        Ok((id, slot, mode, file))
     })?;
-    let slot = FIRST_CHILD_SLOT + child;
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| -> Result<(usize, Option<Grant>), u64> {
         let programs = &mut runtime.programs;
@@ -791,8 +813,9 @@ fn spawn(
                 let offset = stack_offset(address, length).ok_or(TASK_BAD_ARGUMENT)?;
                 let mut packet = [0; MAX_NAME + MAX_ARGUMENT_BYTES];
                 let packet = &mut packet[..length];
-                runtime.tasks[PARENT_SLOT]
-                    .as_mut()
+                runtime
+                    .tasks
+                    .space_mut(PARENT_SLOT)
                     .expect("disk launch caller must be live")
                     .with_stack(&mut programs.window, |page| {
                         page.read_bytes(offset, packet)
@@ -835,8 +858,9 @@ fn spawn(
                 let length = usize::try_from(length).map_err(|_| TASK_BAD_ARGUMENT)?;
                 let mut line = [0; MAX_ARGUMENT_BYTES];
                 let bytes = line.get_mut(..length).ok_or(TASK_BAD_ARGUMENT)?;
-                runtime.tasks[PARENT_SLOT]
-                    .as_mut()
+                runtime
+                    .tasks
+                    .space_mut(PARENT_SLOT)
                     .expect("argument caller must be live")
                     .read_argument_line(&mut programs.window, address, bytes)?;
                 let (_, name) = file.expect("argument launch requires a catalog name");
@@ -865,11 +889,14 @@ fn spawn(
         // spawn, with every frame of its address space, if that domain may
         // hold them. Otherwise the unused address space returns at once.
         // A supervised child's capability table takes one more frame.
-        let table = match runtime
-            .domains
-            .admit_task(programs, slot, PARENT_SLOT, owned as u64)
-        {
-            Ok(table) => table,
+        let extra = match runtime.domains.admit_task(
+            programs,
+            &mut runtime.tasks,
+            slot,
+            PARENT_SLOT,
+            owned as u64,
+        ) {
+            Ok(extra) => extra,
             Err(status) => {
                 assert!(task.retire(), "a new address space is not in use");
                 task.reclaim_frames(&mut programs.allocator, &mut programs.window);
@@ -878,7 +905,8 @@ fn spawn(
             }
         };
         let reused = recycled - programs.allocator.recycled_frames();
-        assert!(runtime.tasks[slot].is_none() && runtime.runnable[slot].is_none());
+        let record = runtime.tasks.task(slot);
+        assert!(record.space.is_none() && record.runnable.is_none());
         let stack_top = initial_stack
             .as_ref()
             .map_or(STACK_TOP, InitialStack::pointer);
@@ -890,23 +918,25 @@ fn spawn(
             (_, _, Some(stack)) => context.with_startup_argument(0, stack.argv()),
             _ => context,
         };
-        runtime.tasks[slot] = Some(task);
-        runtime.children.states[child] =
-            if runtime.program == Program::Init && executable == EXECUTABLE_WORKER {
-                State::Pending { id, context }
-            } else {
-                runtime.runnable[slot] = Some(context);
-                State::Running {
-                    id,
-                    access: match payload {
-                        SpawnPayload::Arguments { access, .. } => access,
-                        _ => Access::Ordinary,
-                    },
-                }
-            };
+        let pending = runtime.program == Program::Init && executable == EXECUTABLE_WORKER;
+        let record = runtime.tasks.task_mut(slot);
+        record.space = Some(task);
+        record.child = if pending {
+            State::Pending { id, context }
+        } else {
+            record.runnable = Some(context);
+            State::Running {
+                id,
+                access: match payload {
+                    SpawnPayload::Arguments { access, .. } => access,
+                    _ => Access::Ordinary,
+                },
+            }
+        };
         runtime.children.next_id += 1;
-        runtime.expected_returned_frames += owned + table - reused;
-        Ok((reused, runtime.children.grants[child].take()))
+        runtime.expected_returned_frames += owned + extra - reused;
+        let old_grant = take_grant(&mut runtime.children, slot);
+        Ok((reused, old_grant))
     });
     switch_tracked_root(caller_root);
     let (reused, old_grant) = result?;
@@ -955,9 +985,8 @@ pub(super) fn cancel(serial: &mut Serial, slot: usize) {
         slot, PARENT_SLOT,
         "the program's first task is never cancelled"
     );
-    let child = slot - FIRST_CHILD_SLOT;
     let (id, grant, stream) = with_runtime_mut(|runtime| {
-        let id = match runtime.children.states[child] {
+        let id = match runtime.tasks.task(slot).child {
             State::Pending { id, .. } | State::Running { id, .. } => id,
             _ => panic!("cancelled child must be live"),
         };
@@ -965,46 +994,88 @@ pub(super) fn cancel(serial: &mut Serial, slot: usize) {
             outcome: TASK_CANCELLED,
             detail: 0,
         };
-        runtime.children.states[child] = if let Some(Waiter {
+        let state = if let Some(Waiter {
             mut context,
             detailed,
             ..
         }) = runtime
             .children
             .waiter
-            .take_if(|waiter| waiter.child == child)
+            .take_if(|waiter| waiter.slot == slot)
         {
-            assert!(runtime.runnable[PARENT_SLOT].is_none());
+            assert!(runtime.tasks.task_mut(PARENT_SLOT).runnable.is_none());
             completion.reply(&mut context, detailed);
-            runtime.runnable[PARENT_SLOT] = Some(context);
+            runtime.tasks.task_mut(PARENT_SLOT).runnable = Some(context);
             State::Empty
         } else {
             State::Finished { id, completion }
         };
+        runtime.tasks.task_mut(slot).child = state;
         let stream = runtime
             .children
             .stream
             .take_if(|stream| stream.slot == slot);
-        (id, runtime.children.grants[child].take(), stream)
+        (id, take_grant(&mut runtime.children, slot), stream)
     });
     if let Some(stream) = stream {
         let _ = stream.data.close();
     }
     report_revocation(serial, grant);
     reclaim(serial, slot);
+    collect_slot(slot);
     writeln!(serial, "Task cancel: id={id}").unwrap();
+}
+
+/// The channel grant of fixed child slot `slot`, taken.
+fn take_grant(children: &mut Children, slot: usize) -> Option<Grant> {
+    slot.checked_sub(FIRST_CHILD_SLOT)
+        .and_then(|child| children.grants.get_mut(child))
+        .and_then(Option::take)
+}
+
+/// Remove the record of child slot `slot` once it holds nothing: the
+/// child has retired and its parent has collected it. A paged record
+/// returns its page and the frame charged for it (ADR 0103).
+fn collect(runtime: &mut super::Runtime, slot: usize) {
+    let record = runtime.tasks.task(slot);
+    if record.space.is_some() || !matches!(record.child, State::Empty) {
+        return;
+    }
+    if runtime.tasks.is_paged(slot) {
+        runtime
+            .domains
+            .release_record(&mut runtime.programs, &mut runtime.tasks, slot);
+    }
+}
+
+/// Collect child slot `slot` as [`collect`] does. A paged record's page is
+/// scrubbed through the frame window, which needs the bootstrap root, so
+/// the runtime enters it and then returns to the root that was active.
+fn collect_slot(slot: usize) {
+    if !with_runtime(|runtime| runtime.tasks.is_paged(slot)) {
+        with_runtime_mut(|runtime| collect(runtime, slot));
+        return;
+    }
+    // SAFETY: The BSP runs these transitions in ring zero with IF masked.
+    let root = unsafe { x86::active_root() };
+    enter_bootstrap_root();
+    with_runtime_mut(|runtime| collect(runtime, slot));
+    switch_tracked_root(root);
 }
 
 /// The task slot of a pending or running child.
 pub(super) fn live_slot(runtime: &super::Runtime, id: u64) -> Option<usize> {
-    runtime
-        .children
-        .states
-        .iter()
-        .position(|state| {
-            matches!(state, State::Pending { id: live, .. } | State::Running { id: live, .. } if *live == id)
-        })
-        .map(|child| FIRST_CHILD_SLOT + child)
+    child_slots(runtime).find(|&slot| {
+        matches!(
+            runtime.tasks.task(slot).child,
+            State::Pending { id: live, .. } | State::Running { id: live, .. } if live == id
+        )
+    })
+}
+
+/// The slot of the child with identity `id`, live or finished.
+fn slot_of(runtime: &super::Runtime, id: u64) -> Option<usize> {
+    child_slots(runtime).find(|&slot| runtime.tasks.task(slot).child.id() == Some(id))
 }
 
 fn grant_ipc(serial: &mut Serial, id: u64) -> Result<u64, u64> {
@@ -1012,16 +1083,12 @@ fn grant_ipc(serial: &mut Serial, id: u64) -> Result<u64, u64> {
         if runtime.program != Program::Init {
             return Err(TASK_DENIED);
         }
-        let child = runtime
-            .children
-            .states
-            .iter()
-            .position(|state| state.id() == Some(id))
-            .ok_or(TASK_NOT_FOUND)?;
+        let slot = slot_of(runtime, id).ok_or(TASK_NOT_FOUND)?;
+        let child = slot - FIRST_CHILD_SLOT;
         if runtime.children.grants[child].is_some() {
             return Err(TASK_BUSY);
         }
-        let State::Pending { context, .. } = &mut runtime.children.states[child] else {
+        let State::Pending { context, .. } = &mut runtime.tasks.task_mut(slot).child else {
             return Err(TASK_DENIED);
         };
         let grant = Grant::new(id).ok_or(TASK_BUSY)?;
@@ -1056,12 +1123,13 @@ pub(super) fn ipc(task: usize, context: &mut x86::UserContext) {
         if parent
             && operation == SEND
             && reply.status == OK
-            && let State::Pending { id, context } = runtime.children.states[child]
+            && let State::Pending { id, context } =
+                runtime.tasks.task(FIRST_CHILD_SLOT + child).child
         {
-            let slot = FIRST_CHILD_SLOT + child;
-            assert!(runtime.runnable[slot].is_none());
-            runtime.runnable[slot] = Some(context);
-            runtime.children.states[child] = State::Running {
+            let record = runtime.tasks.task_mut(FIRST_CHILD_SLOT + child);
+            assert!(record.runnable.is_none());
+            record.runnable = Some(context);
+            record.child = State::Running {
                 id,
                 access: Access::Ordinary,
             };
@@ -1097,7 +1165,9 @@ pub(super) fn finish_channel(serial: &mut Serial, slot: usize, clean: bool) {
     }
     let revoked = with_runtime_mut(|runtime| {
         runtime.children.staging.retire(slot);
-        let grant = &mut runtime.children.grants[slot - FIRST_CHILD_SLOT];
+        let grant = slot
+            .checked_sub(FIRST_CHILD_SLOT)
+            .and_then(|child| runtime.children.grants.get_mut(child))?;
         if clean {
             if let Some(grant) = grant {
                 grant.finish();
@@ -1132,51 +1202,48 @@ enum Wait {
 
 fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait, u64> {
     let detailed = context.operation() == TASK_WAIT_DETAIL;
-    let result = with_runtime_mut(|runtime| -> Result<Wait, u64> {
+    let (result, slot) = with_runtime_mut(|runtime| -> Result<(Wait, usize), u64> {
         if detailed && runtime.program != Program::Shell {
             return Err(TASK_DENIED);
         }
-        let child = runtime
-            .children
-            .states
-            .iter()
-            .position(|state| state.id() == Some(id))
-            .ok_or(TASK_NOT_FOUND)?;
-        match runtime.children.states[child] {
+        let slot = slot_of(runtime, id).ok_or(TASK_NOT_FOUND)?;
+        let wait = match runtime.tasks.task(slot).child {
             State::Finished { completion, .. } => {
-                runtime.children.states[child] = State::Empty;
+                runtime.tasks.task_mut(slot).child = State::Empty;
                 Ok(Wait::Ready(completion))
             }
             State::Running { .. } => {
                 assert!(
-                    runtime.children.waiter.is_none() && runtime.runnable[PARENT_SLOT].is_none()
+                    runtime.children.waiter.is_none()
+                        && runtime.tasks.task_mut(PARENT_SLOT).runnable.is_none()
                 );
                 runtime.children.waiter = Some(Waiter {
-                    child,
+                    slot,
                     detailed,
                     context: *context,
                 });
                 let (root, next) = runtime
-                    .take_runnable(FIRST_CHILD_SLOT + child)
+                    .take_runnable(slot)
                     .expect("child must be runnable while the parent is executing");
                 Ok(Wait::Switch(root, next))
             }
             State::Pending { .. } => Err(TASK_BUSY),
             State::Empty => unreachable!(),
-        }
+        };
+        Ok((wait?, slot))
     })?;
     if matches!(result, Wait::Switch(..)) {
         writeln!(serial, "Task wait: id={id} blocked").unwrap();
     } else {
+        collect_slot(slot);
         writeln!(serial, "Task wait: id={id} collected").unwrap();
     }
     Ok(result)
 }
 
 pub(super) fn complete(serial: &mut Serial, slot: usize, completion: Completion) {
-    let child = slot - FIRST_CHILD_SLOT;
-    let id = with_runtime_mut(|runtime| {
-        let state = &mut runtime.children.states[child];
+    let (id, waited) = with_runtime_mut(|runtime| {
+        let state = &mut runtime.tasks.task_mut(slot).child;
         let State::Running { id, .. } = mem::replace(state, State::Empty) else {
             panic!("missing active child");
         };
@@ -1187,16 +1254,20 @@ pub(super) fn complete(serial: &mut Serial, slot: usize, completion: Completion)
         }) = runtime
             .children
             .waiter
-            .take_if(|waiter| waiter.child == child)
+            .take_if(|waiter| waiter.slot == slot)
         {
-            assert!(runtime.runnable[PARENT_SLOT].is_none());
+            assert!(runtime.tasks.task_mut(PARENT_SLOT).runnable.is_none());
             completion.reply(&mut context, detailed);
-            runtime.runnable[PARENT_SLOT] = Some(context);
+            runtime.tasks.task_mut(PARENT_SLOT).runnable = Some(context);
+            (id, true)
         } else {
-            *state = State::Finished { id, completion };
+            runtime.tasks.task_mut(slot).child = State::Finished { id, completion };
+            (id, false)
         }
-        id
     });
+    if waited {
+        collect_slot(slot);
+    }
     let state = match completion.outcome {
         TASK_EXITED => "exited",
         TASK_FAILED => "failed",
@@ -1214,19 +1285,22 @@ pub(super) fn cancel_all(serial: &mut Serial) {
     if let Some(stream) = stream {
         let _ = stream.data.close();
     }
-    for child in 0..CHILD_CAPACITY {
-        let (state, grant) = with_runtime_mut(|runtime| {
+    let program = with_runtime(|runtime| runtime.program);
+    for slot in (FIRST_CHILD_SLOT..MAX_TASKS).filter(|&slot| is_child_slot(program, slot)) {
+        let Some((state, grant)) = with_runtime_mut(|runtime| {
             assert!(runtime.children.waiter.is_none());
-            (
-                mem::replace(&mut runtime.children.states[child], State::Empty),
-                runtime.children.grants[child].take(),
-            )
-        });
+            let record = runtime.tasks.get_mut(slot)?;
+            let state = mem::replace(&mut record.child, State::Empty);
+            Some((state, take_grant(&mut runtime.children, slot)))
+        }) else {
+            continue;
+        };
         report_revocation(serial, grant);
         if let State::Pending { id, .. } | State::Running { id, .. } = state {
-            reclaim(serial, FIRST_CHILD_SLOT + child);
+            reclaim(serial, slot);
             writeln!(serial, "Task cancel: id={id}").unwrap();
         }
+        collect_slot(slot);
     }
 }
 
@@ -1237,13 +1311,16 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
         let task_id = if slot == PARENT_SLOT {
             1
         } else {
-            runtime.children.states[slot - FIRST_CHILD_SLOT]
+            runtime
+                .tasks
+                .task(slot)
+                .child
                 .id()
                 .expect("runnable child has an identity")
         };
         context.set_value(task_id);
-        assert!(runtime.runnable[current].is_none());
-        runtime.runnable[current] = Some(*context);
+        assert!(runtime.tasks.task_mut(current).runnable.is_none());
+        runtime.tasks.task_mut(current).runnable = Some(*context);
         let quiet = matches!(runtime.program, Program::Desktop | Program::Domains);
         Some((task_id, root, next, quiet))
     });

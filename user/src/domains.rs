@@ -222,6 +222,7 @@ fn supervise() -> Result<(), &'static str> {
     objects()?;
     scale(start)?;
     depth()?;
+    crowd()?;
     let end = memory(ROOT, "read the root's frames at the end")?;
     let _ = writeln!(Console, "Domains: root holds {} frames again.", end.total);
     if end != start {
@@ -355,6 +356,9 @@ fn guarantees(start: Memory) -> Result<(), &'static str> {
 const VICTIM_DOMAINS: u64 = 2;
 /// The domains the pool may hold below itself.
 const POOL_DOMAINS: u64 = 6;
+/// The tasks the pool may hold. Task records are paged since ADR 0103, so
+/// the pool's limit, not a fixed slot count, bounds the adversary.
+const POOL_TASKS: u64 = 2;
 
 /// One-page buffers the supervisor holds beside its first buffer, more than
 /// the kernel's former table of two.
@@ -417,7 +421,7 @@ fn objects() -> Result<(), &'static str> {
     }
     let (pool, _) = expect(domain::create(ROOT), "create the pool")?;
     expect(
-        domain::configure_resource(Resource::Tasks, pool, 1, tasks.limit),
+        domain::configure_resource(Resource::Tasks, pool, 1, POOL_TASKS),
         "guarantee the pool a task",
     )?;
     expect(
@@ -440,7 +444,7 @@ fn objects() -> Result<(), &'static str> {
     )?;
     // The victim holds the pool's whole task guarantee.
     refused(
-        domain::configure_resource(Resource::Tasks, adversary, 1, tasks.limit),
+        domain::configure_resource(Resource::Tasks, adversary, 1, POOL_TASKS),
         TASK_OVERCOMMIT,
         "an unbackable task guarantee was accepted",
     )?;
@@ -469,14 +473,26 @@ fn objects() -> Result<(), &'static str> {
     if bred != POOL_DOMAINS - 2 - VICTIM_DOMAINS || held + VICTIM_DOMAINS != POOL_DOMAINS {
         return Err("the adversary did not take exactly the unreserved domains");
     }
-    let spinner = expect(domain::spawn(adversary, "spin"), "spawn the adversary")?;
-    refused(
-        domain::spawn(adversary, "spin"),
-        TASK_BUSY,
-        "the adversary took the victim's task slot",
-    )?;
+    // The adversary spawns until only the victim's guaranteed task is
+    // left in the pool.
+    let mut spinners = [0; POOL_TASKS as usize];
+    let mut spawned = 0;
+    let status = loop {
+        match domain::spawn(adversary, "spin") {
+            Ok(id) if spawned < spinners.len() => {
+                spinners[spawned] = id;
+                spawned += 1;
+            }
+            Ok(_) => return Err("the adversary passed the pool's task limit"),
+            Err(status) => break status,
+        }
+    };
+    if status != TASK_BUSY || spawned as u64 != POOL_TASKS - 1 {
+        return Err("the adversary took the victim's task slot");
+    }
+    let spinner = spinners[0];
     let held = charged(Resource::Tasks, ROOT, "count the tasks")?;
-    if held != tasks.limit - 1 {
+    if held != 1 + spawned as u64 {
         return Err("a refused task kept its slot");
     }
     // A buffer granted to the adversary is charged to it.
@@ -510,10 +526,13 @@ fn objects() -> Result<(), &'static str> {
     // Teardown cancels both tenants, revokes the grant and returns every
     // entry.
     let (cancelled, removed) = expect(domain::destroy(adversary), "destroy the adversary")?;
-    if (cancelled, removed) != (1, 3)
-        || expect(domain::wait(spinner), "collect the adversary")? != TASK_CANCELLED
-    {
+    if (cancelled, removed) != (spawned as u64, 3) {
         return Err("the adversary was not torn down");
+    }
+    for &id in &spinners[..spawned] {
+        if expect(domain::wait(id), "collect the adversary")? != TASK_CANCELLED {
+            return Err("the adversary was not torn down");
+        }
     }
     let (cancelled, removed) = expect(domain::destroy(victim), "destroy the victim")?;
     if (cancelled, removed) != (1, 3)
@@ -633,6 +652,56 @@ fn depth() -> Result<(), &'static str> {
     if expect(domain::destroy(top), "destroy the chain")? != (0, depth) {
         return Err("the chain was not torn down");
     }
+    Ok(())
+}
+
+/// The most children the crowd phase keeps; the frame budget stops it
+/// first.
+const CROWD: usize = 8;
+
+/// Run more children at once than the kernel's former two child slots,
+/// each in a paged task record charged to its tenant, until the record
+/// and address space of the next one no longer fit in memory; then tear
+/// them down at once (ADR 0103).
+fn crowd() -> Result<(), &'static str> {
+    let (tenant, _) = expect(domain::create(ROOT), "create the crowd tenant")?;
+    let mut children = [0; CROWD];
+    let mut spawned = 0;
+    let status = loop {
+        match domain::spawn(tenant, "spin") {
+            Ok(id) if spawned < CROWD => {
+                children[spawned] = id;
+                spawned += 1;
+            }
+            Ok(_) => return Err("the crowd outgrew its budget"),
+            Err(status) => break status,
+        }
+    };
+    if status != TASK_NO_MEMORY || spawned <= 2 {
+        return Err("the crowd stopped for the wrong reason");
+    }
+    let held = memory(tenant, "read the crowd's frames")?.total;
+    let each = held / spawned as u64;
+    let _ = writeln!(
+        Console,
+        "Domains: the supervisor runs {spawned} children at once; each holds {each} frames with its record."
+    );
+    if held != each * spawned as u64 || usage(tenant, "query the crowd")?.tasks != spawned as u64 {
+        return Err("the crowd is charged wrongly");
+    }
+    let (cancelled, removed) = expect(domain::destroy(tenant), "destroy the crowd")?;
+    if (cancelled, removed) != (spawned as u64, 1) {
+        return Err("the crowd was not torn down");
+    }
+    for &id in &children[..spawned] {
+        if expect(domain::wait(id), "collect a crowd child")? != TASK_CANCELLED {
+            return Err("a crowd child was not cancelled");
+        }
+    }
+    let _ = writeln!(
+        Console,
+        "Domains: teardown cancelled {spawned} children and returned their records."
+    );
     Ok(())
 }
 
