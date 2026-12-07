@@ -3,7 +3,9 @@
 //! The runtime owns one domain tree for the life of a boot-console program.
 //! The program's first task belongs to the system domain, and every child
 //! joins its spawner's domain unless it is spawned into another one. Each
-//! task names domains only through its own capability slots. The BSP owns
+//! task names domains only through its own capability slots. Every frame
+//! of a task's address space and every shared-buffer frame is charged to one
+//! domain (ADR 0095). The BSP owns
 //! this state with the rest of the runtime and changes it only in task gates
 //! with interrupts masked.
 
@@ -11,12 +13,12 @@ use core::fmt::Write;
 
 use nova_abi::{
     domains::{
-        Capabilities, Capability, CapabilityError, Domains, Error, Id, MAX_DOMAINS, ROOT, SYSTEM,
-        rights,
+        Capabilities, Capability, CapabilityError, Domains, Error, Id, Ledger, MAX_DOMAINS, ROOT,
+        SYSTEM, rights,
     },
     user::{
-        TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CREATE, TASK_DOMAIN_DESTROY, TASK_DOMAIN_QUERY,
-        TASK_DOMAIN_SPAWN, TASK_NOT_FOUND, TASK_OK,
+        TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CREATE, TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY,
+        TASK_DOMAIN_QUERY, TASK_DOMAIN_SPAWN, TASK_NOT_FOUND, TASK_OK,
     },
 };
 use nova_hal::{Serial, x86};
@@ -30,12 +32,18 @@ pub(super) struct State {
     /// The domain slot of each live task.
     members: [Option<usize>; TASK_COUNT],
     capabilities: [Capabilities; TASK_COUNT],
+    /// Frames charged to each domain itself (ADR 0095).
+    ledger: Ledger,
+    /// The frames of each live task's address space, all charged to its
+    /// domain.
+    task_frames: [u64; TASK_COUNT],
 }
 
 impl State {
-    /// The tree of a new program, whose first task joins the system domain.
-    /// The domain supervisor also holds the root's capability.
-    pub(super) fn new(program: Program) -> Self {
+    /// The tree of a new program, whose first tasks join the system domain
+    /// with the frames of their address spaces. The domain supervisor also
+    /// holds the root's capability.
+    pub(super) fn new(program: Program, frames: [Option<u64>; TASK_COUNT]) -> Self {
         let tree = Domains::new();
         let mut capabilities = [Capabilities::new(); TASK_COUNT];
         if program == Program::Domains {
@@ -44,19 +52,37 @@ impl State {
                 rights: rights::ALL,
             });
         }
-        let mut members = [None; TASK_COUNT];
-        members[children::PARENT_SLOT] = Some(SYSTEM);
-        Self {
+        let mut state = Self {
             tree,
-            members,
+            members: [None; TASK_COUNT],
             capabilities,
+            ledger: Ledger::new(),
+            task_frames: [0; TASK_COUNT],
+        };
+        for (slot, frames) in frames.into_iter().enumerate() {
+            if let Some(frames) = frames {
+                state.place(slot, SYSTEM, frames);
+            }
         }
+        state
     }
 
-    /// Place a new task in `domain` with a member capability for it in its
-    /// slot 0.
+    /// Record a new task of `frames` frames in domain slot `domain`, without
+    /// changing its capabilities.
+    pub(super) fn place(&mut self, slot: usize, domain: usize, frames: u64) {
+        assert!(self.members[slot].is_none(), "task slot already placed");
+        self.members[slot] = Some(domain);
+        self.task_frames[slot] = frames;
+        self.ledger.charge(domain, frames);
+    }
+
+    /// Move a placed task to `domain` with its charge, and give it a member
+    /// capability for that domain in its slot 0.
     pub(super) fn join(&mut self, slot: usize, domain: Id) {
         assert!(self.tree.is_live(domain));
+        let old = self.members[slot].expect("a joining task is placed");
+        self.ledger.uncharge(old, self.task_frames[slot]);
+        self.ledger.charge(domain.index(), self.task_frames[slot]);
         self.members[slot] = Some(domain.index());
         self.capabilities[slot] = Capabilities::with(Capability {
             domain,
@@ -64,17 +90,64 @@ impl State {
         });
     }
 
-    /// Place a new task in the domain of task `spawner`.
-    pub(super) fn inherit(&mut self, slot: usize, spawner: usize) {
+    /// Place a new task of `frames` frames in the domain of task `spawner`.
+    pub(super) fn inherit(&mut self, slot: usize, spawner: usize, frames: u64) {
         let domain = self.members[spawner].expect("a live spawner has a domain");
+        self.place(slot, domain, frames);
         let id = self.tree.id(domain).expect("a member's domain is live");
         self.join(slot, id);
     }
 
-    /// Forget a retired task.
-    pub(super) fn leave(&mut self, slot: usize) {
+    /// The domain slot that task `slot` belongs to.
+    pub(super) fn domain_of(&self, slot: usize) -> usize {
+        self.members[slot].expect("a live task has a domain")
+    }
+
+    /// Charge frames that task `slot` added to its address space.
+    pub(super) fn grow(&mut self, slot: usize, frames: u64) {
+        self.task_frames[slot] += frames;
+        self.ledger.charge(self.domain_of(slot), frames);
+    }
+
+    /// Return frames that task `slot` removed from its address space.
+    pub(super) fn shrink(&mut self, slot: usize, frames: u64) {
+        self.task_frames[slot] = self.task_frames[slot]
+            .checked_sub(frames)
+            .expect("a task returned more frames than it held");
+        self.ledger.uncharge(self.domain_of(slot), frames);
+    }
+
+    /// Charge or return frames that domain slot `domain` owns outside any
+    /// address space, such as shared buffers.
+    pub(super) fn charge(&mut self, domain: usize, frames: u64) {
+        self.ledger.charge(domain, frames);
+    }
+
+    pub(super) fn uncharge(&mut self, domain: usize, frames: u64) {
+        self.ledger.uncharge(domain, frames);
+    }
+
+    /// Forget a retired task whose address space returned `reclaimed`
+    /// frames, which must be exactly what its domain was charged for it.
+    pub(super) fn retire(&mut self, slot: usize, reclaimed: u64) {
+        let domain = self.domain_of(slot);
+        assert_eq!(
+            self.task_frames[slot], reclaimed,
+            "a task's charge must match the frames it returned"
+        );
+        self.ledger.uncharge(domain, reclaimed);
+        self.task_frames[slot] = 0;
         self.members[slot] = None;
         self.capabilities[slot] = Capabilities::new();
+    }
+
+    /// Check that a finished program left nothing charged.
+    pub(super) fn assert_empty(&self) {
+        assert_eq!(
+            self.ledger.total(u32::MAX),
+            0,
+            "a finished program left frames charged"
+        );
     }
 
     fn tasks_within(&self, runtime_tasks: &[bool; TASK_COUNT], set: u32) -> u64 {
@@ -85,6 +158,18 @@ impl State {
             })
             .count() as u64
     }
+}
+
+/// The frames that tasks and buffers in the domain slots of `set` hold,
+/// counted from the address spaces and buffers themselves.
+fn held_frames(runtime: &Runtime, set: u32) -> u64 {
+    let state = &runtime.domains;
+    let tasks: u64 = (0..TASK_COUNT)
+        .filter(|&slot| state.members[slot].is_some_and(|domain| set & 1 << domain != 0))
+        .filter_map(|slot| runtime.tasks[slot].as_ref())
+        .map(|task| task.allocated_frames() as u64)
+        .sum();
+    tasks + super::buffers::charged_pages(runtime, set)
 }
 
 fn live_tasks(runtime: &Runtime) -> [bool; TASK_COUNT] {
@@ -105,7 +190,11 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
     let operation = context.operation();
     if !matches!(
         operation,
-        TASK_DOMAIN_CREATE | TASK_DOMAIN_DESTROY | TASK_DOMAIN_SPAWN | TASK_DOMAIN_QUERY
+        TASK_DOMAIN_CREATE
+            | TASK_DOMAIN_DESTROY
+            | TASK_DOMAIN_SPAWN
+            | TASK_DOMAIN_QUERY
+            | TASK_DOMAIN_MEMORY
     ) {
         return false;
     }
@@ -120,6 +209,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             TASK_DOMAIN_CREATE => create(&mut serial, index, slot),
             TASK_DOMAIN_DESTROY => destroy(&mut serial, index, slot, caller_root),
             TASK_DOMAIN_SPAWN => spawn(&mut serial, index, slot, argument, length, caller_root),
+            TASK_DOMAIN_MEMORY => memory(index, slot),
             _ => query(index, slot),
         }
     };
@@ -189,6 +279,28 @@ fn query(index: usize, slot: u64) -> Result<(u64, u64), u64> {
     })
 }
 
+/// The frames charged to the domain in `slot` with its subtree, and to the
+/// domain itself. The ledger must match the frames actually held.
+fn memory(index: usize, slot: u64) -> Result<(u64, u64), u64> {
+    with_runtime(|runtime| {
+        let state = &runtime.domains;
+        let capability = state.capabilities[index]
+            .check(&state.tree, slot, rights::READ)
+            .map_err(status)?;
+        let set = state
+            .tree
+            .subtree(capability.domain)
+            .expect("a checked domain is live");
+        let charged = state.ledger.total(set);
+        assert_eq!(
+            charged,
+            held_frames(runtime, set),
+            "the domain ledger must match the frames held"
+        );
+        Ok((charged, state.ledger.own(capability.domain.index())))
+    })
+}
+
 fn spawn(
     serial: &mut Serial,
     index: usize,
@@ -223,7 +335,7 @@ fn destroy(
     slot: u64,
     caller_root: u64,
 ) -> Result<(u64, u64), u64> {
-    let (id, removed, victims) = with_runtime_mut(|runtime| {
+    let (id, removed, victims, frames) = with_runtime_mut(|runtime| {
         let state = &mut runtime.domains;
         let capability = state.capabilities[index]
             .check(&state.tree, slot, rights::DESTROY)
@@ -242,12 +354,13 @@ fn destroy(
             Err(Error::Stale | Error::Full) => return Err(TASK_NOT_FOUND),
         };
         state.capabilities[index].remove(slot);
+        let frames = state.ledger.total(removed);
         let live = live_tasks(runtime);
         let state = &runtime.domains;
         let victims: [bool; TASK_COUNT] = core::array::from_fn(|task| {
             live[task] && state.members[task].is_some_and(|domain| removed & 1 << domain != 0)
         });
-        Ok((capability.domain, removed, victims))
+        Ok((capability.domain, removed, victims, frames))
     })?;
     let mut cancelled = 0;
     for (task, _) in victims.iter().enumerate().filter(|(_, victim)| **victim) {
@@ -258,10 +371,18 @@ fn destroy(
         // Cancellation reclaims under the bootstrap root.
         switch_tracked_root(caller_root);
     }
+    // Teardown returned every frame the removed domains were charged.
+    with_runtime(|runtime| {
+        assert_eq!(
+            runtime.domains.ledger.total(removed),
+            0,
+            "a destroyed domain kept frames"
+        );
+    });
     let domains = removed.count_ones();
     writeln!(
         serial,
-        "Domain destroy: id={} domains={domains} tasks={cancelled}",
+        "Domain destroy: id={} domains={domains} tasks={cancelled} frames={frames}",
         id.index()
     )
     .unwrap();

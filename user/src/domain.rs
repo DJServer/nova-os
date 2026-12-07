@@ -4,8 +4,8 @@
 
 use core::arch::asm;
 use nova_abi::user::{
-    self, TASK_CONTROL_VECTOR, TASK_DOMAIN_CREATE, TASK_DOMAIN_DESTROY, TASK_DOMAIN_QUERY,
-    TASK_DOMAIN_SPAWN, TASK_OK,
+    self, TASK_CONTROL_VECTOR, TASK_DOMAIN_CREATE, TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY,
+    TASK_DOMAIN_QUERY, TASK_DOMAIN_SPAWN, TASK_OK,
 };
 
 /// What a domain capability shows.
@@ -69,6 +69,37 @@ pub fn query(slot: u64) -> Result<Usage, u64> {
         domains: detail & 0xff,
         rights: (detail >> 8) as u8,
     })
+}
+
+/// The frames charged to the domain in `slot`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Memory {
+    /// Frames charged to the domain and every domain below it.
+    pub total: u64,
+    /// Frames charged to the domain itself.
+    pub own: u64,
+}
+
+/// Read the frames charged to the domain in `slot` (ADR 0095).
+pub fn memory(slot: u64) -> Result<Memory, u64> {
+    let (total, own) = result(control(TASK_DOMAIN_MEMORY, slot, 0, 0))?;
+    Ok(Memory { total, own })
+}
+
+/// Create a zero-filled shared buffer of `pages`, charged to this task's
+/// domain, and return its address.
+pub fn create_buffer(pages: u64) -> Result<u64, u64> {
+    result(control(user::TASK_BUFFER_CREATE, pages, 0, 0)).map(|(address, _)| address)
+}
+
+/// Destroy the buffer at `address` and return its frames.
+pub fn destroy_buffer(address: u64) -> Result<(), u64> {
+    result(control(user::TASK_BUFFER_DESTROY, address, 0, 0)).map(|_| ())
+}
+
+/// Add `pages` to this task's heap and return the heap's end before them.
+pub fn grow_heap(pages: u64) -> Result<u64, u64> {
+    result(control(user::TASK_HEAP_GROW, pages, 0, 0)).map(|(address, _)| address)
 }
 
 /// Start a child from this task's own image in the domain in `slot`, with

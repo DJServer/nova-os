@@ -111,6 +111,10 @@ pub const TASK_DOMAIN_SPAWN: u64 = 55;
 /// with the domains in that subtree in bits 7–0 of the auxiliary value and
 /// the capability's rights in bits 15–8.
 pub const TASK_DOMAIN_QUERY: u64 = 56;
+/// Return the frames charged to the domain in capability slot RDI and below
+/// it, with the frames charged to that domain itself in the auxiliary value.
+/// See ADR 0095.
+pub const TASK_DOMAIN_MEMORY: u64 = 57;
 pub const STAGE_BEGIN: u64 = 0;
 pub const STAGE_WRITE: u64 = 1;
 pub const STAGE_COMMIT: u64 = 2;

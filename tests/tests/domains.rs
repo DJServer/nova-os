@@ -148,3 +148,33 @@ fn a_full_capability_table_is_refused() {
         Err(CapabilityError::Full)
     );
 }
+
+#[test]
+fn the_ledger_sums_a_subtree_and_returns_to_zero() {
+    use nova_abi::domains::Ledger;
+    let mut domains = Domains::new();
+    let root = domains.id(ROOT).unwrap();
+    let tenant = domains.create(root).unwrap();
+    let child = domains.create(tenant).unwrap();
+    let mut ledger = Ledger::new();
+    ledger.charge(SYSTEM, 10);
+    ledger.charge(tenant.index(), 10);
+    ledger.charge(child.index(), 13);
+    let set = domains.subtree(tenant).unwrap();
+    assert_eq!(ledger.total(set), 23);
+    assert_eq!(ledger.own(tenant.index()), 10);
+    assert_eq!(ledger.total(domains.subtree(root).unwrap()), 33);
+    ledger.uncharge(child.index(), 3);
+    ledger.uncharge(child.index(), 10);
+    ledger.uncharge(tenant.index(), 10);
+    assert_eq!(ledger.total(set), 0);
+    assert_eq!(ledger.own(SYSTEM), 10);
+}
+
+#[test]
+#[should_panic(expected = "uncharged more frames")]
+fn uncharging_more_than_charged_is_an_error() {
+    let mut ledger = nova_abi::domains::Ledger::new();
+    ledger.charge(SYSTEM, 1);
+    ledger.uncharge(SYSTEM, 2);
+}

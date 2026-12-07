@@ -1,6 +1,7 @@
-//! Milestone 094: run the resource-domain supervisor from the boot console
-//! and check the domain tree, spawns into domains, cancellation at teardown,
-//! stale capabilities and a tenant confined to its own domain.
+//! Milestones 094 and 095: run the resource-domain supervisor from the boot
+//! console and check the domain tree, spawns into domains, cancellation at
+//! teardown, stale capabilities, a tenant confined to its own domain, and
+//! the frames charged to each domain.
 
 use std::path::Path;
 
@@ -35,6 +36,7 @@ fn verify(trace: &str) -> Result<()> {
     in_order(
         trace,
         &[
+            "Domains: root holds ",
             "Domains: root holds 2 domains and 1 task.",
             "Domain create: id=2 parent=0 task=1",
             "Domain create: id=3 parent=0 task=1",
@@ -44,6 +46,7 @@ fn verify(trace: &str) -> Result<()> {
             "Task spawn: id=3 executable=0 ",
             "Domain spawn: task=3 domain=3",
             "Domains: tenant A holds 2 domains and 1 task.",
+            "Domains: tenant A holds ",
             "Task cancel: id=2",
             "Domain destroy: id=2 domains=2 tasks=1",
             "Domains: destroyed tenant A with 2 domains and 1 task.",
@@ -52,10 +55,15 @@ fn verify(trace: &str) -> Result<()> {
             "Domain create: id=2 parent=0 task=1",
             "Task spawn: id=4 executable=0 ",
             "Domain spawn: task=4 domain=2",
+            "Domains: tenant C grew to ",
             "Task cancel: id=4",
             "Domain destroy: id=2 domains=1 tasks=1",
             "Domains: tenant C reused the freed resources.",
+            "Buffer create: ",
+            "Domains: a 2-page buffer raised the root to ",
+            "Buffer destroy: ",
             "Domains: the root is permanent; only the system domain remains.",
+            "Domains: root holds ",
         ],
     )?;
     in_order(
@@ -82,7 +90,72 @@ fn verify(trace: &str) -> Result<()> {
     if cancelled == 0 || reused < cancelled {
         return Err(format!("tenant C reused {reused} of {cancelled} reclaimed frames").into());
     }
+    verify_frames(trace)
+}
+
+/// Each domain is charged exactly the frames its tasks and buffers hold, and
+/// teardown returns all of them (ADR 0095).
+fn verify_frames(trace: &str) -> Result<()> {
+    let start = reported(trace, "Domains: root holds ", " frames.")?;
+    let end = reported(trace, "Domains: root holds ", " frames again.")?;
+    if start == 0 || end != start {
+        return Err(
+            format!("the root held {start} frames at the start and {end} at the end").into(),
+        );
+    }
+    let tenant_a = reported(trace, "Domains: tenant A holds ", " frames.")?;
+    let destroyed_a = number_after(trace, "Domain destroy: id=2 domains=2 ", "frames=")?;
+    let reclaimed_a = number_after(trace, "Task 2 reclaim: ", " frames=")?;
+    if tenant_a == 0 || destroyed_a != tenant_a || reclaimed_a != tenant_a {
+        return Err(format!(
+            "tenant A held {tenant_a} frames, its teardown {destroyed_a} and its task {reclaimed_a}"
+        )
+        .into());
+    }
+    let destroyed_b = number_after(trace, "Domain destroy: id=3 ", "frames=")?;
+    if destroyed_b != 0 {
+        return Err(format!("tenant B kept {destroyed_b} frames after its task exited").into());
+    }
+    let tenant_c = reported(trace, "Domains: tenant C grew to ", " frames.")?;
+    let destroyed_c = number_after(trace, "Domain destroy: id=2 domains=1 tasks=1 ", "frames=")?;
+    // Tenant C's task reuses the first child slot, whose reclaim line
+    // names the slot, so read the last one before its cancellation.
+    let (before_c, _) = trace
+        .split_once("Task cancel: id=4")
+        .ok_or("missing tenant C's cancellation")?;
+    let reclaim_c = before_c
+        .rfind("Task 2 reclaim: ")
+        .ok_or("missing tenant C's reclaim")?;
+    let reclaimed_c = number_after(&before_c[reclaim_c..], "Task 2 reclaim: ", " frames=")?;
+    if tenant_c != tenant_a + 3 || destroyed_c != tenant_c || reclaimed_c != tenant_c {
+        return Err(format!(
+            "tenant C held {tenant_c} frames, its teardown {destroyed_c} and its task {reclaimed_c}"
+        )
+        .into());
+    }
+    let buffered = reported(
+        trace,
+        "Domains: a 2-page buffer raised the root to ",
+        " frames.",
+    )?;
+    let returned = number_after(trace, "Buffer destroy: ", "frames=")?;
+    if buffered != start + 2 || returned != 2 {
+        return Err(format!(
+            "the buffer raised the root to {buffered} of {start} frames and returned {returned}"
+        )
+        .into());
+    }
     Ok(())
+}
+
+/// The number between `prefix` and `suffix` on the line that holds only
+/// them and it.
+fn reported(trace: &str, prefix: &str, suffix: &str) -> Result<u64> {
+    trace
+        .lines()
+        .filter_map(|line| line.strip_prefix(prefix)?.strip_suffix(suffix))
+        .find_map(|number| number.parse().ok())
+        .ok_or_else(|| format!("missing {prefix:?}…{suffix:?}").into())
 }
 
 /// Require `lines` to appear in order, each after the previous one.

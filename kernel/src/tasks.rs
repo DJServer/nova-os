@@ -103,7 +103,7 @@ impl Program {
     /// Programs whose parent may share buffers with its children.
     #[cfg(feature = "serial-console")]
     fn shares_buffers(self) -> bool {
-        matches!(self, Self::Buffers | Self::Desktop)
+        matches!(self, Self::Buffers | Self::Desktop | Self::Domains)
     }
 
     #[cfg(feature = "serial-console")]
@@ -366,6 +366,10 @@ pub unsafe fn start(
         }
     }
     let multi = spaces[2].is_some();
+    #[cfg(feature = "serial-console")]
+    let first_frames = spaces
+        .each_ref()
+        .map(|task| task.as_ref().map(|task| task.allocated_frames() as u64));
     // SAFETY: The runtime slot is empty and tasks cannot execute before publication.
     unsafe {
         slot.write(Some(Runtime {
@@ -384,7 +388,7 @@ pub unsafe fn start(
             #[cfg(feature = "serial-console")]
             vfs: nova_abi::vfs::Handles::new(),
             #[cfg(feature = "serial-console")]
-            domains: domains::State::new(program),
+            domains: domains::State::new(program, first_frames),
             tasks: spaces,
             current: None,
             runnable,
@@ -708,8 +712,16 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
         let task = runtime.tasks[index]
             .as_mut()
             .expect("heap caller must be live");
+        #[cfg(feature = "serial-console")]
+        let before = task.allocated_frames() as u64;
         if operation == nova_abi::user::TASK_HEAP_SHRINK {
-            return task.shrink_heap(pages, &mut programs.allocator, &mut programs.window);
+            let result = task.shrink_heap(pages, &mut programs.allocator, &mut programs.window);
+            // The heap's frames leave the task's domain with it.
+            #[cfg(feature = "serial-console")]
+            runtime
+                .domains
+                .shrink(index, before - task.allocated_frames() as u64);
+            return result;
         }
         #[cfg(feature = "serial-console")]
         let recycled = programs.allocator.recycled_frames();
@@ -722,6 +734,10 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
             } else {
                 returned - recycled
             };
+            // Every frame the heap gained is charged to the task's domain.
+            runtime
+                .domains
+                .grow(index, task.allocated_frames() as u64 - before);
         }
         result
     });
@@ -1036,6 +1052,12 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
             task.stack_frame(),
             runtime.programs.template.owned_frames(),
         );
+        #[cfg(feature = "serial-console")]
+        runtime.domains.place(
+            service,
+            nova_abi::domains::SYSTEM,
+            task.allocated_frames() as u64,
+        );
         runtime.tasks[service] = Some(task);
         addresses
     };
@@ -1061,8 +1083,6 @@ fn reclaim(serial: &mut Serial, index: usize) {
     let task = runtime.tasks[index].take().expect("task already retired");
     #[cfg(feature = "serial-console")]
     runtime.vfs.retire(index);
-    #[cfg(feature = "serial-console")]
-    runtime.domains.leave(index);
     runtime.runnable[index] = None;
     if let Some(wait) = runtime.waiting_ipc[index].take() {
         writeln!(
@@ -1079,6 +1099,9 @@ fn reclaim(serial: &mut Serial, index: usize) {
     let programs = &mut runtime.programs;
     let addresses = task.reclaim_frames(&mut programs.allocator, &mut programs.window);
     let count = addresses.iter().flatten().count();
+    // The task's domain was charged exactly the frames it returned.
+    #[cfg(feature = "serial-console")]
+    runtime.domains.retire(index, count as u64);
     if runtime.program.uses_services() && !is_client(index) {
         let mut restart_frames = addresses;
         restart_frames[initial_frames..].fill(None);
@@ -1246,6 +1269,7 @@ pub fn terminal_trap(
         let slot = &raw mut RUNTIME;
         // SAFETY: Final retirement cleared every task and IRQs remain masked.
         let runtime = unsafe { (&mut *slot).take() }.expect("missing retired program");
+        runtime.domains.assert_empty();
         assert_eq!(
             runtime.programs.allocator.recycled_frames(),
             runtime.expected_returned_frames

@@ -869,6 +869,11 @@ fn spawn(
             (_, _, Some(stack)) => context.with_startup_argument(0, stack.argv()),
             _ => context,
         };
+        // A child joins its spawner's domain with every frame of its address
+        // space; a domain spawn moves it after.
+        runtime
+            .domains
+            .inherit(slot, PARENT_SLOT, task.allocated_frames() as u64);
         runtime.tasks[slot] = Some(task);
         runtime.children.states[child] =
             if runtime.program == Program::Init && executable == EXECUTABLE_WORKER {
@@ -885,8 +890,6 @@ fn spawn(
             };
         runtime.children.next_id += 1;
         runtime.expected_returned_frames += owned - reused;
-        // A child joins its spawner's domain; a domain spawn moves it after.
-        runtime.domains.inherit(slot, PARENT_SLOT);
         Ok((reused, runtime.children.grants[child].take()))
     });
     switch_tracked_root(caller_root);

@@ -98,6 +98,7 @@ NovaOS is a server operating system for hosting, built to control and isolate ea
 | 092 Pointer drags in client surfaces | Let a press on a surface hold the pointer for its client, which receives coalesced moves in surface pixels and the release, clamped to its surface, in protocol version 2. See the [acceptance record](milestones/092-surface-drags.md). |
 | 093 Tenant resource model | Record that NovaOS hosts tenants with guaranteed and limited CPU, memory and disk resources. Define resource domains, guarantees, limits, weights and the threat model, and replace the 0.2.0 roadmap. See the [acceptance record](milestones/093-tenant-resource-model.md). |
 | 094 Resource domains | Add the domain tree with a permanent root and system domain, membership of every task, per-task domain capabilities with rights, spawning into a domain and teardown that cancels and reclaims every task below it. See the [acceptance record](milestones/094-resource-domains.md). |
+| 095 Memory accounting | Charge every frame of an address space and every shared-buffer frame to one domain, report a domain's frames through its capability, and check the counters against the frames held and at teardown. See the [acceptance record](milestones/095-memory-accounting.md). |
 | Following milestones | Implement per-domain memory, CPU and disk control in the order of the [Tenant Isolation Preview roadmap](ROADMAP-TENANT-ISOLATION.md). |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

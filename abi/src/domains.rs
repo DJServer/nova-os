@@ -262,3 +262,45 @@ impl Capabilities {
         }
     }
 }
+
+/// Frames charged to each domain slot, without its children (ADR 0095).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Ledger {
+    frames: [u64; MAX_DOMAINS],
+}
+
+impl Ledger {
+    pub const fn new() -> Self {
+        Self {
+            frames: [0; MAX_DOMAINS],
+        }
+    }
+
+    /// Charge `frames` to domain slot `index`.
+    pub fn charge(&mut self, index: usize, frames: u64) {
+        self.frames[index] = self.frames[index]
+            .checked_add(frames)
+            .expect("domain charge overflow");
+    }
+
+    /// Return `frames` charged to domain slot `index`. Returning more than
+    /// was charged is an accounting error.
+    pub fn uncharge(&mut self, index: usize, frames: u64) {
+        self.frames[index] = self.frames[index]
+            .checked_sub(frames)
+            .expect("domain uncharged more frames than it was charged");
+    }
+
+    /// Frames charged to domain slot `index` itself.
+    pub fn own(&self, index: usize) -> u64 {
+        self.frames[index]
+    }
+
+    /// Frames charged to the domain slots in `set`.
+    pub fn total(&self, set: u32) -> u64 {
+        (0..MAX_DOMAINS)
+            .filter(|index| set & 1 << index != 0)
+            .map(|index| self.frames[index])
+            .sum()
+    }
+}

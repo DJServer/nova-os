@@ -2,9 +2,12 @@
 //! starts (ADR 0094). It holds the root domain's capability, builds two
 //! tenants with a subdomain, starts tasks in them, destroys a tenant with a
 //! running task and checks that each tenant reaches only its own domain.
+//! It also reads the frames charged to each domain as tasks start, grow
+//! their heaps and end and as buffers come and go (ADR 0095).
 //!
 //! The same image runs as a tenant task: `spin` yields until it is
-//! cancelled, and `tenant` probes what its member capability allows.
+//! cancelled, `heap` grows its heap and then spins, and `tenant` probes
+//! what its member capability allows.
 
 #![no_std]
 #![no_main]
@@ -16,7 +19,7 @@ use nova_abi::{
 };
 use nova_user::{
     console::Console,
-    domain::{self, Usage},
+    domain::{self, Memory, Usage},
     process::{self, Args},
 };
 
@@ -30,6 +33,7 @@ const OWN: u64 = 0;
 fn main(args: Args<'_>) -> u64 {
     let result = match args.arguments() {
         ["spin"] => spin(),
+        ["heap"] => heap(),
         ["tenant"] => tenant(),
         [] => supervise(),
         _ => Err("unknown role"),
@@ -58,7 +62,22 @@ fn usage(slot: u64, what: &'static str) -> Result<Usage, &'static str> {
     expect(domain::query(slot), what)
 }
 
+fn memory(slot: u64, what: &'static str) -> Result<Memory, &'static str> {
+    expect(domain::memory(slot), what)
+}
+
+/// Pages a `heap` tenant task adds to its heap.
+const HEAP_PAGES: u64 = 3;
+/// Pages of the supervisor's shared buffer.
+const BUFFER_PAGES: u64 = 2;
+
 fn supervise() -> Result<(), &'static str> {
+    // The supervisor runs in the system domain, below the root.
+    let start = memory(ROOT, "read the root's frames")?;
+    let _ = writeln!(Console, "Domains: root holds {} frames.", start.total);
+    if start.total == 0 || start.own != 0 {
+        return Err("the supervisor's frames are not charged to the system domain");
+    }
     let root = usage(ROOT, "query the root")?;
     let _ = writeln!(
         Console,
@@ -83,6 +102,16 @@ fn supervise() -> Result<(), &'static str> {
     );
     if (tenant_a.domains, tenant_a.tasks) != (2, 1) {
         return Err("tenant A does not hold its subdomain and task");
+    }
+    let frames_a = memory(a, "read tenant A's frames")?;
+    let frames_a1 = memory(a1, "read subdomain A1's frames")?;
+    let _ = writeln!(
+        Console,
+        "Domains: tenant A holds {} frames.",
+        frames_a.total
+    );
+    if frames_a.own != 0 || frames_a1.own != frames_a.total || frames_a.total == 0 {
+        return Err("tenant A's frames are not charged to its subdomain");
     }
 
     // Destroying tenant A cancels the task in its subdomain.
@@ -113,14 +142,44 @@ fn supervise() -> Result<(), &'static str> {
         return Err("destroying tenant B removed the wrong things");
     }
 
-    // A new tenant reuses the freed slots and frames.
+    if memory(ROOT, "read the root after tenant B")?.total != start.total {
+        return Err("frames remain charged after tenants A and B");
+    }
+
+    // A new tenant reuses the freed slots and frames, and its task's heap
+    // is charged to it.
     let (c, _) = expect(domain::create(ROOT), "create tenant C")?;
-    let again = expect(domain::spawn(c, "spin"), "spawn into C")?;
+    let again = expect(domain::spawn(c, "heap"), "spawn into C")?;
+    let mut grown = memory(c, "read tenant C's frames")?;
+    for _ in 0..1000 {
+        if grown.total != frames_a.total {
+            break;
+        }
+        domain::yield_now();
+        grown = memory(c, "read tenant C's frames")?;
+    }
+    let _ = writeln!(Console, "Domains: tenant C grew to {} frames.", grown.total);
+    if grown.total != frames_a.total + HEAP_PAGES || grown.own != grown.total {
+        return Err("tenant C's heap is not charged to it");
+    }
     let (tasks, _) = expect(domain::destroy(c), "destroy tenant C")?;
     if tasks != 1 || expect(domain::wait(again), "collect C")? != TASK_CANCELLED {
         return Err("tenant C was not torn down");
     }
     let _ = writeln!(Console, "Domains: tenant C reused the freed resources.");
+
+    // A shared buffer is charged to its creator's domain.
+    let buffer = expect(domain::create_buffer(BUFFER_PAGES), "create a buffer")?;
+    let with_buffer = memory(ROOT, "read the root with a buffer")?;
+    let _ = writeln!(
+        Console,
+        "Domains: a {BUFFER_PAGES}-page buffer raised the root to {} frames.",
+        with_buffer.total
+    );
+    if with_buffer.total != start.total + BUFFER_PAGES {
+        return Err("the buffer is not charged to the system domain");
+    }
+    expect(domain::destroy_buffer(buffer), "destroy the buffer")?;
 
     refused(domain::destroy(ROOT), TASK_DENIED, "the root was destroyed")?;
     let root = usage(ROOT, "query the root at the end")?;
@@ -131,6 +190,11 @@ fn supervise() -> Result<(), &'static str> {
         Console,
         "Domains: the root is permanent; only the system domain remains."
     );
+    let end = memory(ROOT, "read the root's frames at the end")?;
+    let _ = writeln!(Console, "Domains: root holds {} frames again.", end.total);
+    if end != start {
+        return Err("frames remain charged after teardown");
+    }
     Ok(())
 }
 
@@ -141,11 +205,22 @@ fn spin() -> Result<(), &'static str> {
     }
 }
 
+/// Grow the heap, which charges the tenant's domain, then spin.
+fn heap() -> Result<(), &'static str> {
+    expect(domain::grow_heap(HEAP_PAGES), "grow the heap")?;
+    spin()
+}
+
 /// Probe what a tenant's member capability allows.
 fn tenant() -> Result<(), &'static str> {
     let own = usage(OWN, "query the own domain")?;
     if (own.domains, own.tasks, own.rights) != (1, 1, rights::MEMBER) {
         return Err("the tenant's own domain looks wrong");
+    }
+    // A member may read its domain's frames, all of them its own task's.
+    let frames = memory(OWN, "read the own domain's frames")?;
+    if frames.total == 0 || frames.own != frames.total {
+        return Err("the tenant's frames look wrong");
     }
     refused(
         domain::destroy(OWN),

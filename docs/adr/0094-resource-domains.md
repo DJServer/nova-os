@@ -1,6 +1,6 @@
 # ADR 0094 — Resource domains
 
-[ADR 0093](0093-tenant-resource-model.md) charges every resource to a resource domain. This milestone adds the domain itself: the tree, membership of every task, domain capabilities and teardown. No resource is charged or bounded yet. Memory accounting, guarantees and limits follow in their own milestones.
+[ADR 0093](0093-tenant-resource-model.md) charges every resource to a resource domain. This milestone adds the domain itself: the tree, membership of every task, domain capabilities and teardown. No resource is charged or bounded yet. [ADR 0095](0095-memory-accounting.md) charges memory; guarantees and limits follow in their own milestones.
 
 ## Tree
 

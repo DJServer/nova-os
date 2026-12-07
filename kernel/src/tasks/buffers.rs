@@ -25,6 +25,9 @@ pub(super) struct Buffers {
 
 struct Buffer {
     owner: usize,
+    /// The domain slot charged for the buffer's frames: the owner's domain
+    /// when it was created (ADR 0095).
+    domain: usize,
     /// The owner's mapping, which also names the buffer to its owner.
     address: u64,
     frames: [Option<PhysicalFrame>; MAX_PAGES],
@@ -187,8 +190,12 @@ fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Repor
     let reused = recycled - programs.allocator.recycled_frames();
     // Every frame returns to the pool when the buffer is freed.
     runtime.expected_returned_frames += pages - reused;
+    // The creator's domain pays for the buffer however many tasks map it.
+    let domain = runtime.domains.domain_of(owner);
+    runtime.domains.charge(domain, pages as u64);
     runtime.buffers.entries[entry] = Some(Buffer {
         owner,
+        domain,
         address,
         frames,
         pages,
@@ -335,10 +342,23 @@ fn free(runtime: &mut Runtime, entry: usize, owner_live: bool) -> (usize, usize)
             &mut buffer.frames,
         );
     }
+    runtime.domains.uncharge(buffer.domain, buffer.pages as u64);
     if cfg!(feature = "smoke") {
         super::verify_recycled(runtime, addresses);
     }
     (buffer.pages, revoked)
+}
+
+/// The buffer frames charged to the domain slots in `set`.
+pub(super) fn charged_pages(runtime: &Runtime, set: u32) -> u64 {
+    runtime
+        .buffers
+        .entries
+        .iter()
+        .flatten()
+        .filter(|buffer| set & 1 << buffer.domain != 0)
+        .map(|buffer| buffer.pages as u64)
+        .sum()
 }
 
 fn unmap(
