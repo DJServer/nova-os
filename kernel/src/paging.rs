@@ -32,6 +32,15 @@ pub const LOCAL_APIC_ADDRESS: usize = 0xffff_fe00_0000_0000;
 const WINDOW_TABLE_ADDRESS: u64 = 0xffff_ff00_0000_0000;
 pub const FRAME_WINDOW_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + FRAME_SIZE;
 pub(crate) const SHARED_PROBE_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + 2 * FRAME_SIZE;
+/// Kernel object memory: one page per object slot (ADR 0099). The region has
+/// its own top-level entry, which every task root copies with the rest of
+/// the kernel half, so a page mapped later is visible in every address space.
+pub const OBJECT_PAGES: usize = 1024;
+const OBJECT_REGION_ADDRESS: u64 = 0xffff_fd00_0000_0000;
+const OBJECT_TABLES: usize = OBJECT_PAGES / 512;
+/// The region's leaf tables, mapped after the window's own entries so that
+/// the BSP writes object entries directly.
+const OBJECT_TABLES_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + 3 * FRAME_SIZE;
 pub fn framebuffer_virtual(physical: u64) -> u64 {
     FRAMEBUFFER_ADDRESS + (physical & (FRAME_SIZE - 1))
 }
@@ -921,6 +930,15 @@ impl KernelPageTables {
             window_table.physical,
             WRITE | NO_EXECUTE,
         )?;
+        for table in 0..OBJECT_TABLES as u64 {
+            let leaf = builder.leaf_table(root, OBJECT_REGION_ADDRESS + table * LEAF_SPAN, 0)?;
+            builder.map(
+                root,
+                OBJECT_TABLES_ADDRESS + table * FRAME_SIZE,
+                leaf.physical,
+                WRITE | NO_EXECUTE,
+            )?;
+        }
         if let Some(framebuffer) = framebuffer {
             let pages = framebuffer
                 .layout
@@ -1143,6 +1161,62 @@ pub(crate) unsafe fn read_shared_probe() -> u64 {
     let word = ptr::with_exposed_provenance::<u64>(SHARED_PROBE_ADDRESS as usize);
     // SAFETY: The current sample gives this caller a live read-only alias.
     unsafe { word.read_volatile() }
+}
+
+#[cfg(feature = "serial-console")]
+/// The address of object page `index`.
+pub fn object_address(index: usize) -> u64 {
+    assert!(index < OBJECT_PAGES, "object slot out of range");
+    OBJECT_REGION_ADDRESS + index as u64 * FRAME_SIZE
+}
+
+#[cfg(feature = "serial-console")]
+fn object_entry(index: usize) -> *mut u64 {
+    assert!(index < OBJECT_PAGES, "object slot out of range");
+    let tables = ptr::with_exposed_provenance_mut::<u64>(OBJECT_TABLES_ADDRESS as usize);
+    tables.wrapping_add(index)
+}
+
+#[cfg(feature = "serial-console")]
+/// Whether object page `index` is mapped.
+pub fn object_mapped(index: usize) -> bool {
+    // SAFETY: The kernel half maps the object leaf tables in every root, and
+    // only the BSP changes their aligned entries.
+    unsafe { object_entry(index).read_volatile() & PRESENT != 0 }
+}
+
+#[cfg(feature = "serial-console")]
+/// Map the frame at `physical` as object page `index`.
+///
+/// # Safety
+/// Run on the BSP with interrupts masked. The page must be unmapped and the
+/// caller must own the frame, which stays allocated until
+/// [`unmap_object`] returns it. No translation of an unmapped entry is
+/// cached, so no flush is needed.
+pub unsafe fn map_object(index: usize, physical: u64) {
+    assert!(!object_mapped(index), "object page already mapped");
+    assert_eq!(physical & !ADDRESS_MASK, 0, "unaligned object frame");
+    // SAFETY: The BSP owns the object entries; see the function contract.
+    unsafe { object_entry(index).write_volatile(physical | PRESENT | WRITE | NO_EXECUTE) };
+}
+
+#[cfg(feature = "serial-console")]
+/// Unmap object page `index` and return its frame's address.
+///
+/// # Safety
+/// Run on the BSP with interrupts masked, with no reference into the page
+/// left. Only the BSP has touched object pages until ordinary tasks run on
+/// other CPUs (roadmap item 7), so its own flush removes every translation.
+pub unsafe fn unmap_object(index: usize) -> u64 {
+    assert!(object_mapped(index), "object page not mapped");
+    let entry = object_entry(index);
+    // SAFETY: The BSP owns the object entries; see the function contract.
+    unsafe {
+        let physical = entry.read_volatile() & ADDRESS_MASK;
+        entry.write_volatile(0);
+        x86::invalidate_page(object_address(index));
+        physical
+    }
 }
 
 fn window_entry() -> *mut u64 {

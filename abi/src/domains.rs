@@ -1,9 +1,18 @@
 //! Resource domains: the tree of accounts that ADR 0093 charges every
-//! resource to, and the capabilities that name them. The kernel keeps one
-//! [`Domains`] table and a [`Capabilities`] table per task. See ADR 0094.
+//! resource to, and the capabilities that name them. See ADR 0094.
+//!
+//! Each domain is one [`Record`] with an account per resource (ADR 0095 to
+//! ADR 0097). The records live in a [`Store`]: in the kernel, one page of
+//! kernel object memory per created domain (ADR 0099). Children are linked
+//! lists, and each account keeps the aggregates that admission needs, so a
+//! charge costs a walk up the tree, at most [`MAX_DEPTH`] steps.
 
-/// Domains the kernel keeps, the root and the system domain included.
-pub const MAX_DOMAINS: usize = 8;
+/// Domain slots, the root and the system domain included: the design
+/// ceiling of ADR 0098.
+pub const MAX_DOMAINS: usize = 1024;
+/// The depth of the deepest domain. The root is at depth 0 and the system
+/// domain and tenants at depth 1.
+pub const MAX_DEPTH: u8 = 8;
 /// The domain that holds the whole machine.
 pub const ROOT: usize = 0;
 /// The domain of system services, a child of the root.
@@ -11,15 +20,33 @@ pub const SYSTEM: usize = 1;
 /// Capability slots per task.
 pub const SLOTS: usize = 4;
 
+/// Capability rights.
+pub mod rights {
+    /// Query the domain's usage.
+    pub const READ: u8 = 1;
+    /// Create child domains.
+    pub const CREATE: u8 = 2;
+    /// Start tasks in the domain.
+    pub const SPAWN: u8 = 4;
+    /// Destroy the domain with everything in it.
+    pub const DESTROY: u8 = 8;
+    /// Set the domain's guarantees and limits (ADR 0096).
+    pub const CONFIGURE: u8 = 16;
+    pub const ALL: u8 = READ | CREATE | SPAWN | DESTROY | CONFIGURE;
+    /// The rights a task receives for its own domain: it may use and divide
+    /// it, but not destroy it.
+    pub const MEMBER: u8 = READ | CREATE | SPAWN;
+}
+
 /// Resources the kernel charges each domain for (ADR 0097). Frames are
-/// memory (ADR 0095); the others are entries of fixed kernel tables.
+/// memory (ADR 0095); the others are entries of kernel tables.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Resource {
     /// Physical frames.
     Frames = 0,
     /// Task slots, charged to the task's domain.
     Tasks = 1,
-    /// Domain table entries, charged to the new domain's parent.
+    /// Domains, charged to the new domain's parent.
     Domains = 2,
     /// Shared buffers, charged to the creator's domain.
     Buffers = 3,
@@ -66,29 +93,12 @@ impl Resource {
     }
 }
 
-/// Capability rights.
-pub mod rights {
-    /// Query the domain's usage.
-    pub const READ: u8 = 1;
-    /// Create child domains.
-    pub const CREATE: u8 = 2;
-    /// Start tasks in the domain.
-    pub const SPAWN: u8 = 4;
-    /// Destroy the domain with everything in it.
-    pub const DESTROY: u8 = 8;
-    /// Set the domain's guarantees and limits (ADR 0096).
-    pub const CONFIGURE: u8 = 16;
-    pub const ALL: u8 = READ | CREATE | SPAWN | DESTROY | CONFIGURE;
-    /// The rights a task receives for its own domain: it may use and divide
-    /// it, but not destroy it.
-    pub const MEMBER: u8 = READ | CREATE | SPAWN;
-}
-
 /// One generation of one domain slot. A destroyed domain's identifiers stay
-/// stale even after its slot is reused.
+/// stale even after its slot is reused, because every new domain takes the
+/// next value of one 32-bit generation counter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Id {
-    index: u8,
+    index: u16,
     generation: u32,
 }
 
@@ -102,55 +112,155 @@ impl Id {
 pub enum Error {
     /// The domain no longer exists.
     Stale,
-    /// The domain table is full.
+    /// Every domain slot is in use.
     Full,
     /// The root and the system domain cannot be destroyed.
     Permanent,
+    /// The new domain would be deeper than [`MAX_DEPTH`].
+    Depth,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Node {
-    parent: usize,
-    generation: u32,
+/// Why a request for a resource, or a setting, was refused (ADR 0096).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuotaError {
+    /// A guarantee above its limit.
+    Invalid,
+    /// The domain or a domain above it would pass its limit.
+    Limit,
+    /// No free unit is left outside the unused guarantees of others.
+    Unavailable,
+    /// The parent cannot back the setting, or it is below what the domain
+    /// or its children already hold.
+    Overcommit,
 }
 
-/// The domain tree.
-#[derive(Clone, Debug)]
-pub struct Domains {
-    nodes: [Option<Node>; MAX_DOMAINS],
-    generations: [u32; MAX_DOMAINS],
+const NONE: u16 = u16::MAX;
+
+/// One domain's account of one resource.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Account {
+    /// Units charged to the domain itself.
+    own: u64,
+    /// Units charged to the domain and every live domain below it.
+    total: u64,
+    guarantee: u64,
+    limit: u64,
+    /// The guarantees of the live children.
+    carved: u64,
+    /// What the live children use beyond their guarantees.
+    spilled: u64,
+    /// What this domain and its subtree use beyond its guarantee, which
+    /// falls to the parent.
+    spill: u64,
+    /// The part of its guarantee that nothing uses.
+    unused: u64,
+    /// The unused guarantees of every live domain strictly below it.
+    reserved_below: u64,
 }
 
-impl Default for Domains {
-    fn default() -> Self {
-        Self::new()
+impl Account {
+    /// The spill and unused part for a demand of `own + spilled` against
+    /// the part of the guarantee not carved out for children.
+    fn split(&self, own: u64, spilled: u64) -> (u64, u64) {
+        let demand = own + spilled;
+        let pool = self.guarantee - self.carved;
+        (demand.saturating_sub(pool), pool.saturating_sub(demand))
     }
 }
 
-impl Domains {
-    /// The root and the system domain.
-    pub const fn new() -> Self {
-        let mut nodes = [None; MAX_DOMAINS];
-        nodes[ROOT] = Some(Node {
-            parent: ROOT,
-            generation: 1,
-        });
-        nodes[SYSTEM] = Some(Node {
-            parent: ROOT,
-            generation: 1,
-        });
-        let mut generations = [0; MAX_DOMAINS];
-        generations[ROOT] = 1;
-        generations[SYSTEM] = 1;
-        Self { nodes, generations }
+/// One domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Record {
+    parent: u16,
+    first_child: u16,
+    next: u16,
+    previous: u16,
+    generation: u32,
+    depth: u8,
+    /// False from destroy until the record is freed.
+    live: bool,
+    accounts: [Account; RESOURCES],
+}
+
+/// Where the records live: slots `0..MAX_DOMAINS`, each empty or holding
+/// one record.
+pub trait Store {
+    fn get(&self, index: usize) -> Option<&Record>;
+    fn get_mut(&mut self, index: usize) -> Option<&mut Record>;
+    /// Fill the empty slot `index`.
+    fn put(&mut self, index: usize, record: Record);
+    /// Empty slot `index` and return its record.
+    fn take(&mut self, index: usize) -> Record;
+}
+
+/// The domain tree with its accounts.
+pub struct Domains<S> {
+    store: S,
+    next_generation: u32,
+    live: usize,
+    /// Units charged to every record, live or destroyed, per resource.
+    used: [u64; RESOURCES],
+}
+
+/// Add a signed change to a counter that must stay in range.
+fn adjust(value: &mut u64, delta: i128) {
+    *value = u64::try_from(i128::from(*value) + delta).expect("domain aggregate out of range");
+}
+
+fn difference(new: u64, old: u64) -> i128 {
+    i128::from(new) - i128::from(old)
+}
+
+impl<S: Store> Domains<S> {
+    /// The root and the system domain in `store`. Each resource's capacity
+    /// is the root's guarantee and limit. The system domain is guaranteed
+    /// `system` of each, and its limit is the capacity.
+    pub fn new(mut store: S, capacity: [u64; RESOURCES], system: [u64; RESOURCES]) -> Self {
+        let mut root = Record::new(ROOT, 0, 1);
+        let mut services = Record::new(ROOT, 1, 1);
+        for index in 0..RESOURCES {
+            assert!(system[index] <= capacity[index]);
+            root.accounts[index].guarantee = capacity[index];
+            root.accounts[index].limit = capacity[index];
+            root.accounts[index].carved = system[index];
+            root.accounts[index].reserved_below = system[index];
+            services.accounts[index].guarantee = system[index];
+            services.accounts[index].limit = capacity[index];
+            services.accounts[index].unused = system[index];
+        }
+        root.first_child = SYSTEM as u16;
+        store.put(ROOT, root);
+        store.put(SYSTEM, services);
+        Self {
+            store,
+            next_generation: 2,
+            live: 2,
+            used: [0; RESOURCES],
+        }
+    }
+
+    fn record(&self, index: usize) -> &Record {
+        self.store.get(index).expect("a domain record exists")
+    }
+
+    fn record_mut(&mut self, index: usize) -> &mut Record {
+        self.store.get_mut(index).expect("a domain record exists")
+    }
+
+    fn account(&self, resource: Resource, index: usize) -> &Account {
+        &self.record(index).accounts[resource.index()]
+    }
+
+    fn account_mut(&mut self, resource: Resource, index: usize) -> &mut Account {
+        &mut self.record_mut(index).accounts[resource.index()]
     }
 
     /// The live identifier of slot `index`.
     pub fn id(&self, index: usize) -> Option<Id> {
-        let node = self.nodes.get(index)?.as_ref()?;
+        let record = self.store.get(index).filter(|record| record.live)?;
         Some(Id {
-            index: index as u8,
-            generation: node.generation,
+            index: index as u16,
+            generation: record.generation,
         })
     }
 
@@ -158,49 +268,77 @@ impl Domains {
         self.id(id.index()) == Some(id)
     }
 
+    /// Whether slot `index` holds a live domain.
+    pub fn occupied(&self, index: usize) -> bool {
+        self.id(index).is_some()
+    }
+
+    /// Whether slot `index` holds a destroyed domain that is not yet freed.
+    pub fn removed(&self, index: usize) -> bool {
+        self.store.get(index).is_some_and(|record| !record.live)
+    }
+
+    /// Live domains, the root and the system domain included.
+    pub fn live(&self) -> usize {
+        self.live
+    }
+
     /// The parent of a live domain; the root is its own parent.
     pub fn parent(&self, id: Id) -> Result<Id, Error> {
-        let node = self.node(id)?;
+        let record = self.node(id)?;
         Ok(self
-            .id(node.parent)
+            .id(usize::from(record.parent))
             .expect("a live domain's parent is live"))
     }
 
-    /// The parent slot of live slot `index`; the root is its own parent.
+    /// The parent slot of the record in slot `index`; the root is its own
+    /// parent.
     pub fn parent_index(&self, index: usize) -> Option<usize> {
-        Some(self.nodes.get(index)?.as_ref()?.parent)
+        Some(usize::from(self.store.get(index)?.parent))
     }
 
-    /// Whether slot `index` holds a live domain.
-    pub fn occupied(&self, index: usize) -> bool {
-        self.nodes.get(index).is_some_and(Option::is_some)
+    /// The first empty slot, which a new domain can take.
+    pub fn free_index(&self) -> Option<usize> {
+        (SYSTEM + 1..MAX_DOMAINS).find(|&index| self.store.get(index).is_none())
     }
 
-    /// Create a child of `parent`.
-    pub fn create(&mut self, parent: Id) -> Result<Id, Error> {
-        self.node(parent)?;
-        let index = self
-            .nodes
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Full)?;
-        let generation = self.generations[index].wrapping_add(1).max(1);
-        self.generations[index] = generation;
-        self.nodes[index] = Some(Node {
-            parent: parent.index(),
-            generation,
-        });
+    /// Create a child of `parent` in the empty slot `index`, with no
+    /// guarantee and its parent's limits.
+    pub fn create(&mut self, parent: Id, index: usize) -> Result<Id, Error> {
+        let depth = self.node(parent)?.depth + 1;
+        if depth > MAX_DEPTH {
+            return Err(Error::Depth);
+        }
+        if index >= MAX_DOMAINS || self.store.get(index).is_some() {
+            return Err(Error::Full);
+        }
+        let generation = self.next_generation;
+        self.next_generation = generation.wrapping_add(1).max(2);
+        let parent_index = parent.index();
+        let mut record = Record::new(parent_index, depth, generation);
+        let above = self.record(parent_index);
+        for (account, parent) in record.accounts.iter_mut().zip(&above.accounts) {
+            account.limit = parent.limit;
+        }
+        let first = above.first_child;
+        record.next = first;
+        if first != NONE {
+            self.record_mut(usize::from(first)).previous = index as u16;
+        }
+        self.record_mut(parent_index).first_child = index as u16;
+        self.store.put(index, record);
+        self.live += 1;
         Ok(Id {
-            index: index as u8,
+            index: index as u16,
             generation,
         })
     }
 
-    /// Whether slot `index` is `ancestor` or below it.
+    /// Whether live slot `index` is `ancestor` or below it.
     pub fn within(&self, index: usize, ancestor: usize) -> bool {
         let mut current = index;
-        for _ in 0..MAX_DOMAINS {
-            let Some(node) = self.nodes.get(current).copied().flatten() else {
+        for _ in 0..=MAX_DEPTH {
+            let Some(record) = self.store.get(current).filter(|record| record.live) else {
                 return false;
             };
             if current == ancestor {
@@ -209,40 +347,386 @@ impl Domains {
             if current == ROOT {
                 return false;
             }
-            current = node.parent;
+            current = usize::from(record.parent);
         }
         false
     }
 
-    /// The slots of `id` and every domain below it, as a bit set.
-    pub fn subtree(&self, id: Id) -> Result<u32, Error> {
-        self.node(id)?;
-        Ok((0..MAX_DOMAINS)
-            .filter(|&index| self.within(index, id.index()))
-            .fold(0, |set, index| set | 1 << index))
+    /// The live children of slot `parent`.
+    pub fn children(&self, parent: usize) -> Children<'_, S> {
+        Children {
+            domains: self,
+            next: self
+                .store
+                .get(parent)
+                .map_or(NONE, |record| record.first_child),
+        }
     }
 
-    /// Remove `id` and every domain below it. Return the removed slots.
-    pub fn destroy(&mut self, id: Id) -> Result<u32, Error> {
+    /// Call `visit` for slot `top` and every domain below it, live or
+    /// destroyed with it.
+    pub fn walk(&self, top: usize, mut visit: impl FnMut(usize)) {
+        let mut current = Some(top);
+        while let Some(index) = current {
+            visit(index);
+            current = self.after(top, index);
+        }
+    }
+
+    /// The slot after `current` in a preorder walk of slot `top`'s subtree.
+    fn after(&self, top: usize, current: usize) -> Option<usize> {
+        let first = self.record(current).first_child;
+        if first != NONE {
+            return Some(usize::from(first));
+        }
+        let mut current = current;
+        loop {
+            if current == top {
+                return None;
+            }
+            let record = self.record(current);
+            if record.next != NONE {
+                return Some(usize::from(record.next));
+            }
+            current = usize::from(record.parent);
+        }
+    }
+
+    /// The domains in slot `top`'s subtree, `top` included.
+    pub fn subtree_len(&self, top: usize) -> usize {
+        let mut count = 0;
+        self.walk(top, |_| count += 1);
+        count
+    }
+
+    /// Destroy `id` and every domain below it. They stop being live at once
+    /// and leave their parent's aggregates; their records stay until
+    /// [`Self::free`] once their charges are returned. Return how many
+    /// domains were removed.
+    pub fn destroy(&mut self, id: Id) -> Result<usize, Error> {
         if matches!(id.index(), ROOT | SYSTEM) && self.is_live(id) {
             return Err(Error::Permanent);
         }
-        let removed = self.subtree(id)?;
-        for (index, node) in self.nodes.iter_mut().enumerate() {
-            if removed & 1 << index != 0 {
-                *node = None;
+        let record = *self.node(id)?;
+        let top = id.index();
+        let mut removed = 0;
+        let mut current = Some(top);
+        while let Some(index) = current {
+            self.record_mut(index).live = false;
+            removed += 1;
+            current = self.after(top, index);
+        }
+        self.live -= removed;
+        // Unlink the subtree from its parent's children.
+        let parent = usize::from(record.parent);
+        if record.previous == NONE {
+            self.record_mut(parent).first_child = record.next;
+        } else {
+            self.record_mut(usize::from(record.previous)).next = record.next;
+        }
+        if record.next != NONE {
+            self.record_mut(usize::from(record.next)).previous = record.previous;
+        }
+        let detached = self.record_mut(top);
+        detached.next = NONE;
+        detached.previous = NONE;
+        for resource in Resource::ALL {
+            let account = record.accounts[resource.index()];
+            let unused = account.unused + account.reserved_below;
+            let above = self.account_mut(resource, parent);
+            above.carved -= account.guarantee;
+            above.spilled -= account.spill;
+            let mut current = parent;
+            loop {
+                let above = self.account_mut(resource, current);
+                above.total -= account.total;
+                above.reserved_below -= unused;
+                if current == ROOT {
+                    break;
+                }
+                current = usize::from(self.record(current).parent);
             }
+            self.refresh(resource, parent);
         }
         Ok(removed)
     }
 
-    fn node(&self, id: Id) -> Result<Node, Error> {
-        self.nodes
+    /// A destroyed domain in slot `top`'s subtree with no children left.
+    pub fn removed_leaf(&self, top: usize) -> usize {
+        let mut current = top;
+        loop {
+            let record = self.record(current);
+            assert!(!record.live, "only destroyed domains are freed");
+            if record.first_child == NONE {
+                return current;
+            }
+            current = usize::from(record.first_child);
+        }
+    }
+
+    /// Free the destroyed, childless domain in slot `index`, whose charges
+    /// must all be returned, and return its record so that its slot can be
+    /// released.
+    pub fn free(&mut self, index: usize) -> Record {
+        let record = *self.record(index);
+        assert!(
+            !record.live && record.first_child == NONE,
+            "only a destroyed leaf is freed"
+        );
+        assert!(
+            record.accounts.iter().all(|account| account.own == 0),
+            "a destroyed domain kept a charge"
+        );
+        let parent = usize::from(record.parent);
+        if record.previous != NONE {
+            self.record_mut(usize::from(record.previous)).next = record.next;
+        } else if self.record(parent).first_child == index as u16 {
+            self.record_mut(parent).first_child = record.next;
+        }
+        if record.next != NONE {
+            self.record_mut(usize::from(record.next)).previous = record.previous;
+        }
+        self.store.take(index)
+    }
+
+    /// Recompute what slot `start` and every domain above it spill and
+    /// leave unused, after a change to `start`'s own units, guarantee or
+    /// carved guarantees.
+    fn refresh(&mut self, resource: Resource, start: usize) {
+        let mut current = start;
+        let mut unused_below = 0_i128;
+        let mut spill_below = 0_i128;
+        loop {
+            let account = self.account_mut(resource, current);
+            adjust(&mut account.reserved_below, unused_below);
+            adjust(&mut account.spilled, spill_below);
+            if current == ROOT {
+                return;
+            }
+            let (spill, unused) = account.split(account.own, account.spilled);
+            spill_below = difference(spill, account.spill);
+            unused_below += difference(unused, account.unused);
+            account.spill = spill;
+            account.unused = unused;
+            current = usize::from(self.record(current).parent);
+        }
+    }
+
+    /// Charge `units` of `resource` to slot `index`, live or destroyed.
+    /// The charge must have been admitted, or return units just returned.
+    pub fn charge(&mut self, resource: Resource, index: usize, units: u64) {
+        let account = self.account_mut(resource, index);
+        account.own = account
+            .own
+            .checked_add(units)
+            .expect("domain charge overflow");
+        self.used[resource.index()] += units;
+        self.propagate(resource, index, i128::from(units));
+    }
+
+    /// Return `units` of `resource` charged to slot `index`. Returning more
+    /// than was charged is an accounting error.
+    pub fn uncharge(&mut self, resource: Resource, index: usize, units: u64) {
+        let account = self.account_mut(resource, index);
+        account.own = account
+            .own
+            .checked_sub(units)
+            .expect("domain uncharged more units than it was charged");
+        self.used[resource.index()] -= units;
+        self.propagate(resource, index, -i128::from(units));
+    }
+
+    fn propagate(&mut self, resource: Resource, index: usize, delta: i128) {
+        if !self.record(index).live {
+            return;
+        }
+        let mut current = index;
+        loop {
+            adjust(&mut self.account_mut(resource, current).total, delta);
+            if current == ROOT {
+                break;
+            }
+            current = usize::from(self.record(current).parent);
+        }
+        self.refresh(resource, index);
+    }
+
+    /// Units of `resource` charged to slot `index` itself.
+    pub fn own(&self, resource: Resource, index: usize) -> u64 {
+        self.account(resource, index).own
+    }
+
+    /// Units of `resource` charged to live slot `index` and below it.
+    pub fn total(&self, resource: Resource, index: usize) -> u64 {
+        self.account(resource, index).total
+    }
+
+    /// Units of `resource` charged to every domain, destroyed ones not yet
+    /// freed included.
+    pub fn used(&self, resource: Resource) -> u64 {
+        self.used[resource.index()]
+    }
+
+    /// Units of `resource` that guarantees reserve and nobody uses.
+    pub fn reserved(&self, resource: Resource) -> u64 {
+        self.account(resource, ROOT).reserved_below
+    }
+
+    /// Every unit of `resource` the tree may hold.
+    pub fn capacity(&self, resource: Resource) -> u64 {
+        self.account(resource, ROOT).limit
+    }
+
+    pub fn guarantee(&self, resource: Resource, index: usize) -> u64 {
+        self.account(resource, index).guarantee
+    }
+
+    pub fn limit(&self, resource: Resource, index: usize) -> u64 {
+        self.account(resource, index).limit
+    }
+
+    /// Whether the units in use and the unused guarantees fit, with `extra`
+    /// more units charged to live slot `at`: below the capacity, and below
+    /// the limit of `at` and every domain above it whose limit is under the
+    /// capacity.
+    pub fn fits(&self, resource: Resource, at: usize, extra: u64) -> bool {
+        let capacity = self.capacity(resource);
+        let mut current = at;
+        let mut unused_below = 0_i128;
+        let mut spill_below = 0_i128;
+        loop {
+            let account = self.account(resource, current);
+            let mut reserved = account.reserved_below;
+            adjust(&mut reserved, unused_below);
+            if current == ROOT {
+                return self.used(resource) + extra + reserved <= capacity;
+            }
+            let own = account.own + if current == at { extra } else { 0 };
+            let mut spilled = account.spilled;
+            adjust(&mut spilled, spill_below);
+            let (spill, unused) = account.split(own, spilled);
+            if account.limit < capacity && account.total + extra + reserved + unused > account.limit
+            {
+                return false;
+            }
+            spill_below = difference(spill, account.spill);
+            unused_below += difference(unused, account.unused);
+            current = usize::from(self.record(current).parent);
+        }
+    }
+
+    /// Admit `units` more units of `resource` for live slot `index`: within
+    /// the limit of the domain and every domain above it, and either from
+    /// its own or an ancestor's unused guarantee or from units no guarantee
+    /// reserves.
+    pub fn admit(&self, resource: Resource, index: usize, units: u64) -> Result<(), QuotaError> {
+        // A limit at the capacity, such as the root's, bounds nothing that
+        // `fits` does not: a full tree has no unit left, rather than a
+        // domain at its limit.
+        let capacity = self.capacity(resource);
+        let mut current = index;
+        while current != ROOT {
+            let account = self.account(resource, current);
+            if account.limit < capacity && account.total + units > account.limit {
+                return Err(QuotaError::Limit);
+            }
+            current = usize::from(self.record(current).parent);
+        }
+        if self.fits(resource, index, units) {
+            Ok(())
+        } else {
+            Err(QuotaError::Unavailable)
+        }
+    }
+
+    /// Set live slot `index`'s guarantee and limit of `resource`. The
+    /// guarantee must come out of the parent's uncarved guarantee and be
+    /// backed by units that are free now. The limit may not pass the
+    /// parent's, fall below a child's or fall below what the subtree holds.
+    pub fn configure(
+        &mut self,
+        resource: Resource,
+        index: usize,
+        guarantee: u64,
+        limit: u64,
+    ) -> Result<(), QuotaError> {
+        assert!(index != ROOT, "the root's quotas are the capacity");
+        if guarantee > limit {
+            return Err(QuotaError::Invalid);
+        }
+        let parent = usize::from(self.record(index).parent);
+        let above = *self.account(resource, parent);
+        let account = *self.account(resource, index);
+        let siblings = above.carved - account.guarantee;
+        if limit > above.limit
+            || siblings + guarantee > above.guarantee
+            || account.carved > guarantee
+            || self
+                .children(index)
+                .any(|child| self.limit(resource, child) > limit)
+            || account.total > limit
+        {
+            return Err(QuotaError::Overcommit);
+        }
+        self.set(resource, index, guarantee, limit);
+        if !self.fits(resource, index, 0) {
+            self.set(resource, index, account.guarantee, account.limit);
+            return Err(QuotaError::Overcommit);
+        }
+        Ok(())
+    }
+
+    fn set(&mut self, resource: Resource, index: usize, guarantee: u64, limit: u64) {
+        let parent = usize::from(self.record(index).parent);
+        let account = self.account_mut(resource, index);
+        let old = account.guarantee;
+        account.guarantee = guarantee;
+        account.limit = limit;
+        let above = self.account_mut(resource, parent);
+        above.carved = above.carved - old + guarantee;
+        self.refresh(resource, index);
+        self.refresh(resource, parent);
+    }
+
+    fn node(&self, id: Id) -> Result<&Record, Error> {
+        self.store
             .get(id.index())
-            .copied()
-            .flatten()
-            .filter(|node| node.generation == id.generation)
+            .filter(|record| record.live && record.generation == id.generation)
             .ok_or(Error::Stale)
+    }
+}
+
+impl Record {
+    fn new(parent: usize, depth: u8, generation: u32) -> Self {
+        Self {
+            parent: parent as u16,
+            first_child: NONE,
+            next: NONE,
+            previous: NONE,
+            generation,
+            depth,
+            live: true,
+            accounts: [Account::default(); RESOURCES],
+        }
+    }
+}
+
+/// The live children of one domain.
+pub struct Children<'a, S> {
+    domains: &'a Domains<S>,
+    next: u16,
+}
+
+impl<S: Store> Iterator for Children<'_, S> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.next == NONE {
+            return None;
+        }
+        let index = usize::from(self.next);
+        self.next = self.domains.record(index).next;
+        Some(index)
     }
 }
 
@@ -286,9 +770,9 @@ impl Capabilities {
 
     /// The live domain in `slot` if its capability has every right in
     /// `needed`.
-    pub fn check(
+    pub fn check<S: Store>(
         &self,
-        domains: &Domains,
+        domains: &Domains<S>,
         slot: u64,
         needed: u8,
     ) -> Result<Capability, CapabilityError> {
@@ -305,9 +789,9 @@ impl Capabilities {
     }
 
     /// Store a capability in the first free or stale slot.
-    pub fn insert(
+    pub fn insert<S: Store>(
         &mut self,
-        domains: &Domains,
+        domains: &Domains<S>,
         capability: Capability,
     ) -> Result<usize, CapabilityError> {
         let slot = self
@@ -328,240 +812,4 @@ impl Capabilities {
             *entry = None;
         }
     }
-}
-
-/// Units of one resource charged to each domain slot, without its children
-/// (ADR 0095, ADR 0097).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Ledger {
-    units: [u64; MAX_DOMAINS],
-}
-
-impl Ledger {
-    pub const fn new() -> Self {
-        Self {
-            units: [0; MAX_DOMAINS],
-        }
-    }
-
-    /// Charge `units` to domain slot `index`.
-    pub fn charge(&mut self, index: usize, units: u64) {
-        self.units[index] = self.units[index]
-            .checked_add(units)
-            .expect("domain charge overflow");
-    }
-
-    /// Return `units` charged to domain slot `index`. Returning more than
-    /// was charged is an accounting error.
-    pub fn uncharge(&mut self, index: usize, units: u64) {
-        self.units[index] = self.units[index]
-            .checked_sub(units)
-            .expect("domain uncharged more units than it was charged");
-    }
-
-    /// Units charged to domain slot `index` itself.
-    pub fn own(&self, index: usize) -> u64 {
-        self.units[index]
-    }
-
-    /// Units charged to the domain slots in `set`.
-    pub fn total(&self, set: u32) -> u64 {
-        (0..MAX_DOMAINS)
-            .filter(|index| set & 1 << index != 0)
-            .map(|index| self.units[index])
-            .sum()
-    }
-}
-
-/// Why a request for a resource, or a setting, was refused (ADR 0096).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum QuotaError {
-    /// A guarantee above its limit.
-    Invalid,
-    /// The domain or a domain above it would pass its limit.
-    Limit,
-    /// No free unit is left outside the unused guarantees of others.
-    Unavailable,
-    /// The parent cannot back the setting, or it is below what the domain
-    /// or its children already hold.
-    Overcommit,
-}
-
-/// Guarantees and limits of one resource for each domain slot (ADR 0096):
-/// frames for memory, entries for a kernel table (ADR 0097).
-///
-/// The root's guarantee and limit are the capacity: every unit the domain
-/// tree may hold. A domain's children's guarantees are carved out of its
-/// own and never sum above it. Units that guarantees reserve and nobody
-/// uses yet stay free for their domain, so the kernel admits a charge
-/// only while the units in use and the unused reservations fit in the
-/// capacity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Quotas {
-    guarantee: [u64; MAX_DOMAINS],
-    limit: [u64; MAX_DOMAINS],
-}
-
-impl Quotas {
-    /// The quotas of a new tree with `capacity` units, whose system
-    /// domain is guaranteed `system` of them.
-    pub const fn new(capacity: u64, system: u64) -> Self {
-        assert!(system <= capacity);
-        let mut guarantee = [0; MAX_DOMAINS];
-        let mut limit = [0; MAX_DOMAINS];
-        guarantee[ROOT] = capacity;
-        limit[ROOT] = capacity;
-        guarantee[SYSTEM] = system;
-        limit[SYSTEM] = capacity;
-        Self { guarantee, limit }
-    }
-
-    /// Every unit the tree may hold.
-    pub fn capacity(&self) -> u64 {
-        self.limit[ROOT]
-    }
-
-    pub fn guarantee(&self, index: usize) -> u64 {
-        self.guarantee[index]
-    }
-
-    pub fn limit(&self, index: usize) -> u64 {
-        self.limit[index]
-    }
-
-    /// Give the new domain in slot `index` no guarantee and its parent's
-    /// limit.
-    pub fn adopt(&mut self, tree: &Domains, index: usize) {
-        let parent = tree.parent_index(index).expect("an adopted domain is live");
-        self.guarantee[index] = 0;
-        self.limit[index] = self.limit[parent];
-    }
-
-    /// The units that guarantees reserve and their domains do not use,
-    /// with `extra` units charged to slot `at`.
-    pub fn reserved(&self, tree: &Domains, ledger: &Ledger, at: usize, extra: u64) -> u64 {
-        let mut unused = 0;
-        for child in children(tree, ROOT) {
-            self.spill(tree, ledger, child, at, extra, &mut unused);
-        }
-        unused
-    }
-
-    /// The units that slot `index` and its subtree use beyond what their
-    /// guarantees cover, which fall to the parent. Adds the unused part of
-    /// each guarantee to `unused`.
-    fn spill(
-        &self,
-        tree: &Domains,
-        ledger: &Ledger,
-        index: usize,
-        at: usize,
-        extra: u64,
-        unused: &mut u64,
-    ) -> u64 {
-        let mut carved = 0;
-        let mut demand = ledger.own(index) + if index == at { extra } else { 0 };
-        for child in children(tree, index) {
-            carved += self.guarantee[child];
-            demand += self.spill(tree, ledger, child, at, extra, unused);
-        }
-        // The part of the guarantee not carved out for children covers the
-        // domain's own units and what its children spill.
-        let pool = self.guarantee[index] - carved;
-        *unused += pool.saturating_sub(demand);
-        demand.saturating_sub(pool)
-    }
-
-    /// Whether the units in use and the unused reservations fit.
-    pub fn fits(&self, tree: &Domains, ledger: &Ledger, at: usize, extra: u64) -> bool {
-        ledger.total(u32::MAX) + extra + self.reserved(tree, ledger, at, extra) <= self.capacity()
-    }
-
-    /// Admit `units` more units for slot `index`: within the limit of the
-    /// domain and every domain above it, and either from its own or an
-    /// ancestor's unused guarantee or from units no guarantee reserves.
-    pub fn admit(
-        &self,
-        tree: &Domains,
-        ledger: &Ledger,
-        index: usize,
-        units: u64,
-    ) -> Result<(), QuotaError> {
-        // A limit at the capacity, such as the root's, bounds nothing that
-        // `fits` does not: a full tree has no unit left, rather than a
-        // domain at its limit.
-        let mut current = index;
-        for _ in 0..MAX_DOMAINS {
-            if current == ROOT {
-                break;
-            }
-            let id = tree.id(current).expect("a charged domain is live");
-            let set = tree.subtree(id).expect("a live domain has a subtree");
-            let limit = self.limit[current];
-            if limit < self.capacity() && ledger.total(set) + units > limit {
-                return Err(QuotaError::Limit);
-            }
-            current = tree
-                .parent_index(current)
-                .expect("a live domain has a parent");
-        }
-        if self.fits(tree, ledger, index, units) {
-            Ok(())
-        } else {
-            Err(QuotaError::Unavailable)
-        }
-    }
-
-    /// Set slot `index`'s guarantee and limit. The guarantee must come out
-    /// of the parent's uncarved guarantee and be backed by units that are
-    /// free now. The limit may not pass the parent's, fall below a child's
-    /// or fall below what the subtree holds.
-    pub fn configure(
-        &mut self,
-        tree: &Domains,
-        ledger: &Ledger,
-        index: usize,
-        guarantee: u64,
-        limit: u64,
-    ) -> Result<(), QuotaError> {
-        assert!(index != ROOT, "the root's quotas are the capacity");
-        if guarantee > limit {
-            return Err(QuotaError::Invalid);
-        }
-        let parent = tree
-            .parent_index(index)
-            .expect("a configured domain is live");
-        let siblings: u64 = children(tree, parent)
-            .filter(|&child| child != index)
-            .map(|child| self.guarantee[child])
-            .sum();
-        let carved: u64 = children(tree, index)
-            .map(|child| self.guarantee[child])
-            .sum();
-        let id = tree.id(index).expect("a configured domain is live");
-        let held = ledger.total(tree.subtree(id).expect("a live domain has a subtree"));
-        if limit > self.limit[parent]
-            || siblings + guarantee > self.guarantee[parent]
-            || carved > guarantee
-            || children(tree, index).any(|child| self.limit[child] > limit)
-            || held > limit
-        {
-            return Err(QuotaError::Overcommit);
-        }
-        let old = *self;
-        self.guarantee[index] = guarantee;
-        self.limit[index] = limit;
-        if !self.fits(tree, ledger, index, 0) {
-            *self = old;
-            return Err(QuotaError::Overcommit);
-        }
-        Ok(())
-    }
-}
-
-/// The live children of slot `parent`.
-fn children(tree: &Domains, parent: usize) -> impl Iterator<Item = usize> + '_ {
-    (0..MAX_DOMAINS).filter(move |&index| {
-        index != ROOT && tree.parent_index(index) == Some(parent) && tree.occupied(index)
-    })
 }

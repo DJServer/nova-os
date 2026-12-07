@@ -1278,8 +1278,10 @@ pub fn terminal_trap(
     {
         let slot = &raw mut RUNTIME;
         // SAFETY: Final retirement cleared every task and IRQs remain masked.
-        let runtime = unsafe { (&mut *slot).take() }.expect("missing retired program");
-        runtime.domains.assert_empty();
+        let mut runtime = unsafe { (&mut *slot).take() }.expect("missing retired program");
+        // The domains it left go, with their record pages, before the frame
+        // count is checked.
+        runtime.domains.finish(&mut runtime.programs);
         assert_eq!(
             runtime.programs.allocator.recycled_frames(),
             runtime.expected_returned_frames

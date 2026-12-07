@@ -1,9 +1,10 @@
-//! Milestones 094 to 097: run the resource-domain supervisor from the boot
+//! Milestones 094 to 099: run the resource-domain supervisor from the boot
 //! console and check the domain tree, spawns into domains, cancellation at
 //! teardown, stale capabilities, a tenant confined to its own domain, the
 //! frames charged to each domain, a victim's memory guarantee against an
-//! adversary that takes every other frame, and the same for task slots and
-//! domain table entries.
+//! adversary that takes every other frame, the same for task slots and
+//! domains inside a limited pool, a tree that grows until its record pages
+//! fill memory, and the depth limit.
 
 use std::path::Path;
 
@@ -68,60 +69,91 @@ fn verify(trace: &str) -> Result<()> {
             "Domains: the tree holds at most 48 frames.",
             "Domain configure refused: frames guarantee=21 limit=20 status=12",
             "Domain configure: id=2 frames guarantee=20 limit=20",
-            "Domain configure refused: frames guarantee=19 limit=48 status=40",
+            "Domain configure refused: frames guarantee=17 limit=48 status=40",
             "Domain configure refused: frames guarantee=0 limit=49 status=40",
-            "Domains: the victim is guaranteed 20 frames; 18 remain to guarantee.",
+            "Domains: the victim is guaranteed 20 frames; 16 remain to guarantee.",
             "Domain spawn: task=5 domain=3",
-            "Domains: the adversary holds 18 frames; only the victim's guarantee is free.",
+            "Domains: the adversary holds 16 frames; only the victim's guarantee is free.",
             "Domain spawn: task=6 domain=2",
             "Domains: the victim allocated its guarantee of 20 frames, then met its limit.",
             "Task child: id=6 exited",
             "Task cancel: id=5",
-            "Domain destroy: id=3 domains=1 tasks=1 frames=18",
+            "Domain destroy: id=3 domains=1 tasks=1 frames=16",
             "Domain destroy: id=2 domains=1 tasks=0 frames=0",
-            "Domain configure: id=2 frames guarantee=38 limit=48",
+            "Domain configure: id=2 frames guarantee=37 limit=48",
             "Domains: teardown returned every guarantee.",
-            "Domains: the tree holds at most 3 tasks and 6 domains.",
+            "Domains: the tree holds at most 3 tasks and 1022 domains.",
             "Domain create: id=2 parent=0 task=1",
-            "Domain create: id=3 parent=0 task=1",
-            "Domain configure: id=2 tasks guarantee=1 limit=1",
-            "Domain configure: id=2 domains guarantee=2 limit=2",
-            "Domain configure: id=2 grants guarantee=0 limit=0",
-            "Domain configure refused: tasks guarantee=2 limit=3 status=40",
+            "Domain configure: id=2 tasks guarantee=1 limit=3",
+            "Domain configure: id=2 domains guarantee=2 limit=6",
+            "Domain create: id=3 parent=2 task=1",
+            "Domain create: id=4 parent=2 task=1",
+            "Domain configure: id=3 tasks guarantee=1 limit=1",
+            "Domain configure: id=3 domains guarantee=2 limit=2",
+            "Domain configure: id=3 grants guarantee=0 limit=0",
+            "Domain configure refused: tasks guarantee=1 limit=3 status=40",
             "Domains: the victim is guaranteed 1 task and 2 domains.",
-            "Domain spawn: task=7 domain=3",
-            "Domain create: id=4 parent=3 ",
-            "Domain create: id=5 parent=3 ",
-            "Domains: the adversary created 2 subdomains before the table refused.",
+            "Domain spawn: task=7 domain=4",
+            "Domain create: id=5 parent=4 ",
+            "Domain create: id=6 parent=4 ",
+            "Domains: the adversary created 2 subdomains before the pool refused.",
             "Task child: id=7 exited",
-            "Domains: the adversary holds 2 subdomains; 2 domain entries stay free.",
-            "Domain spawn: task=8 domain=3",
+            "Domains: the adversary holds 2 subdomains; the pool holds 4 of 6.",
+            "Domain spawn: task=8 domain=4",
             "Buffer create: ",
             "Buffer grant: id=8 ",
-            "Domain spawn: task=9 domain=2",
-            "Domain create: id=6 parent=2 ",
-            "Domain create: id=7 parent=2 ",
+            "Domain spawn: task=9 domain=3",
+            "Domain create: id=7 parent=3 ",
+            "Domain create: id=8 parent=3 ",
             "Domains: the victim created its 2 guaranteed subdomains, then met its limit.",
             "Task child: id=9 exited",
-            "Domain spawn: task=10 domain=2",
+            "Domain spawn: task=10 domain=3",
             "Domains: the victim holds its task and 2 domains; its grant limit holds.",
             "Buffer release: id=8 ",
             "Task cancel: id=8",
-            "Domain destroy: id=3 domains=3 tasks=1 ",
+            "Domain destroy: id=4 domains=3 tasks=1 frames=12",
             "Task cancel: id=10",
-            "Domain destroy: id=2 domains=3 tasks=1 ",
+            "Domain destroy: id=3 domains=3 tasks=1 frames=12",
+            "Domain destroy: id=2 domains=1 tasks=0 frames=0",
             "Buffer destroy: ",
             "Domains: teardown returned every task slot, domain entry and grant.",
+            "Domain create: id=2 parent=0 task=1",
+            "Domain create: id=3 parent=2 task=1",
+            "Domain create: id=39 parent=2 task=1",
+            "Domains: one tenant holds 38 domains in 37 record frames; the tree holds 48 of 48 frames.",
+            "Domain destroy: id=2 domains=38 tasks=0 frames=37",
+            "Domains: teardown returned 38 domains and their record frames.",
+            "Domain create: id=2 parent=0 task=1",
+            "Domain create: id=3 parent=2 task=1",
+            "Domain create: id=4 parent=3 task=1",
+            "Domain create: id=9 parent=8 task=1",
+            "Domains: a chain of 8 domains below the root cannot grow deeper.",
+            "Domain destroy: id=2 domains=8 tasks=0 frames=7",
             "Domains: root holds ",
         ],
     )?;
-    // Only the victim's guaranteed entries stopped the adversary: no other
-    // domain was created between its last subdomain and the victim's.
+    // Only the victim's guaranteed domains stopped the adversary: it
+    // created exactly the two the pool had left.
     let (_, objects) = trace
         .split_once("Domains: teardown returned every guarantee.")
         .ok_or("missing the object phase")?;
-    if objects.contains("Domain create: id=6 parent=3 ") {
-        return Err("the adversary took a domain entry the victim was guaranteed".into());
+    let (pool, after) = objects
+        .split_once("Domains: teardown returned every task slot, domain entry and grant.")
+        .ok_or("missing the scale phase")?;
+    let bred = pool
+        .lines()
+        .filter(|line| line.starts_with("Domain create: ") && line.contains(" parent=4 "))
+        .count();
+    if bred != 2 {
+        return Err(format!("the adversary created {bred} subdomains, not 2").into());
+    }
+    // The scale tenant's domains fill every free frame, one record each,
+    // each a child of the tenant.
+    let (scale, _) = after
+        .split_once("Domains: teardown returned 38 domains")
+        .ok_or("missing the scale teardown")?;
+    if scale.matches(" parent=2 task=1").count() != 37 {
+        return Err("the scale tenant did not hold 37 children".into());
     }
     in_order(
         trace,
@@ -148,7 +180,7 @@ fn verify(trace: &str) -> Result<()> {
         trace,
         &[
             "Domain spawn: task=5 domain=3",
-            "Domains: the adversary grew 8 heap pages before memory ran out.",
+            "Domains: the adversary grew 6 heap pages before memory ran out.",
             "Task cancel: id=5",
         ],
     )?;
@@ -177,7 +209,8 @@ fn verify_frames(trace: &str) -> Result<()> {
     let tenant_a = reported(trace, "Domains: tenant A holds ", " frames.")?;
     let destroyed_a = number_after(trace, "Domain destroy: id=2 domains=2 ", "frames=")?;
     let reclaimed_a = number_after(trace, "Task 2 reclaim: ", " frames=")?;
-    if tenant_a == 0 || destroyed_a != tenant_a || reclaimed_a != tenant_a {
+    // Tenant A also holds the record page of its subdomain A1 (ADR 0099).
+    if reclaimed_a == 0 || destroyed_a != tenant_a || reclaimed_a + 1 != tenant_a {
         return Err(format!(
             "tenant A held {tenant_a} frames, its teardown {destroyed_a} and its task {reclaimed_a}"
         )
@@ -198,7 +231,7 @@ fn verify_frames(trace: &str) -> Result<()> {
         .rfind("Task 2 reclaim: ")
         .ok_or("missing tenant C's reclaim")?;
     let reclaimed_c = number_after(&before_c[reclaim_c..], "Task 2 reclaim: ", " frames=")?;
-    if tenant_c != tenant_a + 3 || destroyed_c != tenant_c || reclaimed_c != tenant_c {
+    if tenant_c != reclaimed_a + 3 || destroyed_c != tenant_c || reclaimed_c != tenant_c {
         return Err(format!(
             "tenant C held {tenant_c} frames, its teardown {destroyed_c} and its task {reclaimed_c}"
         )

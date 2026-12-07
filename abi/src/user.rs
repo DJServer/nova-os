@@ -108,8 +108,8 @@ pub const TASK_DOMAIN_DESTROY: u64 = 54;
 /// slot RDI, with the argument text at RSI of RDX bytes. Return its task ID.
 pub const TASK_DOMAIN_SPAWN: u64 = 55;
 /// Return the live tasks in the domain in capability slot RDI and below it,
-/// with the domains in that subtree in bits 7–0 of the auxiliary value and
-/// the capability's rights in bits 15–8.
+/// with the capability's rights in bits 7–0 of the auxiliary value and the
+/// domains in that subtree in bits 63–8 (ADR 0099).
 pub const TASK_DOMAIN_QUERY: u64 = 56;
 /// Return the units of one resource charged to the domain in capability
 /// slot RDI and below it, with the units charged to that domain itself in
@@ -125,6 +125,9 @@ pub const TASK_DOMAIN_CONFIGURE: u64 = 58;
 /// RDI, encoded as for TASK_DOMAIN_MEMORY, with its limit in the auxiliary
 /// value. See ADR 0096 and ADR 0097.
 pub const TASK_DOMAIN_QUOTAS: u64 = 59;
+/// Empty the caller's capability slot RDI without destroying its domain.
+/// See ADR 0099.
+pub const TASK_DOMAIN_RELEASE: u64 = 60;
 pub const STAGE_BEGIN: u64 = 0;
 pub const STAGE_WRITE: u64 = 1;
 pub const STAGE_COMMIT: u64 = 2;

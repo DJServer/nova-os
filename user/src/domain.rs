@@ -56,6 +56,11 @@ pub fn create(slot: u64) -> Result<(u64, u64), u64> {
     result(control(TASK_DOMAIN_CREATE, slot, 0, 0))
 }
 
+/// Empty capability slot `slot` without destroying its domain (ADR 0099).
+pub fn release(slot: u64) -> Result<(), u64> {
+    result(control(user::TASK_DOMAIN_RELEASE, slot, 0, 0)).map(|_| ())
+}
+
 /// Destroy the domain in `slot` with everything below it. Return the tasks
 /// cancelled and the domains removed.
 pub fn destroy(slot: u64) -> Result<(u64, u64), u64> {
@@ -67,8 +72,8 @@ pub fn query(slot: u64) -> Result<Usage, u64> {
     let (tasks, detail) = result(control(TASK_DOMAIN_QUERY, slot, 0, 0))?;
     Ok(Usage {
         tasks,
-        domains: detail & 0xff,
-        rights: (detail >> 8) as u8,
+        domains: detail >> 8,
+        rights: detail as u8,
     })
 }
 

@@ -1,9 +1,64 @@
 use nova_abi::domains::{
-    Capabilities, Capability, CapabilityError, Domains, Error, MAX_DOMAINS, ROOT, SLOTS, SYSTEM,
-    rights,
+    Capabilities, Capability, CapabilityError, Domains, Error, Id, MAX_DEPTH, MAX_DOMAINS,
+    QuotaError, RESOURCES, ROOT, Record, Resource, SLOTS, SYSTEM, Store, rights,
 };
 
-fn all(domains: &Domains, index: usize) -> Capability {
+/// Records in a vector, as the kernel keeps them in pages.
+struct Records(Vec<Option<Record>>);
+
+impl Store for Records {
+    fn get(&self, index: usize) -> Option<&Record> {
+        self.0.get(index)?.as_ref()
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut Record> {
+        self.0.get_mut(index)?.as_mut()
+    }
+
+    fn put(&mut self, index: usize, record: Record) {
+        assert!(self.0[index].replace(record).is_none());
+    }
+
+    fn take(&mut self, index: usize) -> Record {
+        self.0[index].take().unwrap()
+    }
+}
+
+type Tree = Domains<Records>;
+
+/// A tree whose every resource has `capacity` units, `system` of them
+/// guaranteed to the system domain.
+fn tree_of(capacity: u64, system: u64) -> Tree {
+    Domains::new(
+        Records(vec![None; MAX_DOMAINS]),
+        [capacity; RESOURCES],
+        [system; RESOURCES],
+    )
+}
+
+fn tree() -> Tree {
+    tree_of(48, 0)
+}
+
+fn create(domains: &mut Tree, parent: usize) -> Id {
+    let index = domains.free_index().unwrap();
+    domains.create(domains.id(parent).unwrap(), index).unwrap()
+}
+
+/// Destroy `id` and free every record below it, as the kernel does once
+/// the charges are returned.
+fn remove(domains: &mut Tree, id: Id) -> usize {
+    let removed = domains.destroy(id).unwrap();
+    loop {
+        let leaf = domains.removed_leaf(id.index());
+        domains.free(leaf);
+        if leaf == id.index() {
+            return removed;
+        }
+    }
+}
+
+fn all(domains: &Tree, index: usize) -> Capability {
     Capability {
         domain: domains.id(index).unwrap(),
         rights: rights::ALL,
@@ -12,54 +67,67 @@ fn all(domains: &Domains, index: usize) -> Capability {
 
 #[test]
 fn the_tree_starts_with_the_root_and_the_system_domain() {
-    let domains = Domains::new();
+    let domains = tree();
     let root = domains.id(ROOT).unwrap();
     let system = domains.id(SYSTEM).unwrap();
     assert_eq!(domains.parent(system), Ok(root));
     assert_eq!(domains.parent(root), Ok(root));
     assert!(domains.within(SYSTEM, ROOT));
     assert!(!domains.within(ROOT, SYSTEM));
-    assert_eq!(domains.subtree(root), Ok(0b11));
+    assert_eq!(domains.subtree_len(ROOT), 2);
+    assert_eq!(domains.children(ROOT).collect::<Vec<_>>(), [SYSTEM]);
+    assert_eq!(domains.live(), 2);
     assert!(domains.id(2).is_none());
 }
 
 #[test]
 fn destroying_a_domain_removes_its_subtree_only() {
-    let mut domains = Domains::new();
-    let root = domains.id(ROOT).unwrap();
-    let a = domains.create(root).unwrap();
-    let b = domains.create(root).unwrap();
-    let a1 = domains.create(a).unwrap();
-    let a2 = domains.create(a1).unwrap();
+    let mut domains = tree();
+    let a = create(&mut domains, ROOT);
+    let b = create(&mut domains, ROOT);
+    let a1 = create(&mut domains, a.index());
+    let a2 = create(&mut domains, a1.index());
     assert!(domains.within(a2.index(), a.index()));
     assert!(!domains.within(b.index(), a.index()));
-    let removed = domains.destroy(a).unwrap();
-    assert_eq!(removed, 1 << a.index() | 1 << a1.index() | 1 << a2.index());
+    assert_eq!(domains.destroy(a), Ok(3));
     for id in [a, a1, a2] {
         assert!(!domains.is_live(id));
-        assert_eq!(domains.subtree(id), Err(Error::Stale));
+        assert!(domains.removed(id.index()));
         assert_eq!(domains.destroy(id), Err(Error::Stale));
     }
+    // Destroyed records keep their slots until they are freed.
+    assert_eq!(domains.live(), 3);
+    assert!(domains.free_index() != Some(a.index()));
+    let mut freed = Vec::new();
+    loop {
+        let leaf = domains.removed_leaf(a.index());
+        domains.free(leaf);
+        freed.push(leaf);
+        if leaf == a.index() {
+            break;
+        }
+    }
+    assert_eq!(freed, [a2.index(), a1.index(), a.index()]);
     assert!(domains.is_live(b));
-    assert_eq!(domains.parent(b), Ok(root));
+    assert_eq!(domains.parent(b), Ok(domains.id(ROOT).unwrap()));
+    assert_eq!(domains.subtree_len(ROOT), 3);
 }
 
 #[test]
 fn reused_slots_get_new_generations() {
-    let mut domains = Domains::new();
-    let root = domains.id(ROOT).unwrap();
-    let first = domains.create(root).unwrap();
-    domains.destroy(first).unwrap();
-    let second = domains.create(root).unwrap();
+    let mut domains = tree();
+    let first = create(&mut domains, ROOT);
+    remove(&mut domains, first);
+    let second = create(&mut domains, ROOT);
     assert_eq!(first.index(), second.index());
     assert_ne!(first, second);
     assert!(!domains.is_live(first) && domains.is_live(second));
-    assert_eq!(domains.create(first), Err(Error::Stale));
+    assert_eq!(domains.create(first, 9), Err(Error::Stale));
 }
 
 #[test]
 fn the_root_and_the_system_domain_are_permanent() {
-    let mut domains = Domains::new();
+    let mut domains = tree();
     for index in [ROOT, SYSTEM] {
         let id = domains.id(index).unwrap();
         assert_eq!(domains.destroy(id), Err(Error::Permanent));
@@ -68,20 +136,38 @@ fn the_root_and_the_system_domain_are_permanent() {
 }
 
 #[test]
-fn the_table_is_bounded() {
-    let mut domains = Domains::new();
+fn the_tree_holds_the_design_ceiling() {
+    let mut domains = tree();
+    let tenants: Vec<Id> = (2..MAX_DOMAINS)
+        .map(|_| create(&mut domains, ROOT))
+        .collect();
+    assert_eq!(domains.live(), MAX_DOMAINS);
+    assert_eq!(domains.free_index(), None);
     let root = domains.id(ROOT).unwrap();
-    for _ in 2..MAX_DOMAINS {
-        domains.create(root).unwrap();
+    assert_eq!(domains.create(root, 5), Err(Error::Full));
+    assert_eq!(domains.children(ROOT).count(), MAX_DOMAINS - 1);
+    // Destroying one in the middle of the children list keeps the others.
+    remove(&mut domains, tenants[500]);
+    assert_eq!(domains.children(ROOT).count(), MAX_DOMAINS - 2);
+    assert_eq!(domains.subtree_len(ROOT), MAX_DOMAINS - 1);
+}
+
+#[test]
+fn the_tree_is_at_most_eight_deep() {
+    let mut domains = tree();
+    let mut current = ROOT;
+    for _ in 0..MAX_DEPTH {
+        current = create(&mut domains, current).index();
     }
-    assert_eq!(domains.create(root), Err(Error::Full));
+    let deepest = domains.id(current).unwrap();
+    assert_eq!(domains.create(deepest, 100), Err(Error::Depth));
+    assert!(domains.within(current, ROOT));
 }
 
 #[test]
 fn capabilities_check_slots_rights_and_liveness() {
-    let mut domains = Domains::new();
-    let root = domains.id(ROOT).unwrap();
-    let tenant = domains.create(root).unwrap();
+    let mut domains = tree();
+    let tenant = create(&mut domains, ROOT);
     let mut table = Capabilities::with(Capability {
         domain: tenant,
         rights: rights::MEMBER,
@@ -103,7 +189,7 @@ fn capabilities_check_slots_rights_and_liveness() {
         );
     }
     // A child created through the member capability comes with every right.
-    let child = domains.create(tenant).unwrap();
+    let child = create(&mut domains, tenant.index());
     let slot = table
         .insert(
             &domains,
@@ -116,12 +202,12 @@ fn capabilities_check_slots_rights_and_liveness() {
     assert_eq!(slot, 1);
     assert!(table.check(&domains, 1, rights::DESTROY).is_ok());
     // Destroying the domain leaves the capability stale, and its slot free.
-    domains.destroy(child).unwrap();
+    remove(&mut domains, child);
     assert_eq!(
         table.check(&domains, 1, rights::READ),
         Err(CapabilityError::NotFound)
     );
-    let again = domains.create(tenant).unwrap();
+    let again = create(&mut domains, tenant.index());
     assert_eq!(again.index(), child.index());
     assert_eq!(
         table.check(&domains, 1, rights::READ),
@@ -138,7 +224,7 @@ fn capabilities_check_slots_rights_and_liveness() {
 
 #[test]
 fn a_full_capability_table_is_refused() {
-    let domains = Domains::new();
+    let domains = tree();
     let mut table = Capabilities::new();
     for slot in 0..SLOTS {
         assert_eq!(table.insert(&domains, all(&domains, ROOT)), Ok(slot));
@@ -150,181 +236,287 @@ fn a_full_capability_table_is_refused() {
 }
 
 #[test]
-fn the_ledger_sums_a_subtree_and_returns_to_zero() {
-    use nova_abi::domains::Ledger;
-    let mut domains = Domains::new();
-    let root = domains.id(ROOT).unwrap();
-    let tenant = domains.create(root).unwrap();
-    let child = domains.create(tenant).unwrap();
-    let mut ledger = Ledger::new();
-    ledger.charge(SYSTEM, 10);
-    ledger.charge(tenant.index(), 10);
-    ledger.charge(child.index(), 13);
-    let set = domains.subtree(tenant).unwrap();
-    assert_eq!(ledger.total(set), 23);
-    assert_eq!(ledger.own(tenant.index()), 10);
-    assert_eq!(ledger.total(domains.subtree(root).unwrap()), 33);
-    ledger.uncharge(child.index(), 3);
-    ledger.uncharge(child.index(), 10);
-    ledger.uncharge(tenant.index(), 10);
-    assert_eq!(ledger.total(set), 0);
-    assert_eq!(ledger.own(SYSTEM), 10);
+fn charges_sum_a_subtree_and_return_to_zero() {
+    let mut domains = tree();
+    let frames = Resource::Frames;
+    let tenant = create(&mut domains, ROOT).index();
+    let child = create(&mut domains, tenant).index();
+    domains.charge(frames, SYSTEM, 10);
+    domains.charge(frames, tenant, 10);
+    domains.charge(frames, child, 13);
+    assert_eq!(domains.total(frames, tenant), 23);
+    assert_eq!(domains.own(frames, tenant), 10);
+    assert_eq!(domains.total(frames, ROOT), 33);
+    assert_eq!(domains.used(frames), 33);
+    domains.uncharge(frames, child, 3);
+    domains.uncharge(frames, child, 10);
+    domains.uncharge(frames, tenant, 10);
+    assert_eq!(domains.total(frames, tenant), 0);
+    assert_eq!(domains.own(frames, SYSTEM), 10);
+    assert_eq!(domains.used(frames), 10);
+}
+
+#[test]
+fn a_destroyed_domain_keeps_its_charges_out_of_the_tree_until_returned() {
+    let mut domains = tree();
+    let frames = Resource::Frames;
+    let tenant = create(&mut domains, ROOT);
+    domains.charge(frames, tenant.index(), 7);
+    domains.destroy(tenant).unwrap();
+    // The frames are still held, but no live domain counts them.
+    assert_eq!(domains.total(frames, ROOT), 0);
+    assert_eq!(domains.used(frames), 7);
+    domains.uncharge(frames, tenant.index(), 7);
+    assert_eq!(domains.used(frames), 0);
+    domains.free(tenant.index());
+}
+
+#[test]
+#[should_panic(expected = "kept a charge")]
+fn freeing_a_charged_domain_is_an_error() {
+    let mut domains = tree();
+    let tenant = create(&mut domains, ROOT);
+    domains.charge(Resource::Tasks, tenant.index(), 1);
+    domains.destroy(tenant).unwrap();
+    domains.free(tenant.index());
 }
 
 #[test]
 #[should_panic(expected = "uncharged more units")]
 fn uncharging_more_than_charged_is_an_error() {
-    let mut ledger = nova_abi::domains::Ledger::new();
-    ledger.charge(SYSTEM, 1);
-    ledger.uncharge(SYSTEM, 2);
+    let mut domains = tree();
+    domains.charge(Resource::Frames, SYSTEM, 1);
+    domains.uncharge(Resource::Frames, SYSTEM, 2);
+}
+
+/// The unused guarantees, computed from scratch.
+fn reserved_from_scratch(domains: &Tree, resource: Resource) -> u64 {
+    fn spill(domains: &Tree, resource: Resource, index: usize, unused: &mut u64) -> u64 {
+        let mut carved = 0;
+        let mut demand = domains.own(resource, index);
+        for child in domains.children(index) {
+            carved += domains.guarantee(resource, child);
+            demand += spill(domains, resource, child, unused);
+        }
+        let pool = domains.guarantee(resource, index) - carved;
+        *unused += pool.saturating_sub(demand);
+        demand.saturating_sub(pool)
+    }
+    let mut unused = 0;
+    for child in domains.children(ROOT) {
+        spill(domains, resource, child, &mut unused);
+    }
+    unused
 }
 
 mod quotas {
-    use nova_abi::domains::{Domains, Id, Ledger, QuotaError, Quotas, ROOT, SYSTEM};
+    use super::*;
+
+    const FRAMES: Resource = Resource::Frames;
 
     /// A 48-frame tree whose system domain holds and is guaranteed 10.
-    fn tree() -> (Domains, Ledger, Quotas) {
-        let mut ledger = Ledger::new();
-        ledger.charge(SYSTEM, 10);
-        (Domains::new(), ledger, Quotas::new(48, 10))
+    fn memory() -> Tree {
+        let mut domains = tree_of(48, 10);
+        domains.charge(FRAMES, SYSTEM, 10);
+        domains
     }
 
-    fn tenant(domains: &mut Domains, quotas: &mut Quotas, parent: usize) -> Id {
-        let parent = domains.id(parent).unwrap();
-        let id = domains.create(parent).unwrap();
-        quotas.adopt(domains, id.index());
-        id
+    fn take(domains: &mut Tree, index: usize, units: u64) {
+        domains.admit(FRAMES, index, units).unwrap();
+        domains.charge(FRAMES, index, units);
     }
 
     #[test]
     fn a_new_domain_has_no_guarantee_and_its_parents_limit() {
-        let (mut domains, _, mut quotas) = tree();
-        let a = tenant(&mut domains, &mut quotas, ROOT);
-        assert_eq!(quotas.guarantee(a.index()), 0);
-        assert_eq!(quotas.limit(a.index()), 48);
-        assert_eq!(quotas.capacity(), 48);
+        let mut domains = memory();
+        let a = create(&mut domains, ROOT).index();
+        assert_eq!(domains.guarantee(FRAMES, a), 0);
+        assert_eq!(domains.limit(FRAMES, a), 48);
+        assert_eq!(domains.capacity(FRAMES), 48);
+        assert_eq!(domains.reserved(FRAMES), 0);
     }
 
     #[test]
     fn guarantees_are_carved_out_and_never_overcommitted() {
-        let (mut domains, ledger, mut quotas) = tree();
-        let victim = tenant(&mut domains, &mut quotas, ROOT).index();
-        let other = tenant(&mut domains, &mut quotas, ROOT).index();
+        let mut domains = memory();
+        let victim = create(&mut domains, ROOT).index();
+        let other = create(&mut domains, ROOT).index();
         assert_eq!(
-            quotas.configure(&domains, &ledger, victim, 21, 20),
+            domains.configure(FRAMES, victim, 21, 20),
             Err(QuotaError::Invalid)
         );
-        assert_eq!(quotas.configure(&domains, &ledger, victim, 20, 20), Ok(()));
-        // 10 for the system and 20 for the victim leave 18 of 48.
+        domains.configure(FRAMES, victim, 20, 20).unwrap();
         assert_eq!(
-            quotas.configure(&domains, &ledger, other, 19, 48),
-            Err(QuotaError::Overcommit)
-        );
-        assert_eq!(quotas.configure(&domains, &ledger, other, 18, 48), Ok(()));
-        assert_eq!(
-            quotas.configure(&domains, &ledger, other, 0, 49),
-            Err(QuotaError::Overcommit)
-        );
-        // A child's limit and guarantee stay within its parent's.
-        let child = tenant(&mut domains, &mut quotas, victim).index();
-        assert_eq!(quotas.limit(child), 20);
-        assert_eq!(
-            quotas.configure(&domains, &ledger, child, 0, 21),
-            Err(QuotaError::Overcommit)
-        );
-        assert_eq!(quotas.configure(&domains, &ledger, child, 5, 20), Ok(()));
-        assert_eq!(
-            quotas.configure(&domains, &ledger, victim, 4, 20),
+            domains.configure(FRAMES, other, 19, 48),
             Err(QuotaError::Overcommit)
         );
         assert_eq!(
-            quotas.configure(&domains, &ledger, victim, 5, 19),
+            domains.configure(FRAMES, other, 0, 49),
             Err(QuotaError::Overcommit)
+        );
+        domains.configure(FRAMES, other, 18, 48).unwrap();
+        // A child cannot hold more than its parent, nor a parent shrink
+        // below its children.
+        let child = create(&mut domains, victim).index();
+        assert_eq!(
+            domains.configure(FRAMES, child, 21, 21),
+            Err(QuotaError::Overcommit)
+        );
+        domains.configure(FRAMES, child, 10, 20).unwrap();
+        assert_eq!(
+            domains.configure(FRAMES, victim, 5, 19),
+            Err(QuotaError::Overcommit)
+        );
+        assert_eq!(
+            domains.reserved(FRAMES),
+            reserved_from_scratch(&domains, FRAMES)
         );
     }
 
     #[test]
     fn spare_frames_go_only_where_no_guarantee_reserves_them() {
-        let (mut domains, mut ledger, mut quotas) = tree();
-        let victim = tenant(&mut domains, &mut quotas, ROOT).index();
-        let adversary = tenant(&mut domains, &mut quotas, ROOT).index();
-        quotas.configure(&domains, &ledger, victim, 20, 20).unwrap();
-        assert_eq!(quotas.reserved(&domains, &ledger, ROOT, 0), 20);
+        let mut domains = memory();
+        let victim = create(&mut domains, ROOT).index();
+        let adversary = create(&mut domains, ROOT).index();
+        domains.configure(FRAMES, victim, 20, 20).unwrap();
+        assert_eq!(domains.reserved(FRAMES), 20);
         // The adversary takes the 18 unreserved frames and no more.
         for _ in 0..18 {
-            quotas.admit(&domains, &ledger, adversary, 1).unwrap();
-            ledger.charge(adversary, 1);
+            take(&mut domains, adversary, 1);
         }
         assert_eq!(
-            quotas.admit(&domains, &ledger, adversary, 1),
+            domains.admit(FRAMES, adversary, 1),
             Err(QuotaError::Unavailable)
         );
         // The system domain above its guarantee is refused too.
         assert_eq!(
-            quotas.admit(&domains, &ledger, SYSTEM, 1),
+            domains.admit(FRAMES, SYSTEM, 1),
             Err(QuotaError::Unavailable)
         );
         // The victim gets its whole guarantee, then meets its limit.
-        quotas.admit(&domains, &ledger, victim, 20).unwrap();
-        ledger.charge(victim, 20);
-        assert_eq!(
-            quotas.admit(&domains, &ledger, victim, 1),
-            Err(QuotaError::Limit)
-        );
-        assert_eq!(quotas.reserved(&domains, &ledger, ROOT, 0), 0);
+        take(&mut domains, victim, 20);
+        assert_eq!(domains.admit(FRAMES, victim, 1), Err(QuotaError::Limit));
+        assert_eq!(domains.reserved(FRAMES), 0);
         // A new guarantee needs free frames now.
-        let late = tenant(&mut domains, &mut quotas, ROOT).index();
-        assert_eq!(quotas.configure(&domains, &ledger, late, 0, 48), Ok(()));
-        ledger.uncharge(adversary, 18);
-        assert_eq!(quotas.configure(&domains, &ledger, late, 18, 48), Ok(()));
+        let late = create(&mut domains, ROOT).index();
+        assert_eq!(domains.configure(FRAMES, late, 0, 48), Ok(()));
+        domains.uncharge(FRAMES, adversary, 18);
+        assert_eq!(domains.configure(FRAMES, late, 18, 48), Ok(()));
     }
 
     #[test]
     fn a_reserve_below_a_parent_is_not_spent_by_its_sibling() {
-        let (mut domains, mut ledger, mut quotas) = tree();
-        let parent = tenant(&mut domains, &mut quotas, ROOT).index();
-        quotas.configure(&domains, &ledger, parent, 10, 48).unwrap();
-        let reserved = tenant(&mut domains, &mut quotas, parent).index();
-        let busy = tenant(&mut domains, &mut quotas, parent).index();
-        quotas
-            .configure(&domains, &ledger, reserved, 10, 48)
-            .unwrap();
+        let mut domains = memory();
+        let parent = create(&mut domains, ROOT).index();
+        domains.configure(FRAMES, parent, 10, 48).unwrap();
+        let reserved = create(&mut domains, parent).index();
+        let busy = create(&mut domains, parent).index();
+        domains.configure(FRAMES, reserved, 10, 48).unwrap();
         // The busy sibling has no guarantee, so its frames come from the 28
         // that no guarantee reserves, not from its sibling's 10.
         for _ in 0..28 {
-            quotas.admit(&domains, &ledger, busy, 1).unwrap();
-            ledger.charge(busy, 1);
+            take(&mut domains, busy, 1);
         }
+        assert_eq!(domains.admit(FRAMES, busy, 1), Err(QuotaError::Unavailable));
+        assert_eq!(domains.reserved(FRAMES), 10);
+        domains.admit(FRAMES, reserved, 10).unwrap();
+    }
+
+    #[test]
+    fn a_limited_parent_keeps_room_for_its_childrens_guarantees() {
+        let mut domains = memory();
+        let pool = create(&mut domains, ROOT).index();
+        domains.configure(FRAMES, pool, 4, 6).unwrap();
+        let victim = create(&mut domains, pool).index();
+        let adversary = create(&mut domains, pool).index();
+        domains.configure(FRAMES, victim, 4, 4).unwrap();
+        // The pool's limit of 6 leaves the adversary 2, beside the 4 the
+        // victim is guaranteed.
+        take(&mut domains, adversary, 2);
         assert_eq!(
-            quotas.admit(&domains, &ledger, busy, 1),
+            domains.admit(FRAMES, adversary, 1),
             Err(QuotaError::Unavailable)
         );
-        assert_eq!(quotas.reserved(&domains, &ledger, ROOT, 0), 10);
-        quotas.admit(&domains, &ledger, reserved, 10).unwrap();
+        take(&mut domains, victim, 4);
+        assert_eq!(domains.admit(FRAMES, victim, 1), Err(QuotaError::Limit));
+        assert_eq!(domains.admit(FRAMES, adversary, 1), Err(QuotaError::Limit));
     }
 
     #[test]
     fn destroying_a_domain_returns_its_guarantee() {
-        let (mut domains, ledger, mut quotas) = tree();
-        let a = tenant(&mut domains, &mut quotas, ROOT);
-        quotas
-            .configure(&domains, &ledger, a.index(), 38, 38)
-            .unwrap();
-        let b = tenant(&mut domains, &mut quotas, ROOT).index();
+        let mut domains = memory();
+        let a = create(&mut domains, ROOT);
+        domains.configure(FRAMES, a.index(), 38, 38).unwrap();
+        let b = create(&mut domains, ROOT).index();
         assert_eq!(
-            quotas.configure(&domains, &ledger, b, 1, 1),
+            domains.configure(FRAMES, b, 1, 1),
             Err(QuotaError::Overcommit)
         );
-        domains.destroy(a).unwrap();
-        assert_eq!(quotas.reserved(&domains, &ledger, ROOT, 0), 0);
-        assert_eq!(quotas.configure(&domains, &ledger, b, 38, 38), Ok(()));
+        remove(&mut domains, a);
+        assert_eq!(domains.reserved(FRAMES), 0);
+        assert_eq!(domains.configure(FRAMES, b, 38, 38), Ok(()));
+    }
+
+    #[test]
+    fn the_aggregates_match_a_recomputation_after_every_change() {
+        let mut domains = memory();
+        let mut live: Vec<Id> = Vec::new();
+        let mut seed = 0x2545_f491_u64;
+        let mut next = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for _ in 0..4000 {
+            let parent = if live.is_empty() || next(4) == 0 {
+                ROOT
+            } else {
+                live[next(live.len() as u64) as usize].index()
+            };
+            match next(5) {
+                0 if domains.free_index().is_some() => {
+                    let index = domains.free_index().unwrap();
+                    if let Ok(id) = domains.create(domains.id(parent).unwrap(), index) {
+                        live.push(id);
+                    }
+                }
+                1 if parent != ROOT => {
+                    let guarantee = next(8);
+                    let _ = domains.configure(FRAMES, parent, guarantee, guarantee + next(20));
+                }
+                2 if domains.admit(FRAMES, parent, 1).is_ok() => {
+                    domains.charge(FRAMES, parent, 1);
+                }
+                3 if domains.own(FRAMES, parent) > 0 && parent != SYSTEM => {
+                    domains.uncharge(FRAMES, parent, 1);
+                }
+                4 if parent != ROOT && domains.total(FRAMES, parent) == 0 => {
+                    let id = domains.id(parent).unwrap();
+                    remove(&mut domains, id);
+                    live.retain(|&other| domains.is_live(other));
+                }
+                _ => {}
+            }
+            assert_eq!(
+                domains.reserved(FRAMES),
+                reserved_from_scratch(&domains, FRAMES)
+            );
+            assert!(domains.fits(FRAMES, ROOT, 0));
+            let tenants: u64 = domains
+                .children(ROOT)
+                .map(|child| domains.total(FRAMES, child))
+                .sum();
+            assert_eq!(
+                domains.total(FRAMES, ROOT),
+                tenants + domains.own(FRAMES, ROOT)
+            );
+        }
     }
 }
 
 mod objects {
-    use nova_abi::domains::{
-        Domains, Id, Ledger, MAX_DOMAINS, QuotaError, Quotas, RESOURCES, ROOT, Resource,
-    };
+    use super::*;
 
     #[test]
     fn a_resource_and_a_slot_share_one_argument() {
@@ -339,95 +531,66 @@ mod objects {
         assert_eq!(Resource::decode(u64::MAX), None);
     }
 
-    fn create(
-        domains: &mut Domains,
-        quotas: &mut Quotas,
-        ledger: &mut Ledger,
-        parent: usize,
-    ) -> Id {
-        quotas.admit(domains, ledger, parent, 1).unwrap();
-        let id = domains.create(domains.id(parent).unwrap()).unwrap();
-        quotas.adopt(domains, id.index());
-        ledger.charge(parent, 1);
+    const DOMAINS: Resource = Resource::Domains;
+
+    fn breed(domains: &mut Tree, parent: usize) -> Id {
+        domains.admit(DOMAINS, parent, 1).unwrap();
+        let id = create(domains, parent);
+        domains.charge(DOMAINS, parent, 1);
         id
     }
 
-    /// The domain table as the supervisor's scenario uses it: six entries
-    /// below the permanent root and system domain, each charged to its
-    /// parent.
     #[test]
-    fn a_guaranteed_table_entry_stays_free_for_its_domain() {
-        let mut domains = Domains::new();
-        let mut ledger = Ledger::new();
-        let mut quotas = Quotas::new(MAX_DOMAINS as u64 - 2, 0);
-        let victim = create(&mut domains, &mut quotas, &mut ledger, ROOT).index();
-        let adversary = create(&mut domains, &mut quotas, &mut ledger, ROOT).index();
-        quotas.configure(&domains, &ledger, victim, 2, 2).unwrap();
+    fn a_guaranteed_entry_stays_free_for_its_domain() {
+        let mut domains = tree_of(6, 0);
+        let victim = breed(&mut domains, ROOT).index();
+        let adversary = breed(&mut domains, ROOT).index();
+        domains.configure(DOMAINS, victim, 2, 2).unwrap();
         // The adversary gets two entries; the last two are the victim's.
-        create(&mut domains, &mut quotas, &mut ledger, adversary);
-        create(&mut domains, &mut quotas, &mut ledger, adversary);
+        breed(&mut domains, adversary);
+        breed(&mut domains, adversary);
         assert_eq!(
-            quotas.admit(&domains, &ledger, adversary, 1),
+            domains.admit(DOMAINS, adversary, 1),
             Err(QuotaError::Unavailable)
         );
-        create(&mut domains, &mut quotas, &mut ledger, victim);
-        create(&mut domains, &mut quotas, &mut ledger, victim);
-        assert_eq!(
-            quotas.admit(&domains, &ledger, victim, 1),
-            Err(QuotaError::Limit)
-        );
-        // Every entry of the table is in use, and none was overcommitted.
-        assert_eq!(
-            domains.create(domains.id(victim).unwrap()),
-            Err(nova_abi::domains::Error::Full)
-        );
-        assert!(quotas.fits(&domains, &ledger, ROOT, 0));
+        breed(&mut domains, victim);
+        breed(&mut domains, victim);
+        assert_eq!(domains.admit(DOMAINS, victim, 1), Err(QuotaError::Limit));
+        assert!(domains.fits(DOMAINS, ROOT, 0));
     }
 
     #[test]
     fn a_full_tree_has_no_unit_left_rather_than_a_limit() {
-        let mut domains = Domains::new();
-        let mut ledger = Ledger::new();
-        let mut quotas = Quotas::new(2, 0);
-        let tenant = create(&mut domains, &mut quotas, &mut ledger, ROOT).index();
-        create(&mut domains, &mut quotas, &mut ledger, tenant);
-        assert_eq!(
-            quotas.admit(&domains, &ledger, tenant, 1),
-            Err(QuotaError::Unavailable)
-        );
-        assert_eq!(
-            quotas.admit(&domains, &ledger, ROOT, 1),
-            Err(QuotaError::Unavailable)
-        );
-        // The system domain's default limit is the capacity too.
-        assert_eq!(
-            quotas.admit(&domains, &ledger, nova_abi::domains::SYSTEM, 1),
-            Err(QuotaError::Unavailable)
-        );
+        let mut domains = tree_of(2, 0);
+        let tenant = breed(&mut domains, ROOT).index();
+        breed(&mut domains, tenant);
+        for index in [tenant, ROOT, SYSTEM] {
+            assert_eq!(
+                domains.admit(DOMAINS, index, 1),
+                Err(QuotaError::Unavailable)
+            );
+        }
     }
 
     #[test]
     fn task_slots_follow_the_same_guarantees() {
+        const TASKS: Resource = Resource::Tasks;
         // Three slots, one of them the system domain's first task.
-        let mut domains = Domains::new();
-        let mut ledger = Ledger::new();
-        ledger.charge(nova_abi::domains::SYSTEM, 1);
-        let mut quotas = Quotas::new(3, 1);
-        let victim = domains.create(domains.id(ROOT).unwrap()).unwrap().index();
-        quotas.adopt(&domains, victim);
-        let adversary = domains.create(domains.id(ROOT).unwrap()).unwrap().index();
-        quotas.adopt(&domains, adversary);
-        quotas.configure(&domains, &ledger, victim, 1, 1).unwrap();
+        let mut domains = tree_of(3, 1);
+        domains.charge(TASKS, SYSTEM, 1);
+        let victim = create(&mut domains, ROOT).index();
+        let adversary = create(&mut domains, ROOT).index();
+        domains.configure(TASKS, victim, 1, 1).unwrap();
         assert_eq!(
-            quotas.configure(&domains, &ledger, adversary, 2, 3),
+            domains.configure(TASKS, adversary, 2, 3),
             Err(QuotaError::Overcommit)
         );
-        quotas.admit(&domains, &ledger, adversary, 1).unwrap();
-        ledger.charge(adversary, 1);
+        domains.admit(TASKS, adversary, 1).unwrap();
+        domains.charge(TASKS, adversary, 1);
         assert_eq!(
-            quotas.admit(&domains, &ledger, adversary, 1),
+            domains.admit(TASKS, adversary, 1),
             Err(QuotaError::Unavailable)
         );
-        quotas.admit(&domains, &ledger, victim, 1).unwrap();
+        domains.admit(TASKS, victim, 1).unwrap();
     }
 }

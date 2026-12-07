@@ -6,13 +6,15 @@
 //! their heaps and end and as buffers come and go (ADR 0095). Finally it
 //! guarantees a victim tenant memory, lets an adversary take every other
 //! frame and checks that the victim still gets its guarantee (ADR 0096).
-//! It does the same with task slots and domain table entries, and checks
-//! the limits on grants (ADR 0097).
+//! It does the same with task slots and domain entries, and checks the
+//! limits on grants (ADR 0097). Each created domain's record takes a frame
+//! charged to its parent, so the tree grows until memory runs out, and no
+//! deeper than its depth limit (ADR 0099).
 //!
 //! The same image runs as a tenant task: `spin` yields until it is
 //! cancelled, `heap` grows its heap and then spins, `hog` grows its heap
 //! until memory runs out and then spins, `victim` allocates its domain's
-//! guarantee, `breeder` creates subdomains until the table refuses it,
+//! guarantee, `breeder` creates subdomains until its pool refuses it,
 //! `claimant` creates its domain's guaranteed subdomains, and `tenant`
 //! probes what its member capability allows.
 
@@ -130,7 +132,8 @@ fn supervise() -> Result<(), &'static str> {
         "Domains: tenant A holds {} frames.",
         frames_a.total
     );
-    if frames_a.own != 0 || frames_a1.own != frames_a.total || frames_a.total == 0 {
+    // Tenant A itself holds only A1's record page.
+    if frames_a.own != 1 || frames_a1.own + 1 != frames_a.total || frames_a1.own == 0 {
         return Err("tenant A's frames are not charged to its subdomain");
     }
 
@@ -172,14 +175,14 @@ fn supervise() -> Result<(), &'static str> {
     let again = expect(domain::spawn(c, "heap"), "spawn into C")?;
     let mut grown = memory(c, "read tenant C's frames")?;
     for _ in 0..1000 {
-        if grown.total != frames_a.total {
+        if grown.total != frames_a1.total {
             break;
         }
         domain::yield_now();
         grown = memory(c, "read tenant C's frames")?;
     }
     let _ = writeln!(Console, "Domains: tenant C grew to {} frames.", grown.total);
-    if grown.total != frames_a.total + HEAP_PAGES || grown.own != grown.total {
+    if grown.total != frames_a1.total + HEAP_PAGES || grown.own != grown.total {
         return Err("tenant C's heap is not charged to it");
     }
     let (tasks, _) = expect(domain::destroy(c), "destroy tenant C")?;
@@ -212,6 +215,8 @@ fn supervise() -> Result<(), &'static str> {
     );
     guarantees(start)?;
     objects()?;
+    scale(start)?;
+    depth()?;
     let end = memory(ROOT, "read the root's frames at the end")?;
     let _ = writeln!(Console, "Domains: root holds {} frames again.", end.total);
     if end != start {
@@ -256,8 +261,13 @@ fn guarantees(start: Memory) -> Result<(), &'static str> {
         domain::configure(victim, VICTIM_FRAMES, VICTIM_FRAMES),
         "guarantee the victim",
     )?;
-    // The system domain and the victim leave this much to guarantee.
-    let spare = capacity - start.total - VICTIM_FRAMES;
+    // The system domain, the two records charged to the root and the victim
+    // leave this much to guarantee.
+    let held = memory(ROOT, "read the root with two tenants")?.total;
+    if held != start.total + 2 {
+        return Err("the tenants' records are not charged to the root");
+    }
+    let spare = capacity - held - VICTIM_FRAMES;
     refused(
         domain::configure(adversary, spare + 1, capacity),
         TASK_OVERCOMMIT,
@@ -326,8 +336,9 @@ fn guarantees(start: Memory) -> Result<(), &'static str> {
 
     // Teardown returned both domains' guarantees and frames.
     let (whole, _) = expect(domain::create(ROOT), "create a tenant for the rest")?;
+    let held = memory(ROOT, "read the root with one tenant")?.total;
     expect(
-        domain::configure(whole, capacity - start.total, capacity),
+        domain::configure(whole, capacity - held, capacity),
         "guarantee everything but the system domain",
     )?;
     expect(domain::destroy(whole), "destroy that tenant")?;
@@ -337,14 +348,18 @@ fn guarantees(start: Memory) -> Result<(), &'static str> {
 
 /// The victim's guaranteed and limited subdomains.
 const VICTIM_DOMAINS: u64 = 2;
+/// The domains the pool may hold below itself.
+const POOL_DOMAINS: u64 = 6;
 
 fn charged(resource: Resource, slot: u64, what: &'static str) -> Result<u64, &'static str> {
     Ok(expect(domain::charged(resource, slot), what)?.total)
 }
 
-/// Guarantee a victim a task slot and domain table entries, let an
-/// adversary take every other entry and check that the victim still gets
-/// them, and that limits hold for grants (ADR 0097).
+/// Inside a pool whose domain limit is far below the domain table,
+/// guarantee a victim a task slot and domains, let an adversary take
+/// every other task slot and every domain the pool allows, and check that
+/// the victim still gets them, and that limits hold for grants (ADR 0097,
+/// ADR 0099).
 fn objects() -> Result<(), &'static str> {
     let tasks = expect(
         domain::quotas_of(Resource::Tasks, ROOT),
@@ -360,13 +375,23 @@ fn objects() -> Result<(), &'static str> {
         tasks.limit, domains.limit
     );
     if (tasks.guarantee, domains.guarantee) != (tasks.limit, domains.limit)
+        || domains.limit != nova_abi::domains::MAX_DOMAINS as u64 - 2
         || charged(Resource::Tasks, ROOT, "count the tasks")? != 1
         || charged(Resource::Domains, ROOT, "count the domains")? != 0
     {
         return Err("the root's object quotas are not the tables");
     }
-    let (victim, _) = expect(domain::create(ROOT), "create the victim")?;
-    let (adversary, _) = expect(domain::create(ROOT), "create the adversary")?;
+    let (pool, _) = expect(domain::create(ROOT), "create the pool")?;
+    expect(
+        domain::configure_resource(Resource::Tasks, pool, 1, tasks.limit),
+        "guarantee the pool a task",
+    )?;
+    expect(
+        domain::configure_resource(Resource::Domains, pool, VICTIM_DOMAINS, POOL_DOMAINS),
+        "limit the pool's domains",
+    )?;
+    let (victim, _) = expect(domain::create(pool), "create the victim")?;
+    let (adversary, _) = expect(domain::create(pool), "create the adversary")?;
     expect(
         domain::configure_resource(Resource::Tasks, victim, 1, 1),
         "guarantee the victim a task",
@@ -379,9 +404,9 @@ fn objects() -> Result<(), &'static str> {
         domain::configure_resource(Resource::Grants, victim, 0, 0),
         "deny the victim grants",
     )?;
-    // The system domain's task and the victim's leave one to guarantee.
+    // The victim holds the pool's whole task guarantee.
     refused(
-        domain::configure_resource(Resource::Tasks, adversary, 2, tasks.limit),
+        domain::configure_resource(Resource::Tasks, adversary, 1, tasks.limit),
         TASK_OVERCOMMIT,
         "an unbackable task guarantee was accepted",
     )?;
@@ -391,24 +416,23 @@ fn objects() -> Result<(), &'static str> {
     );
 
     // The adversary creates subdomains until only the victim's guaranteed
-    // entries are free, then fills every task slot the victim does not
-    // hold.
+    // domains fit in the pool, then fills every task slot the victim does
+    // not hold.
     let breeder = expect(domain::spawn(adversary, "breeder"), "spawn the breeder")?;
     if expect(domain::wait(breeder), "wait for the breeder")? != TASK_EXITED {
         return Err("the breeder failed");
     }
-    let root = usage(ROOT, "query the root after the breeder")?;
     let bred = charged(
         Resource::Domains,
         adversary,
         "count the adversary's domains",
     )?;
+    let held = charged(Resource::Domains, pool, "count the pool's domains")?;
     let _ = writeln!(
         Console,
-        "Domains: the adversary holds {bred} subdomains; {} domain entries stay free.",
-        nova_abi::domains::MAX_DOMAINS as u64 - root.domains
+        "Domains: the adversary holds {bred} subdomains; the pool holds {held} of {POOL_DOMAINS}."
     );
-    if bred != domains.limit - 2 - VICTIM_DOMAINS || root.domains + VICTIM_DOMAINS != 8 {
+    if bred != POOL_DOMAINS - 2 - VICTIM_DOMAINS || held + VICTIM_DOMAINS != POOL_DOMAINS {
         return Err("the adversary did not take exactly the unreserved domains");
     }
     let spinner = expect(domain::spawn(adversary, "spin"), "spawn the adversary")?;
@@ -463,6 +487,9 @@ fn objects() -> Result<(), &'static str> {
     {
         return Err("the victim was not torn down");
     }
+    if expect(domain::destroy(pool), "destroy the pool")? != (0, 1) {
+        return Err("the pool was not torn down");
+    }
     expect(domain::destroy_buffer(buffer), "destroy the buffer")?;
     for (resource, start) in [
         (Resource::Tasks, 1),
@@ -481,7 +508,94 @@ fn objects() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Create subdomains of the own domain until the domain table refuses.
+/// Fill the tree with domains below one tenant until their record pages
+/// take every free frame, then tear them down at once (ADR 0099). The
+/// capability of each new domain is released, so capability slots do not
+/// bound the count.
+fn scale(start: Memory) -> Result<(), &'static str> {
+    let capacity = quotas(ROOT, "read the root's quotas")?.limit;
+    let (tenant, _) = expect(domain::create(ROOT), "create the scale tenant")?;
+    let mut created = 0;
+    let status = loop {
+        match domain::create(tenant) {
+            Ok((slot, _)) => {
+                created += 1;
+                expect(domain::release(slot), "release a new domain's capability")?;
+            }
+            Err(status) => break status,
+        }
+    };
+    let held = usage(tenant, "query the scale tenant")?;
+    let records = memory(tenant, "read the scale tenant's frames")?;
+    let full = memory(ROOT, "read the full root")?.total;
+    let _ = writeln!(
+        Console,
+        "Domains: one tenant holds {} domains in {} record frames; the tree holds {full} of {capacity} frames.",
+        held.domains, records.total
+    );
+    if status != TASK_NO_MEMORY
+        || held.domains != created + 1
+        || records.own != created
+        || records.total != created
+        || full != capacity
+        || created != capacity - start.total - 1
+    {
+        return Err("the record pages did not fill exactly the free frames");
+    }
+    // A released slot holds nothing to release again.
+    refused(
+        domain::release(tenant + 1),
+        TASK_NOT_FOUND,
+        "an empty capability slot was released",
+    )?;
+    let (tasks, domains) = expect(domain::destroy(tenant), "destroy the scale tenant")?;
+    if (tasks, domains) != (0, created + 1)
+        || memory(ROOT, "read the root after the scale tenant")?.total != start.total
+    {
+        return Err("the scale tenant's records were not returned");
+    }
+    let _ = writeln!(
+        Console,
+        "Domains: teardown returned {} domains and their record frames.",
+        created + 1
+    );
+    Ok(())
+}
+
+/// Build a chain of domains to the depth limit, keeping only the top and
+/// bottom capabilities, and check that the chain cannot grow deeper
+/// (ADR 0099).
+fn depth() -> Result<(), &'static str> {
+    let depth = u64::from(nova_abi::domains::MAX_DEPTH);
+    let (top, _) = expect(domain::create(ROOT), "create the chain's top")?;
+    let mut bottom = top;
+    for _ in 1..depth {
+        let (next, _) = expect(domain::create(bottom), "deepen the chain")?;
+        if bottom != top {
+            expect(domain::release(bottom), "release a chain capability")?;
+        }
+        bottom = next;
+    }
+    refused(
+        domain::create(bottom),
+        TASK_BUSY,
+        "the chain passed the depth limit",
+    )?;
+    let _ = writeln!(
+        Console,
+        "Domains: a chain of {depth} domains below the root cannot grow deeper."
+    );
+    if usage(top, "query the chain")?.domains != depth {
+        return Err("the chain holds the wrong domains");
+    }
+    expect(domain::release(bottom), "release the chain's bottom")?;
+    if expect(domain::destroy(top), "destroy the chain")? != (0, depth) {
+        return Err("the chain was not torn down");
+    }
+    Ok(())
+}
+
+/// Create subdomains of the own domain until its pool refuses.
 fn breeder() -> Result<(), &'static str> {
     let mut created = 0;
     let status = loop {
@@ -492,9 +606,9 @@ fn breeder() -> Result<(), &'static str> {
     };
     let _ = writeln!(
         Console,
-        "Domains: the adversary created {created} subdomains before the table refused."
+        "Domains: the adversary created {created} subdomains before the pool refused."
     );
-    // It still holds a free capability slot, so the table refused it.
+    // It still holds a free capability slot, so the pool refused it.
     if status != TASK_BUSY || created >= nova_abi::domains::SLOTS as u64 - 1 {
         return Err("the adversary stopped for the wrong reason");
     }

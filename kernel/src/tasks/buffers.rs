@@ -377,38 +377,38 @@ fn free(runtime: &mut Runtime, entry: usize, owner_live: bool) -> (usize, usize)
     (buffer.pages, revoked)
 }
 
-/// The buffer frames charged to the domain slots in `set`.
-pub(super) fn charged_pages(runtime: &Runtime, set: u32) -> u64 {
+/// The buffer frames charged to the domain slots that `inside` accepts.
+pub(super) fn charged_pages(runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
     runtime
         .buffers
         .entries
         .iter()
         .flatten()
-        .filter(|buffer| set & 1 << buffer.domain != 0)
+        .filter(|buffer| inside(buffer.domain))
         .map(|buffer| buffer.pages as u64)
         .sum()
 }
 
-/// The buffers charged to the domain slots in `set`.
-pub(super) fn charged_buffers(runtime: &Runtime, set: u32) -> u64 {
+/// The buffers charged to the domain slots that `inside` accepts.
+pub(super) fn charged_buffers(runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
     runtime
         .buffers
         .entries
         .iter()
         .flatten()
-        .filter(|buffer| set & 1 << buffer.domain != 0)
+        .filter(|buffer| inside(buffer.domain))
         .count() as u64
 }
 
-/// The grants charged to the domain slots in `set`.
-pub(super) fn charged_grants(runtime: &Runtime, set: u32) -> u64 {
+/// The grants charged to the domain slots that `inside` accepts.
+pub(super) fn charged_grants(runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
     runtime
         .buffers
         .entries
         .iter()
         .flatten()
         .flat_map(|buffer| buffer.grants.iter().flatten())
-        .filter(|grant| set & 1 << grant.domain != 0)
+        .filter(|grant| inside(grant.domain))
         .count() as u64
 }
 

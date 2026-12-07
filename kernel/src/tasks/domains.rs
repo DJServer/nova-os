@@ -7,44 +7,154 @@
 //! of a task's address space and every shared-buffer frame is charged to one
 //! domain (ADR 0095), and so is every task slot, created domain, buffer and
 //! buffer grant (ADR 0097). Every new charge must fit the guarantees and
-//! limits of its resource (ADR 0096). The BSP owns
-//! this state with the rest of the runtime and changes it only in task gates
-//! with interrupts masked.
+//! limits of its resource (ADR 0096).
+//!
+//! The root's and the system domain's records live in this state. Each
+//! created domain's record lives in its own page of kernel object memory,
+//! charged to its parent as one frame (ADR 0099). The BSP owns this state
+//! and the object pages with the rest of the runtime and changes them only
+//! in task gates with interrupts masked.
 
-use core::fmt::Write;
+use core::{fmt::Write, ptr};
 
 use nova_abi::{
+    PhysicalFrame,
     domains::{
-        Capabilities, Capability, CapabilityError, Domains, Error, Id, Ledger, MAX_DOMAINS,
-        QuotaError, Quotas, RESOURCES, ROOT, Resource, SYSTEM, rights,
+        Capabilities, Capability, CapabilityError, Domains, Error, Id, MAX_DOMAINS, QuotaError,
+        RESOURCES, ROOT, Record, Resource, SYSTEM, Store, rights,
     },
     user::{
         TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CREATE,
         TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS,
-        TASK_DOMAIN_SPAWN, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_OVER_LIMIT,
-        TASK_OVERCOMMIT,
+        TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK,
+        TASK_OVER_LIMIT, TASK_OVERCOMMIT,
     },
 };
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, Runtime, TASK_COUNT, buffers, children, switch_tracked_root, with_runtime,
-    with_runtime_mut,
+    Program, Programs, Runtime, TASK_COUNT, buffers, children, enter_bootstrap_root,
+    switch_tracked_root, with_runtime, with_runtime_mut,
 };
+use crate::paging;
+
+const _: () = assert!(MAX_DOMAINS <= paging::OBJECT_PAGES && MAX_DOMAINS.is_multiple_of(64));
+
+/// A created domain's page of kernel object memory: the frame that backs
+/// it, owned by the page itself, and the record.
+struct Page {
+    frame: PhysicalFrame,
+    record: Record,
+}
+
+const _: () = assert!(size_of::<Page>() <= 4096);
+
+fn page(index: usize) -> *mut Page {
+    ptr::with_exposed_provenance_mut(paging::object_address(index) as usize)
+}
+
+/// The records of one tree: the permanent ones here, created ones in object
+/// pages. A slot is filled from `put` to `take`, and a filled slot's object
+/// page is mapped and holds its record. A page is mapped by
+/// [`map_record_page`] before its slot is filled and unmapped by
+/// [`unmap_record_page`] after it is emptied.
+struct Records {
+    permanent: [Option<Record>; 2],
+    /// One bit per created slot that holds a record.
+    filled: [u64; MAX_DOMAINS / 64],
+}
+
+impl Records {
+    fn filled(&self, index: usize) -> bool {
+        index < MAX_DOMAINS && self.filled[index / 64] & 1 << (index % 64) != 0
+    }
+}
+
+impl Store for Records {
+    fn get(&self, index: usize) -> Option<&Record> {
+        if index <= SYSTEM {
+            return self.permanent[index].as_ref();
+        }
+        self.filled(index).then(|| {
+            // SAFETY: A filled slot's page is mapped and holds an initialized
+            // record that only this tree, owned by the BSP runtime, reaches.
+            unsafe { &(*page(index)).record }
+        })
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut Record> {
+        if index <= SYSTEM {
+            return self.permanent[index].as_mut();
+        }
+        self.filled(index).then(|| {
+            // SAFETY: As in `get`, and `&mut self` makes this access unique.
+            unsafe { &mut (*page(index)).record }
+        })
+    }
+
+    fn put(&mut self, index: usize, record: Record) {
+        if index <= SYSTEM {
+            assert!(self.permanent[index].replace(record).is_none());
+            return;
+        }
+        assert!(!self.filled(index), "slot already filled");
+        assert!(paging::object_mapped(index), "a record needs its page");
+        // SAFETY: The page was mapped for this empty slot; Record has no drop.
+        unsafe { ptr::addr_of_mut!((*page(index)).record).write(record) };
+        self.filled[index / 64] |= 1 << (index % 64);
+    }
+
+    fn take(&mut self, index: usize) -> Record {
+        assert!(index > SYSTEM, "the permanent records stay");
+        assert!(self.filled(index), "slot is empty");
+        self.filled[index / 64] &= !(1 << (index % 64));
+        // SAFETY: The filled slot's mapped page holds its record, which is
+        // copied out before the page is unmapped.
+        unsafe { ptr::addr_of!((*page(index)).record).read() }
+    }
+}
+
+/// Allocate and map a zeroed frame as the object page of slot `index`.
+/// Return how many recycled frames it reused.
+fn map_record_page(programs: &mut Programs, index: usize) -> Result<usize, u64> {
+    let recycled = programs.allocator.recycled_frames();
+    let mut frames = [None];
+    paging::allocate_zeroed(&mut programs.allocator, &mut programs.window, &mut frames)?;
+    let frame = frames[0].take().expect("an allocated frame");
+    // SAFETY: The BSP owns the unmapped slot and the new frame, which the
+    // page keeps until `unmap_record_page` takes it back.
+    unsafe {
+        paging::map_object(index, frame.start());
+        ptr::addr_of_mut!((*page(index)).frame).write(frame);
+    }
+    Ok(recycled - programs.allocator.recycled_frames())
+}
+
+/// Unmap slot `index`'s object page, whose record was taken, and return its
+/// frame scrubbed.
+fn unmap_record_page(programs: &mut Programs, index: usize) {
+    // SAFETY: The page holds the frame `map_record_page` stored. Nothing
+    // refers into the page once its record is taken, and the frame is
+    // released only after the entry is cleared and flushed.
+    let frame = unsafe {
+        let frame = ptr::addr_of!((*page(index)).frame).read();
+        let physical = paging::unmap_object(index);
+        assert_eq!(physical, frame.start(), "an object page moved");
+        frame
+    };
+    let mut frames = [Some(frame)];
+    // SAFETY: The frame was mapped only as this object page, now unmapped.
+    unsafe { paging::release_scrubbed(&mut programs.allocator, &mut programs.window, &mut frames) };
+}
 
 pub(super) struct State {
-    tree: Domains,
+    tree: Domains<Records>,
     /// The domain slot of each live task.
     members: [Option<usize>; TASK_COUNT],
     capabilities: [Capabilities; TASK_COUNT],
-    /// Units of each resource charged to each domain itself: frames (ADR
-    /// 0095) and kernel table entries (ADR 0097).
-    ledgers: [Ledger; RESOURCES],
     /// The frames of each live task's address space, all charged to its
     /// domain.
     task_frames: [u64; TASK_COUNT],
-    /// Guarantees and limits of each resource (ADR 0096, ADR 0097).
-    quotas: [Quotas; RESOURCES],
     /// The domain slot that the spawn in progress places its child in,
     /// instead of the spawner's.
     target: Option<usize>,
@@ -59,9 +169,9 @@ impl State {
     /// The tree of a new program, whose first tasks join the system domain
     /// with the frames of their address spaces, which the system domain is
     /// guaranteed with their task slots. The tree may hold those and the
-    /// `available` frames of the allocator, and every entry of the kernel
-    /// tables the program uses. The domain supervisor also holds the root's
-    /// capability.
+    /// `available` frames of the allocator, every entry of the kernel tables
+    /// the program uses and every domain slot. The domain supervisor also
+    /// holds the root's capability.
     pub(super) fn new(program: Program, frames: [Option<u64>; TASK_COUNT], available: u64) -> Self {
         let first: u64 = frames.iter().flatten().sum();
         let mut capacity = first + available;
@@ -81,7 +191,28 @@ impl State {
         } else {
             (0, 0)
         };
-        let tree = Domains::new();
+        let mut capacities = [0; RESOURCES];
+        let mut system = [0; RESOURCES];
+        for (resource, (all, guaranteed)) in [
+            (Resource::Frames, (capacity, first)),
+            (Resource::Tasks, (tasks, first_tasks)),
+            // The root and the system domain are permanent and charged to
+            // nobody.
+            (Resource::Domains, (MAX_DOMAINS as u64 - 2, 0)),
+            (Resource::Buffers, (buffers, 0)),
+            (Resource::Grants, (grants, 0)),
+        ] {
+            capacities[resource.index()] = all;
+            system[resource.index()] = guaranteed;
+        }
+        let tree = Domains::new(
+            Records {
+                permanent: [None; 2],
+                filled: [0; MAX_DOMAINS / 64],
+            },
+            capacities,
+            system,
+        );
         let mut capabilities = [Capabilities::new(); TASK_COUNT];
         if program == Program::Domains {
             capabilities[children::PARENT_SLOT] = Capabilities::with(Capability {
@@ -93,17 +224,7 @@ impl State {
             tree,
             members: [None; TASK_COUNT],
             capabilities,
-            ledgers: [Ledger::new(); RESOURCES],
             task_frames: [0; TASK_COUNT],
-            quotas: [
-                Quotas::new(capacity, first),
-                Quotas::new(tasks, first_tasks),
-                // The root and the system domain are permanent and charged
-                // to nobody.
-                Quotas::new(MAX_DOMAINS as u64 - 2, 0),
-                Quotas::new(buffers, 0),
-                Quotas::new(grants, 0),
-            ],
             target: None,
         };
         for (slot, frames) in frames.into_iter().enumerate() {
@@ -129,9 +250,8 @@ impl State {
     /// The units in use and the unused guarantees of `resource` fit in its
     /// capacity.
     fn assert_fits(&self, resource: Resource) {
-        let r = resource.index();
         assert!(
-            self.quotas[r].fits(&self.tree, &self.ledgers[r], ROOT, 0),
+            self.tree.fits(resource, ROOT, 0),
             "domain charges overran the guarantees"
         );
     }
@@ -139,9 +259,8 @@ impl State {
     /// Whether domain slot `domain` may be charged `units` more units of
     /// `resource`.
     pub(super) fn admit(&self, resource: Resource, domain: usize, units: u64) -> Result<(), u64> {
-        let r = resource.index();
-        self.quotas[r]
-            .admit(&self.tree, &self.ledgers[r], domain, units)
+        self.tree
+            .admit(resource, domain, units)
             .map_err(|error| quota_status(resource, error))
     }
 
@@ -207,12 +326,12 @@ impl State {
     /// outside the task's own charges, such as buffers and grants. Every
     /// charge must have been admitted, or return what was just returned.
     pub(super) fn charge(&mut self, resource: Resource, domain: usize, units: u64) {
-        self.ledgers[resource.index()].charge(domain, units);
+        self.tree.charge(resource, domain, units);
         self.assert_fits(resource);
     }
 
     pub(super) fn uncharge(&mut self, resource: Resource, domain: usize, units: u64) {
-        self.ledgers[resource.index()].uncharge(domain, units);
+        self.tree.uncharge(resource, domain, units);
     }
 
     /// Forget a retired task whose address space returned `reclaimed`
@@ -230,72 +349,95 @@ impl State {
         self.capabilities[slot] = Capabilities::new();
     }
 
-    /// Check that a finished program left nothing charged but the domains
-    /// it did not destroy, each charged once to its parent.
-    pub(super) fn assert_empty(&self) {
-        for resource in Resource::ALL {
-            let charged = self.ledgers[resource.index()].total(u32::MAX);
-            if resource == Resource::Domains {
-                assert_eq!(
-                    charged,
-                    self.created_domains(u32::MAX),
-                    "the domain charges must match the domain table"
-                );
-            } else {
-                assert_eq!(
-                    charged,
-                    0,
-                    "a finished program left {} charged",
-                    resource.name()
-                );
+    /// Free the records below the destroyed domain in slot `top`, leaves
+    /// first, returning each one's domain entry and page to its parent. Every
+    /// other charge of the removed domains must already be returned.
+    fn free_removed(&mut self, programs: &mut Programs, top: usize) {
+        loop {
+            let leaf = self.tree.removed_leaf(top);
+            let parent = self
+                .tree
+                .parent_index(leaf)
+                .expect("a removed domain has a parent");
+            self.uncharge(Resource::Domains, parent, 1);
+            self.uncharge(Resource::Frames, parent, 1);
+            self.tree.free(leaf);
+            unmap_record_page(programs, leaf);
+            if leaf == top {
+                return;
             }
         }
     }
 
-    /// The live domains in `set` other than the root and the system domain.
-    fn created_domains(&self, set: u32) -> u64 {
-        (0..MAX_DOMAINS)
-            .filter(|&index| {
-                set & 1 << index != 0
-                    && !matches!(index, ROOT | SYSTEM)
-                    && self.tree.occupied(index)
-            })
-            .count() as u64
+    /// Destroy the domains a finished program left, whose tasks have all
+    /// retired, and check that nothing stays charged.
+    pub(super) fn finish(&mut self, programs: &mut Programs) {
+        for parent in [ROOT, SYSTEM] {
+            while let Some(child) = self.tree.children(parent).find(|&child| child != SYSTEM) {
+                let id = self.tree.id(child).expect("a child is live");
+                self.tree
+                    .destroy(id)
+                    .expect("a created domain can be destroyed");
+                self.free_removed(programs, child);
+            }
+        }
+        for resource in Resource::ALL {
+            assert_eq!(
+                self.tree.used(resource),
+                0,
+                "a finished program left {} charged",
+                resource.name()
+            );
+        }
+        assert_eq!(self.tree.live(), 2, "only the permanent domains remain");
     }
 
-    fn tasks_within(&self, set: u32) -> u64 {
+    fn tasks_within(&self, top: usize) -> u64 {
         self.members
             .iter()
             .flatten()
-            .filter(|&&domain| set & 1 << domain != 0)
+            .filter(|&&domain| self.tree.within(domain, top))
             .count() as u64
+    }
+
+    /// The domains below slot `top`, each charged to its parent: every
+    /// domain of its subtree but `top`, the root and the system domain.
+    fn created_below(&self, top: usize) -> u64 {
+        let mut count = 0;
+        self.tree.walk(top, |index| {
+            if index != top && index > SYSTEM {
+                count += 1;
+            }
+        });
+        count
     }
 }
 
-/// The units of `resource` that the subtree `set` of domain slot `top`
-/// holds, counted from the address spaces, tables and buffers themselves.
-fn held(runtime: &Runtime, resource: Resource, top: usize, set: u32) -> u64 {
+/// The units of `resource` that live domain slot `top` and its subtree
+/// hold, counted from the address spaces, tables, buffers and records
+/// themselves.
+fn held(runtime: &Runtime, resource: Resource, top: usize) -> u64 {
     let state = &runtime.domains;
+    let inside = |domain: usize| state.tree.within(domain, top);
     match resource {
         Resource::Frames => {
             let tasks: u64 = (0..TASK_COUNT)
-                .filter(|&slot| state.members[slot].is_some_and(|domain| set & 1 << domain != 0))
+                .filter(|&slot| state.members[slot].is_some_and(inside))
                 .filter_map(|slot| runtime.tasks[slot].as_ref())
                 .map(|task| task.allocated_frames() as u64)
                 .sum();
-            tasks + buffers::charged_pages(runtime, set)
+            // Each domain below `top` has a record page charged to its
+            // parent.
+            tasks + buffers::charged_pages(runtime, inside) + state.created_below(top)
         }
         Resource::Tasks => (0..TASK_COUNT)
             .filter(|&slot| {
-                runtime.tasks[slot].is_some()
-                    && state.members[slot].is_some_and(|domain| set & 1 << domain != 0)
+                runtime.tasks[slot].is_some() && state.members[slot].is_some_and(inside)
             })
             .count() as u64,
-        // Each created domain is charged to its parent, so a subtree holds
-        // every domain in it but its top.
-        Resource::Domains => state.created_domains(set) - u64::from(!matches!(top, ROOT | SYSTEM)),
-        Resource::Buffers => buffers::charged_buffers(runtime, set),
-        Resource::Grants => buffers::charged_grants(runtime, set),
+        Resource::Domains => state.created_below(top),
+        Resource::Buffers => buffers::charged_buffers(runtime, inside),
+        Resource::Grants => buffers::charged_grants(runtime, inside),
     }
 }
 
@@ -324,6 +466,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             | TASK_DOMAIN_MEMORY
             | TASK_DOMAIN_CONFIGURE
             | TASK_DOMAIN_QUOTAS
+            | TASK_DOMAIN_RELEASE
     ) {
         return false;
     }
@@ -335,10 +478,11 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
         Err(TASK_DENIED)
     } else {
         match operation {
-            TASK_DOMAIN_CREATE => create(&mut serial, index, slot),
+            TASK_DOMAIN_CREATE => create(&mut serial, index, slot, caller_root),
             TASK_DOMAIN_DESTROY => destroy(&mut serial, index, slot, caller_root),
             TASK_DOMAIN_SPAWN => spawn(&mut serial, index, slot, argument, length, caller_root),
             TASK_DOMAIN_QUERY => query(index, slot),
+            TASK_DOMAIN_RELEASE => release(index, slot),
             _ => match Resource::decode(slot) {
                 None => Err(TASK_BAD_ARGUMENT),
                 Some((resource, slot)) => match operation {
@@ -361,20 +505,39 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
     true
 }
 
-/// Create a child of the domain in `slot`, charged to that domain as one
-/// domain table entry (ADR 0097).
-fn create(serial: &mut Serial, index: usize, slot: u64) -> Result<(u64, u64), u64> {
-    let (new_slot, id, parent) = with_runtime_mut(|runtime| {
+/// Create a child of the domain in `slot`. The parent is charged one domain
+/// and the frame of the new domain's record page (ADR 0097, ADR 0099).
+fn create(
+    serial: &mut Serial,
+    index: usize,
+    slot: u64,
+    caller_root: u64,
+) -> Result<(u64, u64), u64> {
+    // The record page is zeroed through the frame window.
+    enter_bootstrap_root();
+    let result = with_runtime_mut(|runtime| {
         let state = &mut runtime.domains;
         let parent = state.capabilities[index]
             .check(&state.tree, slot, rights::CREATE)
             .map_err(status)?
             .domain;
         state.admit(Resource::Domains, parent.index(), 1)?;
-        let id = state.tree.create(parent).map_err(|_| TASK_BUSY)?;
-        for quotas in &mut state.quotas {
-            quotas.adopt(&state.tree, id.index());
-        }
+        state.admit(Resource::Frames, parent.index(), 1)?;
+        let new = state.tree.free_index().ok_or(TASK_BUSY)?;
+        let reused = map_record_page(&mut runtime.programs, new)?;
+        // The page returns to the pool when the domain is freed.
+        runtime.expected_returned_frames += 1 - reused;
+        let state = &mut runtime.domains;
+        let id = match state.tree.create(parent, new) {
+            Ok(id) => id,
+            Err(error) => {
+                unmap_record_page(&mut runtime.programs, new);
+                return Err(match error {
+                    Error::Stale => TASK_NOT_FOUND,
+                    Error::Full | Error::Depth | Error::Permanent => TASK_BUSY,
+                });
+            }
+        };
         match state.capabilities[index].insert(
             &state.tree,
             Capability {
@@ -384,6 +547,7 @@ fn create(serial: &mut Serial, index: usize, slot: u64) -> Result<(u64, u64), u6
         ) {
             Ok(new_slot) => {
                 state.charge(Resource::Domains, parent.index(), 1);
+                state.charge(Resource::Frames, parent.index(), 1);
                 Ok((new_slot, id, parent))
             }
             Err(error) => {
@@ -393,10 +557,14 @@ fn create(serial: &mut Serial, index: usize, slot: u64) -> Result<(u64, u64), u6
                     .tree
                     .destroy(id)
                     .expect("a new domain can be destroyed");
+                state.tree.free(new);
+                unmap_record_page(&mut runtime.programs, new);
                 Err(status(error))
             }
         }
-    })?;
+    });
+    switch_tracked_root(caller_root);
+    let (new_slot, id, parent) = result?;
     writeln!(
         serial,
         "Domain create: id={} parent={} task={}",
@@ -414,20 +582,29 @@ fn query(index: usize, slot: u64) -> Result<(u64, u64), u64> {
         let capability = state.capabilities[index]
             .check(&state.tree, slot, rights::READ)
             .map_err(status)?;
-        let set = state
-            .tree
-            .subtree(capability.domain)
-            .expect("a checked domain is live");
+        let top = capability.domain.index();
         Ok((
-            state.tasks_within(set),
-            u64::from(set.count_ones()) | u64::from(capability.rights) << 8,
+            state.tasks_within(top),
+            u64::from(capability.rights) | (state.tree.subtree_len(top) as u64) << 8,
         ))
     })
 }
 
+/// Empty the caller's capability slot. The domain stays.
+fn release(index: usize, slot: u64) -> Result<(u64, u64), u64> {
+    with_runtime_mut(|runtime| {
+        let state = &mut runtime.domains;
+        state.capabilities[index]
+            .check(&state.tree, slot, 0)
+            .map_err(status)?;
+        state.capabilities[index].remove(slot);
+        Ok((0, 0))
+    })
+}
+
 /// The units of `resource` charged to the domain in `slot` with its
-/// subtree, and to the domain itself. The ledger must match what the
-/// subtree actually holds.
+/// subtree, and to the domain itself. The tree must match what the subtree
+/// actually holds.
 fn usage(index: usize, resource: Resource, slot: u64) -> Result<(u64, u64), u64> {
     with_runtime(|runtime| {
         let state = &runtime.domains;
@@ -435,19 +612,14 @@ fn usage(index: usize, resource: Resource, slot: u64) -> Result<(u64, u64), u64>
             .check(&state.tree, slot, rights::READ)
             .map_err(status)?;
         let top = capability.domain.index();
-        let set = state
-            .tree
-            .subtree(capability.domain)
-            .expect("a checked domain is live");
-        let ledger = &state.ledgers[resource.index()];
-        let charged = ledger.total(set);
+        let charged = state.tree.total(resource, top);
         assert_eq!(
             charged,
-            held(runtime, resource, top, set),
-            "the domain ledger must match the {} held",
+            held(runtime, resource, top),
+            "the domain charges must match the {} held",
             resource.name()
         );
-        Ok((charged, ledger.own(top)))
+        Ok((charged, state.tree.own(resource, top)))
     })
 }
 
@@ -491,32 +663,22 @@ fn destroy(
         let capability = state.capabilities[index]
             .check(&state.tree, slot, rights::DESTROY)
             .map_err(status)?;
-        let set = state
-            .tree
-            .subtree(capability.domain)
-            .expect("a checked domain is live");
+        let top = capability.domain.index();
         // A task cannot destroy the domain it runs in.
-        if state.members[index].is_some_and(|domain| set & 1 << domain != 0) {
+        if state.members[index].is_some_and(|domain| state.tree.within(domain, top)) {
             return Err(TASK_DENIED);
         }
-        let parents: [Option<usize>; MAX_DOMAINS] =
-            core::array::from_fn(|domain| state.tree.parent_index(domain));
+        let frames = state.tree.total(Resource::Frames, top);
         let removed = match state.tree.destroy(capability.domain) {
             Ok(removed) => removed,
             Err(Error::Permanent) => return Err(TASK_DENIED),
-            Err(Error::Stale | Error::Full) => return Err(TASK_NOT_FOUND),
+            Err(Error::Stale | Error::Full | Error::Depth) => return Err(TASK_NOT_FOUND),
         };
         state.capabilities[index].remove(slot);
-        // Each removed domain returns its table entry to its parent.
-        for domain in (0..MAX_DOMAINS).filter(|domain| removed & 1 << domain != 0) {
-            let parent = parents[domain].expect("a removed domain was live");
-            state.uncharge(Resource::Domains, parent, 1);
-        }
-        let frames = state.ledgers[Resource::Frames.index()].total(removed);
         let live = live_tasks(runtime);
         let state = &runtime.domains;
         let victims: [bool; TASK_COUNT] = core::array::from_fn(|task| {
-            live[task] && state.members[task].is_some_and(|domain| removed & 1 << domain != 0)
+            live[task] && state.members[task].is_some_and(|domain| state.tree.removed(domain))
         });
         Ok((capability.domain, removed, victims, frames))
     })?;
@@ -525,24 +687,22 @@ fn destroy(
         children::cancel(serial, task);
         cancelled += 1;
     }
-    if cancelled != 0 {
-        // Cancellation reclaims under the bootstrap root.
-        switch_tracked_root(caller_root);
-    }
-    // Teardown returned everything the removed domains were charged.
-    with_runtime(|runtime| {
-        for ledger in &runtime.domains.ledgers {
-            assert_eq!(ledger.total(removed), 0, "a destroyed domain kept a charge");
-        }
+    // Teardown returned every task's charges; the records go last, and
+    // their pages are scrubbed through the frame window.
+    enter_bootstrap_root();
+    with_runtime_mut(|runtime| {
+        runtime
+            .domains
+            .free_removed(&mut runtime.programs, id.index());
     });
-    let domains = removed.count_ones();
+    switch_tracked_root(caller_root);
     writeln!(
         serial,
-        "Domain destroy: id={} domains={domains} tasks={cancelled} frames={frames}",
+        "Domain destroy: id={} domains={removed} tasks={cancelled} frames={frames}",
         id.index()
     )
     .unwrap();
-    Ok((cancelled, u64::from(domains)))
+    Ok((cancelled, removed as u64))
 }
 
 /// The status for a refused request or setting: memory that is not free
@@ -580,9 +740,9 @@ fn configure(
         if matches!(domain, ROOT | SYSTEM) || state.tree.within(caller, domain) {
             return Err(TASK_DENIED);
         }
-        let r = resource.index();
-        state.quotas[r]
-            .configure(&state.tree, &state.ledgers[r], domain, guarantee, limit)
+        state
+            .tree
+            .configure(resource, domain, guarantee, limit)
             .map_err(|error| quota_status(resource, error))?;
         Ok(domain)
     });
@@ -617,9 +777,9 @@ fn quotas(index: usize, resource: Resource, slot: u64) -> Result<(u64, u64), u64
             .map_err(status)?
             .domain
             .index();
-        let quotas = &state.quotas[resource.index()];
-        Ok((quotas.guarantee(domain), quotas.limit(domain)))
+        Ok((
+            state.tree.guarantee(resource, domain),
+            state.tree.limit(resource, domain),
+        ))
     })
 }
-
-const _: () = assert!(MAX_DOMAINS <= 32, "domain sets are 32-bit masks");
