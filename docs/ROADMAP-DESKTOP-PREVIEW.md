@@ -1,5 +1,7 @@
 # NovaOS 0.2.0 — Desktop Preview roadmap
 
+**Superseded** on 2026-12-07 by the [Tenant Isolation Preview roadmap](ROADMAP-TENANT-ISOLATION.md) after Milestone 092: NovaOS is a server operating system for hosting ([ADR 0093](adr/0093-tenant-resource-model.md)). The delivery order below remains the record of Milestones 067 to 092. Its remaining plans and acceptance criteria no longer apply to 0.2.0, and the desktop is frozen at Milestone 092.
+
 Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53697805c` (Milestone 066). The [milestone record](ROADMAP.md) tracks earlier work. This document proposes the scope and acceptance criteria for 0.2.0.
 
 ## Starting point

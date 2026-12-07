@@ -1,6 +1,6 @@
 # NovaOS
 
-NovaOS is an independent x86_64 operating system written in Rust. It boots through UEFI and switches to kernel-owned page tables and a kernel stack. A separate user ELF supplies two demonstration clients and their increment and doubling services. The four tasks have separate address spaces. Each pair uses capability-checked mailboxes, and its client can block until a reply arrives or the mailbox closes. Boot state and CPU exceptions are reported over COM1.
+NovaOS is an independent x86_64 server operating system written in Rust. Its purpose is hosting: each tenant will run in its own resource domain with guaranteed or limited CPU time, memory, disk space and disk I/O, isolated from other tenants ([Vision](docs/VISION.md), [roadmap](docs/ROADMAP-TENANT-ISOLATION.md)). Resource domains are not implemented yet. It boots through UEFI and switches to kernel-owned page tables and a kernel stack. A separate user ELF supplies two demonstration clients and their increment and doubling services. The four tasks have separate address spaces. Each pair uses capability-checked mailboxes, and its client can block until a reply arrives or the mailbox closes. Boot state and CPU exceptions are reported over COM1.
 
 ## Build and run
 
