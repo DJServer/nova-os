@@ -11,7 +11,9 @@
 //!
 //! The root's and the system domain's records live in this state. Each
 //! created domain's record lives in its own page of kernel object memory,
-//! charged to its parent as one frame (ADR 0099). The BSP owns this state
+//! charged to its parent as one frame (ADR 0099). Each task of the domain
+//! supervisor's program keeps its capability table in an object page too,
+//! charged to the task's domain as one frame (ADR 0100). The BSP owns this state
 //! and the object pages with the rest of the runtime and changes them only
 //! in task gates with interrupts masked.
 
@@ -147,11 +149,59 @@ fn unmap_record_page(programs: &mut Programs, index: usize) {
     unsafe { paging::release_scrubbed(&mut programs.allocator, &mut programs.window, &mut frames) };
 }
 
+/// The object page of task slot `slot`'s capability table, after the
+/// domain records.
+const fn table_index(slot: usize) -> usize {
+    MAX_DOMAINS + slot
+}
+
+const _: () = assert!(table_index(TASK_COUNT) <= paging::OBJECT_PAGES);
+const _: () = assert!(size_of::<Capabilities>() <= 4096);
+
+fn table(slot: usize) -> *mut Capabilities {
+    ptr::with_exposed_provenance_mut(paging::object_address(table_index(slot)) as usize)
+}
+
+/// Allocate and map a capability table for task slot `slot` and fill it
+/// with `capabilities`. Return the frame that backs it and how many
+/// recycled frames it reused.
+fn map_table(
+    programs: &mut Programs,
+    slot: usize,
+    capabilities: Capabilities,
+) -> Result<(PhysicalFrame, usize), u64> {
+    let recycled = programs.allocator.recycled_frames();
+    let mut frames = [None];
+    paging::allocate_zeroed(&mut programs.allocator, &mut programs.window, &mut frames)?;
+    let frame = frames[0].take().expect("an allocated frame");
+    // SAFETY: The BSP owns the unmapped table page of this task slot and the
+    // new frame, which the state keeps until `unmap_table` takes it back.
+    unsafe {
+        paging::map_object(table_index(slot), frame.start());
+        table(slot).write(capabilities);
+    }
+    Ok((frame, recycled - programs.allocator.recycled_frames()))
+}
+
+/// Unmap task slot `slot`'s capability table and return `frame`, which
+/// backs it, scrubbed.
+fn unmap_table(programs: &mut Programs, slot: usize, frame: PhysicalFrame) {
+    // SAFETY: No reference into the table outlives a domain operation, and
+    // the frame is released only after the entry is cleared and flushed.
+    let physical = unsafe { paging::unmap_object(table_index(slot)) };
+    assert_eq!(physical, frame.start(), "a capability table moved");
+    let mut frames = [Some(frame)];
+    // SAFETY: The frame was mapped only as this table page, now unmapped.
+    unsafe { paging::release_scrubbed(&mut programs.allocator, &mut programs.window, &mut frames) };
+}
+
 pub(super) struct State {
     tree: Domains<Records>,
     /// The domain slot of each live task.
     members: [Option<usize>; TASK_COUNT],
-    capabilities: [Capabilities; TASK_COUNT],
+    /// The frame of each task's capability table, charged to its domain.
+    /// Only the domain supervisor's program has tables.
+    tables: [Option<PhysicalFrame>; TASK_COUNT],
     /// The frames of each live task's address space, all charged to its
     /// domain.
     task_frames: [u64; TASK_COUNT],
@@ -172,8 +222,26 @@ impl State {
     /// `available` frames of the allocator, every entry of the kernel tables
     /// the program uses and every domain slot. The domain supervisor also
     /// holds the root's capability.
-    pub(super) fn new(program: Program, frames: [Option<u64>; TASK_COUNT], available: u64) -> Self {
-        let first: u64 = frames.iter().flatten().sum();
+    ///
+    /// The supervisor's capability table is allocated here and charged to
+    /// the system domain with its first frames. Return the state and the
+    /// fresh frames the table took, which return to the pool at the end.
+    pub(super) fn new(
+        program: Program,
+        frames: [Option<u64>; TASK_COUNT],
+        programs: &mut Programs,
+    ) -> (Self, usize) {
+        let mut tables = [const { None }; TASK_COUNT];
+        let mut fresh = 0;
+        if program == Program::Domains {
+            let (frame, reused) = map_table(programs, children::PARENT_SLOT, Capabilities::new())
+                .expect("cannot allocate the supervisor's capability table");
+            tables[children::PARENT_SLOT] = Some(frame);
+            fresh = 1 - reused;
+        }
+        let table_frames = tables.iter().flatten().count() as u64;
+        let available = programs.allocator.available_frames();
+        let first = frames.iter().flatten().sum::<u64>() + table_frames;
         let mut capacity = first + available;
         if program == Program::Domains {
             capacity = capacity.min(DOMAINS_CAPACITY);
@@ -213,17 +281,10 @@ impl State {
             capacities,
             system,
         );
-        let mut capabilities = [Capabilities::new(); TASK_COUNT];
-        if program == Program::Domains {
-            capabilities[children::PARENT_SLOT] = Capabilities::with(Capability {
-                domain: tree.id(ROOT).expect("the root is permanent"),
-                rights: rights::ALL,
-            });
-        }
         let mut state = Self {
             tree,
             members: [None; TASK_COUNT],
-            capabilities,
+            tables,
             task_frames: [0; TASK_COUNT],
             target: None,
         };
@@ -232,7 +293,48 @@ impl State {
                 state.place(slot, SYSTEM, frames);
             }
         }
-        state
+        if program == Program::Domains {
+            let root = state.tree.id(ROOT).expect("the root is permanent");
+            let (table, tree) = state.capabilities_mut(children::PARENT_SLOT);
+            table
+                .insert(
+                    tree,
+                    Capability {
+                        domain: root,
+                        rights: rights::ALL,
+                    },
+                )
+                .expect("an empty table has room");
+        }
+        (state, fresh)
+    }
+
+    /// Task slot `slot`'s capability table, which it must have.
+    fn capabilities(&self, slot: usize) -> &Capabilities {
+        assert!(
+            self.tables[slot].is_some(),
+            "the task has no capability table"
+        );
+        // SAFETY: A task's table page is mapped while `tables` holds its
+        // frame and is reached only through this state.
+        unsafe { &*table(slot) }
+    }
+
+    /// Task slot `slot`'s capability table for change, with the tree that
+    /// checks it.
+    fn capabilities_mut(&mut self, slot: usize) -> (&mut Capabilities, &Domains<Records>) {
+        assert!(
+            self.tables[slot].is_some(),
+            "the task has no capability table"
+        );
+        // SAFETY: As in `capabilities`; `&mut self` makes the access unique,
+        // and the page is not part of the tree.
+        (unsafe { &mut *table(slot) }, &self.tree)
+    }
+
+    /// The frames task slot `slot` holds beside its address space.
+    fn table_frames(&self, slot: usize) -> u64 {
+        u64::from(self.tables[slot].is_some())
     }
 
     /// Record a new task of `frames` frames in domain slot `domain`, without
@@ -244,7 +346,7 @@ impl State {
         self.members[slot] = Some(domain);
         self.task_frames[slot] = frames;
         self.charge(Resource::Tasks, domain, 1);
-        self.charge(Resource::Frames, domain, frames);
+        self.charge(Resource::Frames, domain, frames + self.table_frames(slot));
     }
 
     /// The units in use and the unused guarantees of `resource` fit in its
@@ -269,38 +371,60 @@ impl State {
     fn join(&mut self, slot: usize, domain: Id) {
         assert!(self.tree.is_live(domain));
         let old = self.members[slot].expect("a joining task is placed");
-        let frames = self.task_frames[slot];
+        let frames = self.task_frames[slot] + self.table_frames(slot);
         self.uncharge(Resource::Tasks, old, 1);
         self.uncharge(Resource::Frames, old, frames);
         self.charge(Resource::Tasks, domain.index(), 1);
         self.charge(Resource::Frames, domain.index(), frames);
         self.members[slot] = Some(domain.index());
-        self.capabilities[slot] = Capabilities::with(Capability {
-            domain,
-            rights: rights::MEMBER,
-        });
+        if self.tables[slot].is_some() {
+            let (table, tree) = self.capabilities_mut(slot);
+            *table = Capabilities::new();
+            table
+                .insert(
+                    tree,
+                    Capability {
+                        domain,
+                        rights: rights::MEMBER,
+                    },
+                )
+                .expect("an empty table has room");
+        }
     }
 
     /// Admit and place a new task of `frames` frames in the target domain
     /// of a domain spawn, or else in the domain of task `spawner`, with a
     /// member capability for it. The domain must admit a task slot and the
     /// frames.
+    ///
+    /// A child of a task with a capability table gets its own table, one
+    /// more frame for the domain (ADR 0100). Return the frames the table
+    /// takes, which return to the pool when the task retires.
     pub(super) fn admit_task(
         &mut self,
+        programs: &mut Programs,
         slot: usize,
         spawner: usize,
         frames: u64,
-    ) -> Result<(), u64> {
+    ) -> Result<usize, u64> {
         let domain = self
             .target
             .take()
             .unwrap_or_else(|| self.members[spawner].expect("a live spawner has a domain"));
+        let table = self.tables[spawner].is_some();
         self.admit(Resource::Tasks, domain, 1)?;
-        self.admit(Resource::Frames, domain, frames)?;
+        self.admit(Resource::Frames, domain, frames + u64::from(table))?;
+        let mut taken = 0;
+        if table {
+            assert!(self.tables[slot].is_none(), "task slot already has a table");
+            let (frame, _) = map_table(programs, slot, Capabilities::new())?;
+            self.tables[slot] = Some(frame);
+            taken = 1;
+        }
         self.place(slot, domain, frames);
         let id = self.tree.id(domain).expect("a member's domain is live");
         self.join(slot, id);
-        Ok(())
+        Ok(taken)
     }
 
     /// The domain slot that task `slot` belongs to.
@@ -336,17 +460,32 @@ impl State {
 
     /// Forget a retired task whose address space returned `reclaimed`
     /// frames, which must be exactly what its domain was charged for it.
+    /// Its capability table is uncharged with it, and returns at
+    /// [`State::release_table`].
     pub(super) fn retire(&mut self, slot: usize, reclaimed: u64) {
         let domain = self.domain_of(slot);
         assert_eq!(
             self.task_frames[slot], reclaimed,
             "a task's charge must match the frames it returned"
         );
-        self.uncharge(Resource::Frames, domain, reclaimed);
+        self.uncharge(
+            Resource::Frames,
+            domain,
+            reclaimed + self.table_frames(slot),
+        );
         self.uncharge(Resource::Tasks, domain, 1);
         self.task_frames[slot] = 0;
         self.members[slot] = None;
-        self.capabilities[slot] = Capabilities::new();
+    }
+
+    /// Return the capability table of retired task slot `slot`, after its
+    /// address space, so that its frames return in the order the smoke check
+    /// expects.
+    pub(super) fn release_table(&mut self, programs: &mut Programs, slot: usize) {
+        assert!(self.members[slot].is_none(), "the task is still placed");
+        if let Some(frame) = self.tables[slot].take() {
+            unmap_table(programs, slot, frame);
+        }
     }
 
     /// Free the records below the destroyed domain in slot `top`, leaves
@@ -426,9 +565,13 @@ fn held(runtime: &Runtime, resource: Resource, top: usize) -> u64 {
                 .filter_map(|slot| runtime.tasks[slot].as_ref())
                 .map(|task| task.allocated_frames() as u64)
                 .sum();
+            let tables: u64 = (0..TASK_COUNT)
+                .filter(|&slot| state.members[slot].is_some_and(inside))
+                .map(|slot| state.table_frames(slot))
+                .sum();
             // Each domain below `top` has a record page charged to its
             // parent.
-            tasks + buffers::charged_pages(runtime, inside) + state.created_below(top)
+            tasks + tables + buffers::charged_pages(runtime, inside) + state.created_below(top)
         }
         Resource::Tasks => (0..TASK_COUNT)
             .filter(|&slot| {
@@ -517,7 +660,8 @@ fn create(
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
         let state = &mut runtime.domains;
-        let parent = state.capabilities[index]
+        let parent = state
+            .capabilities(index)
             .check(&state.tree, slot, rights::CREATE)
             .map_err(status)?
             .domain;
@@ -538,13 +682,15 @@ fn create(
                 });
             }
         };
-        match state.capabilities[index].insert(
-            &state.tree,
+        let (table, tree) = state.capabilities_mut(index);
+        let inserted = table.insert(
+            tree,
             Capability {
                 domain: id,
                 rights: rights::ALL,
             },
-        ) {
+        );
+        match inserted {
             Ok(new_slot) => {
                 state.charge(Resource::Domains, parent.index(), 1);
                 state.charge(Resource::Frames, parent.index(), 1);
@@ -579,7 +725,8 @@ fn create(
 fn query(index: usize, slot: u64) -> Result<(u64, u64), u64> {
     with_runtime(|runtime| {
         let state = &runtime.domains;
-        let capability = state.capabilities[index]
+        let capability = state
+            .capabilities(index)
             .check(&state.tree, slot, rights::READ)
             .map_err(status)?;
         let top = capability.domain.index();
@@ -594,10 +741,11 @@ fn query(index: usize, slot: u64) -> Result<(u64, u64), u64> {
 fn release(index: usize, slot: u64) -> Result<(u64, u64), u64> {
     with_runtime_mut(|runtime| {
         let state = &mut runtime.domains;
-        state.capabilities[index]
+        state
+            .capabilities(index)
             .check(&state.tree, slot, 0)
             .map_err(status)?;
-        state.capabilities[index].remove(slot);
+        state.capabilities_mut(index).0.remove(slot);
         Ok((0, 0))
     })
 }
@@ -608,7 +756,8 @@ fn release(index: usize, slot: u64) -> Result<(u64, u64), u64> {
 fn usage(index: usize, resource: Resource, slot: u64) -> Result<(u64, u64), u64> {
     with_runtime(|runtime| {
         let state = &runtime.domains;
-        let capability = state.capabilities[index]
+        let capability = state
+            .capabilities(index)
             .check(&state.tree, slot, rights::READ)
             .map_err(status)?;
         let top = capability.domain.index();
@@ -637,7 +786,8 @@ fn spawn(
     }
     let domain = with_runtime(|runtime| {
         let state = &runtime.domains;
-        state.capabilities[index]
+        state
+            .capabilities(index)
             .check(&state.tree, slot, rights::SPAWN)
             .map(|capability| capability.domain)
             .map_err(status)
@@ -660,7 +810,8 @@ fn destroy(
 ) -> Result<(u64, u64), u64> {
     let (id, removed, victims, frames) = with_runtime_mut(|runtime| {
         let state = &mut runtime.domains;
-        let capability = state.capabilities[index]
+        let capability = state
+            .capabilities(index)
             .check(&state.tree, slot, rights::DESTROY)
             .map_err(status)?;
         let top = capability.domain.index();
@@ -674,7 +825,7 @@ fn destroy(
             Err(Error::Permanent) => return Err(TASK_DENIED),
             Err(Error::Stale | Error::Full | Error::Depth) => return Err(TASK_NOT_FOUND),
         };
-        state.capabilities[index].remove(slot);
+        state.capabilities_mut(index).0.remove(slot);
         let live = live_tasks(runtime);
         let state = &runtime.domains;
         let victims: [bool; TASK_COUNT] = core::array::from_fn(|task| {
@@ -731,7 +882,8 @@ fn configure(
 ) -> Result<(u64, u64), u64> {
     let domain = with_runtime_mut(|runtime| {
         let state = &mut runtime.domains;
-        let domain = state.capabilities[index]
+        let domain = state
+            .capabilities(index)
             .check(&state.tree, slot, rights::CONFIGURE)
             .map_err(status)?
             .domain
@@ -772,7 +924,8 @@ fn configure(
 fn quotas(index: usize, resource: Resource, slot: u64) -> Result<(u64, u64), u64> {
     with_runtime(|runtime| {
         let state = &runtime.domains;
-        let domain = state.capabilities[index]
+        let domain = state
+            .capabilities(index)
             .check(&state.tree, slot, rights::READ)
             .map_err(status)?
             .domain

@@ -236,6 +236,30 @@ fn a_full_capability_table_is_refused() {
 }
 
 #[test]
+fn a_capability_table_fills_one_page_and_reuses_released_slots() {
+    assert_eq!(SLOTS, 256);
+    assert!(size_of::<Capabilities>() <= 4096);
+    let mut domains = tree();
+    let mut table = Capabilities::new();
+    let tenant = create(&mut domains, ROOT);
+    for slot in 0..SLOTS {
+        let capability = Capability {
+            domain: tenant,
+            rights: rights::READ,
+        };
+        assert_eq!(table.insert(&domains, capability), Ok(slot));
+    }
+    // The last slot is reachable with the eight bits of operations 57–59.
+    assert!(table.check(&domains, 255, rights::READ).is_ok());
+    table.remove(17);
+    assert_eq!(table.check(&domains, 17, 0), Err(CapabilityError::NotFound));
+    assert_eq!(table.insert(&domains, all(&domains, ROOT)), Ok(17));
+    // A destroyed domain's slots are free again.
+    domains.destroy(tenant).unwrap();
+    assert_eq!(table.insert(&domains, all(&domains, ROOT)), Ok(0));
+}
+
+#[test]
 fn charges_sum_a_subtree_and_return_to_zero() {
     let mut domains = tree();
     let frames = Resource::Frames;

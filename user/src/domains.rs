@@ -9,7 +9,8 @@
 //! It does the same with task slots and domain entries, and checks the
 //! limits on grants (ADR 0097). Each created domain's record takes a frame
 //! charged to its parent, so the tree grows until memory runs out, and no
-//! deeper than its depth limit (ADR 0099).
+//! deeper than its depth limit (ADR 0099). Each task's capability table
+//! takes a frame charged to its domain and holds 256 slots (ADR 0100).
 //!
 //! The same image runs as a tenant task: `spin` yields until it is
 //! cancelled, `heap` grows its heap and then spins, `hog` grows its heap
@@ -510,17 +511,17 @@ fn objects() -> Result<(), &'static str> {
 
 /// Fill the tree with domains below one tenant until their record pages
 /// take every free frame, then tear them down at once (ADR 0099). The
-/// capability of each new domain is released, so capability slots do not
-/// bound the count.
+/// supervisor keeps a capability for each in its table (ADR 0100).
 fn scale(start: Memory) -> Result<(), &'static str> {
     let capacity = quotas(ROOT, "read the root's quotas")?.limit;
     let (tenant, _) = expect(domain::create(ROOT), "create the scale tenant")?;
     let mut created = 0;
+    let mut last = tenant;
     let status = loop {
         match domain::create(tenant) {
             Ok((slot, _)) => {
                 created += 1;
-                expect(domain::release(slot), "release a new domain's capability")?;
+                last = slot;
             }
             Err(status) => break status,
         }
@@ -533,18 +534,25 @@ fn scale(start: Memory) -> Result<(), &'static str> {
         "Domains: one tenant holds {} domains in {} record frames; the tree holds {full} of {capacity} frames.",
         held.domains, records.total
     );
+    let _ = writeln!(
+        Console,
+        "Domains: the supervisor holds {} capabilities, the last in slot {last}.",
+        last + 1
+    );
     if status != TASK_NO_MEMORY
         || held.domains != created + 1
         || records.own != created
         || records.total != created
         || full != capacity
         || created != capacity - start.total - 1
+        || last != tenant + created
     {
         return Err("the record pages did not fill exactly the free frames");
     }
-    // A released slot holds nothing to release again.
+    // A released slot holds nothing to release again, and the domain stays.
+    expect(domain::release(last), "release a capability")?;
     refused(
-        domain::release(tenant + 1),
+        domain::release(last),
         TASK_NOT_FOUND,
         "an empty capability slot was released",
     )?;
@@ -732,20 +740,15 @@ fn tenant() -> Result<(), &'static str> {
         "a tenant configured its own domain",
     )?;
     expect(domain::destroy(child), "destroy the tenant subdomain")?;
-    // Its capability slots and the domain table are bounded.
-    let mut created = [0; 4];
-    let mut count = 0;
-    loop {
-        match domain::create(OWN) {
-            Ok((slot, _)) if count < created.len() => {
-                created[count] = slot;
-                count += 1;
-            }
-            Err(TASK_BUSY) => break,
-            _ => return Err("unexpected answer to a subdomain request"),
-        }
+    // Its capability table holds more than the four slots it once had.
+    let mut created = [0; 5];
+    for slot in &mut created {
+        (*slot, _) = expect(domain::create(OWN), "create a filler subdomain")?;
     }
-    for &slot in &created[..count] {
+    if created[4] != 5 {
+        return Err("the filler capabilities are not in consecutive slots");
+    }
+    for &slot in &created {
         expect(domain::destroy(slot), "destroy a filler subdomain")?;
     }
     if usage(OWN, "query after the fillers")?.domains != 1 {

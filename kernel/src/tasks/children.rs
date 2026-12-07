@@ -864,12 +864,19 @@ fn spawn(
         // A child joins its spawner's domain, or the target of a domain
         // spawn, with every frame of its address space, if that domain may
         // hold them. Otherwise the unused address space returns at once.
-        if let Err(status) = runtime.domains.admit_task(slot, PARENT_SLOT, owned as u64) {
-            assert!(task.retire(), "a new address space is not in use");
-            task.reclaim_frames(&mut programs.allocator, &mut programs.window);
-            runtime.expected_returned_frames += programs.allocator.recycled_frames() - recycled;
-            return Err(status);
-        }
+        // A supervised child's capability table takes one more frame.
+        let table = match runtime
+            .domains
+            .admit_task(programs, slot, PARENT_SLOT, owned as u64)
+        {
+            Ok(table) => table,
+            Err(status) => {
+                assert!(task.retire(), "a new address space is not in use");
+                task.reclaim_frames(&mut programs.allocator, &mut programs.window);
+                runtime.expected_returned_frames += programs.allocator.recycled_frames() - recycled;
+                return Err(status);
+            }
+        };
         let reused = recycled - programs.allocator.recycled_frames();
         assert!(runtime.tasks[slot].is_none() && runtime.runnable[slot].is_none());
         let stack_top = initial_stack
@@ -898,7 +905,7 @@ fn spawn(
                 }
             };
         runtime.children.next_id += 1;
-        runtime.expected_returned_frames += owned - reused;
+        runtime.expected_returned_frames += owned + table - reused;
         Ok((reused, runtime.children.grants[child].take()))
     });
     switch_tracked_root(caller_root);

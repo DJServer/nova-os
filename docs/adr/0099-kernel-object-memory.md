@@ -57,4 +57,4 @@ ADR 0096 checks the reserve, the units in use and the unused guarantees, only ag
 - The domain count is bounded by memory and by the ceiling of ADR 0098, not by a test-sized table. Every domain's record is charged to its parent, so a tenant pays for the domains it creates.
 - A record takes a whole page, about ten times its size, so 1022 domains use 4 MiB. Packing several records into a page waits until other object types share the region.
 - Tasks, capabilities, buffers, grants and mailboxes are still fixed tables. They move to the region in the next parts of roadmap item 6, which also verifies 64 tenants with running tasks.
-- Capability tables still have four slots per task. Release lets a supervisor manage more domains than that, but a tenant's own view stays small until capabilities move to the region.
+- Capability tables still have four slots per task. Release lets a supervisor manage more domains than that, but a tenant's own view stays small until capabilities move to the region, which [ADR 0100](0100-capability-tables.md) does.

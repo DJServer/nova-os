@@ -17,8 +17,9 @@ pub const MAX_DEPTH: u8 = 8;
 pub const ROOT: usize = 0;
 /// The domain of system services, a child of the root.
 pub const SYSTEM: usize = 1;
-/// Capability slots per task.
-pub const SLOTS: usize = 4;
+/// Capability slots per task: one page of kernel object memory (ADR 0100),
+/// and every slot fits the eight bits that operations 57–59 give it.
+pub const SLOTS: usize = 256;
 
 /// Capability rights.
 pub mod rights {
@@ -747,11 +748,18 @@ pub enum CapabilityError {
     Full,
 }
 
-/// One task's capability slots. Tasks name a capability by its slot, so a
-/// task can use only capabilities the kernel placed in its own table.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// One task's capability slots, which fill one page. Tasks name a
+/// capability by its slot, so a task can use only capabilities the kernel
+/// placed in its own table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capabilities {
     slots: [Option<Capability>; SLOTS],
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Capabilities {

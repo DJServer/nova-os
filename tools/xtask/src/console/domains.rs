@@ -1,10 +1,10 @@
-//! Milestones 094 to 099: run the resource-domain supervisor from the boot
+//! Milestones 094 to 100: run the resource-domain supervisor from the boot
 //! console and check the domain tree, spawns into domains, cancellation at
 //! teardown, stale capabilities, a tenant confined to its own domain, the
 //! frames charged to each domain, a victim's memory guarantee against an
 //! adversary that takes every other frame, the same for task slots and
 //! domains inside a limited pool, a tree that grows until its record pages
-//! fill memory, and the depth limit.
+//! fill memory, the depth limit and capability tables beyond four slots.
 
 use std::path::Path;
 
@@ -69,18 +69,18 @@ fn verify(trace: &str) -> Result<()> {
             "Domains: the tree holds at most 48 frames.",
             "Domain configure refused: frames guarantee=21 limit=20 status=12",
             "Domain configure: id=2 frames guarantee=20 limit=20",
-            "Domain configure refused: frames guarantee=17 limit=48 status=40",
+            "Domain configure refused: frames guarantee=16 limit=48 status=40",
             "Domain configure refused: frames guarantee=0 limit=49 status=40",
-            "Domains: the victim is guaranteed 20 frames; 16 remain to guarantee.",
+            "Domains: the victim is guaranteed 20 frames; 15 remain to guarantee.",
             "Domain spawn: task=5 domain=3",
-            "Domains: the adversary holds 16 frames; only the victim's guarantee is free.",
+            "Domains: the adversary holds 15 frames; only the victim's guarantee is free.",
             "Domain spawn: task=6 domain=2",
             "Domains: the victim allocated its guarantee of 20 frames, then met its limit.",
             "Task child: id=6 exited",
             "Task cancel: id=5",
-            "Domain destroy: id=3 domains=1 tasks=1 frames=16",
+            "Domain destroy: id=3 domains=1 tasks=1 frames=15",
             "Domain destroy: id=2 domains=1 tasks=0 frames=0",
-            "Domain configure: id=2 frames guarantee=37 limit=48",
+            "Domain configure: id=2 frames guarantee=36 limit=48",
             "Domains: teardown returned every guarantee.",
             "Domains: the tree holds at most 3 tasks and 1022 domains.",
             "Domain create: id=2 parent=0 task=1",
@@ -111,18 +111,19 @@ fn verify(trace: &str) -> Result<()> {
             "Domains: the victim holds its task and 2 domains; its grant limit holds.",
             "Buffer release: id=8 ",
             "Task cancel: id=8",
-            "Domain destroy: id=4 domains=3 tasks=1 frames=12",
+            "Domain destroy: id=4 domains=3 tasks=1 frames=13",
             "Task cancel: id=10",
-            "Domain destroy: id=3 domains=3 tasks=1 frames=12",
+            "Domain destroy: id=3 domains=3 tasks=1 frames=13",
             "Domain destroy: id=2 domains=1 tasks=0 frames=0",
             "Buffer destroy: ",
             "Domains: teardown returned every task slot, domain entry and grant.",
             "Domain create: id=2 parent=0 task=1",
             "Domain create: id=3 parent=2 task=1",
-            "Domain create: id=39 parent=2 task=1",
-            "Domains: one tenant holds 38 domains in 37 record frames; the tree holds 48 of 48 frames.",
-            "Domain destroy: id=2 domains=38 tasks=0 frames=37",
-            "Domains: teardown returned 38 domains and their record frames.",
+            "Domain create: id=38 parent=2 task=1",
+            "Domains: one tenant holds 37 domains in 36 record frames; the tree holds 48 of 48 frames.",
+            "Domains: the supervisor holds 38 capabilities, the last in slot 37.",
+            "Domain destroy: id=2 domains=37 tasks=0 frames=36",
+            "Domains: teardown returned 37 domains and their record frames.",
             "Domain create: id=2 parent=0 task=1",
             "Domain create: id=3 parent=2 task=1",
             "Domain create: id=4 parent=3 task=1",
@@ -150,10 +151,10 @@ fn verify(trace: &str) -> Result<()> {
     // The scale tenant's domains fill every free frame, one record each,
     // each a child of the tenant.
     let (scale, _) = after
-        .split_once("Domains: teardown returned 38 domains")
+        .split_once("Domains: teardown returned 37 domains")
         .ok_or("missing the scale teardown")?;
-    if scale.matches(" parent=2 task=1").count() != 37 {
-        return Err("the scale tenant did not hold 37 children".into());
+    if scale.matches(" parent=2 task=1").count() != 36 {
+        return Err("the scale tenant did not hold 36 children".into());
     }
     in_order(
         trace,
@@ -180,7 +181,7 @@ fn verify(trace: &str) -> Result<()> {
         trace,
         &[
             "Domain spawn: task=5 domain=3",
-            "Domains: the adversary grew 6 heap pages before memory ran out.",
+            "Domains: the adversary grew 4 heap pages before memory ran out.",
             "Task cancel: id=5",
         ],
     )?;
@@ -196,6 +197,10 @@ fn verify(trace: &str) -> Result<()> {
     verify_frames(trace)
 }
 
+/// The frame of a supervised task's capability table, charged to its domain
+/// beside its address space (ADR 0100).
+const TABLE: u64 = 1;
+
 /// Each domain is charged exactly the frames its tasks and buffers hold, and
 /// teardown returns all of them (ADR 0095).
 fn verify_frames(trace: &str) -> Result<()> {
@@ -209,8 +214,9 @@ fn verify_frames(trace: &str) -> Result<()> {
     let tenant_a = reported(trace, "Domains: tenant A holds ", " frames.")?;
     let destroyed_a = number_after(trace, "Domain destroy: id=2 domains=2 ", "frames=")?;
     let reclaimed_a = number_after(trace, "Task 2 reclaim: ", " frames=")?;
-    // Tenant A also holds the record page of its subdomain A1 (ADR 0099).
-    if reclaimed_a == 0 || destroyed_a != tenant_a || reclaimed_a + 1 != tenant_a {
+    // Tenant A also holds the record page of its subdomain A1 (ADR 0099)
+    // and its task's capability table (ADR 0100).
+    if reclaimed_a == 0 || destroyed_a != tenant_a || reclaimed_a + 1 + TABLE != tenant_a {
         return Err(format!(
             "tenant A held {tenant_a} frames, its teardown {destroyed_a} and its task {reclaimed_a}"
         )
@@ -231,7 +237,10 @@ fn verify_frames(trace: &str) -> Result<()> {
         .rfind("Task 2 reclaim: ")
         .ok_or("missing tenant C's reclaim")?;
     let reclaimed_c = number_after(&before_c[reclaim_c..], "Task 2 reclaim: ", " frames=")?;
-    if tenant_c != reclaimed_a + 3 || destroyed_c != tenant_c || reclaimed_c != tenant_c {
+    if tenant_c != reclaimed_a + 3 + TABLE
+        || destroyed_c != tenant_c
+        || reclaimed_c + TABLE != tenant_c
+    {
         return Err(format!(
             "tenant C held {tenant_c} frames, its teardown {destroyed_c} and its task {reclaimed_c}"
         )

@@ -370,15 +370,17 @@ pub unsafe fn start(
     let first_frames = spaces
         .each_ref()
         .map(|task| task.as_ref().map(|task| task.allocated_frames() as u64));
+    // The domain supervisor's capability table comes after its address
+    // space (ADR 0100).
     #[cfg(feature = "serial-console")]
-    let available_frames = programs.allocator.available_frames();
+    let (domains, table_frames) = domains::State::new(program, first_frames, &mut programs);
     // SAFETY: The runtime slot is empty and tasks cannot execute before publication.
     unsafe {
         slot.write(Some(Runtime {
             programs,
             program,
             #[cfg(feature = "serial-console")]
-            expected_returned_frames: recycled.max(owned),
+            expected_returned_frames: recycled.max(owned) + table_frames,
             #[cfg(feature = "serial-console")]
             children: children::Children::new(),
             #[cfg(feature = "serial-console")]
@@ -390,7 +392,7 @@ pub unsafe fn start(
             #[cfg(feature = "serial-console")]
             vfs: nova_abi::vfs::Handles::new(),
             #[cfg(feature = "serial-console")]
-            domains: domains::State::new(program, first_frames, available_frames),
+            domains,
             tasks: spaces,
             current: None,
             runnable,
@@ -1133,6 +1135,8 @@ fn reclaim(serial: &mut Serial, index: usize) {
     buffers::retire(runtime, serial, index);
     #[cfg(feature = "serial-console")]
     display::retire(runtime, serial, index);
+    #[cfg(feature = "serial-console")]
+    runtime.domains.release_table(&mut runtime.programs, index);
 }
 
 fn verify_recycled(runtime: &mut Runtime, addresses: [Option<u64>; MAX_TASK_FRAMES]) {
