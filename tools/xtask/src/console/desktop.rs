@@ -15,6 +15,7 @@ const ACCENT: [u8; 3] = [0x64, 0xe8, 0xbc];
 const MUTED: [u8; 3] = [0xad, 0xbe, 0xd2];
 const BODY: [u8; 3] = [0xe6, 0xec, 0xf2];
 const DESK: [u8; 3] = [0x20, 0x30, 0x40];
+const BORDER: [u8; 3] = [0x05, 0x08, 0x0c];
 const CONSOLE: [u8; 3] = [0x10, 0x18, 0x24];
 
 /// The layout the desktop reports when it opens.
@@ -34,9 +35,14 @@ pub fn test(disk: &Path) -> Result<()> {
     guest.send(b"mouse_move 7 -5\nmouse_button 1\nmouse_button 0\n")?;
     type_line(&mut guest, "run shell")?;
     guest.prompt_text(SHELL_PROMPT, 1)?;
+    type_line(&mut guest, "run notes.elf")?;
+    let trace = guest.prompt_text(SHELL_PROMPT, 2)?;
+    if !trace.contains("Program returned an error. Status 0x0000000000000003") {
+        return Err("the window application did not report a missing surface grant".into());
+    }
     // Without the grant, the desktop cannot attach the display.
     type_line(&mut guest, "run desktop.elf")?;
-    let trace = guest.prompt_text(SHELL_PROMPT, 2)?;
+    let trace = guest.prompt_text(SHELL_PROMPT, 3)?;
     if !trace.contains("\nDisplay access denied.\r\n") || trace.contains("Display attach:") {
         return Err(format!(
             "an ungranted desktop reached the display. See {}",
@@ -120,7 +126,7 @@ pub fn test(disk: &Path) -> Result<()> {
     capture(&mut guest, &raised)?;
 
     guest.keys(&["esc"])?;
-    let trace = guest.prompt_text(SHELL_PROMPT, 3)?;
+    let trace = guest.prompt_text(SHELL_PROMPT, 4)?;
     let closed = trace
         .lines()
         .find_map(|line| line.strip_prefix("Desktop closed: "))
@@ -344,6 +350,7 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf, Pat
     settle(guest)?;
     let isolated = disk.with_extension("desktop-isolated.ppm");
     capture(guest, &isolated)?;
+    test_resize(guest, disk, &layout, &mut cursor, &clients)?;
     guest.keys(&["esc"])?;
     let trace = guest.prompt(3)?;
     let closed = trace
@@ -401,6 +408,76 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf, Pat
         .into());
     }
     Ok((clients, dragged, isolated))
+}
+
+/// Shrink the live notes window, verify both the clipped surface and the
+/// repainted desktop, then restore its size and verify the same note.
+fn test_resize(
+    guest: &mut Guest,
+    disk: &Path,
+    layout: &Layout,
+    cursor: &mut (i64, i64),
+    clients: &Path,
+) -> Result<()> {
+    let (left, top) = layout.second;
+    let scale = layout.title / 12;
+    let original = layout.size;
+    let small = (36 * scale, 25 * scale);
+    let corner = |(width, height)| (left + width - 2, top + height - 2);
+    let drag = |guest: &mut Guest, cursor: &mut _, from, to: (i64, i64)| -> Result<()> {
+        let (x, y) = corner(from);
+        move_to(guest, cursor, (x, y))?;
+        guest.send(b"mouse_button 1\n")?;
+        wait_for(
+            guest,
+            &format!("Desktop: press at {x},{y} on window 2 resize grip; focus window 2\r\n"),
+        )?;
+        move_to(guest, cursor, corner(to))?;
+        guest.send(b"mouse_button 0\n")?;
+        wait_for(
+            guest,
+            &format!("Desktop: window 2 resized to {}x{}\r\n", to.0, to.1),
+        )?;
+        Ok(())
+    };
+    drag(guest, cursor, original, small)?;
+    // The pointer sits on the resized corner. Move it away before checking pixels.
+    move_to(guest, cursor, (20, 20))?;
+    settle(guest)?;
+    let resized = disk.with_extension("desktop-small-window.ppm");
+    capture(guest, &resized)?;
+    check(
+        &resized,
+        &[
+            (
+                (left + 5 * scale, top + layout.title + 4 * scale),
+                CLIENT_TEXT[1],
+                "the notes label after shrinking",
+            ),
+            (
+                (left + small.0 - 6 * scale, top + small.1 - 6 * scale),
+                MUTED,
+                "the resized grip",
+            ),
+            (
+                (left + original.0 - 8 * scale, top + original.1 - 8 * scale),
+                DESK,
+                "the vacated window area",
+            ),
+            (
+                (left + 5 * scale, top + small.1 - 1),
+                BORDER,
+                "the clipped client surface",
+            ),
+        ],
+    )?;
+
+    drag(guest, cursor, small, original)?;
+    move_to(guest, cursor, (20, 20))?;
+    settle(guest)?;
+    let restored = disk.with_extension("desktop-restored-window.ppm");
+    capture(guest, &restored)?;
+    check_clients(clients, &restored, layout)
 }
 
 /// Milestone 090: the console restarts a desktop server that faults twice,

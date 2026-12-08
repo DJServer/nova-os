@@ -427,12 +427,13 @@ fn report(model: &Desktop, event: Event) {
         Event::Press {
             x,
             y,
-            target: target @ (Target::Title(window) | Target::Body(window)),
+            target: target @ (Target::Title(window) | Target::Body(window) | Target::Resize(window)),
         } => {
-            let part = if matches!(target, Target::Title(_)) {
-                "title"
-            } else {
-                "body"
+            let part = match target {
+                Target::Title(_) => "title",
+                Target::Body(_) => "body",
+                Target::Resize(_) => "resize grip",
+                Target::Desktop => unreachable!(),
             };
             writeln!(
                 Console,
@@ -449,6 +450,15 @@ fn report(model: &Desktop, event: Event) {
         } => writeln!(
             Console,
             "Desktop: release at {x},{y}; window {} moved to {left},{top}",
+            window + 1
+        ),
+        Event::Resized {
+            window,
+            width,
+            height,
+        } => writeln!(
+            Console,
+            "Desktop: window {} resized to {width}x{height}",
             window + 1
         ),
     };
