@@ -40,7 +40,7 @@ static MOST_RUNNABLE: AtomicUsize = AtomicUsize::new(0);
 static OBSERVER: AtomicUsize = AtomicUsize::new(0);
 static FAILURE: AtomicU8 = AtomicU8::new(0);
 
-const FAILURES: [&str; 7] = [
+const FAILURES: [&str; 8] = [
     "",
     "a slot is runnable but not queued, or the reverse",
     "a retired slot is runnable",
@@ -48,6 +48,7 @@ const FAILURES: [&str; 7] = [
     "a CPU runs a retired task",
     "a CPU runs a task it does not own",
     "a task waiting for IPC is runnable",
+    "a lent task is runnable, retired or unrecorded",
 ];
 
 fn failure_code(reason: &'static str) -> u8 {

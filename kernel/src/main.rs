@@ -464,6 +464,9 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
             if cfg!(all(feature = "serial-console", feature = "smoke")) {
                 ap::observer::enable();
             }
+            // Idle APs run the user time of ordinary tasks from now on
+            // (ADR 0112).
+            ap::loans::enable();
         }
         #[cfg(feature = "serial-console")]
         let hello = hello.and_then(|bytes| match UserElf::parse(bytes) {

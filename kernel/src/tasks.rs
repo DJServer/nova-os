@@ -423,6 +423,7 @@ pub unsafe fn start(
     // slot: the runtime is about half the BSP's stack, which must not hold
     // copies of it.
     RUNTIME.reset_counts();
+    crate::ap::loans::reset();
     let mut slot = RUNTIME.lock(this_cpu());
     assert!(slot.0.is_none());
     slot.0 = Some(Runtime {
@@ -503,6 +504,18 @@ pub(crate) fn check_runtime(
         enter();
         slot.0.as_ref().map(Runtime::check)
     })
+}
+
+/// Queue the task that AP `cpu` returned after a lent slice, under the
+/// kernel lock. `enter` runs first under the lock, as in `check_runtime`.
+pub(crate) fn settle_loan(cpu: usize, enter: impl FnOnce()) {
+    RUNTIME.with(cpu, |slot| {
+        enter();
+        // The runtime recalls every lent task before its program ends.
+        if let Some(runtime) = slot.0.as_mut() {
+            runtime.tasks.settle_loan(cpu);
+        }
+    });
 }
 
 /// The kernel lock's uses since the current program started.
@@ -1061,13 +1074,18 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     // SAFETY: This ring-zero interrupt gate masks interrupts and handles IRQ0.
     unsafe { x86::acknowledge_timer() };
 
-    let Some((next_task, next_root, next)) = with_runtime_mut(|runtime| {
-        let next = runtime.take_next()?;
-        let waiting = current < TASK_COUNT && runtime.waiting_ipc[current].is_some();
-        assert!(!waiting);
-        runtime.tasks.set_runnable(current, *context);
-        Some(next)
-    }) else {
+    let (next, offered) = with_runtime_mut(|runtime| {
+        let next = runtime.take_next();
+        if next.is_some() {
+            let waiting = current < TASK_COUNT && runtime.waiting_ipc[current].is_some();
+            assert!(!waiting);
+            runtime.tasks.set_runnable(current, *context);
+        }
+        // Each tick offers runnable tasks to idle APs (ADR 0112).
+        (next, runtime.tasks.lend())
+    });
+    crate::ap::loans::wake(offered);
+    let Some((next_task, next_root, next)) = next else {
         return;
     };
     if cfg!(feature = "scheduler-probe") {
@@ -1247,8 +1265,9 @@ fn retire(runtime: &mut Runtime, serial: &mut Serial, cpu: usize, index: usize, 
         (0..MAX_CPUS).all(|cpu| runtime.current(cpu) != Some(index)),
         "retired a task another CPU runs"
     );
-    assert!(runtime.task(index).retire(), "task root still in use");
+    // A lent task comes back from its AP before its root retires.
     runtime.tasks.take_runnable(index);
+    assert!(runtime.task(index).retire(), "task root still in use");
     let record = runtime.tasks.task_mut(index);
     let task = record.space.take().expect("task already retired");
     #[cfg(feature = "serial-console")]
@@ -1444,7 +1463,11 @@ pub fn terminal_trap(
         if index == 0 && !exited {
             runtime.parent_faulted = true;
         }
-        let next = runtime.take_next();
+        // With nothing queued, a task lent to an AP comes back to run here.
+        let next = runtime.take_next().or_else(|| {
+            let (index, context) = runtime.tasks.recall_any()?;
+            Some((index, runtime.task(index).root(), context))
+        });
         assert!(next.is_some() || runtime.tasks.live().next().is_none());
         (next, runtime.clients_clean)
     });
@@ -1464,6 +1487,13 @@ pub fn terminal_trap(
             runtime.programs.allocator.recycled_frames(),
             runtime.expected_returned_frames
         );
+        assert!(
+            !runtime.tasks.any_lent(),
+            "a task outlived its program on loan"
+        );
+        if runtime.program.supervises_domains() {
+            report_loans(serial);
+        }
         report_observer(serial);
         // SAFETY: The active root is the bootstrap root and no user task remains.
         unsafe { x86::mask_timer() };
@@ -1475,6 +1505,20 @@ pub fn terminal_trap(
     }
     #[cfg(not(feature = "serial-console"))]
     finish_terminal(clean, address.is_some(), clients_clean)
+}
+
+/// Report the slices that APs ran of the program's lent tasks.
+#[cfg(feature = "serial-console")]
+fn report_loans(serial: &mut Serial) {
+    let Some(loans) = crate::ap::loans::counts() else {
+        return;
+    };
+    writeln!(
+        serial,
+        "AP loans: {} slices of ordinary tasks ran on {} APs; {} system calls and {} faults restart on the BSP, {} slices were preempted; the BSP recalled {} running and cancelled {} offered.",
+        loans.slices, loans.cpus, loans.calls, loans.faults, loans.preempted, loans.recalled, loans.cancelled
+    )
+    .unwrap();
 }
 
 /// Stop the AP that checked the runtime during the program and report it.

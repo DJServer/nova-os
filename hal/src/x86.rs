@@ -239,6 +239,12 @@ impl UserContext {
         self.rip
     }
 
+    /// Move the saved RIP, for example back to a trapping instruction so
+    /// that it executes again.
+    pub fn set_instruction_pointer(&mut self, rip: u64) {
+        self.rip = rip;
+    }
+
     pub fn value(&self) -> u64 {
         self.rdx
     }

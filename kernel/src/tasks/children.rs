@@ -1324,9 +1324,11 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
             runtime.program,
             Program::Desktop | Program::Domains | Program::Tenants
         );
-        Some((task_id, root, next, quiet))
+        // A yield also offers runnable tasks to idle APs (ADR 0112).
+        Some((task_id, root, next, quiet, runtime.tasks.lend()))
     });
-    if let Some((task_id, root, next, quiet)) = next {
+    if let Some((task_id, root, next, quiet, offered)) = next {
+        crate::ap::loans::wake(offered);
         // The desktop server yields whenever it is idle; do not log those.
         if current == PARENT_SLOT && !quiet {
             // SAFETY: The sole CPU owns the initialized UART with interrupts masked.

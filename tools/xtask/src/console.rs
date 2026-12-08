@@ -480,6 +480,41 @@ fn verify_cpu_demo(guest: &mut Guest, boot: &str, prompts: usize) -> Result<()> 
     Ok(())
 }
 
+/// Label a four-CPU guest's error with its serial log.
+pub(crate) fn four_cpus<T>(result: Result<T>, log: &Path) -> Result<T> {
+    result.map_err(|error| format!("four CPUs: {error}. See {}", log.display()).into())
+}
+
+/// Idle APs ran slices of the program's ordinary tasks. Every slice ended at
+/// a system call or fault that restarts on the BSP, or at a preemption, and
+/// the APs returned or the BSP took back every lent task. Returns the slices
+/// and the preempted ones.
+pub(crate) fn verify_loans(trace: &str) -> Result<(u64, u64)> {
+    let summary = serial_value(trace, "AP loans: ")?;
+    let numbers: Vec<u64> = summary
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|word| !word.is_empty())
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()?;
+    let expected = format!(
+        "{} slices of ordinary tasks ran on {} APs; {} system calls and {} faults restart on the BSP, {} slices were preempted; the BSP recalled {} running and cancelled {} offered.",
+        numbers.first().unwrap_or(&0),
+        numbers.get(1).unwrap_or(&0),
+        numbers.get(2).unwrap_or(&0),
+        numbers.get(3).unwrap_or(&0),
+        numbers.get(4).unwrap_or(&0),
+        numbers.get(5).unwrap_or(&0),
+        numbers.get(6).unwrap_or(&0),
+    );
+    let [slices, cpus, calls, faults, preempted, _, _] = numbers[..] else {
+        return Err(format!("unexpected AP loan summary: {summary:?}").into());
+    };
+    if summary != expected || slices == 0 || cpus == 0 || calls + faults + preempted != slices {
+        return Err(format!("unexpected AP loan summary: {summary:?}").into());
+    }
+    Ok((slices, preempted))
+}
+
 /// An AP checked the runtime under the kernel lock while the program ran,
 /// found every invariant held and saw at least `live` live tasks at once.
 /// Returns the snapshots it checked.
@@ -1132,7 +1167,7 @@ pub fn test_shell(disk: &Path) -> Result<()> {
     let app = verify_task_launch_at(&good, 2, TEXT_BASE)?;
     if !shell.disjoint(&app)
         || !good.contains("Task spawn: id=11 executable=1 reused=6\n")
-        || !good.contains("Hello from a RAM filesystem program!\r\n")
+        || !without_child_wait(&good, 11).contains("Hello from a RAM filesystem program!\r\n")
         || !good.contains("Task child: id=11 exited\n")
         || !good.ends_with("Program exited.\r\n")
     {
@@ -1435,6 +1470,7 @@ fn test_storage(disk: &Path) -> Result<()> {
         }
     }
     let hello = reader.command_at_prompt(SHELL_PROMPT, b"run hello.elf\r", reads.len() + 1)?;
+    let hello = without_child_wait(&hello, 2);
     if !hello.contains("Hello from a RAM filesystem program!")
         || !hello.ends_with("Program exited.\r\n")
     {

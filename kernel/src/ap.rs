@@ -17,6 +17,7 @@ use crate::paging::{AP_STACK_ADDRESS, FrameWindow, LOCAL_APIC_ADDRESS};
 
 mod call_probe;
 mod ipc_probe;
+pub(crate) mod loans;
 pub(crate) mod observer;
 mod queue_probe;
 mod residency_probe;
@@ -39,6 +40,8 @@ const FAILED: u8 = 3;
 const POLL_LIMIT: usize = 50_000_000;
 const INTERRUPT_ROUNDS: u32 = 2;
 const TIMER_INITIAL_COUNT: u32 = 250_000;
+/// The running record's generation while an AP runs a lent ordinary task.
+const LOAN_GENERATION: u64 = u64::MAX;
 const PAGE_FAULT: u64 = 14;
 
 // Each AP's stack slot in the AP stack region: a guard page, the kernel
@@ -535,6 +538,13 @@ unsafe fn serve(slot: *mut Slot) -> ! {
                 _ => unsafe { residency_probe::command(operation, launch.cpu_slot, launch.root) },
             };
             sample.complete(generation, answer);
+        // SAFETY: This AP owns `slot` and is on the bootstrap root with
+        // interrupts masked.
+        } else if unsafe { start_loan(slot, &launch, &lapic) } {
+            // The AP could not take the offered task and returned it.
+            // SAFETY: This AP is on the bootstrap root with interrupts
+            // masked.
+            unsafe { settle_loan(launch.cpu_slot, launch.root) };
         } else if let Some(id) = queue_probe::next(launch.cpu_slot) {
             // SAFETY: The BSP published every queued task and keeps it until
             // the task exits. A started slice does not return.
@@ -562,13 +572,47 @@ unsafe fn serve(slot: *mut Slot) -> ! {
         // Announce before the final check, so a producer that queues work
         // afterwards finds this CPU and wakes it.
         queue_probe::IDLE.announce(launch.cpu_slot);
-        if sample.pending().is_none() && !queue_probe::has_work() && !observer::requested() {
+        if sample.pending().is_none()
+            && !queue_probe::has_work()
+            && !observer::requested()
+            && !loans::offered(launch.cpu_slot)
+        {
             // SAFETY: IF is clear outside this window and the AP handlers
             // only access its live local APIC and event counters.
             unsafe { ap::idle_interruptible() };
         }
         queue_probe::IDLE.withdraw(launch.cpu_slot);
     }
+}
+
+/// Start the ordinary task offered to this AP, if any. A started slice does
+/// not return. Returns true if the AP could not take the offered task.
+///
+/// # Safety
+/// Call on the AP that owns `slot`, in ring zero on the bootstrap root with
+/// interrupts masked.
+unsafe fn start_loan(slot: *mut Slot, launch: &Launch, lapic: &lapic::LocalApic) -> bool {
+    // SAFETY: Only this AP accesses its running record. Its ring-three entry
+    // reads the loan generation to end the slice.
+    unsafe {
+        (&raw mut (*slot).running).write((0, LOAN_GENERATION));
+        loans::start(launch.cpu_slot, launch.root, lapic)
+    }
+}
+
+/// Return this AP's ended loan to the runtime as runnable, unless the BSP
+/// already took it back.
+///
+/// # Safety
+/// Call on AP `cpu` in ring zero on the bootstrap root `root` with
+/// interrupts masked.
+unsafe fn settle_loan(cpu: usize, root: u64) {
+    crate::tasks::settle_loan(cpu, || {
+        // SAFETY: The AP stays on the bootstrap root, which maps its code,
+        // stack and data. Reloading it drops translations of object pages
+        // that the BSP unmapped before this acquisition.
+        unsafe { x86::switch_root(root) }
+    });
 }
 
 /// The APIC ID of an AP's CPU slot.
@@ -621,9 +665,16 @@ extern "C" fn nova_ap_user_trap(context: *const x86::UserContext, vector: u64, e
         fault_address,
     };
     // SAFETY: Only this AP accesses its running record.
-    let (task, _) = unsafe { (&raw const (*slot).running).read() };
-    // SAFETY: This AP owns the running task, whose root is still active.
-    if !unsafe { slices::suspend(task, launch.cpu_slot, saved, stop) } {
+    let (task, generation) = unsafe { (&raw const (*slot).running).read() };
+    let suspended = if generation == LOAN_GENERATION {
+        // SAFETY: This AP runs the loan it started, whose root is still
+        // active.
+        unsafe { loans::suspend(launch.cpu_slot, saved, vector) }
+    } else {
+        // SAFETY: This AP owns the running task, whose root is still active.
+        unsafe { slices::suspend(task, launch.cpu_slot, saved, stop) }
+    };
+    if !suspended {
         // SAFETY: The slot state is atomic and lives through the boot.
         unsafe { (*slot).state.store(FAILED, Ordering::Release) };
         nova_hal::halt();
@@ -651,7 +702,16 @@ extern "C" fn after_user(_root: u64, slot: *mut ()) -> ! {
     let (task, generation) = unsafe { (&raw const (*slot).running).read() };
     // The AP switched to the bootstrap root, flushing its task translations,
     // and still owns the task it just suspended.
-    if generation == 0 {
+    if generation == LOAN_GENERATION {
+        // SAFETY: As above.
+        if !unsafe { loans::depart(launch.cpu_slot) } {
+            // SAFETY: The slot state is atomic and lives through the boot.
+            unsafe { (*slot).state.store(FAILED, Ordering::Release) };
+            nova_hal::halt();
+        }
+        // SAFETY: As above.
+        unsafe { settle_loan(launch.cpu_slot, launch.root) };
+    } else if generation == 0 {
         // SAFETY: As above, and this AP's xAPIC is mapped.
         unsafe { queue_probe::settle(task, launch.cpu_slot) };
     } else {

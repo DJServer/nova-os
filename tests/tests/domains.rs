@@ -618,3 +618,11 @@ mod objects {
         domains.admit(TASKS, victim, 1).unwrap();
     }
 }
+
+#[test]
+fn the_compute_checksum_matches_its_precomputed_value() {
+    use nova_abi::user::{COMPUTE_ROUNDS, COMPUTED, checksum};
+    assert_eq!(checksum(COMPUTE_ROUNDS), COMPUTED);
+    // The sequence depends on every round.
+    assert_ne!(checksum(COMPUTE_ROUNDS - 1), COMPUTED);
+}

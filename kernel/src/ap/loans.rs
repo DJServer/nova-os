@@ -1,0 +1,380 @@
+//! Ordinary tasks lent to application processors for their user time.
+//!
+//! The BSP runtime lends a runnable ordinary task to an idle AP for one
+//! slice. The AP runs the task in ring three until its first entry to ring
+//! zero: its local timer, an interrupt, a fault or a system call. It then
+//! returns the task to the runtime as runnable. A system call or fault has
+//! not been served: the AP moves RIP back to the instruction that raised it,
+//! so that the BSP executes it again when it next runs the task and serves
+//! it exactly as before. See ADR 0112.
+//!
+//! Each AP slot has one loan record. Its state says who owns the record's
+//! fields:
+//!
+//! - `FREE`: the holder of the kernel lock.
+//! - `OFFERED`: published to the AP, which claims it by moving it to
+//!   `RUNNING`. The lock holder may cancel an offer by moving it back to
+//!   `FREE`.
+//! - `RUNNING`: the AP.
+//! - `RETURNED`: published back. The lock holder takes it by moving it to
+//!   `FREE`.
+//!
+//! The runtime takes a returned loan under the kernel lock, either on the AP
+//! right after the slice or on the BSP when it recalls the task.
+
+use core::{
+    cell::UnsafeCell,
+    mem::MaybeUninit,
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+};
+
+use nova_abi::smp::{AtomicCpuMask, CpuMask, MAX_CPUS};
+use nova_hal::x86::{self, UserContext, lapic};
+
+use crate::paging::TaskAddressSpace;
+
+const FREE: u8 = 0;
+const OFFERED: u8 = 1;
+const RUNNING: u8 = 2;
+const RETURNED: u8 = 3;
+
+/// LAPIC timer ticks of one lent slice: 4 ms at QEMU's 1 GHz APIC clock
+/// divided by 16, less than the BSP's 10 ms PIT period.
+const SLICE_TICKS: u32 = 250_000;
+
+/// The breakpoint trap, raised by INT3 or INT 3.
+const BREAKPOINT: u64 = 3;
+/// The one-byte INT3 instruction.
+const INT3: u8 = 0xcc;
+/// INT imm8 is two bytes; the system-call vectors have no other encoding.
+const INT_IMM8_LENGTH: u64 = 2;
+
+struct Loan {
+    state: AtomicU8,
+    /// The lent task's slot in the runtime.
+    slot: UnsafeCell<usize>,
+    /// The lent task's address space, live in the runtime while lent.
+    space: UnsafeCell<*const TaskAddressSpace>,
+    context: UnsafeCell<MaybeUninit<UserContext>>,
+    /// The vector that ended the slice.
+    stop: UnsafeCell<u64>,
+}
+
+// SAFETY: The state field hands the other fields between the kernel lock's
+// holder and one AP, with acquire and release ordering at each transfer.
+unsafe impl Sync for Loan {}
+
+impl Loan {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(FREE),
+            slot: UnsafeCell::new(0),
+            space: UnsafeCell::new(core::ptr::null()),
+            context: UnsafeCell::new(MaybeUninit::uninit()),
+            stop: UnsafeCell::new(0),
+        }
+    }
+}
+
+static LOANS: [Loan; MAX_CPUS] = [const { Loan::new() }; MAX_CPUS];
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Counted loans of the current program.
+static SLICES: AtomicU64 = AtomicU64::new(0);
+static CALLS: AtomicU64 = AtomicU64::new(0);
+static FAULTS: AtomicU64 = AtomicU64::new(0);
+static PREEMPTED: AtomicU64 = AtomicU64::new(0);
+static RECALLED: AtomicU64 = AtomicU64::new(0);
+static CANCELLED: AtomicU64 = AtomicU64::new(0);
+static CPUS: AtomicCpuMask = AtomicCpuMask::new();
+
+/// Lend tasks to APs from now on. The BSP calls this once, after the AP
+/// probes, when an AP is ready.
+pub(crate) fn enable() {
+    ENABLED.store(true, Ordering::Relaxed);
+}
+
+/// Reset the counts at a program start, when no task is lent.
+pub(crate) fn reset() {
+    for counter in [&SLICES, &CALLS, &FAULTS, &PREEMPTED, &RECALLED, &CANCELLED] {
+        counter.store(0, Ordering::Relaxed);
+    }
+    let used = CPUS.load(Ordering::Relaxed);
+    for cpu in used.iter() {
+        CPUS.remove(cpu, Ordering::Relaxed);
+    }
+    assert!(
+        LOANS
+            .iter()
+            .all(|loan| loan.state.load(Ordering::Acquire) == FREE),
+        "a loan outlived its program"
+    );
+}
+
+/// Take an idle AP to lend a task to, if lending is enabled. The caller
+/// holds the kernel lock and either offers the AP a task or gives it back.
+pub(crate) fn take_idle() -> Option<usize> {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    super::queue_probe::IDLE.take_any()
+}
+
+/// Give back an idle AP that got no task.
+pub(crate) fn give_back(cpu: usize) {
+    super::queue_probe::IDLE.announce(cpu);
+}
+
+/// Offer task `slot` with `space` and its saved `context` to AP `cpu`,
+/// which [`take_idle`] returned.
+///
+/// # Safety
+/// The caller holds the kernel lock, took the task out of the run queue and
+/// keeps its record live until it takes the loan back.
+pub(crate) unsafe fn offer(
+    cpu: usize,
+    slot: usize,
+    space: &TaskAddressSpace,
+    context: UserContext,
+) {
+    let loan = &LOANS[cpu];
+    assert_eq!(loan.state.load(Ordering::Acquire), FREE);
+    // SAFETY: A free record belongs to the lock holder.
+    unsafe {
+        loan.slot.get().write(slot);
+        loan.space.get().write(space);
+        loan.context.get().write(MaybeUninit::new(context));
+    }
+    // Sequentially consistent, like the AP's idle announcement and check.
+    loan.state.store(OFFERED, Ordering::SeqCst);
+}
+
+/// Wake the APs offered tasks. Call after releasing the kernel lock.
+pub(crate) fn wake(cpus: CpuMask) {
+    if cpus.is_empty() {
+        return;
+    }
+    // SAFETY: The BSP confirmed its local APIC mode before releasing the
+    // APs. Each woken AP announced idleness before it was offered a task.
+    unsafe {
+        super::this_apic().with_sender(|sender| {
+            for cpu in cpus.iter() {
+                // An AP that misses the wake still finds its offer at its next
+                // pass, and the runtime cancels an offer it needs back.
+                let _ = sender.wake(super::apic_id(cpu));
+            }
+        });
+    }
+}
+
+/// Take back the task lent to AP `cpu`, cancelling the offer if the AP has
+/// not started it and otherwise waiting for the slice to end. Returns the
+/// task's slot and context.
+///
+/// # Safety
+/// The caller holds the kernel lock and lent a task to `cpu`.
+pub(crate) unsafe fn recall(cpu: usize) -> (usize, UserContext) {
+    let loan = &LOANS[cpu];
+    loop {
+        if loan
+            .state
+            .compare_exchange(OFFERED, FREE, Ordering::Acquire, Ordering::Acquire)
+            .is_ok()
+        {
+            CANCELLED.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        if loan
+            .state
+            .compare_exchange(RETURNED, FREE, Ordering::Acquire, Ordering::Acquire)
+            .is_ok()
+        {
+            RECALLED.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        // The slice ends at the AP's timer at the latest.
+        core::hint::spin_loop();
+    }
+    // SAFETY: The exchange to FREE made the lock holder the owner, and
+    // `offer` initialized the context before publishing the loan.
+    unsafe {
+        (
+            loan.slot.get().read(),
+            loan.context.get().read().assume_init(),
+        )
+    }
+}
+
+/// Take back AP `cpu`'s returned loan, if it has one. Returns the task's
+/// slot and context.
+///
+/// # Safety
+/// The caller holds the kernel lock.
+pub(crate) unsafe fn take_returned(cpu: usize) -> Option<(usize, UserContext)> {
+    let loan = &LOANS[cpu];
+    loan.state
+        .compare_exchange(RETURNED, FREE, Ordering::Acquire, Ordering::Relaxed)
+        .ok()?;
+    // SAFETY: The exchange to FREE made the lock holder the owner, and
+    // `offer` initialized the context before publishing the loan.
+    Some(unsafe {
+        (
+            loan.slot.get().read(),
+            loan.context.get().read().assume_init(),
+        )
+    })
+}
+
+/// Whether a task is offered to AP `cpu`. The AP checks this after
+/// announcing idleness and before halting.
+pub(super) fn offered(cpu: usize) -> bool {
+    LOANS[cpu].state.load(Ordering::SeqCst) == OFFERED
+}
+
+/// Start the task offered to this AP, or return false if none is. Returns
+/// true without running it if the AP cannot take it.
+///
+/// # Safety
+/// Call on AP `cpu` in ring zero on the bootstrap root `kernel_root` with
+/// interrupts masked, after recording `running` for the ring-three entry.
+pub(super) unsafe fn start(cpu: usize, kernel_root: u64, lapic: &lapic::LocalApic) -> bool {
+    let loan = &LOANS[cpu];
+    if loan
+        .state
+        .compare_exchange(OFFERED, RUNNING, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    // SAFETY: The AP stays on the bootstrap root. Reloading it drops stale
+    // translations of the object page that holds the task's record.
+    unsafe { x86::switch_root(kernel_root) };
+    // SAFETY: The claim made this AP the owner of the record, and the
+    // runtime keeps the task's space live while it is lent. `offer`
+    // initialized the context before publishing the loan.
+    let (space, context) = unsafe {
+        (
+            &*loan.space.get().read(),
+            loan.context.get().read().assume_init(),
+        )
+    };
+    if !space.claim_execution(cpu) {
+        give_up(loan);
+        return true;
+    }
+    if !space.pin_on(cpu) {
+        assert!(space.release_execution(cpu));
+        give_up(loan);
+        return true;
+    }
+    SLICES.fetch_add(1, Ordering::Relaxed);
+    CPUS.insert(cpu, Ordering::Relaxed);
+    lapic.arm_one_shot(SLICE_TICKS);
+    // SAFETY: The pinned root keeps every AP supervisor mapping. This AP's
+    // GDT holds the user segments and every AP gate switches to this AP's
+    // IST. The ring-three gates save the context and never return here.
+    unsafe {
+        x86::switch_root(space.root());
+        x86::enable_user_floating_point();
+        x86::resume_user(&context)
+    }
+}
+
+/// Return an untouched loan that this AP could not start.
+fn give_up(loan: &Loan) {
+    // SAFETY: This AP owns the running record.
+    unsafe { loan.stop.get().write(0) };
+    loan.state.store(RETURNED, Ordering::Release);
+}
+
+/// Save the context of the lent slice that just entered ring zero, set up
+/// to execute again a system call or fault that ended it.
+///
+/// # Safety
+/// Call on AP `cpu` from its ring-three entry for the loan it started, with
+/// the task's root still active and interrupts masked.
+pub(super) unsafe fn suspend(cpu: usize, mut context: UserContext, vector: u64) -> bool {
+    let loan = &LOANS[cpu];
+    if loan.state.load(Ordering::Relaxed) != RUNNING || !context.is_user() {
+        return false;
+    }
+    // SAFETY: This AP owns the running record and the space stays live.
+    let space = unsafe { &*loan.space.get().read() };
+    if space.execution_cpu() != Some(cpu) {
+        return false;
+    }
+    let rip = context.instruction_pointer();
+    match vector {
+        nova_abi::user::EXIT_VECTOR..=nova_abi::user::TASK_CONTROL_VECTOR => {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            context.set_instruction_pointer(rip - INT_IMM8_LENGTH);
+        }
+        BREAKPOINT => {
+            FAULTS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: The task's root is active and maps the instruction it
+            // just executed, which ends at RIP. No SMAP is enabled.
+            let last = unsafe { core::ptr::read_volatile((rip - 1) as *const u8) };
+            let length = if last == INT3 { 1 } else { INT_IMM8_LENGTH };
+            context.set_instruction_pointer(rip - length);
+        }
+        // Faults report the faulting instruction, which executes again.
+        0..32 => {
+            FAULTS.fetch_add(1, Ordering::Relaxed);
+        }
+        // An interrupt, usually the slice's timer, ends the slice between
+        // instructions.
+        _ => {
+            PREEMPTED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // SAFETY: This AP owns the running record.
+    unsafe {
+        loan.context.get().write(MaybeUninit::new(context));
+        loan.stop.get().write(vector);
+    }
+    true
+}
+
+/// End the lent slice after this AP left the task's root, and publish the
+/// task back. The AP must not touch the task afterwards: the runtime may
+/// take it back and retire it at once.
+///
+/// # Safety
+/// The AP switched back to the bootstrap root after `suspend`, which
+/// flushed its translations of the task.
+pub(super) unsafe fn depart(cpu: usize) -> bool {
+    let loan = &LOANS[cpu];
+    // SAFETY: This AP owns the running record and the space stays live.
+    let space = unsafe { &*loan.space.get().read() };
+    // SAFETY: The caller switched roots and flushed the task's translations.
+    if !unsafe { space.unpin_after_switch(cpu) } || !space.release_execution(cpu) {
+        return false;
+    }
+    loan.state.store(RETURNED, Ordering::Release);
+    true
+}
+
+/// Counted loans of the program that just ended.
+#[cfg(feature = "serial-console")]
+pub(crate) struct Counts {
+    pub slices: u64,
+    pub cpus: usize,
+    pub calls: u64,
+    pub faults: u64,
+    pub preempted: u64,
+    pub recalled: u64,
+    pub cancelled: u64,
+}
+
+#[cfg(feature = "serial-console")]
+pub(crate) fn counts() -> Option<Counts> {
+    ENABLED.load(Ordering::Relaxed).then(|| Counts {
+        slices: SLICES.load(Ordering::Relaxed),
+        cpus: CPUS.load(Ordering::Relaxed).count(),
+        calls: CALLS.load(Ordering::Relaxed),
+        faults: FAULTS.load(Ordering::Relaxed),
+        preempted: PREEMPTED.load(Ordering::Relaxed),
+        recalled: RECALLED.load(Ordering::Relaxed),
+        cancelled: CANCELLED.load(Ordering::Relaxed),
+    })
+}

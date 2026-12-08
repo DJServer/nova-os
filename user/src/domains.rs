@@ -18,8 +18,10 @@
 //! cancelled, `heap` grows its heap and then spins, `hog` grows its heap
 //! until memory runs out and then spins, `victim` allocates its domain's
 //! guarantee, `breeder` creates subdomains until its pool refuses it,
-//! `claimant` creates its domain's guaranteed subdomains, and `tenant`
-//! probes what its member capability allows.
+//! `claimant` creates its domain's guaranteed subdomains, `tenant` probes
+//! what its member capability allows, and `compute` works out a checksum
+//! without a system call, so that its time runs on whichever CPU runs it
+//! (ADR 0112).
 
 #![no_std]
 #![no_main]
@@ -27,6 +29,7 @@
 use core::fmt::Write;
 use nova_abi::{
     domains::{Resource, rights},
+    user::{COMPUTE_ROUNDS, COMPUTED, checksum},
     user::{
         MAILBOX_RECEIVE, MAILBOX_SEND, TASK_BAD_ARGUMENT, TASK_BUSY, TASK_CANCELLED, TASK_DENIED,
         TASK_EMPTY, TASK_EXITED, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
@@ -58,6 +61,8 @@ fn main(args: Args<'_>) -> u64 {
         ["tenants"] => tenants(),
         ["hoarder"] => hoarder(),
         ["grower"] => grower(),
+        ["compute"] => compute(),
+        ["busy"] => busy(),
         [] => supervise(),
         _ => Err("unknown role"),
     };
@@ -231,11 +236,87 @@ fn supervise() -> Result<(), &'static str> {
     crowd()?;
     mail()?;
     mail_guarantee()?;
+    computed()?;
     let end = memory(ROOT, "read the root's frames at the end")?;
     let _ = writeln!(Console, "Domains: root holds {} frames again.", end.total);
     if end != start {
         return Err("frames remain charged after teardown");
     }
+    Ok(())
+}
+
+/// Work out the checksum at run time without a system call and compare it
+/// with the precomputed one. Timer slices move the task between CPUs, so a
+/// lost or corrupted register shows as a wrong checksum.
+fn compute() -> Result<(), &'static str> {
+    if checksum(core::hint::black_box(COMPUTE_ROUNDS)) != COMPUTED {
+        return Err("a computed checksum differs");
+    }
+    Ok(())
+}
+
+/// Yields between the supervisor's steps on a `busy` task, each a chance
+/// for an idle AP to take one of its slices.
+const BUSY_YIELDS: usize = 50;
+
+/// Compute without a system call until the domain is destroyed, which
+/// cancels this task.
+fn busy() -> Result<(), &'static str> {
+    let mut rounds: u64 = 1;
+    loop {
+        rounds = core::hint::black_box(checksum(core::hint::black_box(rounds) & 0xff) | 1);
+    }
+}
+
+/// Run two `compute` tasks in a tenant and collect them. With idle APs they
+/// compute beside the supervisor (ADR 0112). Then change and cancel a
+/// `busy` task while idle APs keep taking its slices, so that the kernel
+/// must take it back from an AP to map and unmap a buffer in its address
+/// space and to retire it.
+fn computed() -> Result<(), &'static str> {
+    let (tenant, _) = expect(domain::create(ROOT), "create the compute tenant")?;
+    let first = expect(domain::spawn(tenant, "compute"), "spawn the first computer")?;
+    let second = expect(
+        domain::spawn(tenant, "compute"),
+        "spawn the second computer",
+    )?;
+    for task in [first, second] {
+        if expect(domain::wait(task), "collect a computer")? != TASK_EXITED {
+            return Err("a compute task failed");
+        }
+    }
+    let worker = expect(domain::spawn(tenant, "busy"), "spawn the busy task")?;
+    for _ in 0..BUSY_YIELDS {
+        domain::yield_now();
+    }
+    let buffer = expect(domain::create_buffer(1), "create the busy task's buffer")?;
+    for _ in 0..BUSY_YIELDS {
+        domain::yield_now();
+    }
+    expect(
+        domain::grant_buffer(worker, buffer),
+        "grant the busy task a buffer",
+    )?;
+    for _ in 0..BUSY_YIELDS {
+        domain::yield_now();
+    }
+    expect(
+        domain::destroy_buffer(buffer),
+        "revoke the busy task's buffer",
+    )?;
+    for _ in 0..BUSY_YIELDS {
+        domain::yield_now();
+    }
+    let (tasks, domains) = expect(domain::destroy(tenant), "destroy the compute tenant")?;
+    if (tasks, domains) != (1, 1)
+        || expect(domain::wait(worker), "collect the busy task")? != TASK_CANCELLED
+    {
+        return Err("the compute tenant was not torn down");
+    }
+    let _ = writeln!(
+        Console,
+        "Domains: two tenant tasks computed matching checksums."
+    );
     Ok(())
 }
 

@@ -25,8 +25,8 @@ pub fn test(disk: &Path) -> Result<()> {
         let trace = guest.command(b"run tenants\r", run)?;
         verify(&trace)
             .map_err(|error| format!("run {run}: {error}. See {}", guest.log.display()))?;
-        if trace.contains("Runtime lock: ") {
-            return Err("a single-CPU guest observed the runtime".into());
+        if trace.contains("Runtime lock: ") || trace.contains("AP loans: ") {
+            return Err("a single-CPU guest used an AP".into());
         }
     }
     guest.send(b"halt\r")?;
@@ -39,13 +39,14 @@ pub fn test(disk: &Path) -> Result<()> {
     guest.deadline = std::time::Instant::now() + Duration::from_secs(240);
     guest.prompt(1)?;
     let trace = guest.command(b"run tenants\r", 1)?;
-    let check = |result: Result<u64>| {
-        result.map_err(|error| format!("four CPUs: {error}. See {}", guest.log.display()))
-    };
-    check(verify(&trace).map(|()| 0))?;
+    let log = guest.log.clone();
+    super::four_cpus(verify(&trace), &log)?;
     // The supervisor and its 64 tenants are live at once.
-    let snapshots = check(super::verify_runtime_lock(&trace, TENANTS as u64 + 1))?;
-    println!("Tenants: an AP checked {snapshots} runtime snapshots on four CPUs.");
+    let snapshots = super::four_cpus(super::verify_runtime_lock(&trace, TENANTS as u64 + 1), &log)?;
+    let (slices, _) = super::four_cpus(super::verify_loans(&trace), &log)?;
+    println!(
+        "Tenants: an AP checked {snapshots} runtime snapshots and APs ran {slices} tenant slices on four CPUs."
+    );
     guest.send(b"halt\r")?;
     guest.exit(59)?;
     Ok(())

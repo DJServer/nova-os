@@ -21,7 +21,35 @@ pub fn test(disk: &Path) -> Result<()> {
         let trace = guest.command(b"run domains\r", run)?;
         verify(&trace)
             .map_err(|error| format!("run {run}: {error}. See {}", guest.log.display()))?;
+        if trace.contains("AP loans: ") {
+            return Err("a single-CPU guest lent a task to an AP".into());
+        }
     }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+
+    // With four CPUs, idle APs run the children's user time, and the BSP
+    // takes lent children back to wait for, cancel or change them
+    // (ADR 0112).
+    let command = crate::qemu_with_cpus(disk, 128, "none", 4)?;
+    let mut guest = Guest::start_configured(command, disk, "domains-smp", false)?;
+    guest.prompt(1)?;
+    let trace = guest.command(b"run domains\r", 1)?;
+    let log = guest.log.clone();
+    super::four_cpus(verify(&trace), &log)?;
+    // The compute tasks run long enough for APs to preempt their slices.
+    let (slices, preempted) = super::four_cpus(super::verify_loans(&trace), &log)?;
+    if preempted == 0 {
+        return Err(format!(
+            "four CPUs: no AP preempted a lent compute slice. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    println!(
+        "Domains: APs ran {slices} slices of ordinary tasks, {preempted} preempted, on four CPUs."
+    );
+    super::four_cpus(super::verify_runtime_lock(&trace, 2), &log)?;
     guest.send(b"halt\r")?;
     guest.exit(59)?;
     Ok(())
@@ -240,7 +268,10 @@ fn verify(trace: &str) -> Result<()> {
             "Task cancel: id=5",
         ],
     )?;
-    if trace.matches("Task cancel: ").count() != 9 {
+    if !trace.contains("\nDomains: two tenant tasks computed matching checksums.\r\n") {
+        return Err("the compute tasks did not report matching checksums".into());
+    }
+    if trace.matches("Task cancel: ").count() != 10 {
         return Err("teardown cancelled the wrong number of tasks".into());
     }
     // The cancelled spinner's frames return, and tenant C takes them again.

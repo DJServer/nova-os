@@ -271,3 +271,24 @@ pub fn stack_offset(address: u64, length: usize) -> Option<usize> {
     let end = address.checked_add(u64::try_from(length).ok()?)?;
     (address >= STACK_BASE && end <= STACK_TOP).then(|| (address - STACK_BASE) as usize)
 }
+
+/// Rounds of the domain supervisor's `compute` task: long enough for many
+/// timer slices on QEMU (ADR 0112).
+pub const COMPUTE_ROUNDS: u64 = 8_000_000;
+/// `checksum(COMPUTE_ROUNDS)`, which a host test confirms. Evaluating it in
+/// a constant would take the compiler too long.
+pub const COMPUTED: u64 = 0x051a_a2a4_f878_8ef1;
+
+/// An xorshift sequence folded into a checksum over `rounds` rounds, with
+/// no system call, so that its time runs on whichever CPU runs the task.
+pub fn checksum(rounds: u64) -> u64 {
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut sum: u64 = 0;
+    for _ in 0..rounds {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        sum = sum.wrapping_add(state).rotate_left(1);
+    }
+    sum
+}
