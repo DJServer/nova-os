@@ -778,13 +778,15 @@ fn mail() -> Result<(), &'static str> {
     };
     write!(line, "echo {request} {reply}").map_err(|_| "format the echo line")?;
     let echo = expect(domain::spawn(tenant, line.as_str()), "spawn the echo task")?;
-    expect(
-        domain::grant_mailbox(request, echo, MAILBOX_RECEIVE),
-        "grant the request mailbox",
-    )?;
+    // The request is already queued. Allow the child to send its reply
+    // before granting the receive that can let it consume the request.
     expect(
         domain::grant_mailbox(reply, echo, MAILBOX_SEND),
         "grant the reply mailbox",
+    )?;
+    expect(
+        domain::grant_mailbox(request, echo, MAILBOX_RECEIVE),
+        "grant the request mailbox",
     )?;
     refused(
         domain::grant_mailbox(reply, echo, MAILBOX_RECEIVE),

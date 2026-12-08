@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc,
+        Arc, Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -531,11 +531,28 @@ fn concurrent_cpus_take_requeue_and_steal_without_losing_tasks() {
     }
     let finished = AtomicUsize::new(0);
     let steals = AtomicUsize::new(0);
+    let initial_steals = Barrier::new(CPUS);
     thread::scope(|scope| {
         for cpu in 0..CPUS {
-            let (queues, slices, running, finished, steals) =
-                (&queues, &slices, &running, &finished, &steals);
+            let (queues, slices, running, finished, steals, initial_steals) = (
+                &queues,
+                &slices,
+                &running,
+                &finished,
+                &steals,
+                &initial_steals,
+            );
             scope.spawn(move || {
+                // Let every worker contend for initial work before CPU 0
+                // can drain the intake queue on a fast or busy host.
+                let first = if cpu == 0 { None } else { queues.steal(cpu) };
+                initial_steals.wait();
+                if cpu != 0 {
+                    let (task, source) = first.expect("worker did not steal from the intake");
+                    assert_eq!(source, 0);
+                    queues.push(cpu, task);
+                    steals.fetch_add(1, Ordering::Relaxed);
+                }
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while finished.load(Ordering::SeqCst) < TASKS {
                     assert!(Instant::now() < deadline, "tasks were lost");
