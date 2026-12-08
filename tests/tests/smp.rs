@@ -10,8 +10,8 @@ use std::{
 use nova_abi::{
     ipc,
     smp::{
-        ApCall, AtomicCpuMask, ConsoleLine, CpuMask, IdleSet, MAX_CPUS, Mailbox, Residency,
-        RunQueue, USER_CALLS_TEXT, USER_CALLS_TEXT_WORD, ap_call, user_protection_read,
+        ApCall, AtomicCpuMask, ConsoleLine, CpuMask, CpuQueues, IdleSet, MAX_CPUS, Mailbox,
+        Residency, RunQueue, USER_CALLS_TEXT, USER_CALLS_TEXT_WORD, ap_call, user_protection_read,
     },
     user,
 };
@@ -459,4 +459,145 @@ fn system_call_text_word_unpacks_from_the_low_byte() {
     }
     assert_eq!(text, USER_CALLS_TEXT);
     assert_eq!(USER_CALLS_TEXT_WORD, 0x206f_6c6c_6568);
+}
+
+#[test]
+fn cpu_queues_are_per_cpu_fifos_with_constant_time_removal() {
+    let queues = CpuQueues::<1024>::new();
+    assert!(!queues.has_work());
+    assert_eq!(queues.push(0, 7), 1);
+    assert_eq!(queues.push(0, 1023), 2);
+    assert_eq!(queues.push(0, 3), 3);
+    assert_eq!(queues.push(255, 9), 1);
+    assert!(queues.has_work());
+    assert_eq!((queues.len(0), queues.len(255)), (3, 1));
+    assert_eq!(queues.queue_of(1023), Some(0));
+    // Removing from the middle keeps the order of the others.
+    assert_eq!(queues.remove(1023), Some(0));
+    assert_eq!(queues.remove(1023), None);
+    assert_eq!(queues.queue_of(1023), None);
+    assert_eq!(queues.pop(0), Some(7));
+    assert_eq!(queues.push(0, 1023), 2);
+    assert_eq!(queues.pop(0), Some(3));
+    // Removing the head and the tail.
+    assert_eq!(queues.push(0, 4), 2);
+    assert_eq!(queues.remove(1023), Some(0));
+    assert_eq!(queues.remove(4), Some(0));
+    assert_eq!(queues.pop(0), None);
+    assert_eq!(queues.len(0), 0);
+    assert_eq!(queues.pop(255), Some(9));
+    assert!(!queues.has_work());
+}
+
+#[test]
+#[should_panic(expected = "slot already queued")]
+fn a_slot_is_queued_at_most_once() {
+    let queues = CpuQueues::<16>::new();
+    queues.push(1, 5);
+    queues.push(2, 5);
+}
+
+#[test]
+fn an_empty_cpu_steals_from_another_queue_first_in_first_out() {
+    let queues = CpuQueues::<16>::new();
+    assert_eq!(queues.take(3), None);
+    queues.push(200, 1);
+    queues.push(200, 2);
+    queues.push(70, 3);
+    // Its own queue first, then the lowest other CPU with work.
+    queues.push(3, 4);
+    assert_eq!(queues.take(3), Some((4, 3)));
+    assert_eq!(queues.take(3), Some((3, 70)));
+    assert_eq!(queues.take(3), Some((1, 200)));
+    assert_eq!(queues.steal(200), None);
+    assert_eq!(queues.take(200), Some((2, 200)));
+    assert!(!queues.has_work());
+}
+
+/// Eight CPUs run 512 tasks that each need several slices. A CPU takes from
+/// its own queue or steals, and requeues an unfinished task on its own
+/// queue. No task is lost, duplicated or run after it finished.
+#[test]
+fn concurrent_cpus_take_requeue_and_steal_without_losing_tasks() {
+    const TASKS: usize = 512;
+    const SLICES: usize = 20;
+    const CPUS: usize = 8;
+    let queues = CpuQueues::<TASKS>::new();
+    let slices: Vec<AtomicUsize> = (0..TASKS).map(|_| AtomicUsize::new(0)).collect();
+    let running: Vec<AtomicBool> = (0..TASKS).map(|_| AtomicBool::new(false)).collect();
+    for task in 0..TASKS {
+        queues.push(0, task);
+    }
+    let finished = AtomicUsize::new(0);
+    let steals = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for cpu in 0..CPUS {
+            let (queues, slices, running, finished, steals) =
+                (&queues, &slices, &running, &finished, &steals);
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while finished.load(Ordering::SeqCst) < TASKS {
+                    assert!(Instant::now() < deadline, "tasks were lost");
+                    let Some((task, from)) = queues.take(cpu) else {
+                        thread::yield_now();
+                        continue;
+                    };
+                    if from != cpu {
+                        steals.fetch_add(1, Ordering::Relaxed);
+                    }
+                    assert!(
+                        !running[task].swap(true, Ordering::SeqCst),
+                        "task ran twice"
+                    );
+                    let done = slices[task].fetch_add(1, Ordering::SeqCst) + 1;
+                    running[task].store(false, Ordering::SeqCst);
+                    if done < SLICES {
+                        queues.push(cpu, task);
+                    } else {
+                        assert_eq!(done, SLICES);
+                        finished.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    assert!(
+        slices
+            .iter()
+            .all(|count| count.load(Ordering::SeqCst) == SLICES)
+    );
+    assert!(steals.load(Ordering::Relaxed) >= CPUS - 1);
+    assert!(!queues.has_work());
+}
+
+/// A CPU removes chosen slots while others pop and steal: each slot leaves
+/// the queues exactly once.
+#[test]
+fn removal_races_with_stealing_without_duplicates() {
+    const SLOTS: usize = 1000;
+    let queues = CpuQueues::<SLOTS>::new();
+    for slot in 0..SLOTS {
+        queues.push(slot % 4, slot);
+    }
+    let taken: Vec<AtomicUsize> = (0..SLOTS).map(|_| AtomicUsize::new(0)).collect();
+    thread::scope(|scope| {
+        for cpu in 0..4 {
+            let (queues, taken) = (&queues, &taken);
+            scope.spawn(move || {
+                while let Some((slot, _)) = queues.take(cpu) {
+                    taken[slot].fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+        let (queues, taken) = (&queues, &taken);
+        scope.spawn(move || {
+            for slot in (0..SLOTS).rev().step_by(3) {
+                if queues.remove(slot).is_some() {
+                    taken[slot].fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+    });
+    assert!(taken.iter().all(|count| count.load(Ordering::SeqCst) == 1));
+    assert!(!queues.has_work());
 }

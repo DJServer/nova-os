@@ -906,7 +906,7 @@ fn spawn(
         };
         let reused = recycled - programs.allocator.recycled_frames();
         let record = runtime.tasks.task(slot);
-        assert!(record.space.is_none() && record.runnable.is_none());
+        assert!(record.space.is_none() && !runtime.tasks.is_runnable(slot));
         let stack_top = initial_stack
             .as_ref()
             .map_or(STACK_TOP, InitialStack::pointer);
@@ -924,7 +924,6 @@ fn spawn(
         record.child = if pending {
             State::Pending { id, context }
         } else {
-            record.runnable = Some(context);
             State::Running {
                 id,
                 access: match payload {
@@ -933,6 +932,9 @@ fn spawn(
                 },
             }
         };
+        if !pending {
+            runtime.tasks.set_runnable(slot, context);
+        }
         runtime.children.next_id += 1;
         runtime.expected_returned_frames += owned + extra - reused;
         let old_grant = take_grant(&mut runtime.children, slot);
@@ -1003,9 +1005,8 @@ pub(super) fn cancel(serial: &mut Serial, slot: usize) {
             .waiter
             .take_if(|waiter| waiter.slot == slot)
         {
-            assert!(runtime.tasks.task_mut(PARENT_SLOT).runnable.is_none());
             completion.reply(&mut context, detailed);
-            runtime.tasks.task_mut(PARENT_SLOT).runnable = Some(context);
+            runtime.tasks.set_runnable(PARENT_SLOT, context);
             State::Empty
         } else {
             State::Finished { id, completion }
@@ -1126,9 +1127,10 @@ pub(super) fn ipc(task: usize, context: &mut x86::UserContext) {
             && let State::Pending { id, context } =
                 runtime.tasks.task(FIRST_CHILD_SLOT + child).child
         {
+            runtime
+                .tasks
+                .set_runnable(FIRST_CHILD_SLOT + child, context);
             let record = runtime.tasks.task_mut(FIRST_CHILD_SLOT + child);
-            assert!(record.runnable.is_none());
-            record.runnable = Some(context);
             record.child = State::Running {
                 id,
                 access: Access::Ordinary,
@@ -1214,8 +1216,7 @@ fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait
             }
             State::Running { .. } => {
                 assert!(
-                    runtime.children.waiter.is_none()
-                        && runtime.tasks.task_mut(PARENT_SLOT).runnable.is_none()
+                    runtime.children.waiter.is_none() && !runtime.tasks.is_runnable(PARENT_SLOT)
                 );
                 runtime.children.waiter = Some(Waiter {
                     slot,
@@ -1256,9 +1257,8 @@ pub(super) fn complete(serial: &mut Serial, slot: usize, completion: Completion)
             .waiter
             .take_if(|waiter| waiter.slot == slot)
         {
-            assert!(runtime.tasks.task_mut(PARENT_SLOT).runnable.is_none());
             completion.reply(&mut context, detailed);
-            runtime.tasks.task_mut(PARENT_SLOT).runnable = Some(context);
+            runtime.tasks.set_runnable(PARENT_SLOT, context);
             (id, true)
         } else {
             runtime.tasks.task_mut(slot).child = State::Finished { id, completion };
@@ -1307,7 +1307,7 @@ pub(super) fn cancel_all(serial: &mut Serial) {
 pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
     set_reply(context, TASK_OK, 0);
     let next = with_runtime_mut(|runtime| {
-        let (slot, root, next) = runtime.take_next(current)?;
+        let (slot, root, next) = runtime.take_next()?;
         let task_id = if slot == PARENT_SLOT {
             1
         } else {
@@ -1319,8 +1319,7 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
                 .expect("runnable child has an identity")
         };
         context.set_value(task_id);
-        assert!(runtime.tasks.task_mut(current).runnable.is_none());
-        runtime.tasks.task_mut(current).runnable = Some(*context);
+        runtime.tasks.set_runnable(current, *context);
         let quiet = matches!(
             runtime.program,
             Program::Desktop | Program::Domains | Program::Tenants

@@ -175,15 +175,19 @@ fn verify_run_queue(boot: &str, cpus: u32) -> Result<()> {
     let (used, summary) = summary
         .split_once(" APs with ")
         .ok_or("missing the APs that ran queued tasks")?;
+    let (steals, summary) = summary
+        .split_once(" steals and ")
+        .ok_or("missing the queued task steals")?;
     let (migrations, frames) = summary
         .split_once(" migrations; ")
         .ok_or("missing the queued task migrations")?;
-    let (used, migrations) = (used.parse::<u32>()?, migrations.parse::<u32>()?);
-    if !(2..cpus).contains(&used) || migrations == 0 {
-        return Err(format!(
-            "queued tasks did not move between APs: {used} APs, {migrations} migrations"
-        )
-        .into());
+    let (used, steals) = (used.parse::<u32>()?, steals.parse::<u32>()?);
+    migrations.parse::<u32>()?;
+    // The batch starts on the first AP's queue, so other APs must steal.
+    if !(2..cpus).contains(&used) || steals == 0 {
+        return Err(
+            format!("queued tasks did not spread over APs: {used} APs, {steals} steals").into(),
+        );
     }
     if frames != format!("{} frames reclaimed.", 6 * tasks) {
         return Err(format!("unexpected queued task reclamation: {frames:?}").into());

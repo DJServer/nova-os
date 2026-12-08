@@ -271,19 +271,15 @@ impl Runtime {
     }
 
     fn take_runnable(&mut self, index: usize) -> Option<(u64, x86::UserContext)> {
-        let record = self.tasks.get_mut(index)?;
-        let context = record.runnable.take()?;
-        let task = record.space.as_ref().expect("missing runnable task");
-        Some((task.root(), context))
+        let context = self.tasks.take_runnable(index)?;
+        Some((self.task(index).root(), context))
     }
 
-    fn take_next(&mut self, current: usize) -> Option<(usize, u64, x86::UserContext)> {
-        let index = self
-            .tasks
-            .after(current)
-            .find(|&slot| self.tasks.task(slot).runnable.is_some())?;
-        let (root, context) = self.take_runnable(index).expect("a runnable task");
-        Some((index, root, context))
+    /// Take the task at the head of the BSP's run queue. The current task,
+    /// if it stays runnable, is queued at the tail afterwards.
+    fn take_next(&mut self) -> Option<(usize, u64, x86::UserContext)> {
+        let (index, context) = self.tasks.pop_runnable()?;
+        Some((index, self.task(index).root(), context))
     }
 }
 
@@ -380,10 +376,13 @@ pub unsafe fn start(
     };
     // SAFETY: No task or old saved frame is live. Bootstrap execution serializes IPC reset.
     unsafe { ipc::reset(active_pairs) };
+    assert!(
+        slots::Tasks::queue_is_empty(),
+        "a run queue outlived its program"
+    );
     for index in (1..TASK_COUNT).filter(|&index| is_client(index)) {
-        let record = tasks.task_mut(index);
-        if let Some(entry) = record.space.as_ref().map(|task| task.entry) {
-            record.runnable = Some(task_context(entry, index));
+        if let Some(entry) = tasks.space(index).map(|task| task.entry) {
+            tasks.set_runnable(index, task_context(entry, index));
         }
     }
     let multi = tasks.space(2).is_some();
@@ -942,7 +941,7 @@ pub fn block_for_ipc(
 ) -> bool {
     let Some((root, next)) = with_runtime_mut(|runtime| {
         let peer = runtime.take_runnable(peer(task))?;
-        assert!(runtime.waiting_ipc[task].is_none() && runtime.tasks.task(task).runnable.is_none());
+        assert!(runtime.waiting_ipc[task].is_none() && !runtime.tasks.is_runnable(task));
         runtime.waiting_ipc[task] = Some(IpcWait {
             mailbox,
             context: *context,
@@ -960,12 +959,12 @@ pub fn wake_ipc(task: usize, mailbox: usize, receive: impl FnOnce() -> Reply) ->
     with_runtime_mut(|runtime| {
         let mut waiter = runtime.waiting_ipc[task].take_if(|wait| wait.mailbox == mailbox)?;
         let record = runtime.tasks.task(task);
-        assert!(record.space.is_some() && record.runnable.is_none());
+        assert!(record.space.is_some() && !runtime.tasks.is_runnable(task));
         // The callback consumes the ready word or observes closure from this mailbox.
         let reply = receive();
         assert!(matches!(reply.status, OK | CLOSED));
         waiter.context.set_ipc_reply(reply);
-        runtime.tasks.task_mut(task).runnable = Some(waiter.context);
+        runtime.tasks.set_runnable(task, waiter.context);
         Some(reply)
     })
 }
@@ -978,11 +977,10 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     unsafe { x86::acknowledge_timer() };
 
     let Some((next_task, next_root, next)) = with_runtime_mut(|runtime| {
-        let next = runtime.take_next(current)?;
+        let next = runtime.take_next()?;
         let waiting = current < TASK_COUNT && runtime.waiting_ipc[current].is_some();
-        let record = runtime.tasks.task_mut(current);
-        assert!(!waiting && record.runnable.is_none());
-        record.runnable = Some(*context);
+        assert!(!waiting);
+        runtime.tasks.set_runnable(current, *context);
         Some(next)
     }) else {
         return;
@@ -1043,10 +1041,14 @@ extern "C" fn nova_run_service_handler(context: &mut x86::UserContext) {
     context.set_status(OK);
     if operation == START_ASYNC {
         with_runtime_mut(|runtime| {
-            let record = runtime.tasks.task_mut(service);
-            let entry = record.space.as_ref().expect("missing ready service").entry;
-            assert!(record.runnable.is_none());
-            record.runnable = Some(task_context(entry, service));
+            let entry = runtime
+                .tasks
+                .space(service)
+                .expect("missing ready service")
+                .entry;
+            runtime
+                .tasks
+                .set_runnable(service, task_context(entry, service));
             runtime.services[group] = ServiceState::RunningAsync;
         });
         writeln!(serial, "Service async: queued task={}", service + 1).unwrap();
@@ -1067,9 +1069,7 @@ fn resume_client(serial: &mut Serial, service: usize, clean: bool) -> ! {
             ServiceState::BlockingClient(context) => context,
             ServiceState::RunningAsync => runtime
                 .tasks
-                .task_mut(client)
-                .runnable
-                .take()
+                .take_runnable(client)
                 .expect("missing runnable client"),
             _ => panic!("missing active service"),
         };
@@ -1158,9 +1158,9 @@ fn reclaim(serial: &mut Serial, index: usize) {
         runtime.release_current();
     }
     assert!(runtime.task(index).retire(), "task root still in use");
+    runtime.tasks.take_runnable(index);
     let record = runtime.tasks.task_mut(index);
     let task = record.space.take().expect("task already retired");
-    record.runnable = None;
     #[cfg(feature = "serial-console")]
     if index < TASK_COUNT {
         runtime.vfs.retire(index);
@@ -1354,7 +1354,7 @@ pub fn terminal_trap(
         if index == 0 && !exited {
             runtime.parent_faulted = true;
         }
-        let next = runtime.take_next(index);
+        let next = runtime.take_next();
         assert!(next.is_some() || runtime.tasks.live().next().is_none());
         (next, runtime.clients_clean)
     });

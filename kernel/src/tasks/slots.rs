@@ -9,7 +9,13 @@
 //! frame. A paged record exists from the child's admission until its parent
 //! collects it. The BSP owns every record with the rest of the runtime and
 //! changes them only in task gates with interrupts masked.
+//!
+//! A record's saved context and its place in a run queue change together:
+//! a task is runnable exactly when its slot is queued on a CPU's run queue
+//! (ADR 0109). Ordinary tasks are queued on the BSP's queue, which the
+//! scheduler takes in FIFO order in constant time.
 
+use nova_abi::{objects::MAX_TASKS as MAX_SLOTS, smp::CpuQueues};
 use nova_hal::x86;
 
 use super::TASK_COUNT;
@@ -27,8 +33,9 @@ use nova_abi::{
 pub(super) struct Task {
     /// The address space while the task is live.
     pub(super) space: Option<TaskAddressSpace>,
-    /// The saved context of a task that waits to be scheduled.
-    pub(super) runnable: Option<x86::UserContext>,
+    /// The saved context of a task that waits to be scheduled. Its slot is
+    /// queued exactly while this holds a context.
+    runnable: Option<x86::UserContext>,
     /// The task's state as a child of the program's first task.
     #[cfg(feature = "serial-console")]
     pub(super) child: super::children::State,
@@ -86,6 +93,12 @@ fn page(slot: usize) -> *mut Page {
 fn paging_address(slot: usize) -> u64 {
     crate::paging::object_address(object_page(slot))
 }
+
+/// Run queues of the program's task slots. The BSP runtime owns the slots
+/// and queues ordinary tasks only on its own CPU.
+static READY: CpuQueues<MAX_SLOTS> = CpuQueues::new();
+
+const _: () = assert!(super::TASK_COUNT <= MAX_SLOTS);
 
 /// The records of the running program.
 pub(super) struct Tasks {
@@ -162,12 +175,46 @@ impl Tasks {
         self.slots().filter(|&slot| self.space(slot).is_some())
     }
 
-    /// The slots that a round of scheduling after `current` visits, in
-    /// order: the slots with a record above it, then those below it.
-    pub(super) fn after(&self, current: usize) -> impl Iterator<Item = usize> + '_ {
-        self.slots()
-            .filter(move |&slot| slot > current)
-            .chain(self.slots().filter(move |&slot| slot < current))
+    /// Whether slot `slot` holds a saved context waiting to run.
+    pub(super) fn is_runnable(&self, slot: usize) -> bool {
+        self.task(slot).runnable.is_some()
+    }
+
+    /// Save `context` for slot `slot` and queue the slot at the tail of the
+    /// BSP's run queue. The slot must not be runnable already.
+    pub(super) fn set_runnable(&mut self, slot: usize, context: x86::UserContext) {
+        let record = self.task_mut(slot);
+        assert!(record.runnable.is_none(), "task already runnable");
+        record.runnable = Some(context);
+        READY.push(super::BOOTSTRAP_CPU_SLOT, slot);
+    }
+
+    /// Take slot `slot`'s saved context and remove it from its run queue.
+    pub(super) fn take_runnable(&mut self, slot: usize) -> Option<x86::UserContext> {
+        let context = self.get_mut(slot)?.runnable.take();
+        assert_eq!(
+            READY.remove(slot).is_some(),
+            context.is_some(),
+            "a runnable task must be queued"
+        );
+        context
+    }
+
+    /// Take the head of the BSP's run queue and its saved context.
+    pub(super) fn pop_runnable(&mut self) -> Option<(usize, x86::UserContext)> {
+        let slot = READY.pop(super::BOOTSTRAP_CPU_SLOT)?;
+        let context = self
+            .task_mut(slot)
+            .runnable
+            .take()
+            .expect("a queued task must be runnable");
+        Some((slot, context))
+    }
+
+    /// Whether no slot is queued, as at program start and after the last
+    /// task retires.
+    pub(super) fn queue_is_empty() -> bool {
+        !READY.has_work()
     }
 
     /// The lowest paged slot without a record.

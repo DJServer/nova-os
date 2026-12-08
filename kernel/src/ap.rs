@@ -532,7 +532,7 @@ unsafe fn serve(slot: *mut Slot) -> ! {
                 _ => unsafe { residency_probe::command(operation, launch.cpu_slot, launch.root) },
             };
             sample.complete(generation, answer);
-        } else if let Some(id) = queue_probe::next() {
+        } else if let Some(id) = queue_probe::next(launch.cpu_slot) {
             // SAFETY: The BSP published every queued task and keeps it until
             // the task exits. A started slice does not return.
             unsafe {
@@ -554,7 +554,7 @@ unsafe fn serve(slot: *mut Slot) -> ! {
         // Announce before the final check, so a producer that queues work
         // afterwards finds this CPU and wakes it.
         queue_probe::IDLE.announce(launch.cpu_slot);
-        if sample.pending().is_none() && queue_probe::QUEUE.is_empty() {
+        if sample.pending().is_none() && !queue_probe::has_work() {
             // SAFETY: IF is clear outside this window and the AP handlers
             // only access its live local APIC and event counters.
             unsafe { ap::idle_interruptible() };

@@ -1,10 +1,12 @@
 //! Share runnable user tasks between application processors.
 //!
-//! Idle APs take tasks from one FIFO. A slice preempted by the AP's timer goes
-//! back to the tail, and the AP wakes an idle CPU through the idle set before
-//! taking the head itself. With one more task than APs, tasks move between
-//! APs. The AP asks each task to finish on its last slice, and an exit call
-//! retires the task from the queue. See ADR 0081.
+//! Each AP has its own FIFO run queue. The BSP queues a batch on the first
+//! AP's queue. An AP takes the head of its own queue, or steals the head of
+//! another CPU's queue when its own is empty. A slice preempted by the AP's
+//! timer goes back to the tail of the AP's own queue, and if that queue then
+//! holds more than the task, the AP wakes an idle CPU through the idle set
+//! to steal. The AP asks each task to finish on its last slice, and an exit
+//! call retires the task from the queues. See ADR 0081 and ADR 0109.
 //!
 //! The AP that ran a slice also settles the system call that ended it, while
 //! it still owns the task. It serves yields and denials itself and hands
@@ -16,7 +18,9 @@ use core::{
 };
 use nova_abi::{
     FrameAllocator,
-    smp::{ApCall, CpuMask, IdleSet, RunQueue, USER_QUEUE_MARKER, USER_QUEUE_MODE, ap_call},
+    smp::{
+        ApCall, CpuMask, CpuQueues, IdleSet, RunQueue, USER_QUEUE_MARKER, USER_QUEUE_MODE, ap_call,
+    },
     user::{EXIT_VECTOR, STACK_TOP, TASK_OK},
 };
 use nova_hal::x86::{
@@ -41,8 +45,12 @@ const SLICES: u32 = 4;
 /// Polls without progress before the BSP gives up on a batch.
 const COMPLETION_POLLS: usize = 2 * POLL_LIMIT;
 
-/// Runnable AP task identifiers. Every CPU pushes and pops with interrupts masked.
-pub(super) static QUEUE: RunQueue<MAX_TASKS> = RunQueue::new();
+/// Runnable AP task identifiers on per-CPU queues. Every CPU pushes, pops
+/// and steals with interrupts masked.
+pub(super) static QUEUES: CpuQueues<{ slices::TASKS }> = CpuQueues::new();
+/// The CPU slot whose queue receives a batch and tasks the BSP served: the
+/// first AP.
+const INTAKE: usize = 1;
 /// CPUs whose command loop may halt until a wake IPI.
 pub(super) static IDLE: IdleSet = IdleSet::new();
 /// Tasks whose pending system call only the BSP can serve. An AP pushes a
@@ -58,6 +66,9 @@ static FAILED: AtomicBool = AtomicBool::new(false);
 static INTERRUPTED: AtomicUsize = AtomicUsize::new(0);
 static YIELDS: AtomicUsize = AtomicUsize::new(0);
 static DENIALS: AtomicUsize = AtomicUsize::new(0);
+// Tasks an AP took from another CPU's queue. Each steal happens before the
+// stolen task's final FINISHED increment.
+static STEALS: AtomicUsize = AtomicUsize::new(0);
 // A batch that did not finish cleanly keeps its table entries and frames.
 // Later batches then skip. Only the BSP accesses it.
 static KEPT: AtomicBool = AtomicBool::new(false);
@@ -74,6 +85,8 @@ pub(super) struct Outcomes {
     pub interrupted: usize,
     pub yields: usize,
     pub denials: usize,
+    /// Tasks taken from another CPU's queue.
+    pub steals: usize,
 }
 
 impl Batch {
@@ -95,7 +108,7 @@ pub(super) fn launch(
     if KEPT.load(Ordering::Relaxed) {
         return Err("earlier tasks are still reserved");
     }
-    assert!(QUEUE.is_empty() && SERVICE.is_empty());
+    assert!(!QUEUES.has_work() && SERVICE.is_empty());
     let count = (ap.count + 1).min(MAX_TASKS);
     let mut spaces: [Option<TaskAddressSpace>; MAX_TASKS] = [const { None }; MAX_TASKS];
     for space in &mut spaces[..count] {
@@ -115,6 +128,7 @@ pub(super) fn launch(
     INTERRUPTED.store(0, Ordering::Relaxed);
     YIELDS.store(0, Ordering::Relaxed);
     DENIALS.store(0, Ordering::Relaxed);
+    STEALS.store(0, Ordering::Relaxed);
     for (offset, space) in spaces.iter_mut().filter_map(Option::take).enumerate() {
         let id = FIRST + offset;
         let context = UserContext::initial(space.entry, STACK_TOP, id as u64, 0)
@@ -128,7 +142,7 @@ pub(super) fn launch(
         recycled: allocator.recycled_frames(),
     };
     for id in batch.ids() {
-        assert!(QUEUE.push(id as u8));
+        QUEUES.push(INTAKE, id);
     }
     Ok(batch)
 }
@@ -154,7 +168,7 @@ pub(super) fn wait(
                 let mut progress = false;
                 while let Some(id) = SERVICE.pop() {
                     serve(usize::from(id))?;
-                    assert!(QUEUE.push(id));
+                    QUEUES.push(INTAKE, usize::from(id));
                     wake_idle(sender, 1);
                     progress = true;
                 }
@@ -182,6 +196,7 @@ pub(super) fn wait(
         interrupted: INTERRUPTED.load(Ordering::Relaxed),
         yields: YIELDS.load(Ordering::Relaxed),
         denials: DENIALS.load(Ordering::Relaxed),
+        steals: STEALS.load(Ordering::Relaxed),
     })
 }
 
@@ -229,8 +244,13 @@ pub(crate) fn verify(
         }
     };
     let result =
-        wait(&batch, |_| Err("a queued task made a forwarded call")).and_then(|_| check(&batch));
-    let (cpus, migrations, slices) = match result {
+        wait(&batch, |_| Err("a queued task made a forwarded call")).and_then(|outcomes| {
+            if outcomes.steals == 0 {
+                return Err("no AP stole a task");
+            }
+            check(&batch).map(|summary| (summary, outcomes.steals))
+        });
+    let ((cpus, migrations, slices), steals) = match result {
         Ok(summary) => summary,
         Err(reason) => {
             keep(&batch, allocator);
@@ -242,7 +262,7 @@ pub(crate) fn verify(
     let frames = reclaim(batch, allocator, window);
     writeln!(
         output,
-        "Run queue: {count} tasks finished {slices} slices on {} APs with {migrations} migrations; {frames} frames reclaimed.",
+        "Run queue: {count} tasks finished {slices} slices on {} APs with {steals} steals and {migrations} migrations; {frames} frames reclaimed.",
         cpus.count()
     )
     .unwrap();
@@ -272,8 +292,8 @@ fn check(batch: &Batch) -> Result<(CpuMask, u32, u32), &'static str> {
         slices += ran;
         migrations += cpus.count() as u32 - 1;
     }
-    if used.count() < 2 || migrations == 0 {
-        return Err("the tasks did not move between APs");
+    if used.count() < 2 {
+        return Err("the tasks did not spread over APs");
     }
     Ok((used, migrations, slices))
 }
@@ -302,9 +322,19 @@ fn wake_idle(sender: &lapic::Sender<'_>, tasks: usize) {
     }
 }
 
-/// Take the next queued task, if any.
-pub(super) fn next() -> Option<usize> {
-    QUEUE.pop().map(usize::from)
+/// Take the next task for AP `cpu`: the head of its own queue, or one
+/// stolen from another CPU's queue.
+pub(super) fn next(cpu: usize) -> Option<usize> {
+    let (id, from) = QUEUES.take(cpu)?;
+    if from != cpu {
+        STEALS.fetch_add(1, Ordering::Relaxed);
+    }
+    Some(id)
+}
+
+/// Whether any CPU's queue holds a task this AP could take.
+pub(super) fn has_work() -> bool {
+    QUEUES.has_work()
 }
 
 /// What happens to a task after its slice.
@@ -355,10 +385,11 @@ pub(super) unsafe fn settle(id: usize, cpu: usize) {
     // SAFETY: The caller's contract is `depart`'s.
     match unsafe { slices::depart(id, cpu, decide) } {
         Some(Next::Run) => {
-            assert!(QUEUE.push(id as u8));
-            // SAFETY: Each CPU owns its own ICR. This ready AP confirmed its
-            // local APIC mode and runs on the bootstrap root.
-            unsafe { super::this_apic().with_sender(|sender| wake_idle(sender, 1)) };
+            if QUEUES.push(cpu, id) > 1 {
+                // SAFETY: Each CPU owns its own ICR. This ready AP confirmed
+                // its local APIC mode and runs on the bootstrap root.
+                unsafe { super::this_apic().with_sender(|sender| wake_idle(sender, 1)) };
+            }
         }
         Some(Next::Forward) => assert!(SERVICE.push(id as u8)),
         Some(Next::Exit) => finish(false),

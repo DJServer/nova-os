@@ -2,7 +2,7 @@
 
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
 };
 
 /// Startup mode in RCX that selects the first user program's AP dispatch
@@ -588,6 +588,221 @@ impl IdleSet {
 }
 
 impl Default for IdleSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const NO_SLOT: u16 = u16::MAX;
+
+/// One CPU's queue ends. Only the holder of the queue's lock accesses them.
+struct Ends {
+    head: u16,
+    tail: u16,
+    len: u16,
+}
+
+struct CpuQueue {
+    locked: AtomicBool,
+    ends: UnsafeCell<Ends>,
+}
+
+/// A slot's place in a queue: its neighbours and the CPU whose queue holds
+/// it. An unqueued slot's link belongs to the slot's owner, who alone may
+/// queue it. A queued slot's link belongs to the holder of that queue's lock.
+struct Link {
+    previous: AtomicU16,
+    next: AtomicU16,
+    cpu: AtomicU16,
+}
+
+/// Per-CPU FIFO run queues of task slots, with stealing.
+///
+/// Each CPU's queue has its own spin lock, and every operation takes at most
+/// one lock at a time. A slot is in at most one queue. Pushing, popping and
+/// removing a known slot take constant time. A CPU whose own queue is empty
+/// steals the head of another CPU's queue; the set of CPUs with queued slots
+/// finds one in time proportional to the CPU ceiling, not to the tasks.
+///
+/// The lock operations and the non-empty set are sequentially consistent, so
+/// with [`IdleSet`] a CPU that announces itself idle and then finds no work
+/// cannot miss a slot whose producer queued it and then looked for an idle
+/// CPU. Callers keep interrupts masked while they call these operations, and
+/// no interrupt handler uses the queues.
+pub struct CpuQueues<const SLOTS: usize> {
+    queues: [CpuQueue; MAX_CPUS],
+    links: [Link; SLOTS],
+    queued: AtomicCpuMask,
+}
+
+// SAFETY: Each queue's ends are accessed only while its lock is held, and the
+// links are atomics accessed under the protocol documented on `Link`.
+unsafe impl<const SLOTS: usize> Sync for CpuQueues<SLOTS> {}
+
+impl<const SLOTS: usize> CpuQueues<SLOTS> {
+    const VALID: () = assert!(SLOTS < NO_SLOT as usize);
+
+    pub const fn new() -> Self {
+        let () = Self::VALID;
+        Self {
+            queues: [const {
+                CpuQueue {
+                    locked: AtomicBool::new(false),
+                    ends: UnsafeCell::new(Ends {
+                        head: NO_SLOT,
+                        tail: NO_SLOT,
+                        len: 0,
+                    }),
+                }
+            }; MAX_CPUS],
+            links: [const {
+                Link {
+                    previous: AtomicU16::new(NO_SLOT),
+                    next: AtomicU16::new(NO_SLOT),
+                    cpu: AtomicU16::new(NO_SLOT),
+                }
+            }; SLOTS],
+            queued: AtomicCpuMask::new(),
+        }
+    }
+
+    /// Append `slot` to `cpu`'s queue. The caller owns the unqueued slot.
+    /// Returns the queue's new length.
+    pub fn push(&self, cpu: usize, slot: usize) -> usize {
+        let link = &self.links[slot];
+        assert_eq!(
+            link.cpu.load(Ordering::Relaxed),
+            NO_SLOT,
+            "slot already queued"
+        );
+        self.with(cpu, |ends| {
+            link.previous.store(ends.tail, Ordering::Relaxed);
+            link.next.store(NO_SLOT, Ordering::Relaxed);
+            link.cpu.store(cpu as u16, Ordering::Relaxed);
+            match ends.tail {
+                NO_SLOT => ends.head = slot as u16,
+                tail => self.links[usize::from(tail)]
+                    .next
+                    .store(slot as u16, Ordering::Relaxed),
+            }
+            ends.tail = slot as u16;
+            ends.len += 1;
+            if ends.len == 1 {
+                self.queued.insert(cpu, Ordering::SeqCst);
+            }
+            usize::from(ends.len)
+        })
+    }
+
+    /// Remove and return the head of `cpu`'s queue.
+    pub fn pop(&self, cpu: usize) -> Option<usize> {
+        self.with(cpu, |ends| {
+            let head = ends.head;
+            (head != NO_SLOT).then(|| {
+                self.unlink(cpu, ends, head);
+                usize::from(head)
+            })
+        })
+    }
+
+    /// Remove `slot` from whichever queue holds it. Returns the CPU whose
+    /// queue held it, or `None` if it was not queued.
+    pub fn remove(&self, slot: usize) -> Option<usize> {
+        loop {
+            let cpu = self.links[slot].cpu.load(Ordering::Acquire);
+            if cpu == NO_SLOT {
+                return None;
+            }
+            let cpu = usize::from(cpu);
+            // The slot may move before the lock is taken; check again under it.
+            let removed = self.with(cpu, |ends| {
+                (self.links[slot].cpu.load(Ordering::Relaxed) == cpu as u16).then(|| {
+                    self.unlink(cpu, ends, slot as u16);
+                })
+            });
+            if removed.is_some() {
+                return Some(cpu);
+            }
+        }
+    }
+
+    /// Take the head of the lowest-numbered other CPU's non-empty queue.
+    /// Returns the slot and the CPU it was taken from.
+    pub fn steal(&self, thief: usize) -> Option<(usize, usize)> {
+        let candidates = self.queued.load(Ordering::SeqCst);
+        candidates
+            .iter()
+            .filter(|&cpu| cpu != thief)
+            .find_map(|victim| self.pop(victim).map(|slot| (slot, victim)))
+    }
+
+    /// Take the head of `cpu`'s own queue, or steal one.
+    pub fn take(&self, cpu: usize) -> Option<(usize, usize)> {
+        self.pop(cpu)
+            .map(|slot| (slot, cpu))
+            .or_else(|| self.steal(cpu))
+    }
+
+    pub fn len(&self, cpu: usize) -> usize {
+        self.with(cpu, |ends| usize::from(ends.len))
+    }
+
+    /// Whether any CPU's queue holds a slot.
+    pub fn has_work(&self) -> bool {
+        !self.queued.load(Ordering::SeqCst).is_empty()
+    }
+
+    /// The CPU whose queue holds `slot`, if one does.
+    pub fn queue_of(&self, slot: usize) -> Option<usize> {
+        let cpu = self.links[slot].cpu.load(Ordering::Acquire);
+        (cpu != NO_SLOT).then_some(usize::from(cpu))
+    }
+
+    fn unlink(&self, cpu: usize, ends: &mut Ends, slot: u16) {
+        let link = &self.links[usize::from(slot)];
+        let (previous, next) = (
+            link.previous.load(Ordering::Relaxed),
+            link.next.load(Ordering::Relaxed),
+        );
+        match previous {
+            NO_SLOT => ends.head = next,
+            previous => self.links[usize::from(previous)]
+                .next
+                .store(next, Ordering::Relaxed),
+        }
+        match next {
+            NO_SLOT => ends.tail = previous,
+            next => self.links[usize::from(next)]
+                .previous
+                .store(previous, Ordering::Relaxed),
+        }
+        ends.len -= 1;
+        if ends.len == 0 {
+            self.queued.remove(cpu, Ordering::SeqCst);
+        }
+        link.previous.store(NO_SLOT, Ordering::Relaxed);
+        link.next.store(NO_SLOT, Ordering::Relaxed);
+        // Release hands the unqueued slot's link back to its new owner.
+        link.cpu.store(NO_SLOT, Ordering::Release);
+    }
+
+    fn with<T>(&self, cpu: usize, access: impl FnOnce(&mut Ends) -> T) -> T {
+        let queue = &self.queues[cpu];
+        while queue
+            .locked
+            .compare_exchange_weak(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: The lock grants exclusive access until it is released.
+        let result = access(unsafe { &mut *queue.ends.get() });
+        queue.locked.store(false, Ordering::SeqCst);
+        result
+    }
+}
+
+impl<const SLOTS: usize> Default for CpuQueues<SLOTS> {
     fn default() -> Self {
         Self::new()
     }
