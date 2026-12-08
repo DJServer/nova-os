@@ -365,7 +365,7 @@ pub(super) fn ap_cpus(cpus: CpuMask) -> Result<CpuMask, &'static str> {
 
 /// Wake one announced CPU for each of `tasks` tasks just queued, or fewer
 /// if fewer CPUs are idle. Each woken CPU checks the queue again.
-fn wake_idle(sender: &lapic::Sender<'_>, tasks: usize) {
+pub(super) fn wake_idle(sender: &lapic::Sender<'_>, tasks: usize) {
     for _ in 0..tasks {
         let Some(cpu) = IDLE.take_any() else {
             return;

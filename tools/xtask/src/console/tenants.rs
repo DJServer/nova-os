@@ -25,7 +25,27 @@ pub fn test(disk: &Path) -> Result<()> {
         let trace = guest.command(b"run tenants\r", run)?;
         verify(&trace)
             .map_err(|error| format!("run {run}: {error}. See {}", guest.log.display()))?;
+        if trace.contains("Runtime lock: ") {
+            return Err("a single-CPU guest observed the runtime".into());
+        }
     }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+
+    // With four CPUs, an AP checks the runtime under the kernel lock while
+    // the BSP runs every tenant (ADR 0111).
+    let command = crate::qemu_with_cpus(disk, 128, "none", 4)?;
+    let mut guest = Guest::start_configured(command, disk, "tenants-smp", false)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(240);
+    guest.prompt(1)?;
+    let trace = guest.command(b"run tenants\r", 1)?;
+    let check = |result: Result<u64>| {
+        result.map_err(|error| format!("four CPUs: {error}. See {}", guest.log.display()))
+    };
+    check(verify(&trace).map(|()| 0))?;
+    // The supervisor and its 64 tenants are live at once.
+    let snapshots = check(super::verify_runtime_lock(&trace, TENANTS as u64 + 1))?;
+    println!("Tenants: an AP checked {snapshots} runtime snapshots on four CPUs.");
     guest.send(b"halt\r")?;
     guest.exit(59)?;
     Ok(())

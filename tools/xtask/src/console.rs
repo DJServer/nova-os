@@ -470,7 +470,61 @@ fn verify_cpu_demo(guest: &mut Guest, boot: &str, prompts: usize) -> Result<()> 
     if !demo.lines().any(|line| line == "Task demo completed.") {
         return Err(format!("task demo failed. See {}", guest.log.display()).into());
     }
+    let observed = demo.lines().any(|line| line.starts_with("Runtime lock: "));
+    if boot.contains("AP IPC: ") {
+        verify_runtime_lock(&demo, 4)
+            .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+    } else if observed {
+        return Err("a guest without AP probes observed the runtime".into());
+    }
     Ok(())
+}
+
+/// An AP checked the runtime under the kernel lock while the program ran,
+/// found every invariant held and saw at least `live` live tasks at once.
+/// Returns the snapshots it checked.
+pub(crate) fn verify_runtime_lock(trace: &str, live: u64) -> Result<u64> {
+    // The observer's own line arrives while the BSP writes the program's
+    // lines, and must come out whole and once (ADR 0111).
+    let started: Vec<_> = trace
+        .lines()
+        .filter(|line| line.contains("observes the program"))
+        .collect();
+    let [started] = started[..] else {
+        return Err(format!("expected one observer start line, found {started:?}").into());
+    };
+    let cpu = started
+        .strip_prefix("Runtime lock: AP ")
+        .and_then(|rest| rest.strip_suffix(" observes the program."))
+        .ok_or_else(|| format!("garbled observer start line {started:?}"))?;
+    cpu.parse::<u32>()
+        .map_err(|_| format!("garbled observer start line {started:?}"))?;
+    let summary = serial_value(trace, &format!("Runtime lock: AP {cpu} checked "))?;
+    let (snapshots, rest) = summary
+        .split_once(" snapshots of up to ")
+        .ok_or("missing the runtime snapshots")?;
+    let (seen, rest) = rest
+        .split_once(" live and ")
+        .ok_or("missing the live tasks the observer saw")?;
+    let (_, rest) = rest
+        .split_once(" runnable tasks; the kernel lock was taken ")
+        .ok_or("missing the runnable tasks the observer saw")?;
+    let (taken, rest) = rest
+        .split_once(" times, ")
+        .ok_or("missing the kernel lock acquisitions")?;
+    let waits = rest
+        .strip_suffix(" after waiting.")
+        .ok_or("missing the kernel lock waits")?;
+    let (snapshots, seen, taken, waits) = (
+        snapshots.parse::<u64>()?,
+        seen.parse::<u64>()?,
+        taken.parse::<u64>()?,
+        waits.parse::<u64>()?,
+    );
+    if snapshots == 0 || seen < live || taken <= snapshots || waits > taken {
+        return Err(format!("unexpected runtime observation: {summary:?}").into());
+    }
+    Ok(snapshots)
 }
 
 pub fn test(disk: &Path, faulty: &Path, invalid_hello: &Path, faulting_child: &Path) -> Result<()> {

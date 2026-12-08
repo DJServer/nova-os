@@ -847,3 +847,91 @@ mod channel {
         assert!(!queues.has_work());
     }
 }
+
+mod kernel_lock {
+    use nova_abi::smp::{KernelLock, LockCounts, MAX_CPUS};
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+    };
+
+    /// Two fields that only stay equal if no two holders overlap.
+    #[derive(Default)]
+    struct Pair {
+        first: u64,
+        second: u64,
+    }
+
+    #[test]
+    fn four_cpus_never_hold_the_lock_at_once() {
+        const CPUS: usize = 4;
+        const ROUNDS: u64 = 20_000;
+        let lock = Arc::new(KernelLock::new(Pair::default()));
+        let start = Arc::new(Barrier::new(CPUS));
+        let workers: Vec<_> = (0..CPUS)
+            .map(|cpu| {
+                let (lock, start) = (Arc::clone(&lock), Arc::clone(&start));
+                thread::spawn(move || {
+                    start.wait();
+                    for _ in 0..ROUNDS {
+                        lock.with(cpu, |pair| {
+                            assert_eq!(pair.first, pair.second);
+                            assert_eq!(lock.holder(), Some(cpu));
+                            pair.first += 1;
+                            std::hint::spin_loop();
+                            pair.second += 1;
+                        });
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let total = CPUS as u64 * ROUNDS;
+        lock.with(0, |pair| {
+            assert_eq!((pair.first, pair.second), (total, total))
+        });
+        let counts = lock.counts();
+        assert_eq!(counts.acquisitions, total + 1);
+        assert!(counts.waits <= counts.acquisitions);
+        assert_eq!(lock.holder(), None);
+    }
+
+    #[test]
+    fn the_lock_reports_its_holder_and_counts() {
+        let lock = KernelLock::new(7_u32);
+        assert_eq!(lock.holder(), None);
+        let value = lock.with(MAX_CPUS - 1, |value| {
+            assert_eq!(lock.holder(), Some(MAX_CPUS - 1));
+            *value += 1;
+            *value
+        });
+        assert_eq!(value, 8);
+        assert_eq!(lock.holder(), None);
+        assert_eq!(
+            lock.counts(),
+            LockCounts {
+                acquisitions: 1,
+                waits: 0
+            }
+        );
+        lock.reset_counts();
+        assert_eq!(lock.counts(), LockCounts::default());
+        // Another CPU takes the lock after the first released it.
+        lock.with(3, |value| assert_eq!(*value, 8));
+    }
+
+    #[test]
+    #[should_panic(expected = "kernel lock re-entered on its holder")]
+    fn a_nested_acquisition_panics_instead_of_deadlocking() {
+        let lock = KernelLock::new(());
+        lock.with(2, |()| lock.with(2, |()| ()));
+    }
+
+    #[test]
+    #[should_panic(expected = "CPU slot out of range")]
+    fn a_slot_past_the_ceiling_is_refused() {
+        KernelLock::new(()).with(MAX_CPUS, |()| ());
+    }
+}

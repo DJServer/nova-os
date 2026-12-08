@@ -764,6 +764,14 @@ fn mail() -> Result<(), &'static str> {
     {
         return Err("the mailboxes are charged wrongly");
     }
+    // Fill the request mailbox before the echo task exists, so that no
+    // receive can empty it between the two sends.
+    expect(domain::send(request, REQUEST), "send the request")?;
+    refused(
+        domain::send(request, REQUEST),
+        TASK_BUSY,
+        "a full mailbox took a second value",
+    )?;
     let mut line = Line {
         bytes: [0; 64],
         length: 0,
@@ -786,12 +794,6 @@ fn mail() -> Result<(), &'static str> {
     if charged(Resource::Grants, tenant, "count the tenant's grants")? != 2 {
         return Err("the mailbox grants are charged wrongly");
     }
-    expect(domain::send(request, REQUEST), "send the request")?;
-    refused(
-        domain::send(request, REQUEST),
-        TASK_BUSY,
-        "a full mailbox took a second value",
-    )?;
     let answer = poll(reply)?;
     let _ = writeln!(
         Console,

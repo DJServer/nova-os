@@ -211,6 +211,28 @@ impl Tasks {
         Some((slot, context))
     }
 
+    /// Check that a slot is runnable exactly when it is queued, only live
+    /// slots are, and the BSP's queue holds every runnable slot. Return the
+    /// live and runnable slots. Any CPU may check under the kernel lock.
+    pub(super) fn check_queue(&self) -> Result<(usize, usize), &'static str> {
+        let (mut live, mut runnable) = (0, 0);
+        for slot in self.slots() {
+            let task = self.task(slot);
+            if task.runnable.is_some() != READY.queue_of(slot).is_some() {
+                return Err("a slot is runnable but not queued, or the reverse");
+            }
+            if task.runnable.is_some() && task.space.is_none() {
+                return Err("a retired slot is runnable");
+            }
+            live += usize::from(task.space.is_some());
+            runnable += usize::from(task.runnable.is_some());
+        }
+        if READY.len(super::BOOTSTRAP_CPU_SLOT) != runnable {
+            return Err("the run queue length differs from the runnable slots");
+        }
+        Ok((live, runnable))
+    }
+
     /// Whether no slot is queued, as at program start and after the last
     /// task retires.
     pub(super) fn queue_is_empty() -> bool {

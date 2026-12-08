@@ -1,5 +1,9 @@
 #![no_std]
-use core::{arch::asm, fmt};
+use core::{
+    arch::asm,
+    fmt,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 pub mod ata;
 pub mod framebuffer;
@@ -14,6 +18,14 @@ const COM1: u16 = 0x3f8;
 const DATA_READY: u8 = 1;
 const RECEIVE_ERRORS: u8 = 0x1e;
 const TRANSMIT_READY: u8 = 0x20;
+/// Polls of a writer for another CPU's formatted write to finish: far longer
+/// than any line takes. A writer that waits this long writes anyway, so that
+/// a panic in the middle of a line cannot silence the panic report.
+const TRANSMIT_LOCK_POLLS: u32 = 1 << 24;
+
+/// Set while one formatted write to COM1 is in progress, so that the
+/// formatted writes of different CPUs never interleave (ADR 0111).
+static TRANSMITTING: AtomicBool = AtomicBool::new(false);
 
 // Byte port accesses omit `nomem`: device resets and status writes start or
 // stop DMA, so the compiler must not move memory accesses across them.
@@ -46,7 +58,9 @@ impl Serial {
     }
 
     /// # Safety
-    /// The BSP must exclusively own the configured COM1 with interrupts masked.
+    /// COM1 is configured, and the caller runs at ring zero with interrupts
+    /// masked. Any CPU may write: each formatted write holds the transmit
+    /// lock. Only the BSP receives.
     pub unsafe fn use_initialized() -> Self {
         Self {
             receive_error: false,
@@ -72,6 +86,25 @@ impl Serial {
     }
 }
 impl fmt::Write for Serial {
+    /// Write one formatted message, such as one `writeln!` line, while
+    /// holding the transmit lock, so that another CPU's message cannot land
+    /// inside it.
+    fn write_fmt(&mut self, arguments: fmt::Arguments<'_>) -> fmt::Result {
+        let mut polls = 0;
+        while TRANSMITTING
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+            && polls < TRANSMIT_LOCK_POLLS
+        {
+            polls += 1;
+            core::hint::spin_loop();
+        }
+        // `fmt::write` reaches only `write_str`, never this method again.
+        let result = fmt::write(self, arguments);
+        TRANSMITTING.store(false, Ordering::Release);
+        result
+    }
+
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for byte in s.bytes() {
             let mut budget = 100_000;

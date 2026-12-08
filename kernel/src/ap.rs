@@ -17,6 +17,7 @@ use crate::paging::{AP_STACK_ADDRESS, FrameWindow, LOCAL_APIC_ADDRESS};
 
 mod call_probe;
 mod ipc_probe;
+pub(crate) mod observer;
 mod queue_probe;
 mod residency_probe;
 mod shootdown;
@@ -550,6 +551,10 @@ unsafe fn serve(slot: *mut Slot) -> ! {
             };
             // This AP never claimed the refused task.
             queue_probe::refused();
+        // SAFETY: This AP is in ring zero on the bootstrap root with
+        // interrupts masked.
+        } else if unsafe { observer::serve(launch.cpu_slot, launch.root) } {
+            // The program ended and the BSP stopped the observer.
         } else if wakes != seen {
             lapic.arm_one_shot(TIMER_INITIAL_COUNT);
         }
@@ -557,7 +562,7 @@ unsafe fn serve(slot: *mut Slot) -> ! {
         // Announce before the final check, so a producer that queues work
         // afterwards finds this CPU and wakes it.
         queue_probe::IDLE.announce(launch.cpu_slot);
-        if sample.pending().is_none() && !queue_probe::has_work() {
+        if sample.pending().is_none() && !queue_probe::has_work() && !observer::requested() {
             // SAFETY: IF is clear outside this window and the AP handlers
             // only access its live local APIC and event counters.
             unsafe { ap::idle_interruptible() };

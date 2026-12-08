@@ -1,4 +1,5 @@
 use core::{fmt::Write, mem};
+use nova_abi::smp::{KernelLock, MAX_CPUS};
 use nova_abi::{
     FrameAllocator,
     ipc::{CLOSED, DENIED, OK, Reply},
@@ -36,6 +37,14 @@ pub const SERVICE_COUNT: usize = 2;
 pub const TASK_COUNT: usize = 2 * SERVICE_COUNT;
 const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642, 0x4e4f5643, 0x4e4f5644];
 pub(crate) const BOOTSTRAP_CPU_SLOT: usize = 0;
+
+/// The CPU slot of the CPU running this kernel path. Only the BSP runs
+/// ordinary tasks and their system calls so far, so every path that reaches
+/// the runtime runs on slot 0. The per-CPU state below is indexed by this
+/// slot, so that APs can take the same paths once they run ordinary tasks.
+fn this_cpu() -> usize {
+    BOOTSTRAP_CPU_SLOT
+}
 
 // The recycled-frame pool needs no room reserved for these tasks: its
 // storage holds every usable frame and is attached at boot, before the
@@ -222,7 +231,8 @@ struct Runtime {
     #[cfg(feature = "serial-console")]
     domains: domains::State,
     tasks: slots::Tasks,
-    current: Option<usize>,
+    /// The task slot each CPU slot runs, whose execution that CPU owns.
+    current: [Option<u16>; MAX_CPUS],
     waiting_ipc: [Option<IpcWait>; TASK_COUNT],
     services: [ServiceState; SERVICE_COUNT],
     retired_services: [Option<[Option<u64>; MAX_TASK_FRAMES]>; SERVICE_COUNT],
@@ -231,8 +241,21 @@ struct Runtime {
     parent_faulted: bool,
 }
 
-// The BSP owns this from program startup until the last task retires.
-static mut RUNTIME: Option<Runtime> = None;
+/// The ordinary task runtime, from program startup until the last task
+/// retires. Every CPU that reads or changes it holds the kernel lock, with
+/// interrupts masked, for one short access at a time. See ADR 0111.
+static RUNTIME: KernelLock<RuntimeSlot> = KernelLock::new(RuntimeSlot(None));
+
+/// The runtime slot behind the kernel lock.
+struct RuntimeSlot(Option<Runtime>);
+
+// SAFETY: The lock serializes every access. Parts of the runtime are still
+// bound to the BSP: the frame window maps its scratch page with a local
+// invalidation only, and the device rings belong to the BSP's drivers. Only
+// the BSP uses them, because only the BSP runs ordinary tasks and the
+// console. Another CPU reads only task records and their atomics
+// (`check_runtime`).
+unsafe impl Send for RuntimeSlot {}
 
 #[expect(
     clippy::large_enum_variant,
@@ -262,11 +285,16 @@ impl Runtime {
         self.tasks.space(index).expect("missing live task")
     }
 
-    fn release_current(&mut self) {
-        if let Some(index) = self.current.take() {
+    /// The task CPU `cpu` runs.
+    fn current(&self, cpu: usize) -> Option<usize> {
+        self.current[cpu].map(usize::from)
+    }
+
+    fn release_current(&mut self, cpu: usize) {
+        if let Some(index) = self.current[cpu].take().map(usize::from) {
             let task = self.task(index);
-            assert!(!task.resident_cpus().contains(BOOTSTRAP_CPU_SLOT));
-            assert!(task.release_execution(BOOTSTRAP_CPU_SLOT));
+            assert!(!task.resident_cpus().contains(cpu));
+            assert!(task.release_execution(cpu));
         }
     }
 
@@ -292,9 +320,10 @@ pub unsafe fn start(
     program: Program,
     count: usize,
 ) -> ! {
-    let slot = &raw mut RUNTIME;
-    // SAFETY: The BSP has exclusive use of the slot before allocating tasks.
-    assert!(unsafe { (&*slot).is_none() });
+    assert!(
+        RUNTIME.with(this_cpu(), |slot| slot.0.is_none()),
+        "a program is already running"
+    );
     let mut tasks = slots::Tasks::new();
     #[cfg(feature = "serial-console")]
     let recycled = programs.allocator.recycled_frames();
@@ -390,36 +419,41 @@ pub unsafe fn start(
     // space (ADR 0100).
     #[cfg(feature = "serial-console")]
     let (domains, table_frames) = domains::State::new(program, &mut tasks, &mut programs);
-    // SAFETY: The runtime slot is empty and tasks cannot execute before publication.
-    unsafe {
-        slot.write(Some(Runtime {
-            programs,
-            program,
-            #[cfg(feature = "serial-console")]
-            expected_returned_frames: recycled.max(owned) + table_frames,
-            #[cfg(feature = "serial-console")]
-            children: children::Children::new(),
-            #[cfg(feature = "serial-console")]
-            buffers: buffers::Buffers::new(),
-            #[cfg(feature = "serial-console")]
-            mailboxes: mailboxes::Mailboxes::new(),
-            #[cfg(feature = "serial-console")]
-            display_owner: None,
-            #[cfg(feature = "serial-console")]
-            storage: crate::storage::Storage::new(),
-            #[cfg(feature = "serial-console")]
-            vfs: nova_abi::vfs::Handles::new(),
-            #[cfg(feature = "serial-console")]
-            domains,
-            tasks,
-            current: None,
-            waiting_ipc: [const { None }; TASK_COUNT],
-            services: [const { ServiceState::Ready }; SERVICE_COUNT],
-            retired_services: [None; SERVICE_COUNT],
-            clients_clean: true,
-            parent_faulted: false,
-        }))
-    };
+    // No task can execute before the runtime is published. Build it in its
+    // slot: the runtime is about half the BSP's stack, which must not hold
+    // copies of it.
+    RUNTIME.reset_counts();
+    let mut slot = RUNTIME.lock(this_cpu());
+    assert!(slot.0.is_none());
+    slot.0 = Some(Runtime {
+        programs,
+        program,
+        #[cfg(feature = "serial-console")]
+        expected_returned_frames: recycled.max(owned) + table_frames,
+        #[cfg(feature = "serial-console")]
+        children: children::Children::new(),
+        #[cfg(feature = "serial-console")]
+        buffers: buffers::Buffers::new(),
+        #[cfg(feature = "serial-console")]
+        mailboxes: mailboxes::Mailboxes::new(),
+        #[cfg(feature = "serial-console")]
+        display_owner: None,
+        #[cfg(feature = "serial-console")]
+        storage: crate::storage::Storage::new(),
+        #[cfg(feature = "serial-console")]
+        vfs: nova_abi::vfs::Handles::new(),
+        #[cfg(feature = "serial-console")]
+        domains,
+        tasks,
+        current: [None; MAX_CPUS],
+        waiting_ipc: [const { None }; TASK_COUNT],
+        services: [const { ServiceState::Ready }; SERVICE_COUNT],
+        retired_services: [None; SERVICE_COUNT],
+        clients_clean: true,
+        parent_faulted: false,
+    });
+    drop(slot);
+    crate::ap::observer::start();
     // SAFETY: The IRQ gates are installed and the BSP keeps IF clear in ring zero.
     // All returning user entries preserve the legacy FP state.
     unsafe {
@@ -435,16 +469,66 @@ pub unsafe fn start(
     launch(serial, 0)
 }
 
+/// Read the runtime under the kernel lock. `access` must not reach the
+/// runtime again: the lock panics on a nested acquisition.
 fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
-    let slot = &raw const RUNTIME;
-    // SAFETY: The sole BSP serializes the short read with resource retirement.
-    access(unsafe { (&*slot).as_ref() }.expect("missing task runtime"))
+    RUNTIME.with(this_cpu(), |slot| {
+        access(slot.0.as_ref().expect("missing task runtime"))
+    })
 }
 
+/// Change the runtime under the kernel lock, under the same rule.
 fn with_runtime_mut<T>(access: impl FnOnce(&mut Runtime) -> T) -> T {
-    let slot = &raw mut RUNTIME;
-    // SAFETY: The BSP runs these non-reentrant accesses with interrupts masked.
-    access(unsafe { (&mut *slot).as_mut() }.expect("missing task runtime"))
+    RUNTIME.with(this_cpu(), |slot| {
+        access(slot.0.as_mut().expect("missing task runtime"))
+    })
+}
+
+/// A consistent view of the runtime that a CPU checked under the kernel lock.
+pub(crate) struct RuntimeView {
+    pub live: usize,
+    pub runnable: usize,
+}
+
+/// Check the runtime's scheduling invariants on CPU `cpu` under the kernel
+/// lock, if a program is running. `enter` runs first under the lock: a CPU
+/// that reads task records in kernel object pages flushes its stale
+/// translations there, since unmapping such a page invalidates only the
+/// BSP's.
+pub(crate) fn check_runtime(
+    cpu: usize,
+    enter: impl FnOnce(),
+) -> Option<Result<RuntimeView, &'static str>> {
+    RUNTIME.with(cpu, |slot| {
+        enter();
+        slot.0.as_ref().map(Runtime::check)
+    })
+}
+
+/// The kernel lock's uses since the current program started.
+#[cfg(feature = "serial-console")]
+pub(crate) fn lock_counts() -> nova_abi::smp::LockCounts {
+    RUNTIME.counts()
+}
+
+impl Runtime {
+    fn check(&self) -> Result<RuntimeView, &'static str> {
+        let (live, runnable) = self.tasks.check_queue()?;
+        for cpu in 0..MAX_CPUS {
+            if let Some(index) = self.current(cpu) {
+                let task = self.tasks.space(index).ok_or("a CPU runs a retired task")?;
+                if task.execution_cpu() != Some(cpu) {
+                    return Err("a CPU runs a task it does not own");
+                }
+            }
+        }
+        if (0..TASK_COUNT)
+            .any(|index| self.waiting_ipc[index].is_some() && self.tasks.is_runnable(index))
+        {
+            return Err("a task waiting for IPC is runnable");
+        }
+        Ok(RuntimeView { live, runnable })
+    }
 }
 
 pub fn has_service_access() -> bool {
@@ -875,51 +959,52 @@ fn resume_task(root: u64, context: &x86::UserContext) -> ! {
 }
 
 fn schedule_root(root: u64) {
+    let cpu = this_cpu();
     with_runtime_mut(|runtime| {
         let index = runtime.index_for_root(root);
         let incoming = runtime.task(index);
-        if runtime.current == Some(index) {
-            load_tracked_root(runtime, Some(incoming));
+        if runtime.current(cpu) == Some(index) {
+            load_tracked_root(runtime, cpu, Some(incoming));
             return;
         }
         assert!(
-            incoming.claim_execution(BOOTSTRAP_CPU_SLOT),
+            incoming.claim_execution(cpu),
             "task execution already owned"
         );
-        load_tracked_root(runtime, Some(incoming));
-        runtime.release_current();
-        runtime.current = Some(index);
+        load_tracked_root(runtime, cpu, Some(incoming));
+        runtime.release_current(cpu);
+        runtime.current[cpu] = Some(u16::try_from(index).expect("task slot out of range"));
     });
 }
 
 fn switch_tracked_root(root: u64) {
+    let cpu = this_cpu();
     with_runtime(|runtime| {
         let incoming = (root != runtime.programs.kernel_root).then(|| {
-            let task = runtime.task(runtime.current.expect("no current task"));
+            let task = runtime.task(runtime.current(cpu).expect("no current task"));
             assert_eq!(task.root(), root);
             task
         });
-        load_tracked_root(runtime, incoming);
+        load_tracked_root(runtime, cpu, incoming);
     });
 }
 
-fn load_tracked_root(runtime: &Runtime, incoming: Option<&TaskAddressSpace>) {
-    // SAFETY: The BSP runs these transitions in ring zero with IF masked.
+/// Switch CPU `cpu`, the caller, to `incoming`'s root or the kernel root,
+/// keeping the pins of the outgoing and incoming tasks exact.
+fn load_tracked_root(runtime: &Runtime, cpu: usize, incoming: Option<&TaskAddressSpace>) {
+    // SAFETY: The CPU runs these transitions in ring zero with IF masked.
     let previous = unsafe { x86::active_root() };
     let kernel_root = runtime.programs.kernel_root;
     let root = incoming.map_or(kernel_root, TaskAddressSpace::root);
     let outgoing = (previous != kernel_root).then(|| {
-        let task = runtime.task(runtime.current.expect("no current task"));
+        let task = runtime.task(runtime.current(cpu).expect("no current task"));
         assert_eq!(task.root(), previous);
         task
     });
     if let Some(task) = incoming {
-        assert_eq!(task.execution_cpu(), Some(BOOTSTRAP_CPU_SLOT));
+        assert_eq!(task.execution_cpu(), Some(cpu));
         if previous != root {
-            assert!(
-                task.pin_on(BOOTSTRAP_CPU_SLOT),
-                "task root cannot be entered"
-            );
+            assert!(task.pin_on(cpu), "task root cannot be entered");
         }
     }
     // SAFETY: Both known roots preserve the supervisor stack and PCID and
@@ -929,7 +1014,7 @@ fn load_tracked_root(runtime: &Runtime, incoming: Option<&TaskAddressSpace>) {
         && let Some(task) = outgoing
     {
         // SAFETY: CR3 now names the new root and has flushed this CPU.
-        assert!(unsafe { task.unpin_after_switch(BOOTSTRAP_CPU_SLOT) });
+        assert!(unsafe { task.unpin_after_switch(cpu) });
     }
 }
 
@@ -1097,10 +1182,7 @@ fn enter_bootstrap_root() -> u64 {
 
 fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64 {
     enter_bootstrap_root();
-    let (root, stack, reused) = {
-        let slot = &raw mut RUNTIME;
-        // SAFETY: Only the BSP mutates the runtime, with interrupts masked.
-        let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
+    let (root, stack, reused) = with_runtime_mut(|runtime| {
         assert!(runtime.tasks.space(service).is_none());
         let expected = runtime.retired_services[service_group(service)]
             .take()
@@ -1138,7 +1220,7 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
         );
         runtime.tasks.task_mut(service).space = Some(task);
         addresses
-    };
+    });
     let generation = ipc::restart(service);
     writeln!(
         serial,
@@ -1151,12 +1233,20 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
 
 fn reclaim(serial: &mut Serial, index: usize) {
     let active = enter_bootstrap_root();
-    let slot = &raw mut RUNTIME;
-    // SAFETY: This is the only mutable borrow in this serialized retire path.
-    let runtime = unsafe { (&mut *slot).as_mut() }.expect("missing task runtime");
-    if runtime.current == Some(index) {
-        runtime.release_current();
+    let cpu = this_cpu();
+    with_runtime_mut(|runtime| retire(runtime, serial, cpu, index, active));
+}
+
+/// Retire task `index` and return its frames, under the kernel lock.
+fn retire(runtime: &mut Runtime, serial: &mut Serial, cpu: usize, index: usize, active: u64) {
+    // Only the CPU running a task retires it; no other CPU runs it.
+    if runtime.current(cpu) == Some(index) {
+        runtime.release_current(cpu);
     }
+    assert!(
+        (0..MAX_CPUS).all(|cpu| runtime.current(cpu) != Some(index)),
+        "retired a task another CPU runs"
+    );
     assert!(runtime.task(index).retire(), "task root still in use");
     runtime.tasks.take_runnable(index);
     let record = runtime.tasks.task_mut(index);
@@ -1363,9 +1453,10 @@ pub fn terminal_trap(
     }
     #[cfg(feature = "serial-console")]
     {
-        let slot = &raw mut RUNTIME;
-        // SAFETY: Final retirement cleared every task and IRQs remain masked.
-        let mut runtime = unsafe { (&mut *slot).take() }.expect("missing retired program");
+        // Final retirement cleared every task and IRQs remain masked.
+        let mut runtime = RUNTIME
+            .with(this_cpu(), |slot| slot.0.take())
+            .expect("missing retired program");
         // The domains it left go, with their record pages, before the frame
         // count is checked.
         runtime.domains.finish(&mut runtime.programs);
@@ -1373,6 +1464,7 @@ pub fn terminal_trap(
             runtime.programs.allocator.recycled_frames(),
             runtime.expected_returned_frames
         );
+        report_observer(serial);
         // SAFETY: The active root is the bootstrap root and no user task remains.
         unsafe { x86::mask_timer() };
         let outcome = crate::console::Outcome {
@@ -1383,6 +1475,29 @@ pub fn terminal_trap(
     }
     #[cfg(not(feature = "serial-console"))]
     finish_terminal(clean, address.is_some(), clients_clean)
+}
+
+/// Stop the AP that checked the runtime during the program and report it.
+#[cfg(feature = "serial-console")]
+fn report_observer(serial: &mut Serial) {
+    let counts = lock_counts();
+    let Some(report) = crate::ap::observer::finish() else {
+        return;
+    };
+    let Some(cpu) = report.cpu else {
+        writeln!(serial, "Runtime lock: no AP observed the program.").unwrap();
+        return;
+    };
+    if let Some(failure) = report.failure {
+        writeln!(serial, "Runtime lock: AP {cpu} found {failure}.").unwrap();
+        return;
+    }
+    writeln!(
+        serial,
+        "Runtime lock: AP {cpu} checked {} snapshots of up to {} live and {} runnable tasks; the kernel lock was taken {} times, {} after waiting.",
+        report.snapshots, report.most_live, report.most_runnable, counts.acquisitions, counts.waits
+    )
+    .unwrap();
 }
 
 #[cfg(not(feature = "serial-console"))]
@@ -1415,12 +1530,13 @@ pub fn current_task(frame_rsp: u64) -> (usize, u64) {
     assert!((bottom..bottom + STACK_SIZE as u64).contains(&frame_rsp));
     // SAFETY: The ring-zero trap handler runs with PCID disabled.
     let root = unsafe { x86::active_root() };
+    let cpu = this_cpu();
     let index = with_runtime(|runtime| {
-        let index = runtime.current.expect("trap without current task");
+        let index = runtime.current(cpu).expect("trap without current task");
         let task = runtime.task(index);
-        assert_eq!(task.execution_cpu(), Some(BOOTSTRAP_CPU_SLOT));
+        assert_eq!(task.execution_cpu(), Some(cpu));
         assert_eq!(task.root(), root);
-        assert!(task.resident_cpus().contains(BOOTSTRAP_CPU_SLOT));
+        assert!(task.resident_cpus().contains(cpu));
         index
     });
     (index, root)

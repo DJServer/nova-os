@@ -459,6 +459,11 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
             ap::verify_run_queue(&ap, &template, &mut allocator, &mut window, &mut serial);
             ap::verify_system_calls(&ap, &template, &mut allocator, &mut window, &mut serial);
             ap::verify_ipc(&ap, &template, &mut allocator, &mut window, &mut serial);
+            // Probe builds check the ordinary task runtime from an AP while
+            // each program runs (ADR 0111).
+            if cfg!(all(feature = "serial-console", feature = "smoke")) {
+                ap::observer::enable();
+            }
         }
         #[cfg(feature = "serial-console")]
         let hello = hello.and_then(|bytes| match UserElf::parse(bytes) {

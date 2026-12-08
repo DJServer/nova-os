@@ -841,6 +841,131 @@ impl<T> SpinLock<T> {
     }
 }
 
+/// The kernel lock: a fair ticket lock over state that any CPU may change,
+/// such as the ordinary task runtime. A CPU takes it with its slot and with
+/// interrupts masked, and no interrupt handler takes it. A CPU that already
+/// holds it and asks again panics instead of deadlocking, so a nested access
+/// is found at its first execution. The lock counts its acquisitions and
+/// those that had to wait.
+pub struct KernelLock<T> {
+    next: AtomicU32,
+    serving: AtomicU32,
+    /// The holder's CPU slot plus one, or zero while the lock is free.
+    holder: AtomicU32,
+    acquisitions: AtomicU64,
+    waits: AtomicU64,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: The lock grants one CPU at a time exclusive access to the data.
+unsafe impl<T: Send> Sync for KernelLock<T> {}
+
+/// Counted uses of a [`KernelLock`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockCounts {
+    pub acquisitions: u64,
+    /// Acquisitions that found another CPU holding or queued for the lock.
+    pub waits: u64,
+}
+
+/// Exclusive use of a [`KernelLock`]'s data until the guard drops.
+pub struct KernelGuard<'a, T> {
+    lock: &'a KernelLock<T>,
+}
+
+impl<T> core::ops::Deref for KernelGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: The guard's ticket grants exclusive access.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> core::ops::DerefMut for KernelGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: As above, and `&mut self` makes this borrow unique.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for KernelGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.holder.store(0, Ordering::Relaxed);
+        // Releasing the next ticket publishes every change made under the lock.
+        self.lock.serving.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl<T> KernelLock<T> {
+    pub const fn new(data: T) -> Self {
+        Self {
+            next: AtomicU32::new(0),
+            serving: AtomicU32::new(0),
+            holder: AtomicU32::new(0),
+            acquisitions: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    /// Run `access` with exclusive use of the data on CPU slot `cpu`.
+    ///
+    /// # Panics
+    /// If CPU `cpu` already holds the lock, or `cpu` is not a CPU slot.
+    pub fn with<R>(&self, cpu: usize, access: impl FnOnce(&mut T) -> R) -> R {
+        let mut guard = self.lock(cpu);
+        access(&mut guard)
+    }
+
+    /// Take the lock on CPU slot `cpu` until the returned guard drops.
+    ///
+    /// # Panics
+    /// As [`KernelLock::with`].
+    pub fn lock(&self, cpu: usize) -> KernelGuard<'_, T> {
+        assert!(cpu < MAX_CPUS, "CPU slot out of range");
+        let me = cpu as u32 + 1;
+        // Only this CPU can store its own slot, so this read is exact.
+        assert_ne!(
+            self.holder.load(Ordering::Relaxed),
+            me,
+            "kernel lock re-entered on its holder"
+        );
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        if self.serving.load(Ordering::Acquire) != ticket {
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            while self.serving.load(Ordering::Acquire) != ticket {
+                core::hint::spin_loop();
+            }
+        }
+        self.holder.store(me, Ordering::Relaxed);
+        self.acquisitions.fetch_add(1, Ordering::Relaxed);
+        // The ticket grants exclusive access until the guard drops.
+        KernelGuard { lock: self }
+    }
+
+    /// The CPU slot that holds the lock now, if any.
+    pub fn holder(&self) -> Option<usize> {
+        self.holder
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
+            .map(|slot| slot as usize)
+    }
+
+    /// The uses counted since the last reset.
+    pub fn counts(&self) -> LockCounts {
+        LockCounts {
+            acquisitions: self.acquisitions.load(Ordering::Relaxed),
+            waits: self.waits.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn reset_counts(&self) {
+        self.acquisitions.store(0, Ordering::Relaxed);
+        self.waits.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Startup mode in RCX that selects the first user program's IPC task. RDI
 /// holds the task's identifier. Odd identifiers are clients and even ones
 /// echo servers of the client below them.
