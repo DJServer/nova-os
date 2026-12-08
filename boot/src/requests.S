@@ -36,7 +36,8 @@ nova_rsdp_response: .quad 0
 .quad 0
 .global nova_mp_response
 nova_mp_response: .quad 0
-.quad 0
+# Flags: bit 0 asks the loader to enable x2APIC mode where the CPU has it.
+.quad 1
 .section .requests.end,"aw"
 .balign 8
 .quad 0xadc0e0531bb10d03, 0x9572709f31764c62

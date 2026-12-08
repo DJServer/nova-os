@@ -55,7 +55,11 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
             .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
         verify_parked_aps(&boot, count)
             .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+        expect_ordered_lines(&boot, &["NUMA topology: not described (no SRAT)."])
+            .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
         if count > 1 {
+            expect_ordered_lines(&boot, &["AP interrupts: xAPIC mode."])
+                .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
             verify_ap_interrupts(&boot, count - 1)
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
             verify_shared_tlb(&boot, count - 1)
@@ -153,8 +157,14 @@ fn is_task_probe_line(line: &str) -> bool {
 }
 
 /// One task per CPU slot runs at least four slices; which AP runs a slice varies.
+/// The run-queue and system-call probes start one task per CPU, up to the
+/// AP task table's eight.
+fn probe_tasks(cpus: u32) -> u32 {
+    cpus.min(8)
+}
+
 fn verify_run_queue(boot: &str, cpus: u32) -> Result<()> {
-    let tasks = cpus;
+    let tasks = probe_tasks(cpus);
     let summary = serial_value(boot, &format!("Run queue: {tasks} tasks finished "))?;
     let (slices, summary) = summary
         .split_once(" slices on ")
@@ -185,7 +195,7 @@ fn verify_run_queue(boot: &str, cpus: u32) -> Result<()> {
 /// byte, writes an invalid byte and is denied a spawn. Each task's line comes
 /// out whole, though lines of different tasks may come in any order.
 fn verify_system_calls(boot: &str, cpus: u32) -> Result<()> {
-    let tasks = cpus;
+    let tasks = probe_tasks(cpus);
     for id in 1..=tasks {
         let line = format!("AP task {id} console: hello {id}");
         let found = boot.lines().filter(|candidate| *candidate == line).count();
@@ -282,6 +292,92 @@ fn verify_ap_interrupts(boot: &str, ap_count: u32) -> Result<()> {
     let expected: Vec<_> = series.chain(std::iter::once(summary)).collect();
     let lines: Vec<_> = expected.iter().map(String::as_str).collect();
     expect_ordered_lines(boot, &lines)
+}
+
+/// The machine of ADR 0098's ceiling on QEMU: 256 logical CPUs, whose APIC
+/// IDs reach 255 and need x2APIC, in two NUMA nodes with SLIT distances.
+/// A second boot runs 16 x2APIC CPUs without an SRAT.
+pub fn test_cpu_scale(disk: &Path) -> Result<()> {
+    const NODE_BYTES: u64 = 128 << 20;
+    // QEMU leaves the legacy hole from 640 KiB to 1 MiB out of node 0.
+    const LEGACY_HOLE: u64 = 384 << 10;
+    for (count, numa) in [(256_u32, true), (16, false)] {
+        let ram = if numa { 256 } else { 128 };
+        let mut command = crate::qemu_with_cpus(disk, ram, "none", count)?;
+        command.args(["-cpu", "qemu64,x2apic=on"]);
+        if numa {
+            let half = count / 2;
+            command.args([
+                "-object",
+                "memory-backend-ram,id=node0,size=128M",
+                "-object",
+                "memory-backend-ram,id=node1,size=128M",
+                "-numa",
+                &format!("node,nodeid=0,cpus=0-{},memdev=node0", half - 1),
+                "-numa",
+                &format!("node,nodeid=1,cpus={half}-{},memdev=node1", count - 1),
+                "-numa",
+                "dist,src=0,dst=1,val=21",
+            ]);
+        }
+        let case = format!("cpu-scale-{count}");
+        let mut guest = Guest::start_configured(command, disk, &case, false)?;
+        let started = Instant::now();
+        let boot = guest.prompt(1)?;
+        let elapsed = started.elapsed();
+        let summary =
+            format!("CPU topology: BSP APIC 0, {count} enabled, LAPIC address 0xfee00000.");
+        let processors = (0..count).map(|id| {
+            let role = if id == 0 { "bootstrap" } else { "secondary" };
+            format!("CPU APIC {id}, ACPI UID {id}, {role}.")
+        });
+        let topology = if numa {
+            vec![
+                "NUMA topology: 2 nodes, 3 memory ranges, SLIT distances.".to_string(),
+                format!(
+                    "NUMA node 0: proximity 0, {} CPUs, {} bytes, distances 10 21.",
+                    count / 2,
+                    NODE_BYTES - LEGACY_HOLE
+                ),
+                format!(
+                    "NUMA node 1: proximity 1, {} CPUs, {NODE_BYTES} bytes, distances 21 10.",
+                    count / 2
+                ),
+            ]
+        } else {
+            vec!["NUMA topology: not described (no SRAT).".to_string()]
+        };
+        let expected: Vec<_> = std::iter::once(summary)
+            .chain(processors)
+            .chain(topology)
+            .collect();
+        let lines: Vec<_> = expected.iter().map(String::as_str).collect();
+        let log = guest.log.clone();
+        let check =
+            |result: Result<()>| result.map_err(|error| format!("{error}. See {}", log.display()));
+        check(expect_ordered_lines(&boot, &lines))?;
+        check(verify_parked_aps(&boot, count))?;
+        check(expect_ordered_lines(
+            &boot,
+            &["AP interrupts: x2APIC mode."],
+        ))?;
+        check(verify_ap_interrupts(&boot, count - 1))?;
+        check(verify_shared_tlb(&boot, count - 1))?;
+        check(verify_task_residency(&boot))?;
+        check(verify_user_dispatch(&boot))?;
+        check(verify_run_queue(&boot, count))?;
+        check(verify_system_calls(&boot, count))?;
+        let result = guest.command(b"cpus\r", 1)?;
+        check(expect_ordered_lines(&result, &lines))?;
+        verify_cpu_demo(&mut guest, &boot, 2)?;
+        guest.send(b"halt\r")?;
+        guest.exit(59)?;
+        println!(
+            "CPU scale: {count} CPUs reached the prompt in {:.1} s.",
+            elapsed.as_secs_f64()
+        );
+    }
+    Ok(())
 }
 
 fn verify_parked_aps(boot: &str, count: u32) -> Result<()> {

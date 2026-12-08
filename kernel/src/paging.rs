@@ -42,6 +42,11 @@ const OBJECT_REGION_ADDRESS: u64 = 0xffff_fd00_0000_0000;
 /// word per usable frame (ADR 0102). It has its own top-level entry, so
 /// every task root shares it through the copied kernel half.
 const RECYCLED_STORAGE_ADDRESS: u64 = 0xffff_fc00_0000_0000;
+/// AP kernel stacks (ADR 0108). The private root maps the stack pages of
+/// each AP the loader reported, from frames it allocates for them, and
+/// leaves every guard page absent. Task roots share the region through the
+/// copied kernel half.
+pub const AP_STACK_ADDRESS: u64 = 0xffff_fc80_0000_0000;
 const OBJECT_TABLES: usize = OBJECT_PAGES / 512;
 /// The region's leaf tables, mapped after the window's own entries so that
 /// the BSP writes object entries directly.
@@ -188,7 +193,7 @@ impl TaskAddressSpace {
         self.residency.unpin(cpu)
     }
 
-    pub(crate) fn resident_cpus(&self) -> u64 {
+    pub(crate) fn resident_cpus(&self) -> nova_abi::smp::CpuMask {
         self.residency.cpus()
     }
 
@@ -1320,10 +1325,13 @@ impl KernelPageTables {
                 return Err("unusable linked section bounds");
             }
             for address in (first..end).step_by(FRAME_SIZE as usize) {
-                if crate::ap::skip_stack_page(address, secondary_count) {
-                    continue;
-                }
                 builder.map(root, address, kernel.start + (address - start), flags)?;
+            }
+        }
+        for index in 0..secondary_count {
+            for address in crate::ap::stack_pages(index) {
+                let frame = allocate_frame(builder.allocator)?;
+                builder.map(root, address, frame.start(), WRITE | NO_EXECUTE)?;
             }
         }
         let window_table = builder.leaf_table(root, WINDOW_TABLE_ADDRESS, 0)?;

@@ -2,7 +2,7 @@
 
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 /// Startup mode in RCX that selects the first user program's AP dispatch
@@ -131,36 +131,169 @@ pub fn user_protection_read(error: u64) -> bool {
     error & (PRESENT | WRITE | USER | RESERVED | FETCH) == PRESENT | USER
 }
 
-const CPU_SLOTS: u16 = 64;
-const EDITING: u16 = CPU_SLOTS + 1;
-const RETIRED: u16 = CPU_SLOTS + 2;
-const PIN_STATE_MASK: u16 = 0xff;
-const OWNER_SHIFT: u32 = 8;
+/// CPU slots: the BSP is slot 0 and every AP has the next dense index.
+/// Slots are not APIC IDs, which are 32-bit x2APIC identifiers.
+pub const MAX_CPUS: usize = crate::acpi::MAX_PROCESSORS;
+const MASK_WORDS: usize = MAX_CPUS / 64;
+const _: () = assert!(MAX_CPUS.is_multiple_of(64) && MAX_CPUS < u16::MAX as usize - 2);
+
+const CPU_SLOTS: u32 = MAX_CPUS as u32;
+const EDITING: u32 = CPU_SLOTS + 1;
+const RETIRED: u32 = CPU_SLOTS + 2;
+const PIN_STATE_MASK: u32 = 0xffff;
+const OWNER_SHIFT: u32 = 16;
+
+/// A set of CPU slots, sized for every slot the topology can hold.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CpuMask([u64; MASK_WORDS]);
+
+impl CpuMask {
+    pub const EMPTY: Self = Self([0; MASK_WORDS]);
+
+    /// The set holding only `cpu`.
+    pub fn only(cpu: usize) -> Self {
+        let mut mask = Self::EMPTY;
+        mask.insert(cpu);
+        mask
+    }
+
+    /// Add a slot. Returns false if it was already present.
+    pub fn insert(&mut self, cpu: usize) -> bool {
+        let (word, bit) = position(cpu);
+        let absent = self.0[word] & bit == 0;
+        self.0[word] |= bit;
+        absent
+    }
+
+    /// Remove a slot. Returns false if it was absent.
+    pub fn remove(&mut self, cpu: usize) -> bool {
+        let (word, bit) = position(cpu);
+        let present = self.0[word] & bit != 0;
+        self.0[word] &= !bit;
+        present
+    }
+
+    pub fn contains(&self, cpu: usize) -> bool {
+        cpu < MAX_CPUS && {
+            let (word, bit) = position(cpu);
+            self.0[word] & bit != 0
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&word| word == 0)
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
+    /// The members in ascending order.
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(index, &word)| {
+            let mut remaining = word;
+            core::iter::from_fn(move || {
+                (remaining != 0).then(|| {
+                    let bit = remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
+                    index * 64 + bit
+                })
+            })
+        })
+    }
+}
+
+impl core::ops::BitOr for CpuMask {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(core::array::from_fn(|word| self.0[word] | other.0[word]))
+    }
+}
+
+impl core::ops::BitOrAssign for CpuMask {
+    fn bitor_assign(&mut self, other: Self) {
+        *self = *self | other;
+    }
+}
+
+/// A CPU slot set that CPUs change concurrently. Each slot is one bit of one
+/// word, so adding or removing a slot is a single atomic operation. A load
+/// reads the words one by one: it is a snapshot of each word, not of the set.
+pub struct AtomicCpuMask([AtomicU64; MASK_WORDS]);
+
+impl AtomicCpuMask {
+    pub const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; MASK_WORDS])
+    }
+
+    /// Add a slot. Returns false if it was already present.
+    pub fn insert(&self, cpu: usize, order: Ordering) -> bool {
+        let (word, bit) = position(cpu);
+        self.0[word].fetch_or(bit, order) & bit == 0
+    }
+
+    /// Remove a slot. Returns false if it was absent.
+    pub fn remove(&self, cpu: usize, order: Ordering) -> bool {
+        let (word, bit) = position(cpu);
+        self.0[word].fetch_and(!bit, order) & bit != 0
+    }
+
+    pub fn load(&self, order: Ordering) -> CpuMask {
+        CpuMask(core::array::from_fn(|word| self.0[word].load(order)))
+    }
+
+    /// Remove and return the lowest present slot.
+    pub fn take_lowest(&self, order: Ordering) -> Option<usize> {
+        for (index, word) in self.0.iter().enumerate() {
+            let mut bits = word.load(order);
+            while bits != 0 {
+                let bit = bits.isolate_lowest_one();
+                match word.compare_exchange(bits, bits & !bit, order, order) {
+                    Ok(_) => return Some(index * 64 + bit.trailing_zeros() as usize),
+                    Err(current) => bits = current,
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Default for AtomicCpuMask {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn position(cpu: usize) -> (usize, u64) {
+    assert!(cpu < MAX_CPUS, "CPU slot out of range");
+    (cpu / 64, 1 << (cpu % 64))
+}
 
 /// Execution owner, hardware pins, and the lifetime gate for one task root.
 /// The owner survives temporary switches to the bootstrap root. Pins cover
 /// the hardware transition and independently exclude edits and retirement.
 pub struct Residency {
-    // The low byte contains the pin count or lifecycle state. The high byte
+    // The low half contains the pin count or lifecycle state. The high half
     // is zero or the logical execution owner's slot plus one.
-    state: AtomicU16,
-    cpus: AtomicU64,
+    state: AtomicU32,
+    cpus: AtomicCpuMask,
 }
 
 impl Residency {
     pub const fn new() -> Self {
         Self {
-            state: AtomicU16::new(0),
-            cpus: AtomicU64::new(0),
+            state: AtomicU32::new(0),
+            cpus: AtomicCpuMask::new(),
         }
     }
 
     /// Claim the task's single execution context before running it.
     pub fn claim_execution(&self, cpu: usize) -> bool {
-        if cpu >= usize::from(CPU_SLOTS) {
+        if cpu >= MAX_CPUS {
             return false;
         }
-        let owner = (cpu as u16 + 1) << OWNER_SHIFT;
+        let owner = (cpu as u32 + 1) << OWNER_SHIFT;
         self.state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state < EDITING).then_some(state | owner)
@@ -171,10 +304,10 @@ impl Residency {
     /// Publish that the owner has saved or discarded the context and stopped
     /// executing the task. Its hardware pin is released separately.
     pub fn release_execution(&self, cpu: usize) -> bool {
-        if cpu >= usize::from(CPU_SLOTS) {
+        if cpu >= MAX_CPUS {
             return false;
         }
-        let owner = cpu as u16 + 1;
+        let owner = cpu as u32 + 1;
         self.state
             .try_update(Ordering::Release, Ordering::Relaxed, |state| {
                 (state >> OWNER_SHIFT == owner).then_some(state & PIN_STATE_MASK)
@@ -183,15 +316,14 @@ impl Residency {
     }
 
     pub fn execution_cpu(&self) -> Option<usize> {
-        usize::from(self.state.load(Ordering::Acquire) >> OWNER_SHIFT).checked_sub(1)
+        ((self.state.load(Ordering::Acquire) >> OWNER_SHIFT) as usize).checked_sub(1)
     }
 
     /// Reserve the root before the CPU loads it.
     pub fn pin(&self, cpu: usize) -> bool {
-        if cpu >= usize::from(CPU_SLOTS) {
+        if cpu >= MAX_CPUS {
             return false;
         }
-        let bit = 1_u64 << cpu;
         // The count refutes quiescence even while the per-CPU bit is being added.
         if self
             .state
@@ -202,7 +334,7 @@ impl Residency {
         {
             return false;
         }
-        if self.cpus.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+        if !self.cpus.insert(cpu, Ordering::AcqRel) {
             self.state.fetch_sub(1, Ordering::Release);
             return false;
         }
@@ -212,11 +344,10 @@ impl Residency {
     /// End the reservation after the CPU has switched away and flushed its
     /// translations, or after an entry that never loaded the root.
     pub fn unpin(&self, cpu: usize) -> bool {
-        if cpu >= usize::from(CPU_SLOTS) {
+        if cpu >= MAX_CPUS {
             return false;
         }
-        let bit = 1_u64 << cpu;
-        if self.cpus.fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
+        if !self.cpus.remove(cpu, Ordering::AcqRel) {
             return false;
         }
         self.state.fetch_sub(1, Ordering::Release);
@@ -225,7 +356,7 @@ impl Residency {
 
     /// Snapshot of published CPU bits. Only the exclusive gate authorizes edits
     /// or reclamation, including when a pin is still being published.
-    pub fn cpus(&self) -> u64 {
+    pub fn cpus(&self) -> CpuMask {
         self.cpus.load(Ordering::Acquire)
     }
 
@@ -427,44 +558,31 @@ impl<const N: usize> Default for RunQueue<N> {
 /// takes one announced CPU and sends it a wakeup. Taking a CPU removes its
 /// bit, so concurrent producers wake different CPUs.
 pub struct IdleSet {
-    cpus: AtomicU64,
+    cpus: AtomicCpuMask,
 }
 
 impl IdleSet {
     pub const fn new() -> Self {
         Self {
-            cpus: AtomicU64::new(0),
+            cpus: AtomicCpuMask::new(),
         }
     }
 
     pub fn announce(&self, cpu: usize) {
-        assert!(cpu < usize::from(CPU_SLOTS));
-        self.cpus.fetch_or(1 << cpu, Ordering::SeqCst);
+        self.cpus.insert(cpu, Ordering::SeqCst);
     }
 
     /// Leave the set. Returns false if a producer already took this CPU.
     pub fn withdraw(&self, cpu: usize) -> bool {
-        assert!(cpu < usize::from(CPU_SLOTS));
-        self.cpus.fetch_and(!(1 << cpu), Ordering::SeqCst) & (1 << cpu) != 0
+        self.cpus.remove(cpu, Ordering::SeqCst)
     }
 
     /// Take the lowest announced CPU for a wakeup.
     pub fn take_any(&self) -> Option<usize> {
-        let mut cpus = self.cpus.load(Ordering::SeqCst);
-        while cpus != 0 {
-            let bit = cpus.isolate_lowest_one();
-            match self
-                .cpus
-                .compare_exchange(cpus, cpus & !bit, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return Some(bit.trailing_zeros() as usize),
-                Err(current) => cpus = current,
-            }
-        }
-        None
+        self.cpus.take_lowest(Ordering::SeqCst)
     }
 
-    pub fn cpus(&self) -> u64 {
+    pub fn cpus(&self) -> CpuMask {
         self.cpus.load(Ordering::SeqCst)
     }
 }

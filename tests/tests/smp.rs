@@ -10,8 +10,8 @@ use std::{
 use nova_abi::{
     ipc,
     smp::{
-        ApCall, ConsoleLine, IdleSet, Mailbox, Residency, RunQueue, USER_CALLS_TEXT,
-        USER_CALLS_TEXT_WORD, ap_call, user_protection_read,
+        ApCall, AtomicCpuMask, ConsoleLine, CpuMask, IdleSet, MAX_CPUS, Mailbox, Residency,
+        RunQueue, USER_CALLS_TEXT, USER_CALLS_TEXT_WORD, ap_call, user_protection_read,
     },
     user,
 };
@@ -49,19 +49,22 @@ fn a_stale_or_duplicate_acknowledgement_cannot_complete_another_request() {
 #[test]
 fn every_cpu_slot_can_pin_and_prevent_retirement() {
     let root = Residency::new();
-    for cpu in 0..64 {
+    assert_eq!(MAX_CPUS, 256);
+    for cpu in 0..MAX_CPUS {
         assert!(root.pin(cpu));
     }
-    assert_eq!(root.cpus(), u64::MAX);
+    assert_eq!(root.cpus().count(), MAX_CPUS);
+    assert!(root.cpus().iter().eq(0..MAX_CPUS));
     assert!(!root.pin(0));
-    assert!(!root.pin(64));
+    assert!(!root.pin(MAX_CPUS));
     assert!(!root.unpin(usize::MAX));
+    assert!(root.edit().is_none());
     assert!(!root.retire());
-    for cpu in 0..64 {
+    for cpu in 0..MAX_CPUS {
         assert!(root.unpin(cpu));
     }
     assert!(!root.unpin(0));
-    assert_eq!(root.cpus(), 0);
+    assert!(root.cpus().is_empty());
     assert!(root.retire());
     assert!(root.is_retired());
     assert!(!root.pin(0));
@@ -94,7 +97,7 @@ fn concurrent_cpu_pins_keep_the_root_live() {
     let entered = Barrier::new(3);
     let leave = Barrier::new(3);
     thread::scope(|scope| {
-        for cpu in [0, 63] {
+        for cpu in [0, 255] {
             let (root, entered, leave) = (&root, &entered, &leave);
             scope.spawn(move || {
                 let pinned = root.pin(cpu);
@@ -109,39 +112,39 @@ fn concurrent_cpu_pins_keep_the_root_live() {
         let edit_blocked = root.edit().is_none();
         let retire_blocked = !root.retire();
         leave.wait();
-        assert_eq!(cpus, (1 << 63) | 1);
+        assert_eq!(cpus, CpuMask::only(0) | CpuMask::only(255));
         assert!(edit_blocked);
         assert!(retire_blocked);
     });
-    assert_eq!(root.cpus(), 0);
+    assert!(root.cpus().is_empty());
     assert!(root.retire());
 }
 
 #[test]
 fn execution_ownership_survives_temporary_unpin_and_heap_edits() {
     let root = Residency::new();
-    assert!(!root.claim_execution(64));
+    assert!(!root.claim_execution(MAX_CPUS));
     assert!(root.claim_execution(0));
     assert!(!root.claim_execution(0));
-    assert!(!root.release_execution(64));
+    assert!(!root.release_execution(MAX_CPUS));
     assert!(!root.release_execution(1));
     assert!(root.pin(0));
     assert!(root.unpin(0));
-    assert_eq!(root.cpus(), 0);
+    assert!(root.cpus().is_empty());
     assert_eq!(root.execution_cpu(), Some(0));
     assert!(!root.retire());
     {
         let _edit = root.edit().unwrap();
         assert!(!root.pin(0));
-        assert!(!root.claim_execution(63));
+        assert!(!root.claim_execution(255));
         assert!(!root.retire());
     }
     assert_eq!(root.execution_cpu(), Some(0));
     assert!(root.release_execution(0));
-    assert!(root.claim_execution(63));
-    assert_eq!(root.execution_cpu(), Some(63));
+    assert!(root.claim_execution(255));
+    assert_eq!(root.execution_cpu(), Some(255));
     assert!(!root.release_execution(0));
-    assert!(root.release_execution(63));
+    assert!(root.release_execution(255));
     assert!(root.retire());
     assert!(!root.claim_execution(0));
     assert_eq!(root.execution_cpu(), None);
@@ -165,13 +168,13 @@ fn concurrent_dispatchers_can_claim_a_task_only_once() {
             })
         };
         let bsp = claim(0);
-        let ap = claim(63);
+        let ap = claim(255);
         start.wait();
         attempted.wait();
         let bsp_claimed = bsp.join().unwrap();
         let ap_claimed = ap.join().unwrap();
         assert_ne!(bsp_claimed, ap_claimed);
-        let owner = if bsp_claimed { 0 } else { 63 };
+        let owner = if bsp_claimed { 0 } else { 255 };
         assert_eq!(root.execution_cpu(), Some(owner));
         assert!(!root.retire());
         assert!(root.release_execution(owner));
@@ -256,15 +259,86 @@ fn concurrent_cpus_neither_lose_nor_duplicate_tasks() {
 fn producers_take_distinct_idle_cpus() {
     let idle = IdleSet::new();
     assert_eq!(idle.take_any(), None);
+    idle.announce(200);
     idle.announce(5);
     idle.announce(1);
     idle.announce(63);
     assert_eq!(idle.take_any(), Some(1));
     assert!(!idle.withdraw(1), "a taken CPU still looked announced");
     assert!(idle.withdraw(5));
-    assert_eq!(idle.cpus(), 1 << 63);
+    assert_eq!(idle.cpus(), CpuMask::only(63) | CpuMask::only(200));
     assert_eq!(idle.take_any(), Some(63));
+    assert_eq!(idle.take_any(), Some(200));
     assert_eq!(idle.take_any(), None);
+}
+
+#[test]
+fn cpu_masks_hold_every_slot() {
+    let mut mask = CpuMask::EMPTY;
+    assert!(mask.is_empty());
+    for cpu in [255, 0, 64, 63, 128] {
+        assert!(mask.insert(cpu));
+    }
+    assert!(!mask.insert(64));
+    assert_eq!(mask.count(), 5);
+    assert!(mask.iter().eq([0, 63, 64, 128, 255]));
+    assert!(mask.contains(255) && !mask.contains(254) && !mask.contains(MAX_CPUS));
+    assert!(mask.remove(64));
+    assert!(!mask.remove(64));
+    assert_eq!(mask | CpuMask::only(64), {
+        let mut joined = mask;
+        joined |= CpuMask::only(64);
+        joined
+    });
+    let shared = AtomicCpuMask::new();
+    for cpu in [200, 70, 3] {
+        assert!(shared.insert(cpu, Ordering::SeqCst));
+    }
+    assert!(!shared.insert(70, Ordering::SeqCst));
+    assert!(shared.remove(3, Ordering::SeqCst));
+    assert!(!shared.remove(3, Ordering::SeqCst));
+    assert_eq!(shared.take_lowest(Ordering::SeqCst), Some(70));
+    assert_eq!(shared.load(Ordering::SeqCst), CpuMask::only(200));
+    assert_eq!(shared.take_lowest(Ordering::SeqCst), Some(200));
+    assert_eq!(shared.take_lowest(Ordering::SeqCst), None);
+}
+
+#[test]
+#[should_panic(expected = "CPU slot out of range")]
+fn a_cpu_mask_rejects_slots_past_the_ceiling() {
+    let mut mask = CpuMask::EMPTY;
+    mask.insert(MAX_CPUS);
+}
+
+/// Every CPU of a full machine announces itself and producers take each one
+/// exactly once.
+#[test]
+fn concurrent_producers_take_each_of_256_idle_cpus_once() {
+    let idle = IdleSet::new();
+    for cpu in 0..MAX_CPUS {
+        idle.announce(cpu);
+    }
+    let taken: Vec<usize> = thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    while let Some(cpu) = idle.take_any() {
+                        mine.push(cpu);
+                    }
+                    mine
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    let mut sorted = taken;
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..MAX_CPUS).collect::<Vec<_>>());
+    assert!(idle.cpus().is_empty());
 }
 
 /// One consumer halts only through the announce-check protocol. A lost wakeup

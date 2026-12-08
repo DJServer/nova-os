@@ -92,5 +92,48 @@ pub fn report(output: &mut impl Write, topology: Option<&Topology>) -> fmt::Resu
             processor.apic_id, processor.acpi_uid
         )?;
     }
+    report_numa(output, topology)
+}
+
+fn report_numa(output: &mut impl Write, topology: &Topology) -> fmt::Result {
+    let numa = match &topology.numa {
+        Ok(numa) => numa,
+        Err(acpi::Error::MissingSrat) => {
+            return output.write_str("NUMA topology: not described (no SRAT).\r\n");
+        }
+        Err(error) => return write!(output, "NUMA topology: unavailable ({error:?}).\r\n"),
+    };
+    let nodes = numa.node_count();
+    let distances = if nodes != 0 && numa.distance(0, 0).is_some() {
+        "SLIT distances"
+    } else {
+        "no SLIT"
+    };
+    write!(
+        output,
+        "NUMA topology: {nodes} nodes, {} memory ranges, {distances}.\r\n",
+        numa.memory().len()
+    )?;
+    for node in 0..nodes {
+        let bytes: u64 = numa
+            .memory()
+            .iter()
+            .filter(|range| range.node == node && !range.hot_pluggable)
+            .map(|range| range.length)
+            .sum();
+        write!(
+            output,
+            "NUMA node {node}: proximity {}, {} CPUs, {bytes} bytes",
+            numa.proximity_domain(node),
+            topology.node_processors(node),
+        )?;
+        if numa.distance(node, node).is_some() {
+            output.write_str(", distances")?;
+            for other in 0..nodes {
+                write!(output, " {}", numa.distance(node, other).unwrap())?;
+            }
+        }
+        output.write_str(".\r\n")?;
+    }
     Ok(())
 }

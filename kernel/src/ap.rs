@@ -1,17 +1,19 @@
 use core::{
     fmt::Write,
-    mem::{offset_of, size_of},
     sync::atomic::{AtomicU8, Ordering},
 };
 use nova_abi::{
     FRAME_SIZE, FrameAllocator,
     acpi::{MAX_PROCESSORS, Topology},
-    smp::Mailbox,
+    smp::{CpuMask, Mailbox},
 };
 use nova_boot::mp::{self, Handoff};
-use nova_hal::x86::{self, ap, lapic};
+use nova_hal::x86::{
+    self, ap,
+    lapic::{self, Mode},
+};
 
-use crate::paging::{FrameWindow, LOCAL_APIC_ADDRESS};
+use crate::paging::{AP_STACK_ADDRESS, FrameWindow, LOCAL_APIC_ADDRESS};
 
 mod call_probe;
 mod queue_probe;
@@ -36,39 +38,34 @@ const INTERRUPT_ROUNDS: u32 = 2;
 const TIMER_INITIAL_COUNT: u32 = 250_000;
 const PAGE_FAULT: u64 = 14;
 
-#[derive(Clone, Copy)]
-#[repr(C, align(4096))]
-struct Stacks {
-    _stack_guard: [u8; PAGE],
-    _stack: [u8; STACK_BYTES],
-    _emergency_guard: [u8; PAGE],
-    _emergency: [u8; EMERGENCY_BYTES],
+// Each AP's stack slot in the AP stack region: a guard page, the kernel
+// stack, a guard page and the emergency stack used by IST entries.
+const STACK_OFFSET: usize = PAGE;
+const EMERGENCY_OFFSET: usize = STACK_OFFSET + STACK_BYTES + PAGE;
+const STACK_SLOT_BYTES: usize = EMERGENCY_OFFSET + EMERGENCY_BYTES;
+const _: () = assert!(
+    MAX_SECONDARIES * STACK_SLOT_BYTES <= 1 << 39
+        && STACK_BYTES.is_multiple_of(PAGE)
+        && EMERGENCY_BYTES.is_multiple_of(PAGE)
+);
+
+fn stack_slot(index: usize) -> u64 {
+    assert!(index < MAX_SECONDARIES);
+    AP_STACK_ADDRESS + (index * STACK_SLOT_BYTES) as u64
 }
 
-const EMPTY_STACKS: Stacks = Stacks {
-    _stack_guard: [0; PAGE],
-    _stack: [0; STACK_BYTES],
-    _emergency_guard: [0; PAGE],
-    _emergency: [0; EMERGENCY_BYTES],
-};
-
-// These zero-filled reservations are mapped by the loader for the initial
-// handoff. The private root omits the guard pages and unused stack slots.
-static mut STACKS: [Stacks; MAX_SECONDARIES] = [EMPTY_STACKS; MAX_SECONDARIES];
-
-pub fn skip_stack_page(address: u64, count: usize) -> bool {
-    let start = (&raw mut STACKS).addr() as u64;
-    let Some(offset) = address.checked_sub(start) else {
-        return false;
-    };
-    let slot_bytes = size_of::<Stacks>() as u64;
-    if offset >= slot_bytes * MAX_SECONDARIES as u64 {
-        return false;
-    }
-    let offset_in_slot = (offset % slot_bytes) as usize;
-    offset / slot_bytes >= count as u64
-        || offset_in_slot == offset_of!(Stacks, _stack_guard)
-        || offset_in_slot == offset_of!(Stacks, _emergency_guard)
+/// The pages of AP `index`'s stack slot that the private root maps. The
+/// guard pages below each stack stay absent.
+pub fn stack_pages(index: usize) -> impl Iterator<Item = u64> {
+    let base = stack_slot(index);
+    [
+        (STACK_OFFSET, STACK_BYTES),
+        (EMERGENCY_OFFSET, EMERGENCY_BYTES),
+    ]
+    .into_iter()
+    .flat_map(move |(offset, bytes)| {
+        (base + offset as u64..base + (offset + bytes) as u64).step_by(PAGE)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -77,16 +74,16 @@ struct Launch {
     apic_id: u32,
     cpu_slot: usize,
     base: u64,
-    local_apic: Option<u64>,
+    local_apic: Option<Mode>,
 }
 
 impl Launch {
     fn stack(&self) -> u64 {
-        self.base + offset_of!(Stacks, _stack) as u64
+        self.base + STACK_OFFSET as u64
     }
 
     fn emergency(&self) -> u64 {
-        self.base + offset_of!(Stacks, _emergency) as u64
+        self.base + EMERGENCY_OFFSET as u64
     }
 }
 
@@ -136,9 +133,35 @@ impl Slot {
     }
 }
 
+const NO_APIC: u8 = 0;
+const XAPIC: u8 = 1;
+const X2APIC: u8 = 2;
+
+// How every CPU reaches its local APIC. The BSP stores it once in `launch`
+// before it releases any AP and never changes it, so every later reader on
+// any CPU sees the final value.
+static APIC_MODE: AtomicU8 = AtomicU8::new(NO_APIC);
+
+/// The executing CPU's local APIC in the mode the BSP confirmed at startup.
+///
+/// # Safety
+/// Call in ring zero on a CPU whose local APIC startup confirmed: the BSP
+/// after `launch` found receivers, or a ready AP. In xAPIC mode the active
+/// root must map the aperture at `LOCAL_APIC_ADDRESS`.
+pub(crate) unsafe fn this_apic() -> lapic::LocalApic {
+    match APIC_MODE.load(Ordering::Acquire) {
+        // SAFETY: Every CPU enabled the confirmed xAPIC aperture, which the
+        // caller's root maps uncacheable and supervisor-only.
+        XAPIC => unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) },
+        // SAFETY: Every CPU confirmed that its local APIC is in x2APIC mode.
+        X2APIC => unsafe { lapic::LocalApic::x2apic() },
+        _ => panic!("local APIC mode was not confirmed"),
+    }
+}
+
 // Each slot has one BSP producer of launch data and one AP owner of its
 // descriptors and result. The state atomically publishes those fields.
-// Slots and stack reservations are never reclaimed, including after timeout.
+// Slots and stack frames are never reclaimed, including after timeout.
 static mut SLOTS: [Slot; MAX_SECONDARIES] = [const { Slot::new() }; MAX_SECONDARIES];
 
 /// One AP that completed the boot interrupt and shared-mapping checks, and
@@ -159,7 +182,7 @@ pub unsafe fn launch(
     root: u64,
     topology: Option<&Topology>,
     handoff: Option<&Handoff>,
-    local_apic: Option<u64>,
+    local_apic: Option<Mode>,
     output: &mut impl Write,
 ) -> Option<ReadyAp> {
     let (Some(topology), Some(handoff)) = (topology, handoff) else {
@@ -182,16 +205,28 @@ pub unsafe fn launch(
         return None;
     }
     let count = handoff.secondaries().count();
-    let local_apic = local_apic.filter(|&base| base == topology.local_apic_address);
+    let local_apic = local_apic.filter(|&mode| match mode {
+        Mode::Xapic(base) => base == topology.local_apic_address,
+        Mode::X2apic => true,
+    });
+    if let Some(mode) = local_apic {
+        let word = match mode {
+            Mode::Xapic(_) => XAPIC,
+            Mode::X2apic => X2APIC,
+        };
+        // No AP has been released, so every reader sees only this value.
+        APIC_MODE.store(word, Ordering::Release);
+    }
     if count != 0 {
         // SAFETY: No AP has been released and the shared AP-only IDT is immutable afterward.
         unsafe { ap::prepare_idt() };
     }
     let slots = (&raw mut SLOTS).cast::<Slot>();
-    let stacks = (&raw mut STACKS).cast::<Stacks>();
     for (index, cpu) in handoff.secondaries().enumerate() {
         // SAFETY: The validated handoff has at most MAX_SECONDARIES distinct APs.
-        let (slot, base) = unsafe { (slots.add(index), stacks.add(index).addr() as u64) };
+        let slot = unsafe { slots.add(index) };
+        // The private root maps this slot's stacks for every reported AP.
+        let base = stack_slot(index);
         let launch = Launch {
             root,
             apic_id: cpu.processor.apic_id,
@@ -227,7 +262,7 @@ pub unsafe fn launch(
         core::hint::spin_loop();
     }
     let mut parked = 0;
-    let mut receivers = 0_u64;
+    let mut receivers = CpuMask::EMPTY;
     for (index, cpu) in handoff.secondaries().enumerate() {
         // SAFETY: This slot is in bounds. PARKED publishes the AP's entire result.
         let slot = unsafe { slots.add(index) };
@@ -246,7 +281,7 @@ pub unsafe fn launch(
                 .unwrap();
                 parked += 1;
                 if result.interruptible {
-                    receivers |= 1 << index;
+                    receivers.insert(index);
                 }
             }
             FAILED => writeln!(output, "AP {apic}: startup rejected.").unwrap(),
@@ -254,10 +289,18 @@ pub unsafe fn launch(
         }
     }
     writeln!(output, "AP startup: {parked}/{count} parked.").unwrap();
-    if local_apic.is_some() && receivers != 0 {
-        // SAFETY: The BSP's enabled xAPIC base agrees with ACPI, the private
-        // root maps it uncacheable, and interrupts remain masked here.
-        let lapic = unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) };
+    if let Some(mode) = local_apic
+        && !receivers.is_empty()
+    {
+        let name = match mode {
+            Mode::Xapic(_) => "xAPIC",
+            Mode::X2apic => "x2APIC",
+        };
+        writeln!(output, "AP interrupts: {name} mode.").unwrap();
+        // SAFETY: The BSP's enabled local APIC agrees with ACPI, the private
+        // root maps an xAPIC aperture uncacheable, and interrupts remain
+        // masked here.
+        let lapic = unsafe { this_apic() };
         // SAFETY: Only this BSP issues IPIs and the receiver mask names APs
         // that have already published their interrupt readiness.
         return unsafe {
@@ -279,7 +322,7 @@ pub unsafe fn launch(
     } else if count != 0 {
         writeln!(
             output,
-            "AP interrupts: skipped (xAPIC or receivers unavailable)."
+            "AP interrupts: skipped (local APIC or receivers unavailable)."
         )
         .unwrap();
     }
@@ -289,43 +332,41 @@ pub unsafe fn launch(
 fn probe_interrupts(
     sender: &lapic::Sender<'_>,
     handoff: &Handoff,
-    receivers: u64,
+    receivers: CpuMask,
     output: &mut impl Write,
 ) -> bool {
     let mut eligible = receivers;
     for round in 1..=INTERRUPT_ROUNDS {
-        let mut pending = 0_u64;
+        let mut pending = CpuMask::EMPTY;
         for (index, cpu) in handoff.secondaries().enumerate() {
-            let bit = 1 << index;
-            if eligible & bit != 0 && sender.wake(cpu.processor.apic_id) {
-                pending |= bit;
+            if eligible.contains(index) && sender.wake(cpu.processor.apic_id) {
+                pending.insert(index);
             }
         }
         eligible = pending;
         for _ in 0..POLL_LIMIT {
-            let mut remaining = pending;
-            while remaining != 0 {
-                let index = remaining.trailing_zeros() as usize;
-                let bit = 1 << index;
+            let waiting = pending;
+            for index in waiting.iter() {
                 if events(index).ticks() >= round {
-                    pending &= !bit;
+                    pending.remove(index);
                 }
-                remaining &= !bit;
             }
-            if pending == 0 {
+            if pending.is_empty() {
                 break;
             }
             core::hint::spin_loop();
         }
-        eligible &= !pending;
+        for index in pending.iter() {
+            eligible.remove(index);
+        }
     }
     let mut complete = 0;
     for (index, cpu) in handoff.secondaries().enumerate() {
-        if receivers & (1 << index) == 0 {
+        if !receivers.contains(index) {
             continue;
         }
         let (wakes, ticks) = (events(index).wakes(), events(index).ticks());
-        if eligible & (1 << index) != 0 && wakes == INTERRUPT_ROUNDS && ticks == INTERRUPT_ROUNDS {
+        if eligible.contains(index) && wakes == INTERRUPT_ROUNDS && ticks == INTERRUPT_ROUNDS {
             complete += 1;
         }
         writeln!(
@@ -381,7 +422,9 @@ unsafe extern "C" fn loader_entry(entry: *const mp::Entry) -> ! {
     let stack_top = launch.stack() + STACK_BYTES as u64;
     let emergency_top = launch.emergency() + EMERGENCY_BYTES as u64;
     // SAFETY: The AP owns its descriptor storage and stacks. Both roots map
-    // the live objects and the AP-only handlers before CR3 is changed.
+    // the slot, the descriptors and the AP-only handlers. Only the private
+    // root maps the stacks: the switch loads RSP and then CR3 with no stack
+    // access between them, and interrupts stay masked.
     unsafe {
         ap::install(&raw mut (*slot).descriptors, stack_top, emergency_top);
         x86::enter_address_space(launch.root, stack_top as usize, private_entry, slot.cast())
@@ -417,11 +460,12 @@ extern "C" fn private_entry(expected_root: u64, slot: *mut ()) -> ! {
         nova_hal::halt();
     }
     // SAFETY: This AP is in ring zero and still has interrupts masked.
-    let physical_apic = unsafe { lapic::enabled_xapic_base() };
-    let lapic = if launch.local_apic.is_some() && physical_apic == launch.local_apic {
-        // SAFETY: Both CPUs confirmed the same enabled xAPIC aperture and the
-        // private root maps it uncacheable and supervisor-only.
-        Some(unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) })
+    let mode = unsafe { lapic::enabled_mode() };
+    let lapic = if launch.local_apic.is_some() && mode == launch.local_apic {
+        // SAFETY: Both CPUs confirmed the same local APIC mode. An xAPIC
+        // aperture is mapped uncacheable and supervisor-only in the private
+        // root, which the BSP recorded before it released this AP.
+        Some(unsafe { this_apic() })
     } else {
         None
     };
@@ -457,9 +501,9 @@ extern "C" fn private_entry(expected_root: u64, slot: *mut ()) -> ! {
 unsafe fn serve(slot: *mut Slot) -> ! {
     // SAFETY: The launch data is immutable after publication.
     let launch = unsafe { (&raw const (*slot).launch).read() };
-    // SAFETY: The receiver check confirmed this AP's xAPIC at the mapped
-    // uncacheable supervisor aperture.
-    let lapic = unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) };
+    // SAFETY: The receiver check confirmed this AP's local APIC mode, and
+    // the bootstrap root maps an xAPIC aperture.
+    let lapic = unsafe { this_apic() };
     // SAFETY: The AP owns this persistent event slot. The BSP only reads counters.
     let events = unsafe { &(*slot).events };
     // SAFETY: This AP is the sole receiver for its persistent sample mailbox.
@@ -528,16 +572,14 @@ fn apic_id(cpu: usize) -> u32 {
     unsafe { (&raw const (*slot.add(cpu - 1)).launch.apic_id).read() }
 }
 
-/// Map a ring-zero stack address to the AP whose reservation contains it.
+/// Map a ring-zero stack address to the AP whose stack slot contains it.
 fn slot_for_stack(address: u64) -> Option<usize> {
-    let start = (&raw const STACKS).addr() as u64;
-    let offset = address.checked_sub(start)?;
-    let slot_bytes = size_of::<Stacks>() as u64;
+    let offset = address.checked_sub(AP_STACK_ADDRESS)?;
+    let slot_bytes = STACK_SLOT_BYTES as u64;
     let index = usize::try_from(offset / slot_bytes).ok()?;
     let within = (offset % slot_bytes) as usize;
-    let stack = offset_of!(Stacks, _stack)..offset_of!(Stacks, _stack) + STACK_BYTES;
-    let emergency =
-        offset_of!(Stacks, _emergency)..offset_of!(Stacks, _emergency) + EMERGENCY_BYTES;
+    let stack = STACK_OFFSET..STACK_OFFSET + STACK_BYTES;
+    let emergency = EMERGENCY_OFFSET..EMERGENCY_OFFSET + EMERGENCY_BYTES;
     (index < MAX_SECONDARIES && (stack.contains(&within) || emergency.contains(&within)))
         .then_some(index)
 }
@@ -594,8 +636,9 @@ extern "C" fn after_user(_root: u64, slot: *mut ()) -> ! {
     let slot = slot.cast::<Slot>();
     // SAFETY: The trap handler passed this AP's persistent slot.
     let launch = unsafe { (&raw const (*slot).launch).read() };
-    // SAFETY: This AP's xAPIC aperture is mapped in the bootstrap root.
-    unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) }.stop_timer();
+    // SAFETY: This ready AP is on the bootstrap root, which maps an xAPIC
+    // aperture.
+    unsafe { this_apic() }.stop_timer();
     // SAFETY: Only this AP accesses its running record.
     let (task, generation) = unsafe { (&raw const (*slot).running).read() };
     // The AP switched to the bootstrap root, flushing its task translations,

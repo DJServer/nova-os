@@ -36,21 +36,44 @@ const SOFTWARE_ENABLE: u32 = 1 << 8;
 const DELIVERY_PENDING: u32 = 1 << 12;
 const DIVIDE_BY_16: u32 = 3;
 const DELIVERY_POLLS: usize = 100_000;
+const X2APIC_MSRS: u32 = 0x800;
+const X2APIC_ICR: u32 = 0x830;
+/// The `Events` access word that selects x2APIC MSRs instead of a mapping.
+const MSR_ACCESS: u64 = 0;
+
+/// How the executing processor's enabled local APIC is reached.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    /// xAPIC registers in the 4 KiB page at this physical address.
+    Xapic(u64),
+    /// x2APIC registers in MSRs 0x800 to 0x8ff, with 32-bit APIC IDs.
+    X2apic,
+}
 
 /// # Safety
 /// Call at ring zero on the processor whose local APIC will be accessed.
-pub unsafe fn enabled_xapic_base() -> Option<u64> {
-    if core::arch::x86_64::__cpuid(1).edx & (1 << 9) == 0 {
+pub unsafe fn enabled_mode() -> Option<Mode> {
+    let features = core::arch::x86_64::__cpuid(1);
+    if features.edx & (1 << 9) == 0 {
         return None;
     }
     // SAFETY: CPUID confirmed the local APIC and the caller is in ring zero.
     let base = unsafe { read_msr(APIC_BASE) };
     let address = base & APIC_ADDRESS;
-    (base & (APIC_ENABLE | X2APIC_ENABLE) == APIC_ENABLE && address != 0).then_some(address)
+    match base & (APIC_ENABLE | X2APIC_ENABLE) {
+        APIC_ENABLE if address != 0 => Some(Mode::Xapic(address)),
+        // The enable bits can only be in this state if CPUID reports x2APIC.
+        enabled if enabled == APIC_ENABLE | X2APIC_ENABLE && features.ecx & (1 << 21) != 0 => {
+            Some(Mode::X2apic)
+        }
+        _ => None,
+    }
 }
 
-/// Access to this processor's local xAPIC through a supervisor MMIO mapping.
+/// Access to this processor's local APIC, through a supervisor MMIO mapping
+/// of its xAPIC page or through its x2APIC MSRs.
 pub struct LocalApic {
+    // The mapped xAPIC page, or MSR_ACCESS.
     address: usize,
     _local: PhantomData<*mut ()>,
 }
@@ -60,10 +83,25 @@ impl LocalApic {
     /// The address must map this CPU's enabled xAPIC page as uncacheable
     /// supervisor memory. It must stay mapped while any local handler uses it.
     pub unsafe fn new(address: usize) -> Self {
+        assert_ne!(address as u64, MSR_ACCESS);
         Self {
             address,
             _local: PhantomData,
         }
+    }
+
+    /// # Safety
+    /// This CPU's local APIC must be enabled in x2APIC mode, and stay so
+    /// while any local handler uses it.
+    pub unsafe fn x2apic() -> Self {
+        Self {
+            address: MSR_ACCESS as usize,
+            _local: PhantomData,
+        }
+    }
+
+    fn uses_msrs(&self) -> bool {
+        self.address as u64 == MSR_ACCESS
     }
 
     /// # Safety
@@ -122,12 +160,22 @@ impl LocalApic {
     }
 
     fn read(&self, offset: usize) -> u32 {
+        if self.uses_msrs() {
+            // SAFETY: x2APIC mode is enabled on this CPU, which maps each
+            // 16-byte xAPIC register to one MSR. Only low halves are used.
+            return unsafe { read_msr(X2APIC_MSRS + (offset >> 4) as u32) } as u32;
+        }
         let register = ptr::with_exposed_provenance::<u32>(self.address + offset);
         // SAFETY: This is an aligned, readable register of the live xAPIC page.
         unsafe { register.read_volatile() }
     }
 
     fn write(&self, offset: usize, value: u32) {
+        if self.uses_msrs() {
+            // SAFETY: As in `read`. This CPU owns its local APIC registers.
+            unsafe { write_msr(X2APIC_MSRS + (offset >> 4) as u32, u64::from(value)) };
+            return;
+        }
         let register = ptr::with_exposed_provenance_mut::<u32>(self.address + offset);
         // SAFETY: This is an aligned, writable register of this CPU's xAPIC page.
         unsafe { register.write_volatile(value) };
@@ -149,6 +197,16 @@ impl Sender<'_> {
     }
 
     fn send_fixed(&self, apic_id: u32, vector: u8) -> bool {
+        if self.apic.uses_msrs() {
+            // x2APIC IDs are 32-bit and all ones is the broadcast destination.
+            if apic_id == u32::MAX {
+                return false;
+            }
+            // SAFETY: x2APIC mode is enabled on this CPU and the caller owns
+            // its ICR. One MSR write sends a fixed, physical, edge interrupt.
+            unsafe { write_msr(X2APIC_ICR, u64::from(apic_id) << 32 | u64::from(vector)) };
+            return true;
+        }
         if apic_id >= 0xff || !self.wait_for_delivery() {
             return false;
         }
@@ -157,6 +215,8 @@ impl Sender<'_> {
         self.wait_for_delivery()
     }
 
+    // The x2APIC ICR has no delivery status: the processor accepts each
+    // write in order, so only the xAPIC path waits.
     fn wait_for_delivery(&self) -> bool {
         for _ in 0..DELIVERY_POLLS {
             if self.apic.read(ICR_LOW) & DELIVERY_PENDING == 0 {
@@ -177,6 +237,7 @@ impl Drop for Sender<'_> {
 }
 
 pub struct Events {
+    // The mapped xAPIC page, or MSR_ACCESS in x2APIC mode.
     mmio: AtomicU64,
     wakes: AtomicU32,
     ticks: AtomicU32,
@@ -265,8 +326,12 @@ extern "C" fn nova_ap_tlb_handler() {
 unsafe fn acknowledge_event() -> &'static Events {
     // SAFETY: The AP's GS base names a persistent slot and its MMIO is still mapped.
     let events = unsafe { &*(read_msr(GS_BASE) as *const Events) };
-    // SAFETY: The local slot records the live, uncacheable xAPIC mapping.
-    let lapic = unsafe { LocalApic::new(events.mmio.load(Ordering::Relaxed) as usize) };
+    // The local slot records the live, uncacheable xAPIC mapping, or that
+    // this CPU enabled its receiver in x2APIC mode.
+    let lapic = LocalApic {
+        address: events.mmio.load(Ordering::Relaxed) as usize,
+        _local: PhantomData,
+    };
     lapic.write(EOI, 0);
     events
 }

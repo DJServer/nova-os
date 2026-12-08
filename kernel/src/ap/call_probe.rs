@@ -11,7 +11,10 @@ use core::fmt::Write;
 use nova_abi::{
     FrameAllocator,
     ipc::OK,
-    smp::{ConsoleLine, USER_CALLS_MARKER, USER_CALLS_MODE, USER_CALLS_TEXT, USER_CALLS_YIELDS},
+    smp::{
+        ConsoleLine, CpuMask, USER_CALLS_MARKER, USER_CALLS_MODE, USER_CALLS_TEXT,
+        USER_CALLS_YIELDS,
+    },
     user::{CONSOLE_INVALID_BYTE, EXIT_VECTOR, console_byte},
 };
 use nova_hal::x86::Register;
@@ -107,7 +110,7 @@ pub(crate) fn verify(
     writeln!(
         output,
         "AP system calls: {count} tasks on {} APs; the APs served {} yields and denied {} spawns; the BSP served {} console writes and rejected {}; {} slices interrupted; {frames} frames reclaimed.",
-        cpus.count_ones(),
+        cpus.count(),
         outcomes.yields,
         outcomes.denials,
         console.writes,
@@ -150,8 +153,8 @@ fn check(batch: &Batch, outcomes: &Outcomes, console: &Console) -> Result<(), &'
 }
 
 /// The APs that ran the batch's tasks.
-fn cpus(batch: &Batch) -> Result<u64, &'static str> {
-    let mut used = 0;
+fn cpus(batch: &Batch) -> Result<CpuMask, &'static str> {
+    let mut used = CpuMask::EMPTY;
     for id in batch.ids() {
         // SAFETY: `launch` published every entry it queued.
         used |= queue_probe::ap_cpus(unsafe { slices::edit(id, |task| Ok(task.cpus)) }?)?;

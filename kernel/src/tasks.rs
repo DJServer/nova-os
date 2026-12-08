@@ -265,7 +265,7 @@ impl Runtime {
     fn release_current(&mut self) {
         if let Some(index) = self.current.take() {
             let task = self.task(index);
-            assert_eq!(task.resident_cpus() & (1 << BOOTSTRAP_CPU_SLOT), 0);
+            assert!(!task.resident_cpus().contains(BOOTSTRAP_CPU_SLOT));
             assert!(task.release_execution(BOOTSTRAP_CPU_SLOT));
         }
     }
@@ -1420,7 +1420,7 @@ pub fn current_task(frame_rsp: u64) -> (usize, u64) {
         let task = runtime.task(index);
         assert_eq!(task.execution_cpu(), Some(BOOTSTRAP_CPU_SLOT));
         assert_eq!(task.root(), root);
-        assert_ne!(task.resident_cpus() & (1 << BOOTSTRAP_CPU_SLOT), 0);
+        assert!(task.resident_cpus().contains(BOOTSTRAP_CPU_SLOT));
         index
     });
     (index, root)

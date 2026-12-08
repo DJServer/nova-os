@@ -25,7 +25,7 @@ use super::{
     residency_probe::request,
     slices::{self, ApTask, REJECTED, Suspended},
 };
-use crate::paging::{FrameWindow, LOCAL_APIC_ADDRESS, TaskTemplate};
+use crate::paging::{FrameWindow, TaskTemplate};
 
 pub(super) const RUN: u64 = 3;
 pub(super) const RUN_TIMED: u64 = 4;
@@ -52,9 +52,10 @@ pub(crate) fn verify(
     // SAFETY: The entry is unused and no AP can be asked to run it yet.
     unsafe { slices::publish(TASK, ApTask::new(space, context, 0)) };
     let recycled = allocator.recycled_frames();
-    // SAFETY: A ReadyAp requires a working, mapped xAPIC and the BSP is still
-    // in the bootstrap root with interrupts masked.
-    let lapic = unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) };
+    // SAFETY: A ReadyAp requires a working local APIC whose mode the BSP
+    // confirmed, and the BSP is still in the bootstrap root with interrupts
+    // masked.
+    let lapic = unsafe { super::this_apic() };
     let first = (ap.index, ap.id);
     let second = ap.peer.unwrap_or(first);
     // SAFETY: The BSP owns its ICR and sends only to the APs in the token.

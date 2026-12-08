@@ -1,10 +1,10 @@
 use core::{fmt::Write, mem::MaybeUninit};
-use nova_abi::FrameAllocator;
+use nova_abi::{FrameAllocator, smp::CpuMask};
 use nova_hal::x86::{self, lapic};
 
 use super::{POLL_LIMIT, ReadyAp, samples};
 use crate::{
-    paging::{FrameWindow, LOCAL_APIC_ADDRESS, TaskAddressSpace, TaskTemplate},
+    paging::{FrameWindow, TaskAddressSpace, TaskTemplate},
     tasks::BOOTSTRAP_CPU_SLOT,
 };
 
@@ -35,9 +35,10 @@ pub(crate) fn verify(
     // SAFETY: The initialized slot stays live until the AP confirms departure.
     let space = unsafe { &*slot };
     let recycled = allocator.recycled_frames();
-    // SAFETY: A ReadyAp requires a working, mapped xAPIC and the BSP is
-    // still in the bootstrap root with interrupts masked.
-    let lapic = unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) };
+    // SAFETY: A ReadyAp requires a working local APIC whose mode the BSP
+    // confirmed, and the BSP is still in the bootstrap root with interrupts
+    // masked.
+    let lapic = unsafe { super::this_apic() };
     // SAFETY: The BSP owns its ICR and sends only to the AP named by the token.
     let result = unsafe { lapic.with_sender(|sender| exercise(ap, space, sender, kernel_root)) };
     if let Err(reason) = result {
@@ -91,7 +92,7 @@ fn exercise(
     }
     if request((ap.index, ap.id), sender, ENTER)? != OWNED
         || space.execution_cpu() != Some(BOOTSTRAP_CPU_SLOT)
-        || space.resident_cpus() != 0
+        || !space.resident_cpus().is_empty()
         || space.retire()
     {
         return Err("BSP ownership did not exclude the AP or retirement");
@@ -104,7 +105,7 @@ fn exercise(
     let loaded = request((ap.index, ap.id), sender, ENTER)?;
     if loaded != space.root()
         || space.execution_cpu() != Some(ap_cpu)
-        || space.resident_cpus() != 1 << ap_cpu
+        || space.resident_cpus() != CpuMask::only(ap_cpu)
         || space.claim_execution(BOOTSTRAP_CPU_SLOT)
     {
         return Err("AP did not hold the disposable root exclusively");
@@ -113,7 +114,10 @@ fn exercise(
         return Err("retirement accepted a pinned root");
     }
     let departed = request((ap.index, ap.id), sender, LEAVE)?;
-    if departed != kernel_root || space.resident_cpus() != 0 || space.execution_cpu().is_some() {
+    if departed != kernel_root
+        || !space.resident_cpus().is_empty()
+        || space.execution_cpu().is_some()
+    {
         return Err("AP did not leave the disposable root");
     }
     if !space.claim_execution(BOOTSTRAP_CPU_SLOT) || !space.release_execution(BOOTSTRAP_CPU_SLOT) {

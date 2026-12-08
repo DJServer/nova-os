@@ -16,7 +16,7 @@ use core::{
 };
 use nova_abi::{
     FrameAllocator,
-    smp::{ApCall, IdleSet, RunQueue, USER_QUEUE_MARKER, USER_QUEUE_MODE, ap_call},
+    smp::{ApCall, CpuMask, IdleSet, RunQueue, USER_QUEUE_MARKER, USER_QUEUE_MODE, ap_call},
     user::{EXIT_VECTOR, STACK_TOP, TASK_OK},
 };
 use nova_hal::x86::{
@@ -28,7 +28,10 @@ use super::{
     POLL_LIMIT, ReadyAp, apic_id,
     slices::{self, ApTask, Suspended},
 };
-use crate::paging::{FrameWindow, LOCAL_APIC_ADDRESS, TaskAddressSpace, TaskTemplate};
+use crate::{
+    paging::{FrameWindow, TaskAddressSpace, TaskTemplate},
+    tasks::BOOTSTRAP_CPU_SLOT,
+};
 
 /// Queue tasks use the AP task table after the dispatch probe's entry.
 pub(super) const FIRST: usize = 1;
@@ -137,13 +140,14 @@ pub(super) fn wait(
     batch: &Batch,
     mut serve: impl FnMut(usize) -> Result<(), &'static str>,
 ) -> Result<Outcomes, &'static str> {
-    // SAFETY: A ReadyAp requires a working, mapped xAPIC and the BSP is still
-    // in the bootstrap root with interrupts masked.
-    let lapic = unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS) };
+    // SAFETY: A ReadyAp requires a working local APIC whose mode the BSP
+    // confirmed, and the BSP is still in the bootstrap root with interrupts
+    // masked.
+    let lapic = unsafe { super::this_apic() };
     // SAFETY: The BSP owns its ICR and wakes only APs that announced idleness.
     unsafe {
         lapic.with_sender(|sender| {
-            wake_idle(sender);
+            wake_idle(sender, batch.count);
             let mut finished = 0;
             let mut stalled = 0;
             while finished < batch.count {
@@ -151,7 +155,7 @@ pub(super) fn wait(
                 while let Some(id) = SERVICE.pop() {
                     serve(usize::from(id))?;
                     assert!(QUEUE.push(id));
-                    wake_idle(sender);
+                    wake_idle(sender, 1);
                     progress = true;
                 }
                 let now = FINISHED.load(Ordering::Acquire);
@@ -239,7 +243,7 @@ pub(crate) fn verify(
     writeln!(
         output,
         "Run queue: {count} tasks finished {slices} slices on {} APs with {migrations} migrations; {frames} frames reclaimed.",
-        cpus.count_ones()
+        cpus.count()
     )
     .unwrap();
 }
@@ -247,8 +251,8 @@ pub(crate) fn verify(
 /// Check every finished task and return the CPUs used, the migrations and
 /// the slices run. A task finishes on its last slice unless an interrupt
 /// ends that slice first.
-fn check(batch: &Batch) -> Result<(u64, u32, u32), &'static str> {
-    let mut used = 0;
+fn check(batch: &Batch) -> Result<(CpuMask, u32, u32), &'static str> {
+    let mut used = CpuMask::EMPTY;
     let mut migrations = 0;
     let mut slices = 0;
     for id in batch.ids() {
@@ -266,25 +270,30 @@ fn check(batch: &Batch) -> Result<(u64, u32, u32), &'static str> {
         }?;
         used |= ap_cpus(cpus)?;
         slices += ran;
-        migrations += cpus.count_ones() - 1;
+        migrations += cpus.count() as u32 - 1;
     }
-    if used.count_ones() < 2 || migrations == 0 {
+    if used.count() < 2 || migrations == 0 {
         return Err("the tasks did not move between APs");
     }
     Ok((used, migrations, slices))
 }
 
 /// The CPUs that ran a queued task, which must not include the BSP.
-pub(super) fn ap_cpus(cpus: u64) -> Result<u64, &'static str> {
-    if cpus & 1 != 0 {
+pub(super) fn ap_cpus(cpus: CpuMask) -> Result<CpuMask, &'static str> {
+    if cpus.contains(BOOTSTRAP_CPU_SLOT) {
         Err("the BSP ran a queued task")
     } else {
         Ok(cpus)
     }
 }
 
-fn wake_idle(sender: &lapic::Sender<'_>) {
-    while let Some(cpu) = IDLE.take_any() {
+/// Wake one announced CPU for each of `tasks` tasks just queued, or fewer
+/// if fewer CPUs are idle. Each woken CPU checks the queue again.
+fn wake_idle(sender: &lapic::Sender<'_>, tasks: usize) {
+    for _ in 0..tasks {
+        let Some(cpu) = IDLE.take_any() else {
+            return;
+        };
         if !sender.wake(apic_id(cpu)) {
             // Leave the CPU announced so that a later producer retries it.
             IDLE.announce(cpu);
@@ -347,8 +356,9 @@ pub(super) unsafe fn settle(id: usize, cpu: usize) {
     match unsafe { slices::depart(id, cpu, decide) } {
         Some(Next::Run) => {
             assert!(QUEUE.push(id as u8));
-            // SAFETY: Each CPU owns its own ICR and this AP's xAPIC is mapped.
-            unsafe { lapic::LocalApic::new(LOCAL_APIC_ADDRESS).with_sender(wake_idle) };
+            // SAFETY: Each CPU owns its own ICR. This ready AP confirmed its
+            // local APIC mode and runs on the bootstrap root.
+            unsafe { super::this_apic().with_sender(|sender| wake_idle(sender, 1)) };
         }
         Some(Next::Forward) => assert!(SERVICE.push(id as u8)),
         Some(Next::Exit) => finish(false),

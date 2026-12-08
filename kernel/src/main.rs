@@ -88,7 +88,7 @@ struct PrivateState {
     framebuffer: Option<BootFramebuffer>,
     rsdp: Option<u64>,
     multiprocessor: Option<nova_boot::mp::Handoff>,
-    local_apic: Option<u64>,
+    local_apic: Option<x86::lapic::Mode>,
     #[cfg(feature = "serial-console")]
     network_dma: Option<u64>,
     #[cfg(feature = "serial-console")]
@@ -133,10 +133,15 @@ pub unsafe extern "C" fn _start() -> ! {
     let local_apic = if secondary_count == 0 {
         None
     } else {
-        // SAFETY: This is the BSP at ring zero. Capture only the enabled
-        // xAPIC aperture, and exclude all described RAM and live framebuffer.
-        unsafe { x86::lapic::enabled_xapic_base() }
-            .filter(|&base| nova_abi::acpi::xapic_page_available(base, boot.regions))
+        // SAFETY: This is the BSP at ring zero. Capture an enabled x2APIC, or
+        // only an xAPIC aperture outside all described RAM and the live
+        // framebuffer.
+        unsafe { x86::lapic::enabled_mode() }.filter(|mode| match *mode {
+            x86::lapic::Mode::Xapic(base) => {
+                nova_abi::acpi::xapic_page_available(base, boot.regions)
+            }
+            x86::lapic::Mode::X2apic => true,
+        })
     };
     let module_storage = &raw mut USER_MODULE;
     // SAFETY: This is the BSP's only write to disjoint kernel-owned storage.
@@ -191,7 +196,10 @@ pub unsafe extern "C" fn _start() -> ! {
             boot.direct_map_offset,
             framebuffer,
             secondary_count,
-            local_apic,
+            local_apic.and_then(|mode| match mode {
+                x86::lapic::Mode::Xapic(base) => Some(base),
+                x86::lapic::Mode::X2apic => None,
+            }),
         )
     }
     .expect("cannot build private page tables");

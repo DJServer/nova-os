@@ -1,5 +1,5 @@
 use core::fmt::Write;
-use nova_abi::FrameAllocator;
+use nova_abi::{FrameAllocator, smp::CpuMask};
 use nova_boot::mp::Handoff;
 use nova_hal::x86::lapic::Sender;
 
@@ -128,24 +128,21 @@ fn receive(
 ) -> Result<[u64; MAX_SECONDARIES], &'static str> {
     let mut generations = [0; MAX_SECONDARIES];
     let mut answers = [0; MAX_SECONDARIES];
-    let mut pending = 0_u64;
+    let mut pending = CpuMask::EMPTY;
     for (index, cpu) in handoff.secondaries().enumerate() {
         generations[index] =
             dispatch(index, cpu.processor.apic_id).ok_or("AP request could not be sent")?;
-        pending |= 1 << index;
+        pending.insert(index);
     }
     for _ in 0..POLL_LIMIT {
-        let mut remaining = pending;
-        while remaining != 0 {
-            let index = remaining.trailing_zeros() as usize;
-            let bit = 1 << index;
+        let waiting = pending;
+        for index in waiting.iter() {
             if let Some(answer) = response(index, generations[index]) {
                 answers[index] = answer;
-                pending &= !bit;
+                pending.remove(index);
             }
-            remaining &= !bit;
         }
-        if pending == 0 {
+        if pending.is_empty() {
             return Ok(answers);
         }
         core::hint::spin_loop();

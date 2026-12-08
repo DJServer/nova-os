@@ -5,10 +5,8 @@
 //! record: claiming execution acquires them and releasing it publishes them.
 //! A slice ends at the task's next entry to ring zero. See ADR 0080.
 
-use core::{
-    mem::MaybeUninit,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{mem::MaybeUninit, sync::atomic::Ordering};
+use nova_abi::smp::{AtomicCpuMask, CpuMask};
 use nova_hal::x86::{self, Register, UserContext, lapic};
 
 use crate::{paging::TaskAddressSpace, tasks::BOOTSTRAP_CPU_SLOT};
@@ -42,7 +40,7 @@ pub(super) struct ApTask {
     /// never asks.
     pub finish_on: u32,
     /// Every CPU slot that started a slice of this task.
-    pub cpus: AtomicU64,
+    pub cpus: AtomicCpuMask,
 }
 
 impl ApTask {
@@ -53,7 +51,7 @@ impl ApTask {
             stop: Stop::NONE,
             slices: 0,
             finish_on,
-            cpus: AtomicU64::new(0),
+            cpus: AtomicCpuMask::new(),
         }
     }
 }
@@ -95,7 +93,7 @@ pub(super) struct Suspended<'a> {
     pub context: &'a mut UserContext,
     pub stop: Stop,
     pub slices: u32,
-    pub cpus: u64,
+    pub cpus: CpuMask,
 }
 
 /// Inspect or change a suspended task as its execution owner on the BSP.
@@ -109,7 +107,7 @@ pub(super) unsafe fn edit<T>(
     let task = entry(id);
     // SAFETY: The caller confirmed publication.
     let space = unsafe { space(id) };
-    if space.resident_cpus() != 0 || !space.claim_execution(BOOTSTRAP_CPU_SLOT) {
+    if !space.resident_cpus().is_empty() || !space.claim_execution(BOOTSTRAP_CPU_SLOT) {
         return Err("an AP did not give up the task");
     }
     // SAFETY: The claim made the BSP the sole owner of these fields. The
@@ -153,7 +151,7 @@ pub(super) unsafe fn start(
     // SAFETY: The claim made this AP the owner of the context and record.
     let context = unsafe {
         (*task).slices += 1;
-        (*task).cpus.fetch_or(1 << cpu, Ordering::Relaxed);
+        (*task).cpus.insert(cpu, Ordering::Relaxed);
         if (*task).slices == (*task).finish_on {
             (*task).context.set_register(Register::High(11), 1);
         }

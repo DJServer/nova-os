@@ -519,9 +519,11 @@ pub unsafe fn fault_address() -> u64 {
 
 /// # Safety
 /// The ring-zero caller must supply a valid, aligned four-level root and
-/// a 16-byte-aligned stack top. The code, stack and descriptor tables must
-/// be mapped in both address spaces. The argument must remain valid across
-/// the switch. The old stack will not be used again.
+/// a 16-byte-aligned stack top. The code and descriptor tables must be
+/// mapped in both address spaces, and the stack in the new one: the switch
+/// loads RSP and then CR3 without touching memory between them. The caller
+/// keeps interrupts masked. The argument must remain valid across the
+/// switch. The old stack will not be used again.
 pub unsafe fn enter_address_space(
     root: u64,
     stack_top: usize,

@@ -1,9 +1,13 @@
-use nova_abi::acpi::{self, Error, MAX_PROCESSORS, Processor, TABLE_BYTES, Topology};
+use nova_abi::acpi::{
+    self, Error, MAX_NODES, MAX_PROCESSORS, MemoryRange, Processor, TABLE_BYTES, Topology,
+};
 
 const RSDP: usize = 0xff0;
 const ROOT: usize = 0x1ff0;
-const MADT: usize = 0x2ff0;
-const OTHER: usize = 0x3900;
+const OTHER: usize = 0x2f00;
+const SRAT: usize = 0x3000;
+const SLIT: usize = 0x6000;
+const MADT: usize = 0x8000;
 const LAPIC: u64 = 0xfee0_0000;
 
 fn seal(bytes: &mut [u8], offset: usize) {
@@ -49,7 +53,12 @@ fn place(image: &mut [u8], address: usize, bytes: &[u8]) {
 }
 
 fn fixture(entries: &[&[u8]], xsdt: bool) -> Vec<u8> {
-    let mut image = vec![0; 0x5000];
+    numa_fixture(entries, xsdt, &[])
+}
+
+/// A fixture whose root also lists each `(address, table)` pair.
+fn numa_fixture(entries: &[&[u8]], xsdt: bool, extra: &[(usize, Vec<u8>)]) -> Vec<u8> {
+    let mut image = vec![0; 0xc000];
     let mut pointer = [0; 36];
     pointer[..8].copy_from_slice(b"RSD PTR ");
     if xsdt {
@@ -63,7 +72,10 @@ fn fixture(entries: &[&[u8]], xsdt: bool) -> Vec<u8> {
     seal(&mut pointer, 32);
     place(&mut image, RSDP, &pointer);
     let mut addresses = Vec::new();
-    for address in [OTHER, MADT] {
+    let listed = [OTHER, MADT]
+        .into_iter()
+        .chain(extra.iter().map(|(address, _)| *address));
+    for address in listed {
         if xsdt {
             addresses.extend_from_slice(&(address as u64).to_le_bytes());
         } else {
@@ -77,7 +89,93 @@ fn fixture(entries: &[&[u8]], xsdt: bool) -> Vec<u8> {
     );
     place(&mut image, MADT, &serialize_madt(entries));
     place(&mut image, OTHER, &table(b"FACP", &[]));
+    for (address, bytes) in extra {
+        place(&mut image, *address, bytes);
+    }
     image
+}
+
+fn lapic_affinity(domain: u32, id: u8, flags: u8) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..4].copy_from_slice(&[0, 16, domain as u8, id]);
+    bytes[4] = flags;
+    bytes[9..12].copy_from_slice(&domain.to_le_bytes()[1..]);
+    bytes
+}
+
+fn x2apic_affinity(domain: u32, id: u32, flags: u32) -> [u8; 24] {
+    let mut bytes = [0; 24];
+    bytes[..2].copy_from_slice(&[2, 24]);
+    bytes[4..8].copy_from_slice(&domain.to_le_bytes());
+    bytes[8..12].copy_from_slice(&id.to_le_bytes());
+    bytes[12..16].copy_from_slice(&flags.to_le_bytes());
+    bytes
+}
+
+fn memory_affinity(domain: u32, base: u64, length: u64, flags: u32) -> [u8; 40] {
+    let mut bytes = [0; 40];
+    bytes[..2].copy_from_slice(&[1, 40]);
+    bytes[2..6].copy_from_slice(&domain.to_le_bytes());
+    bytes[8..16].copy_from_slice(&base.to_le_bytes());
+    bytes[16..24].copy_from_slice(&length.to_le_bytes());
+    bytes[28..32].copy_from_slice(&flags.to_le_bytes());
+    bytes
+}
+
+fn srat(records: &[&[u8]]) -> Vec<u8> {
+    let mut body = 1_u32.to_le_bytes().to_vec();
+    body.extend_from_slice(&[0; 8]);
+    for record in records {
+        body.extend_from_slice(record);
+    }
+    table(b"SRAT", &body)
+}
+
+fn slit(count: usize, distance: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+    let mut body = (count as u64).to_le_bytes().to_vec();
+    for from in 0..count {
+        for to in 0..count {
+            body.push(distance(from, to));
+        }
+    }
+    table(b"SLIT", &body)
+}
+
+/// Two processors with domains 7 and 3, which become nodes 0 and 1.
+fn two_node_madt() -> [Vec<u8>; 2] {
+    [local_apic(1, 2, 1).to_vec(), x2apic(2, 0x300, 1).to_vec()]
+}
+
+fn two_node_srat(extra: &[&[u8]]) -> Vec<u8> {
+    let mut records: Vec<&[u8]> = Vec::new();
+    let processor = lapic_affinity(7, 2, 1);
+    let disabled = lapic_affinity(9, 2, 0);
+    let absent = x2apic_affinity(11, 0x999, 1);
+    let x2 = x2apic_affinity(3, 0x300, 1);
+    let low = memory_affinity(7, 0, 0x8000_0000, 1);
+    let unused = memory_affinity(12, 0x1_0000_0000, 0, 0);
+    let high = memory_affinity(3, 0x1_0000_0000, 0x4000_0000, 1);
+    let hotplug = memory_affinity(3, 0x2_0000_0000, 0x4000_0000, 3);
+    records.extend([
+        &processor[..],
+        &disabled,
+        &absent,
+        &x2,
+        &low,
+        &unused,
+        &high,
+        &hotplug,
+    ]);
+    records.extend_from_slice(extra);
+    srat(&records)
+}
+
+fn discover_numa(srat: Vec<u8>, slit: Option<Vec<u8>>) -> Topology {
+    let madt = two_node_madt();
+    let records: Vec<&[u8]> = madt.iter().map(Vec::as_slice).collect();
+    let mut extra = vec![(SRAT, srat)];
+    extra.extend(slit.map(|slit| (SLIT, slit)));
+    discover(&numa_fixture(&records, true, &extra), 2).unwrap()
 }
 
 fn discover(image: &[u8], bsp: u32) -> Result<Topology, Error> {
@@ -215,12 +313,179 @@ fn loader_handoff_must_match_the_complete_enabled_inventory() {
 
 #[test]
 fn oversized_inventory_is_rejected_without_truncation() {
-    let processors: Vec<_> = (0..=MAX_PROCESSORS)
-        .map(|id| local_apic(id as u8, id as u8, 1))
+    let processors: Vec<_> = (0..=MAX_PROCESSORS as u32)
+        .map(|id| x2apic(id, id * 2, 1))
         .collect();
     let records: Vec<_> = processors.iter().map(|record| record.as_slice()).collect();
     let image = fixture(&records, true);
     assert_eq!(discover(&image, 0), Err(Error::TooManyProcessors));
+}
+
+#[test]
+fn a_full_inventory_of_x2apic_processors_matches_its_handoff() {
+    assert_eq!(MAX_PROCESSORS, 256);
+    let processors: Vec<_> = (0..MAX_PROCESSORS as u32)
+        .map(|id| x2apic(id, id * 2, 1))
+        .collect();
+    let records: Vec<_> = processors.iter().map(|record| record.as_slice()).collect();
+    let topology = discover(&fixture(&records, true), 0).unwrap();
+    assert_eq!(topology.processors().len(), MAX_PROCESSORS);
+    assert_eq!(topology.processors()[255].apic_id, 510);
+    assert_eq!(topology.numa, Err(Error::MissingSrat));
+    let reversed: Vec<_> = topology.processors().iter().rev().copied().collect();
+    assert!(topology.matches_handoff(0, reversed.iter().copied()));
+    assert!(!topology.matches_handoff(0, reversed[1..].iter().copied()));
+    let mut repeated = reversed.clone();
+    repeated[0] = repeated[255];
+    assert!(!topology.matches_handoff(0, repeated));
+}
+
+#[test]
+fn the_srat_assigns_processors_and_memory_to_dense_nodes() {
+    let topology = discover_numa(two_node_srat(&[]), None);
+    let numa = topology.numa.unwrap();
+    assert_eq!(numa.node_count(), 2);
+    assert_eq!((numa.proximity_domain(0), numa.proximity_domain(1)), (7, 3));
+    assert_eq!((numa.processor_node(0), numa.processor_node(1)), (0, 1));
+    assert_eq!(
+        (topology.node_processors(0), topology.node_processors(1)),
+        (1, 1)
+    );
+    assert_eq!(
+        numa.memory(),
+        &[
+            MemoryRange {
+                base: 0,
+                length: 0x8000_0000,
+                node: 0,
+                hot_pluggable: false
+            },
+            MemoryRange {
+                base: 0x1_0000_0000,
+                length: 0x4000_0000,
+                node: 1,
+                hot_pluggable: false
+            },
+            MemoryRange {
+                base: 0x2_0000_0000,
+                length: 0x4000_0000,
+                node: 1,
+                hot_pluggable: true
+            },
+        ]
+    );
+    assert_eq!(numa.distance(0, 1), None);
+}
+
+#[test]
+fn slit_localities_are_proximity_domains() {
+    let distances = slit(8, |from, to| match (from, to) {
+        _ if from == to => 10,
+        (7, 3) => 21,
+        (3, 7) => 31,
+        _ => 99,
+    });
+    let numa = discover_numa(two_node_srat(&[]), Some(distances))
+        .numa
+        .unwrap();
+    assert_eq!(numa.distance(0, 0), Some(10));
+    assert_eq!(numa.distance(0, 1), Some(21));
+    assert_eq!(numa.distance(1, 0), Some(31));
+    assert_eq!(numa.distance(1, 1), Some(10));
+}
+
+#[test]
+fn numa_errors_leave_the_processor_inventory_usable() {
+    let cases: Vec<(Vec<u8>, Option<Vec<u8>>, Error)> = vec![
+        (
+            two_node_srat(&[&memory_affinity(3, 0x7fff_f000, 0x2000, 1)]),
+            None,
+            Error::InvalidSrat,
+        ),
+        (
+            two_node_srat(&[&x2apic_affinity(4, 0x300, 1)]),
+            None,
+            Error::InvalidSrat,
+        ),
+        (two_node_srat(&[&[2, 16, 0, 0]]), None, Error::InvalidSrat),
+        (two_node_srat(&[&[77, 1]]), None, Error::InvalidSrat),
+        (
+            two_node_srat(&[&memory_affinity(3, u64::MAX, 2, 1)]),
+            None,
+            Error::InvalidSrat,
+        ),
+        (
+            srat(&[&lapic_affinity(7, 2, 1)]),
+            None,
+            Error::UnplacedProcessor,
+        ),
+        (
+            two_node_srat(&[]),
+            Some(slit(8, |_, _| 10)),
+            Error::InvalidSlit,
+        ),
+        (
+            two_node_srat(&[]),
+            Some(slit(7, |from, to| if from == to { 10 } else { 20 })),
+            Error::InvalidSlit,
+        ),
+        (
+            two_node_srat(&[]),
+            Some(slit(8, |from, to| if from == to { 10 } else { 9 })),
+            Error::InvalidSlit,
+        ),
+    ];
+    for (srat, slit, error) in cases {
+        let topology = discover_numa(srat, slit);
+        assert_eq!(topology.processors().len(), 2);
+        assert_eq!(topology.numa, Err(error));
+    }
+    let mut corrupt = two_node_srat(&[]);
+    corrupt[20] ^= 1;
+    assert_eq!(discover_numa(corrupt, None).numa, Err(Error::InvalidSrat));
+    let mut short = slit(8, |from, to| if from == to { 10 } else { 20 });
+    short.truncate(short.len() - 1);
+    let length = short.len() as u32;
+    short[4..8].copy_from_slice(&length.to_le_bytes());
+    seal(&mut short, 9);
+    assert_eq!(
+        discover_numa(two_node_srat(&[]), Some(short)).numa,
+        Err(Error::InvalidSlit)
+    );
+}
+
+#[test]
+fn numa_tables_must_be_unique_and_nodes_bounded() {
+    let madt = two_node_madt();
+    let records: Vec<&[u8]> = madt.iter().map(Vec::as_slice).collect();
+    let image = numa_fixture(
+        &records,
+        true,
+        &[(SRAT, two_node_srat(&[])), (SRAT, two_node_srat(&[]))],
+    );
+    assert_eq!(discover(&image, 2).unwrap().numa, Err(Error::DuplicateSrat));
+    let image = numa_fixture(
+        &records,
+        true,
+        &[
+            (SRAT, two_node_srat(&[])),
+            (SLIT, slit(8, |from, to| if from == to { 10 } else { 20 })),
+            (SLIT, slit(8, |from, to| if from == to { 10 } else { 20 })),
+        ],
+    );
+    assert_eq!(discover(&image, 2).unwrap().numa, Err(Error::DuplicateSlit));
+    let ranges: Vec<_> = (0..MAX_NODES as u64 - 2)
+        .map(|node| memory_affinity(100 + node as u32, 0x1_0000_0000 * (node + 4), 4096, 1))
+        .collect();
+    let mut extra: Vec<&[u8]> = ranges.iter().map(|range| range.as_slice()).collect();
+    let topology = discover_numa(two_node_srat(&extra), None);
+    assert_eq!(topology.numa.unwrap().node_count(), MAX_NODES);
+    let overflow = memory_affinity(99, 0x100_0000_0000, 4096, 1);
+    extra.push(&overflow);
+    assert_eq!(
+        discover_numa(two_node_srat(&extra), None).numa,
+        Err(Error::TooManyNodes)
+    );
 }
 
 #[test]
