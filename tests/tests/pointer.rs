@@ -173,6 +173,72 @@ fn title_drag_moves_the_window_and_keeps_its_title_on_screen() {
 }
 
 #[test]
+fn resize_grip_keeps_the_window_anchored_and_limits_its_size() {
+    let mut desktop = desktop();
+    // The front window's body covers the back window's grip.
+    assert_eq!(desktop.hit(376, 320), Target::Body(1));
+
+    desktop.pointer(step(216, 101, 0));
+    assert_eq!(desktop.hit(616, 401), Target::Resize(1));
+    assert_eq!(
+        desktop.pointer(step(0, 0, LEFT)).event,
+        Some(Event::Press {
+            x: 616,
+            y: 401,
+            target: Target::Resize(1)
+        })
+    );
+    let shrink = desktop.pointer(step(-124, -117, LEFT));
+    assert_eq!(desktop.window(1).frame, Rect::new(320, 180, 176, 108));
+    assert!(shrink.damage.contains(619, 404));
+    assert!(shrink.damage.contains(495, 287));
+
+    // Include the final packet's motion, and stop changing size after release.
+    assert_eq!(
+        desktop.pointer(step(-124, -117, 0)).event,
+        Some(Event::Resized {
+            window: 1,
+            width: 52,
+            height: 48
+        })
+    );
+    desktop.pointer(step(0, 56, 0));
+    assert_eq!(desktop.window(1).frame, Rect::new(320, 180, 52, 48));
+    assert_eq!(desktop.hit(368, 195), Target::Title(1));
+    assert_eq!(desktop.hit(368, 223), Target::Resize(1));
+    desktop.pointer(step(0, 0, LEFT));
+    for _ in 0..5 {
+        desktop.pointer(step(127, 127, LEFT));
+    }
+    assert_eq!(desktop.window(1).frame, Rect::new(320, 180, 480, 420));
+    assert_eq!(desktop.focus(), 1);
+}
+
+#[test]
+fn resizing_an_exposed_grip_raises_the_back_window() {
+    let mut desktop = desktop();
+    desktop.pointer(step(-70, 20, 0));
+    // Move to the part of window 1's corner made accessible after moving window 2.
+    desktop.pointer(step(0, -130, 0));
+    desktop.pointer(step(0, 0, LEFT));
+    desktop.pointer(step(127, 0, LEFT));
+    desktop.pointer(step(0, 0, 0));
+    desktop.pointer(step(-81, 130, 0));
+    let press = desktop.pointer(step(0, 0, LEFT));
+    assert_eq!(
+        press.event,
+        Some(Event::Press {
+            x: 376,
+            y: 320,
+            target: Target::Resize(0)
+        })
+    );
+    assert_eq!(desktop.order(), [1, 0]);
+    desktop.pointer(step(32, 24, 0));
+    assert_eq!(desktop.window(0).frame, Rect::new(80, 100, 332, 249));
+}
+
+#[test]
 fn press_raises_and_focuses_and_keys_reach_the_focused_window() {
     let mut desktop = desktop();
     assert!(desktop.key(b'a').damage == desktop.window(1).frame);

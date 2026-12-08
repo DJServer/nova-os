@@ -2,7 +2,8 @@
 //!
 //! The model keeps the cursor inside the screen, keeps each window's title
 //! bar on screen, raises and focuses the window under a left press, drags a
-//! window by its title bar and routes typed bytes to the focused window. Every
+//! window by its title bar, resizes it at the lower-right grip and routes
+//! typed bytes to the focused window. Every
 //! update returns the screen rectangle that must be redrawn, and [`render`]
 //! repaints such a rectangle on any [`Canvas`]. See ADR 0084 and ADR 0085.
 
@@ -97,8 +98,15 @@ impl Window {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Drag {
     window: usize,
-    /// Cursor position relative to the window's corner when the drag began.
-    grab: (usize, usize),
+    action: DragAction,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DragAction {
+    /// Cursor distance from the upper-left corner when the drag began.
+    Move { offset: (usize, usize) },
+    /// Cursor distance from the lower-right edge when the drag began.
+    Resize { inset: (usize, usize) },
 }
 
 /// Where a left press landed.
@@ -107,6 +115,7 @@ pub enum Target {
     Desktop,
     Title(usize),
     Body(usize),
+    Resize(usize),
 }
 
 /// What a pointer packet did, for diagnostics.
@@ -122,6 +131,11 @@ pub enum Event {
         y: usize,
         /// The window a drag moved and its new corner.
         moved: Option<(usize, usize, usize)>,
+    },
+    Resized {
+        window: usize,
+        width: usize,
+        height: usize,
     },
 }
 
@@ -153,7 +167,12 @@ impl Desktop {
             cursor,
         } = geometry;
         let (window_width, window_height) = (width * 3 / 8, height * 3 / 8);
-        if window_height <= 2 * title || cursor.0 >= width || cursor.1 >= height || title == 0 {
+        if window_width < 2 * title
+            || window_height <= 2 * title
+            || cursor.0 >= width
+            || cursor.1 >= height
+            || title < 2
+        {
             return None;
         }
         let window = |x, y| Window {
@@ -206,11 +225,26 @@ impl Desktop {
         Rect::new(frame.x, frame.y, frame.width, self.geometry.title)
     }
 
+    /// The lower-right grip, resolved in the same layer as its window.
+    pub fn resize_grip(&self, index: usize) -> Rect {
+        let frame = self.windows[index].frame;
+        let size = self.geometry.title / 2;
+        Rect::new(
+            frame.x + frame.width - size,
+            frame.y + frame.height - size,
+            size,
+            size,
+        )
+    }
+
     /// The front-most window under a point.
     pub fn hit(&self, x: usize, y: usize) -> Target {
         for &index in self.order.iter().rev() {
             if self.title_bar(index).contains(x, y) {
                 return Target::Title(index);
+            }
+            if self.resize_grip(index).contains(x, y) {
+                return Target::Resize(index);
             }
             if self.windows[index].frame.contains(x, y) {
                 return Target::Body(index);
@@ -220,7 +254,7 @@ impl Desktop {
     }
 
     /// Apply one pointer packet: move the cursor, then act on a change of the
-    /// left button, then move a dragged window.
+    /// left button, then report the result of a move or resize.
     pub fn pointer(&mut self, packet: Packet) -> Update {
         let before = self.cursor_box();
         let (width, height) = (self.geometry.width, self.geometry.height);
@@ -235,31 +269,51 @@ impl Desktop {
         self.buttons = packet.buttons;
         let mut event = None;
         if let Some(drag) = self.drag {
-            damage = damage.union(self.move_window(drag));
+            damage = damage.union(self.drag_window(drag));
         }
         if pressed {
             let target = self.hit(x, y);
-            if let Target::Title(index) | Target::Body(index) = target {
+            if let Target::Title(index) | Target::Body(index) | Target::Resize(index) = target {
                 if self.focus() != index {
                     self.raise(index);
                     damage = damage.union(self.windows[index].frame);
                     damage = damage.union(self.windows[self.order[0]].frame);
                 }
-                if let Target::Title(_) = target {
-                    let frame = self.windows[index].frame;
-                    self.drag = Some(Drag {
-                        window: index,
-                        grab: (x - frame.x, y - frame.y),
-                    });
-                }
+                let frame = self.windows[index].frame;
+                let action = match target {
+                    Target::Title(_) => Some(DragAction::Move {
+                        offset: (x - frame.x, y - frame.y),
+                    }),
+                    Target::Resize(_) => Some(DragAction::Resize {
+                        inset: (frame.x + frame.width - x, frame.y + frame.height - y),
+                    }),
+                    _ => None,
+                };
+                self.drag = action.map(|action| Drag {
+                    window: index,
+                    action,
+                });
             }
             event = Some(Event::Press { x, y, target });
         } else if released {
-            let moved = self.drag.take().map(|drag| {
-                let frame = self.windows[drag.window].frame;
-                (drag.window, frame.x, frame.y)
+            event = Some(match self.drag.take() {
+                Some(drag) => {
+                    let frame = self.windows[drag.window].frame;
+                    match drag.action {
+                        DragAction::Move { .. } => Event::Release {
+                            x,
+                            y,
+                            moved: Some((drag.window, frame.x, frame.y)),
+                        },
+                        DragAction::Resize { .. } => Event::Resized {
+                            window: drag.window,
+                            width: frame.width,
+                            height: frame.height,
+                        },
+                    }
+                }
+                None => Event::Release { x, y, moved: None },
             });
-            event = Some(Event::Release { x, y, moved });
         }
         Update { damage, event }
     }
@@ -300,9 +354,8 @@ impl Desktop {
         self.order[position..].rotate_left(1);
     }
 
-    /// Move the dragged window under the cursor, keeping its title bar on
-    /// screen. Return the area that changed.
-    fn move_window(&mut self, drag: Drag) -> Rect {
+    /// Move or resize from the grabbed edge and repaint both affected frames.
+    fn drag_window(&mut self, drag: Drag) -> Rect {
         let Geometry {
             width,
             height,
@@ -311,16 +364,24 @@ impl Desktop {
         } = self.geometry;
         let frame = &mut self.windows[drag.window].frame;
         let before = *frame;
-        frame.x = self
-            .cursor
-            .0
-            .saturating_sub(drag.grab.0)
-            .min(width - frame.width);
-        frame.y = self
-            .cursor
-            .1
-            .saturating_sub(drag.grab.1)
-            .min(height - title);
+        let (x, y) = self.cursor;
+        match drag.action {
+            DragAction::Move { offset } => {
+                frame.x = x.saturating_sub(offset.0).min(width - frame.width);
+                frame.y = y.saturating_sub(offset.1).min(height - title);
+            }
+            DragAction::Resize { inset } => {
+                let minimum = 2 * title;
+                frame.width = (x + inset.0)
+                    .saturating_sub(frame.x)
+                    .clamp(minimum, width - frame.x);
+                // A title drag can place a window partly below the screen.
+                // Keep the minimum body height even in that position.
+                frame.height = (y + inset.1)
+                    .saturating_sub(frame.y)
+                    .clamp(minimum, (height - frame.y).max(minimum));
+            }
+        }
         if *frame == before {
             return Rect::default();
         }
@@ -568,17 +629,28 @@ fn render_window(
     );
     if let Some(image) = surface {
         render_image(&mut Clip::new(canvas, body), image, body.x, body.y, scale);
-        return;
+    } else {
+        let text = window.text();
+        draw_text(
+            &mut Clip::new(canvas, body),
+            x + inset,
+            y + title + inset,
+            scale,
+            colors::LABEL,
+            &text[..text.len().min(columns)],
+        );
     }
-    let text = window.text();
-    draw_text(
-        canvas,
-        x + inset,
-        y + title + inset,
-        scale,
-        colors::LABEL,
-        &text[..text.len().min(columns)],
-    );
+    let grip = desktop.resize_grip(index);
+    canvas.fill_rect(grip.x, grip.y, grip.width, grip.height, colors::UNFOCUSED);
+    for (column, row) in [(2, 4), (3, 3), (4, 2), (4, 4)] {
+        canvas.fill_rect(
+            grip.x + column * scale,
+            grip.y + row * scale,
+            scale,
+            scale,
+            colors::LABEL,
+        );
+    }
 }
 
 /// Draw a surface with its corner at `left`, `top`, merging runs of equal

@@ -12,12 +12,13 @@ use core::sync::atomic::AtomicU32;
 use nova_abi::{
     buffers,
     surface::{self, Event, Surface, SurfaceCanvas},
+    user::TASK_NOT_FOUND,
 };
 
 /// Why a window application could not open its surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError {
-    /// The first grant is not a read-write surface buffer.
+    /// The task cannot obtain a read-write surface buffer.
     Buffer,
     /// The server speaks another protocol version or surface size.
     Protocol,
@@ -47,7 +48,8 @@ pub fn open() -> Result<Surface<'static>, OpenError> {
     let (address, detail) = loop {
         match display::query_grant(0) {
             Ok(grant) => break grant,
-            Err(_) => display::yield_now(),
+            Err(TASK_NOT_FOUND) => display::yield_now(),
+            Err(_) => return Err(OpenError::Buffer),
         }
     };
     if detail != buffers::detail(surface::PAGES as usize, true) {
