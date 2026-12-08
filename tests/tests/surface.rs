@@ -112,7 +112,7 @@ fn events_round_trip_through_one_word() {
         0x1000_0100,
         0x2000_0002,
         0x3100_0000,
-        0x6000_0000,
+        0x6100_0000,
         u32::MAX,
     ] {
         assert_eq!(Event::decode(word), None, "{word:#x}");
@@ -126,10 +126,12 @@ fn clients_check_the_protocol_and_size() {
     assert!(!surface.compatible());
     surface.initialize();
     assert!(surface.compatible());
-    assert_eq!(words[PROTOCOL_WORD].load(Ordering::Relaxed), 0x4e53_0002);
+    assert_eq!(words[PROTOCOL_WORD].load(Ordering::Relaxed), 0x4e53_0003);
     assert_eq!(words[SIZE_WORD].load(Ordering::Relaxed), 40 << 16 | 96);
-    words[PROTOCOL_WORD].store(0x4e53_0001, Ordering::Relaxed);
-    assert!(!surface.compatible());
+    for old in [0x4e53_0001, 0x4e53_0002] {
+        words[PROTOCOL_WORD].store(old, Ordering::Relaxed);
+        assert!(!surface.compatible());
+    }
     surface.initialize();
     words[SIZE_WORD].store(40 << 16 | 95, Ordering::Relaxed);
     assert!(!surface.compatible());
@@ -373,9 +375,69 @@ fn moves_and_releases_round_trip() {
     }
     assert_eq!(Event::Move { x: 60, y: 30 }.encode(), 0x4003_c01e);
     assert_eq!(Event::Release { x: 60, y: 30 }.encode(), 0x5003_c01e);
-    for word in [0x4100_0000, 0x5100_0000, 0x6000_0000] {
+    for word in [0x4100_0000, 0x5100_0000] {
         assert_eq!(Event::decode(word), None, "{word:#x}");
     }
+}
+
+#[test]
+fn idle_events_leave_room_for_keyboard_input() {
+    let words = words();
+    let surface = Surface::new(&words).unwrap();
+    let hover = Event::Hover { x: 60, y: 30 };
+    assert!(surface.send_event(Event::Key(b'x')));
+    assert!(!surface.send_event_if_idle(hover));
+    assert_eq!(surface.next_event(), key(b'x'));
+    assert!(surface.send_event_if_idle(hover));
+    assert!(!surface.send_event_if_idle(Event::Leave));
+    assert!(surface.send_event(Event::Key(b'y')));
+    assert_eq!(surface.next_event(), Some(Some(hover)));
+    assert!(!surface.send_event_if_idle(Event::Leave));
+    assert_eq!(surface.next_event(), key(b'y'));
+    assert!(surface.send_event_if_idle(Event::Leave));
+    assert_eq!(surface.next_event(), Some(Some(Event::Leave)));
+}
+
+#[test]
+fn hover_and_leave_round_trip_with_bounded_payloads() {
+    let hover = Event::Hover { x: 60, y: 30 };
+    assert_eq!(hover.encode(), 0x6003_c01e);
+    assert_eq!(Event::decode(hover.encode()), Some(hover));
+    assert_eq!(Event::Leave.encode(), 0x7000_0000);
+    assert_eq!(Event::decode(Event::Leave.encode()), Some(Event::Leave));
+    assert_eq!(Event::decode(0x6100_0000), None);
+    assert_eq!(Event::decode(0x7000_0001), None);
+}
+
+#[test]
+fn hover_follows_visible_surfaces_without_raising_the_window() {
+    use nova_abi::pointer::{LEFT, Packet};
+
+    let mut desktop = Desktop::new(desktop::geometry(320, 200, 1)).unwrap();
+    let move_to = |desktop: &mut Desktop, x: usize, y: usize, buttons| {
+        let (old_x, old_y) = desktop.cursor();
+        desktop.pointer(Packet {
+            dx: x as i16 - old_x as i16,
+            dy: y as i16 - old_y as i16,
+            buttons,
+        });
+        desktop.hovered_surface(1)
+    };
+    // The unraised first window may hover without taking key focus.
+    assert_eq!(move_to(&mut desktop, 100, 65, 0), Some((0, (67, 20))));
+    assert_eq!(desktop.focus(), 1);
+    // The second title occludes a pixel of the first client's surface.
+    assert_eq!(
+        desktop::surface_point(&desktop, 0, 128, 65, 1),
+        Some((95, 20))
+    );
+    assert_eq!(move_to(&mut desktop, 128, 65, 0), None);
+    assert_eq!(move_to(&mut desktop, 130, 76, 0), Some((1, (1, 4))));
+    // A held button uses the drag path, and releasing resumes hover.
+    assert_eq!(move_to(&mut desktop, 130, 76, LEFT), None);
+    assert_eq!(move_to(&mut desktop, 133, 81, LEFT), None);
+    assert_eq!(move_to(&mut desktop, 133, 81, 0), Some((1, (4, 9))));
+    assert_eq!(move_to(&mut desktop, 238, 80, 0), None);
 }
 
 #[test]

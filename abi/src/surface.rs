@@ -28,7 +28,7 @@ pub const WIDTH: usize = 96;
 pub const HEIGHT: usize = 40;
 
 /// The protocol this module implements.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// "NS" in the high half of the protocol word, the version in the low half.
 pub const PROTOCOL: u32 = 0x4e53 << 16 | VERSION;
 
@@ -70,6 +70,10 @@ pub enum Event {
     /// The primary button was released, ending the press, at a surface pixel
     /// clamped like a move.
     Release { x: u16, y: u16 },
+    /// The ungrabbed pointer is over a visible pixel of this surface.
+    Hover { x: u16, y: u16 },
+    /// The pointer left the surface or the compositor began a grab.
+    Leave,
 }
 
 const KEY: u32 = 1;
@@ -77,12 +81,14 @@ const FOCUS: u32 = 2;
 const PRESS: u32 = 3;
 const MOVE: u32 = 4;
 const RELEASE: u32 = 5;
+const HOVER: u32 = 6;
+const LEAVE: u32 = 7;
 const COORDINATE: u32 = 0xfff;
 
 impl Event {
     /// The kind in bits 31–28. A key carries its byte in bits 7–0, a focus
-    /// change its state in bit 0, and a press, move or release X in bits
-    /// 23–12 and Y in bits 11–0.
+    /// change its state in bit 0. Pointer positions use X in bits 23–12
+    /// and Y in bits 11–0. Leave has no payload.
     pub fn encode(self) -> u32 {
         let point = |kind: u32, x: u16, y: u16| {
             kind << 28 | (u32::from(x) & COORDINATE) << 12 | u32::from(y) & COORDINATE
@@ -93,6 +99,8 @@ impl Event {
             Self::Press { x, y } => point(PRESS, x, y),
             Self::Move { x, y } => point(MOVE, x, y),
             Self::Release { x, y } => point(RELEASE, x, y),
+            Self::Hover { x, y } => point(HOVER, x, y),
+            Self::Leave => LEAVE << 28,
         }
     }
 
@@ -102,12 +110,14 @@ impl Event {
         match word >> 28 {
             KEY if payload <= 0xff => Some(Self::Key(payload as u8)),
             FOCUS if payload <= 1 => Some(Self::Focus(payload == 1)),
-            kind @ (PRESS | MOVE | RELEASE) if payload >> 24 == 0 => {
+            LEAVE if payload == 0 => Some(Self::Leave),
+            kind @ (PRESS | MOVE | RELEASE | HOVER) if payload >> 24 == 0 => {
                 let (x, y) = ((payload >> 12) as u16, (payload & COORDINATE) as u16);
                 Some(match kind {
                     PRESS => Self::Press { x, y },
                     MOVE => Self::Move { x, y },
-                    _ => Self::Release { x, y },
+                    RELEASE => Self::Release { x, y },
+                    _ => Self::Hover { x, y },
                 })
             }
             _ => None,
@@ -201,6 +211,16 @@ impl<'a> Surface<'a> {
         self.words[ACKNOWLEDGED].store(frame, Ordering::Release);
     }
 
+    /// Server: queue low-priority input only when no event is pending.
+    pub fn send_event_if_idle(&self, event: Event) -> bool {
+        let head = self.words[EVENT_HEAD].load(Ordering::Relaxed);
+        if head != self.words[EVENT_TAIL].load(Ordering::Acquire) {
+            return false;
+        }
+        self.publish_event(head, event);
+        true
+    }
+
     /// Server: queue an event for the client. Return false when the ring is
     /// full.
     pub fn send_event(&self, event: Event) -> bool {
@@ -208,9 +228,13 @@ impl<'a> Surface<'a> {
         if !ring_has_room(head, self.words[EVENT_TAIL].load(Ordering::Acquire)) {
             return false;
         }
+        self.publish_event(head, event);
+        true
+    }
+
+    fn publish_event(&self, head: u32, event: Event) {
         self.words[event_word(head)].store(event.encode(), Ordering::Relaxed);
         self.words[EVENT_HEAD].store(head.wrapping_add(1), Ordering::Release);
-        true
     }
 }
 

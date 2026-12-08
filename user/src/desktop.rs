@@ -3,7 +3,8 @@
 //! - **Server with clients.** Started by the boot console's `run desktop`, it
 //!   may share buffers. It gives each of two clients a surface buffer,
 //!   composites their presented frames into the windows and sends keys,
-//!   focus changes and presses only to the client of the focused window. A
+//!   focus changes and presses to their window, and ungrabbed pointer
+//!   motion to the visible surface under it. A
 //!   press on a surface holds the pointer for its client, which then receives
 //!   moves and the release. See ADR 0086, ADR 0087 and ADR 0092.
 //! - **Standalone server.** Started by the shell's `run-desktop`, it cannot
@@ -80,6 +81,8 @@ struct Client {
     dropping: bool,
     /// The latest move not yet queued: a newer move replaces it.
     pending: Option<(u16, u16)>,
+    /// The latest hover state, held outside the ring until it is idle.
+    hover: Option<ClientEvent>,
     /// Moves queued during the current grab.
     moves: u32,
 }
@@ -104,6 +107,15 @@ impl Client {
     fn move_to(&mut self, (x, y): (usize, usize)) {
         self.pending = Some((x as u16, y as u16));
         self.flush();
+    }
+
+    /// Send at most one hover update into an otherwise empty input ring.
+    fn flush_hover(&mut self) {
+        if let Some(event) = self.hover
+            && self.surface.send_event_if_idle(event)
+        {
+            self.hover = None;
+        }
     }
 
     /// Queue the pending move if the ring has room. Return false when it
@@ -180,6 +192,10 @@ fn server() -> u64 {
     let mut previous = model.focus();
     // The client surface that a press holds the pointer for.
     let mut grab = None;
+    let mut hover = None;
+    if let Some(clients) = &mut clients {
+        update_hover(clients, &mut hover, model.hovered_surface(scale));
+    }
     loop {
         let (update, key) = match display::read_input() {
             Some(InputEvent::Key(ESCAPE)) => break,
@@ -207,7 +223,9 @@ fn server() -> u64 {
                 // Input is idle: queue held moves, take new frames, then
                 // paint what changed.
                 for client in clients.iter_mut().flatten() {
-                    client.flush();
+                    if client.flush() {
+                        client.flush_hover();
+                    }
                 }
                 let presented = clients.as_mut().map_or([None; WINDOWS], collect_frames);
                 for &(window, _) in presented.iter().flatten() {
@@ -241,6 +259,7 @@ fn server() -> u64 {
         if let Some(clients) = &mut clients
             && !key
         {
+            update_hover(clients, &mut hover, model.hovered_surface(scale));
             route(clients, &mut grab, &model, previous, update.event, scale);
         }
     }
@@ -278,6 +297,7 @@ fn start_clients(focus: usize) -> Result<Option<[Client; WINDOWS]>, &'static str
         frame: 0,
         dropping: false,
         pending: None,
+        hover: None,
         moves: 0,
     });
     for (index, (client, &address)) in clients.iter().zip(&addresses).enumerate() {
@@ -295,6 +315,30 @@ fn start_clients(focus: usize) -> Result<Option<[Client; WINDOWS]>, &'static str
         display::grant_buffer(id, address).map_err(|_| "grant failed")?;
     }
     Ok(Some(clients))
+}
+
+/// Update only the client under the pointer, and clear the previous client
+/// when the pointer leaves or a grab starts.
+fn update_hover(
+    clients: &mut [Client; WINDOWS],
+    current: &mut Option<(usize, (usize, usize))>,
+    next: Option<(usize, (usize, usize))>,
+) {
+    if *current == next {
+        return;
+    }
+    if let Some((window, _)) = *current
+        && next.is_none_or(|(next_window, _)| window != next_window)
+    {
+        clients[window].hover = Some(ClientEvent::Leave);
+    }
+    if let Some((window, (x, y))) = next {
+        clients[window].hover = Some(ClientEvent::Hover {
+            x: x as u16,
+            y: y as u16,
+        });
+    }
+    *current = next;
 }
 
 /// Tell the clients about a focus change. Send a press on a surface to its

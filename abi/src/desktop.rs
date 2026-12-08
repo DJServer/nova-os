@@ -253,6 +253,18 @@ impl Desktop {
         Target::Desktop
     }
 
+    /// Return the visible surface under the ungrabbed pointer and its pixel.
+    pub fn hovered_surface(&self, scale: usize) -> Option<(usize, (usize, usize))> {
+        if self.buttons & LEFT != 0 {
+            return None;
+        }
+        let (x, y) = self.cursor;
+        let Target::Body(window) = self.hit(x, y) else {
+            return None;
+        };
+        surface_point(self, window, x, y, scale).map(|point| (window, point))
+    }
+
     /// Apply one pointer packet: move the cursor, then act on a change of the
     /// left button, then report the result of a move or resize.
     pub fn pointer(&mut self, packet: Packet) -> Update {

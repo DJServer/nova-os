@@ -262,6 +262,7 @@ fn parse_layout(trace: &str) -> Result<Layout> {
 }
 
 const CLIENT_BACKGROUNDS: [[u8; 3]; 2] = [[0x30, 0x50, 0xa0], [0x80, 0x30, 0x50]];
+const NOTES_HOVER: [u8; 3] = [0xa0, 0x42, 0x65];
 const CLIENT_TEXT: [[u8; 3]; 2] = [[0xff, 0xff, 0xff], [0xff, 0xe0, 0x80]];
 
 /// Milestones 086 and 087: run the desktop server with two clients from the
@@ -347,10 +348,12 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf, Pat
     )?;
     // Notes keeps a second line: Enter moves to it.
     guest.keys(&["x", "ret", "o", "k"])?;
+    move_to(guest, &mut cursor, (20, 20))?;
     settle(guest)?;
     let isolated = disk.with_extension("desktop-isolated.ppm");
     capture(guest, &isolated)?;
     test_resize(guest, disk, &layout, &mut cursor, &clients)?;
+    test_hover(guest, disk, &layout, &mut cursor)?;
     guest.keys(&["esc"])?;
     let trace = guest.prompt(3)?;
     let closed = trace
@@ -478,6 +481,49 @@ fn test_resize(
     let restored = disk.with_extension("desktop-restored-window.ppm");
     capture(guest, &restored)?;
     check_clients(clients, &restored, layout)
+}
+
+/// Show that ordinary movement highlights exactly the row underneath the
+/// pointer, then clears the preview on leaving the client surface.
+fn test_hover(
+    guest: &mut Guest,
+    disk: &Path,
+    layout: &Layout,
+    cursor: &mut (i64, i64),
+) -> Result<()> {
+    let scale = layout.title / 12;
+    let (left, top) = layout.second;
+    let pixel = |x, y| (left + scale + x * scale, top + layout.title + y * scale);
+    for selected in [Some(0), Some(1), None] {
+        let destination = match selected {
+            Some(0) => pixel(60, 19),
+            Some(1) => pixel(60, 29),
+            _ => (left + 30 * scale, top + 2 * scale),
+        };
+        move_to(guest, cursor, destination)?;
+        settle(guest)?;
+        let capture_path = disk.with_extension(match selected {
+            Some(0) => "desktop-hover-first.ppm",
+            Some(1) => "desktop-hover-second.ppm",
+            _ => "desktop-hover-left.ppm",
+        });
+        capture(guest, &capture_path)?;
+        let color = |row| {
+            if selected == Some(row) {
+                NOTES_HOVER
+            } else {
+                CLIENT_BACKGROUNDS[1]
+            }
+        };
+        check(
+            &capture_path,
+            &[
+                (pixel(80, 19), color(0), "the first notes row"),
+                (pixel(80, 29), color(1), "the second notes row"),
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 /// Milestone 090: the console restarts a desktop server that faults twice,

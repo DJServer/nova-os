@@ -19,6 +19,8 @@ nova_user::entry!(main);
 
 const BACKGROUND: u32 = 0x80_30_50;
 const FOREGROUND: u32 = 0xff_e0_80;
+const HOVER_BACKGROUND: u32 = 0xa0_42_65;
+const LINE_HEIGHT: usize = 8;
 /// Rows of the bar drawn along the bottom edge while the window has focus.
 const FOCUS_BAR: usize = 2;
 /// The top row of each line of text: below the label, 10 rows apart.
@@ -27,8 +29,17 @@ const LINE_ROWS: [usize; nova_abi::notes::LINES] = [16, 26];
 struct NotesWindow {
     notes: Notes,
     focused: bool,
+    hovered_line: Option<usize>,
     /// The surface pixel of the last press.
     mark: Option<(usize, usize)>,
+}
+
+impl NotesWindow {
+    fn hover_line(&mut self, line: Option<usize>) -> bool {
+        let changed = self.hovered_line != line;
+        self.hovered_line = line;
+        changed
+    }
 }
 
 impl Application for NotesWindow {
@@ -36,7 +47,18 @@ impl Application for NotesWindow {
         match event {
             Event::Key(byte) => return self.notes.key(byte),
             Event::Focus(focused) => self.focused = focused,
-            Event::Press { x, y } => self.mark = Some((usize::from(x), usize::from(y))),
+            Event::Press { x, y } => {
+                self.hovered_line = None;
+                self.mark = Some((usize::from(x), usize::from(y)));
+            }
+            Event::Hover { x, y } => {
+                let (x, y) = (usize::from(x), usize::from(y));
+                let line = LINE_ROWS.iter().position(|&row| {
+                    (2..surface::WIDTH - 2).contains(&x) && (row..row + LINE_HEIGHT).contains(&y)
+                });
+                return self.hover_line(line);
+            }
+            Event::Leave => return self.hover_line(None),
             Event::Move { .. } | Event::Release { .. } => return false,
         }
         true
@@ -46,6 +68,9 @@ impl Application for NotesWindow {
         canvas.fill_rect(0, 0, surface::WIDTH, surface::HEIGHT, BACKGROUND);
         draw_text(canvas, 4, 4, 1, FOREGROUND, b"NOTES");
         for (index, &row) in LINE_ROWS.iter().enumerate() {
+            if self.hovered_line == Some(index) {
+                canvas.fill_rect(2, row, surface::WIDTH - 4, LINE_HEIGHT, HOVER_BACKGROUND);
+            }
             draw_text(canvas, 4, row, 1, FOREGROUND, self.notes.line(index));
         }
         if self.focused {
@@ -68,6 +93,7 @@ fn main(_: Args<'_>) -> u64 {
     window::run(&mut NotesWindow {
         notes: Notes::new(),
         focused: false,
+        hovered_line: None,
         mark: None,
     })
 }
