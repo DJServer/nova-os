@@ -12,13 +12,14 @@ const RETURN: u8 = b'\r';
 const BACKSPACE: u8 = 8;
 const DELETE: u8 = 0x7f;
 
-/// A note and its cursor, which is always at the end of the current line.
-/// Notes compare by their visible lines and cursor line.
+/// A fixed-size note and its insertion position.
+/// Notes compare by their visible lines and caret.
 #[derive(Clone, Debug, Default)]
 pub struct Notes {
     text: [[u8; COLUMNS]; LINES],
     lengths: [usize; LINES],
     line: usize,
+    column: usize,
 }
 
 impl Notes {
@@ -27,25 +28,50 @@ impl Notes {
             text: [[0; COLUMNS]; LINES],
             lengths: [0; LINES],
             line: 0,
+            column: 0,
         }
     }
 
-    /// Apply one key byte. Return whether the note changed.
+    /// Set the insertion position on an existing line, capped at its end.
+    /// Return whether the caret moved.
+    pub fn place_caret(&mut self, line: usize, column: usize) -> bool {
+        let Some(length) = self.lengths.get(line) else {
+            return false;
+        };
+        let column = column.min(*length);
+        let changed = self.caret() != (line, column);
+        self.line = line;
+        self.column = column;
+        changed
+    }
+
+    /// Apply a key to the current insertion position.
     ///
-    /// Printable bytes append to the current line while it has room. Enter
-    /// moves to the next line while there is one. Backspace deletes the last
-    /// character of the current line, or moves back to the end of the
-    /// previous line from an empty one.
+    /// Printable bytes insert while the line has room. Enter moves to the
+    /// end of the next line. Backspace deletes to the left of the caret or
+    /// moves back to the previous line from an empty one.
     pub fn key(&mut self, byte: u8) -> bool {
-        let length = &mut self.lengths[self.line];
+        let line = self.line;
+        let length = self.lengths[line];
+        let column = self.column;
         match byte {
-            b' '..=b'~' if *length < COLUMNS => {
-                self.text[self.line][*length] = byte;
-                *length += 1;
+            b' '..=b'~' if length < COLUMNS => {
+                self.text[line].copy_within(column..length, column + 1);
+                self.text[line][column] = byte;
+                self.lengths[line] += 1;
+                self.column += 1;
             }
-            ENTER | RETURN if self.line + 1 < LINES => self.line += 1,
-            BACKSPACE | DELETE if *length != 0 => *length -= 1,
-            BACKSPACE | DELETE if self.line != 0 => self.line -= 1,
+            ENTER | RETURN if line + 1 < LINES => {
+                return self.place_caret(line + 1, self.lengths[line + 1]);
+            }
+            BACKSPACE | DELETE if column != 0 => {
+                self.text[line].copy_within(column..length, column - 1);
+                self.lengths[line] -= 1;
+                self.column -= 1;
+            }
+            BACKSPACE | DELETE if length == 0 && line != 0 => {
+                return self.place_caret(line - 1, self.lengths[line - 1]);
+            }
             _ => return false,
         }
         true
@@ -60,11 +86,17 @@ impl Notes {
     pub fn current(&self) -> usize {
         self.line
     }
+
+    /// The line and insertion column.
+    pub fn caret(&self) -> (usize, usize) {
+        (self.line, self.column)
+    }
 }
 
 impl PartialEq for Notes {
     fn eq(&self, other: &Self) -> bool {
-        self.line == other.line && (0..LINES).all(|index| self.line(index) == other.line(index))
+        self.caret() == other.caret()
+            && (0..LINES).all(|index| self.line(index) == other.line(index))
     }
 }
 

@@ -58,3 +58,46 @@ fn other_bytes_change_nothing() {
     }
     assert_eq!(notes, typed(b"a"));
 }
+
+#[test]
+fn moving_the_caret_allows_insertion_and_backspace_inside_a_line() {
+    let mut notes = typed(b"hi\rok");
+    assert_eq!(notes.caret(), (1, 2));
+    let end = notes.clone();
+    assert!(notes.place_caret(1, 1));
+    assert_ne!(notes, end);
+    assert!(notes.key(b'x'));
+    assert_eq!(notes.line(1), b"oxk");
+    assert_eq!(notes.caret(), (1, 2));
+    assert!(notes.key(8));
+    assert_eq!(notes.line(1), b"ok");
+    assert_eq!(notes.caret(), (1, 1));
+    assert!(notes.place_caret(0, 0));
+    assert!(notes.key(b'a'));
+    assert_eq!(notes.line(0), b"ahi");
+}
+
+#[test]
+fn caret_clamps_to_the_line_and_preserves_fixed_row_boundaries() {
+    let mut notes = typed(b"first\nlast");
+    assert!(!notes.place_caret(1, usize::MAX));
+    assert!(!notes.place_caret(LINES, 0));
+    assert_eq!(notes.caret(), (1, 4));
+    assert!(notes.place_caret(1, 0));
+    assert!(!notes.key(8));
+    assert_eq!(notes.line(1), b"last");
+    assert!(notes.place_caret(0, 2));
+    assert!(notes.key(b'\r'));
+    assert_eq!(notes.caret(), (1, 4));
+}
+
+#[test]
+fn a_full_line_allows_deletion_and_replacement_at_the_caret() {
+    let mut notes = typed(&[b'a'; COLUMNS]);
+    assert!(notes.place_caret(0, 5));
+    assert!(!notes.key(b'z'));
+    assert!(notes.key(8));
+    assert!(notes.key(b'z'));
+    assert_eq!(notes.line(0), b"aaaazaaaaaaaaaa");
+    assert_eq!(notes.caret(), (0, 5));
+}

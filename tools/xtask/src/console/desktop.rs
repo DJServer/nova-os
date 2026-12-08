@@ -327,10 +327,10 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf, Pat
     wait_for(guest, " faulted\n")?;
     wait_for(guest, "Buffer release: ")?;
     // The desktop and the other client keep working. Press on the second
-    // client's surface pixel 60,30.
+    // client's surface below the editable rows at pixel 60,35.
     let second = (
         c + scale + 60 * scale + 1,
-        d + layout.title + 30 * scale + 1,
+        d + layout.title + 35 * scale + 1,
     );
     move_to(guest, &mut cursor, second)?;
     guest.send(b"mouse_button 1\nmouse_button 0\n")?;
@@ -341,7 +341,7 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf, Pat
             second.0, second.1
         ),
     )?;
-    wait_for(guest, "Desktop: window 2 surface press at 60,30\r\n")?;
+    wait_for(guest, "Desktop: window 2 surface press at 60,35\r\n")?;
     wait_for(
         guest,
         &format!("Desktop: release at {},{}\r\n", second.0, second.1),
@@ -354,6 +354,7 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf, Pat
     capture(guest, &isolated)?;
     test_resize(guest, disk, &layout, &mut cursor, &clients)?;
     test_hover(guest, disk, &layout, &mut cursor)?;
+    test_notes_editing(guest, disk, &layout, &mut cursor)?;
     guest.keys(&["esc"])?;
     let trace = guest.prompt(3)?;
     let closed = trace
@@ -400,9 +401,10 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf, Pat
     if !(1..=60).contains(&drag) {
         return Err(format!("the drag queued {drag} moves").into());
     }
-    if closed.matches("surface press at").count() != 2
-        || closed.matches("surface release at").count() != 2
-        || !closed.contains("Desktop: window 2 surface release at 60,30 after 0 moves")
+    if closed.matches("surface press at").count() != 3
+        || closed.matches("surface release at").count() != 3
+        || !closed.contains("Desktop: window 2 surface release at 60,35 after 0 moves")
+        || !closed.contains("Desktop: window 2 surface release at 10,27 after 0 moves")
     {
         return Err(format!(
             "the desktop routed other presses to a client. See {}",
@@ -524,6 +526,66 @@ fn test_hover(
         )?;
     }
     Ok(())
+}
+
+/// Place the caret between the two existing letters of "ok", insert x and
+/// remove it again. Captures prove that the trailing k survives both edits.
+fn test_notes_editing(
+    guest: &mut Guest,
+    disk: &Path,
+    layout: &Layout,
+    cursor: &mut (i64, i64),
+) -> Result<()> {
+    let scale = layout.title / 12;
+    let (left, top) = layout.second;
+    let pixel = |x, y| (left + scale + x * scale, top + layout.title + y * scale);
+    let (foreground, background) = (CLIENT_TEXT[1], CLIENT_BACKGROUNDS[1]);
+    move_to(guest, cursor, pixel(10, 27))?;
+    guest.send(b"mouse_button 1\nmouse_button 0\n")?;
+    wait_for(
+        guest,
+        "Desktop: window 2 surface release at 10,27 after 0 moves\r\n",
+    )?;
+    move_to(guest, cursor, (left + 30 * scale, top + 2 * scale))?;
+    settle(guest)?;
+    let placed = disk.with_extension("desktop-notes-caret.ppm");
+    capture(guest, &placed)?;
+    check(
+        &placed,
+        &[(pixel(9, 27), foreground, "the caret between o and k")],
+    )?;
+
+    guest.keys(&["x"])?;
+    settle(guest)?;
+    let inserted = disk.with_extension("desktop-notes-inserted.ppm");
+    capture(guest, &inserted)?;
+    check(
+        &inserted,
+        &[
+            (pixel(4, 29), foreground, "the leading o"),
+            (pixel(10, 26), background, "the top of the inserted x"),
+            (pixel(10, 28), foreground, "the inserted x"),
+            (pixel(15, 27), foreground, "the caret after inserting x"),
+            (pixel(16, 26), foreground, "the k shifted to the third cell"),
+        ],
+    )?;
+
+    guest.keys(&["backspace"])?;
+    settle(guest)?;
+    let deleted = disk.with_extension("desktop-notes-deleted.ppm");
+    capture(guest, &deleted)?;
+    check(
+        &deleted,
+        &[
+            (pixel(9, 27), foreground, "the returned caret"),
+            (
+                pixel(10, 26),
+                foreground,
+                "the k restored to the second cell",
+            ),
+            (pixel(16, 26), background, "the emptied third cell"),
+        ],
+    )
 }
 
 /// Milestone 090: the console restarts a desktop server that faults twice,
@@ -697,7 +759,7 @@ fn check_clients(clients: &Path, isolated: &Path, layout: &Layout) -> Result<()>
                 "the first client without focus",
             ),
             (
-                body(second, (60, 30)),
+                body(second, (60, 35)),
                 CLIENT_BACKGROUNDS[1],
                 "the second client before the press",
             ),
@@ -736,17 +798,17 @@ fn check_clients(clients: &Path, isolated: &Path, layout: &Layout) -> Result<()>
                 "the second client's focus bar after the press",
             ),
             (
-                body(second, (60, 30)),
+                body(second, (60, 35)),
                 CLIENT_TEXT[1],
                 "the mark of the press",
             ),
             (
-                body(second, (59, 29)),
+                body(second, (59, 34)),
                 CLIENT_TEXT[1],
                 "the corner of the mark, clear of the cursor",
             ),
             (
-                body(second, (62, 30)),
+                body(second, (62, 35)),
                 CLIENT_BACKGROUNDS[1],
                 "the edge of the mark",
             ),
