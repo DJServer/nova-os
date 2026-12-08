@@ -160,6 +160,8 @@ _start:
     je .Lqueue_task
     cmp rcx, {calls_mode}
     je .Lcalls_task
+    cmp rcx, {ipc_mode}
+    je .Lipc_task
     cmp dword ptr [rip + .Linitial_word], 0x13572468
     jne .Luser_failure
     cmp byte ptr [rip + .Ltask_byte], 0
@@ -799,6 +801,64 @@ _start:
     movq rcx, xmm1
     cmp rcx, rax
     jne .Luser_failure
+    int {user_exit}
+    jmp .Luser_failure
+
+// An IPC task runs on application processors. RDI holds its identifier.
+// An odd identifier is a client: it sends 1 to the rounds count and waits
+// for each value back incremented. An even one echoes every value it
+// receives plus one until a receive reports that the client exited, and
+// fails unless it echoed every round. Both exit with the marker XOR their
+// identifier in RAX.
+.Lipc_task:
+    CHECK_INITIAL_FP
+    mov r12, rdi
+    xor r13d, r13d
+    test r12d, 1
+    jz .Lipc_echo
+.Lipc_client:
+    inc r13
+    cmp r13, {ipc_rounds}
+    ja .Lipc_done
+    mov eax, {send}
+    mov edi, {send_handle}
+    mov rsi, r13
+    int {user_ipc}
+    cmp rax, {ok}
+    jne .Luser_failure
+    mov eax, {receive_wait}
+    mov edi, {reply_receive_handle}
+    int {user_ipc}
+    cmp rax, {ok}
+    jne .Luser_failure
+    lea rcx, [r13 + 1]
+    cmp rdx, rcx
+    jne .Luser_failure
+    jmp .Lipc_client
+.Lipc_echo:
+    mov eax, {receive_wait}
+    mov edi, {receive_handle}
+    int {user_ipc}
+    cmp rax, {closed}
+    je .Lipc_echo_closed
+    cmp rax, {ok}
+    jne .Luser_failure
+    inc r13
+    cmp rdx, r13
+    jne .Luser_failure
+    mov eax, {send}
+    mov edi, {reply_send_handle}
+    lea rsi, [rdx + 1]
+    int {user_ipc}
+    cmp rax, {ok}
+    jne .Luser_failure
+    jmp .Lipc_echo
+.Lipc_echo_closed:
+    cmp r13, {ipc_rounds}
+    jne .Luser_failure
+.Lipc_done:
+    movabs rax, {ipc_marker}
+    xor rax, r12
     int {user_exit}
     jmp .Luser_failure
 

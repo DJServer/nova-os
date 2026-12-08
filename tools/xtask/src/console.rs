@@ -72,6 +72,8 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
             verify_system_calls(&boot, count)
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
+            verify_ipc(&boot, count)
+                .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
         } else if boot.lines().any(|line| {
             line.starts_with("AP interrupts:")
                 || line.starts_with("Shared TLB:")
@@ -153,6 +155,7 @@ fn is_task_probe_line(line: &str) -> bool {
         || line.starts_with("AP user dispatch:")
         || line.starts_with("Run queue:")
         || line.starts_with("AP system calls:")
+        || line.starts_with("AP IPC:")
         || line.starts_with("AP task ")
 }
 
@@ -234,6 +237,50 @@ fn verify_system_calls(boot: &str, cpus: u32) -> Result<()> {
     }
     if !(1..cpus).contains(&used) {
         return Err(format!("system-call tasks ran on {used} APs").into());
+    }
+    Ok(())
+}
+
+/// The probe tasks form client and echo pairs that exchange sixteen rounds
+/// over one channel each; every task sends once per round. Every parked
+/// receive is woken once, and each echo task sees its client's exit.
+fn verify_ipc(boot: &str, cpus: u32) -> Result<()> {
+    let tasks = probe_tasks(cpus) & !1;
+    let pairs = tasks / 2;
+    let summary = serial_value(
+        boot,
+        &format!(
+            "AP IPC: {pairs} pairs exchanged {} messages on ",
+            16 * tasks
+        ),
+    )?;
+    let (used, rest) = summary
+        .split_once(" APs; ")
+        .ok_or_else(|| format!("unexpected AP IPC summary: {summary:?}"))?;
+    let (parks, rest) = rest
+        .split_once(" receives parked and ")
+        .ok_or("missing the parked IPC receives")?;
+    let (wakes, rest) = rest
+        .split_once(" woken, ")
+        .ok_or("missing the woken IPC receives")?;
+    let (remote, rest) = rest
+        .split_once(" on another CPU; ")
+        .ok_or("missing the remote IPC wakeups")?;
+    let expected = format!(
+        "{pairs} receivers saw the sender's exit; {} frames reclaimed.",
+        6 * tasks
+    );
+    if rest != expected {
+        return Err(format!("unexpected AP IPC ending: {rest:?}").into());
+    }
+    let (used, parks, wakes, remote) = (
+        used.parse::<u32>()?,
+        parks.parse::<u32>()?,
+        wakes.parse::<u32>()?,
+        remote.parse::<u32>()?,
+    );
+    if !(1..cpus).contains(&used) || parks == 0 || wakes != parks || remote > wakes {
+        return Err(format!("unexpected AP IPC scheduling: {summary:?}").into());
     }
     Ok(())
 }
@@ -371,6 +418,7 @@ pub fn test_cpu_scale(disk: &Path) -> Result<()> {
         check(verify_user_dispatch(&boot))?;
         check(verify_run_queue(&boot, count))?;
         check(verify_system_calls(&boot, count))?;
+        check(verify_ipc(&boot, count))?;
         let result = guest.command(b"cpus\r", 1)?;
         check(expect_ordered_lines(&result, &lines))?;
         verify_cpu_demo(&mut guest, &boot, 2)?;

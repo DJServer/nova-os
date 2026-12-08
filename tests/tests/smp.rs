@@ -10,8 +10,9 @@ use std::{
 use nova_abi::{
     ipc,
     smp::{
-        ApCall, AtomicCpuMask, ConsoleLine, CpuMask, CpuQueues, IdleSet, MAX_CPUS, Mailbox,
-        Residency, RunQueue, USER_CALLS_TEXT, USER_CALLS_TEXT_WORD, ap_call, user_protection_read,
+        ApCall, AtomicCpuMask, Channel, ChannelCall, ConsoleLine, CpuMask, CpuQueues, IdleSet,
+        MAX_CPUS, Mailbox, Residency, RunQueue, SpinLock, USER_CALLS_TEXT, USER_CALLS_TEXT_WORD,
+        ap_call, user_protection_read,
     },
     user,
 };
@@ -600,4 +601,249 @@ fn removal_races_with_stealing_without_duplicates() {
     });
     assert!(taken.iter().all(|count| count.load(Ordering::SeqCst) == 1));
     assert!(!queues.has_work());
+}
+
+mod channel {
+    use super::*;
+    use nova_abi::ipc::{CLOSED, DENIED, OK, RECEIVE, RECEIVE_WAIT, Reply, SEND};
+
+    const CLIENT: usize = 0;
+    const ECHO: usize = 1;
+
+    fn send(role: usize) -> u64 {
+        Channel::HANDLES[role].0
+    }
+
+    fn receive(role: usize) -> u64 {
+        Channel::HANDLES[role].1
+    }
+
+    fn done(reply: Reply, wake: bool) -> ChannelCall {
+        ChannelCall::Done { reply, wake }
+    }
+
+    #[test]
+    fn a_word_sent_first_is_received_without_waiting() {
+        let mut channel = Channel::new();
+        assert_eq!(
+            channel.call(CLIENT, SEND, send(CLIENT), 41),
+            done(Reply::status(OK), false)
+        );
+        assert_eq!(
+            channel.call(ECHO, RECEIVE_WAIT, receive(ECHO), 0),
+            done(
+                Reply {
+                    status: OK,
+                    value: 41
+                },
+                false
+            )
+        );
+        assert_eq!(
+            channel.call(ECHO, SEND, receive(ECHO), 1),
+            done(Reply::status(DENIED), false)
+        );
+        assert_eq!(
+            channel.call(CLIENT, RECEIVE, send(CLIENT), 0),
+            done(Reply::status(DENIED), false)
+        );
+    }
+
+    #[test]
+    fn a_reply_that_arrives_while_parking_is_queued_by_the_parker() {
+        let mut channel = Channel::new();
+        assert_eq!(
+            channel.call(ECHO, RECEIVE_WAIT, receive(ECHO), 0),
+            ChannelCall::Park
+        );
+        // The client sends before the echo task's CPU released it.
+        assert_eq!(
+            channel.call(CLIENT, SEND, send(CLIENT), 7),
+            done(Reply::status(OK), false)
+        );
+        assert!(channel.parked(ECHO));
+        assert_eq!(
+            channel.resume(ECHO),
+            Some(Reply {
+                status: OK,
+                value: 7
+            })
+        );
+        assert_eq!(channel.resume(ECHO), None);
+    }
+
+    #[test]
+    fn a_parked_receiver_is_queued_by_its_sender() {
+        let mut channel = Channel::new();
+        assert_eq!(
+            channel.call(CLIENT, RECEIVE_WAIT, receive(CLIENT), 0),
+            ChannelCall::Park
+        );
+        assert!(!channel.parked(CLIENT));
+        assert_eq!(
+            channel.call(ECHO, SEND, send(ECHO), 8),
+            done(Reply::status(OK), true)
+        );
+        assert_eq!(
+            channel.resume(CLIENT),
+            Some(Reply {
+                status: OK,
+                value: 8
+            })
+        );
+    }
+
+    #[test]
+    fn an_exit_revokes_both_sides_and_wakes_the_peer_with_closed() {
+        let mut channel = Channel::new();
+        assert_eq!(
+            channel.call(ECHO, RECEIVE_WAIT, receive(ECHO), 0),
+            ChannelCall::Park
+        );
+        assert!(!channel.parked(ECHO));
+        assert!(channel.close(CLIENT));
+        assert_eq!(channel.resume(ECHO), Some(Reply::status(CLOSED)));
+        assert_eq!(
+            channel.call(ECHO, SEND, send(ECHO), 1),
+            done(Reply::status(CLOSED), false)
+        );
+        assert_eq!(
+            channel.call(ECHO, RECEIVE_WAIT, receive(ECHO), 0),
+            done(Reply::status(CLOSED), false)
+        );
+        // A close while the peer is still parking leaves the reply for it.
+        let mut channel = Channel::new();
+        assert_eq!(
+            channel.call(CLIENT, RECEIVE_WAIT, receive(CLIENT), 0),
+            ChannelCall::Park
+        );
+        assert!(!channel.close(ECHO));
+        assert!(channel.parked(CLIENT));
+        assert_eq!(channel.resume(CLIENT), Some(Reply::status(CLOSED)));
+    }
+
+    /// Four CPUs run 64 client and echo pairs. Each slice is one call. A CPU
+    /// takes a task from its queue or steals, serves the call under the
+    /// channel lock, parks or requeues the task, and queues any task it
+    /// woke on its own queue. Every client gets each reply exactly once and
+    /// every echo task ends with CLOSED.
+    #[test]
+    fn concurrent_cpus_exchange_messages_without_lost_wakeups() {
+        const PAIRS: usize = 64;
+        const ROUNDS: u64 = 200;
+        const CPUS: usize = 4;
+        #[derive(Clone, Copy, Default)]
+        struct Task {
+            // Client: the next value to send, and whether it awaits a reply.
+            // Echo: the value to send back, if any.
+            value: u64,
+            awaiting: bool,
+            pending: Option<u64>,
+            done: bool,
+        }
+        let channels: Vec<SpinLock<Channel>> =
+            (0..PAIRS).map(|_| SpinLock::new(Channel::new())).collect();
+        let tasks: Vec<SpinLock<Task>> = (0..2 * PAIRS)
+            .map(|id| {
+                SpinLock::new(Task {
+                    value: if id % 2 == 0 { 1 } else { 0 },
+                    ..Task::default()
+                })
+            })
+            .collect();
+        let queues = CpuQueues::<{ 2 * PAIRS }>::new();
+        for id in 0..2 * PAIRS {
+            queues.push(id % CPUS, id);
+        }
+        let finished = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for cpu in 0..CPUS {
+                let (channels, tasks, queues, finished) = (&channels, &tasks, &queues, &finished);
+                scope.spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while finished.load(Ordering::SeqCst) < 2 * PAIRS {
+                        assert!(Instant::now() < deadline, "a wakeup was lost");
+                        let Some((id, _)) = queues.take(cpu) else {
+                            thread::yield_now();
+                            continue;
+                        };
+                        let (pair, role) = (id / 2, id % 2);
+                        // The task lock stands for execution ownership.
+                        let outcome = tasks[id].with(|task| {
+                            assert!(!task.done);
+                            channels[pair].with(|channel| {
+                                if let Some(reply) = channel.resume(role) {
+                                    task.pending = Some(reply.value);
+                                    if reply.status == CLOSED {
+                                        assert_eq!(role, ECHO);
+                                        task.done = true;
+                                        return (None, channel.close(role));
+                                    }
+                                }
+                                let call = if role == CLIENT {
+                                    if let Some(value) = task.pending.take() {
+                                        assert_eq!(value, task.value + 1, "wrong reply");
+                                        task.awaiting = false;
+                                        task.value += 1;
+                                    }
+                                    if task.value > ROUNDS {
+                                        task.done = true;
+                                        return (None, channel.close(role));
+                                    }
+                                    if task.awaiting {
+                                        channel.call(role, RECEIVE_WAIT, receive(role), 0)
+                                    } else {
+                                        task.awaiting = true;
+                                        channel.call(role, SEND, send(role), task.value)
+                                    }
+                                } else if let Some(value) = task.pending.take() {
+                                    channel.call(role, SEND, send(role), value + 1)
+                                } else {
+                                    channel.call(role, RECEIVE_WAIT, receive(role), 0)
+                                };
+                                (Some(call), false)
+                            })
+                        });
+                        let (call, woke_on_close) = outcome;
+                        let peer = id ^ 1;
+                        match call {
+                            None => {
+                                finished.fetch_add(1, Ordering::SeqCst);
+                                if woke_on_close {
+                                    queues.push(cpu, peer);
+                                }
+                            }
+                            Some(ChannelCall::Done { reply, wake }) => {
+                                assert_eq!(reply.status, OK);
+                                if role == CLIENT && reply.value != 0 {
+                                    // A receive answered at once.
+                                    tasks[id].with(|task| task.pending = Some(reply.value));
+                                } else if role == ECHO && reply.value != 0 {
+                                    tasks[id].with(|task| task.pending = Some(reply.value));
+                                }
+                                queues.push(cpu, id);
+                                if wake {
+                                    queues.push(cpu, peer);
+                                }
+                            }
+                            Some(ChannelCall::Park) => {
+                                if channels[pair].with(|channel| channel.parked(role)) {
+                                    queues.push(cpu, id);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        for (id, task) in tasks.iter().enumerate() {
+            task.with(|task| {
+                assert!(task.done);
+                if id % 2 == CLIENT {
+                    assert_eq!(task.value, ROUNDS + 1);
+                }
+            });
+        }
+        assert!(!queues.has_work());
+    }
 }

@@ -200,9 +200,18 @@ pub(super) unsafe fn command(
     match operation {
         PING => cpu as u64,
         // SAFETY: The caller's contract covers the start.
-        RUN => unsafe { slices::start(TASK, cpu, kernel_root, lapic, None) },
+        RUN => unsafe { slices::start(TASK, cpu, kernel_root, lapic, None, |_, _| ()) },
         // SAFETY: The caller's contract covers the start.
-        RUN_TIMED => unsafe { slices::start(TASK, cpu, kernel_root, lapic, Some(PREEMPT_TICKS)) },
+        RUN_TIMED => unsafe {
+            slices::start(
+                TASK,
+                cpu,
+                kernel_root,
+                lapic,
+                Some(PREEMPT_TICKS),
+                |_, _| (),
+            )
+        },
         _ => REJECTED,
     }
 }

@@ -807,3 +807,213 @@ impl<const SLOTS: usize> Default for CpuQueues<SLOTS> {
         Self::new()
     }
 }
+
+/// A spin lock that owns its data. Callers keep interrupts masked while
+/// they hold it, and no interrupt handler takes it.
+pub struct SpinLock<T> {
+    locked: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: The lock grants one CPU at a time exclusive access to the data.
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+
+impl<T> SpinLock<T> {
+    pub const fn new(data: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    pub fn with<R>(&self, access: impl FnOnce(&mut T) -> R) -> R {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: The lock grants exclusive access until it is released.
+        let result = access(unsafe { &mut *self.data.get() });
+        self.locked.store(false, Ordering::Release);
+        result
+    }
+}
+
+/// Startup mode in RCX that selects the first user program's IPC task. RDI
+/// holds the task's identifier. Odd identifiers are clients and even ones
+/// echo servers of the client below them.
+pub const USER_IPC_MODE: u64 = 0x4950;
+/// A finished IPC task exits with this value XOR its identifier in RAX.
+pub const USER_IPC_MARKER: u64 = 0x4e4f_5641_4950_0000;
+/// Messages each client sends and expects back incremented.
+pub const USER_IPC_ROUNDS: u64 = 16;
+
+/// What the AP that serves an IPC call does with the caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelCall {
+    /// Return this reply and keep the caller runnable. If the peer was
+    /// parked, it is now ready and the server queues it.
+    Done {
+        reply: crate::ipc::Reply,
+        wake: bool,
+    },
+    /// The receive must wait. The caller leaves the run queues; after it
+    /// releases execution, its server calls [`Channel::parked`].
+    Park,
+}
+
+/// A receiver's wait on its channel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Wait {
+    None,
+    /// The receive is waiting, and the CPU that took it still owns the task.
+    Parking,
+    /// The receiver released the task, and it is out of every queue.
+    Parked,
+    /// A reply arrived while the receiver still owned the task. Its server
+    /// queues it.
+    Woken(crate::ipc::Reply),
+    /// The task is queued, or about to be, with this reply to deliver.
+    Ready(crate::ipc::Reply),
+}
+
+/// Two tasks connected by two one-word mailboxes: role 0 sends on mailbox 0
+/// and receives on mailbox 1, and role 1 the reverse. A receive on an empty
+/// mailbox parks the task off the run queues until a send or the sender's
+/// exit wakes it. Every call runs under the channel's lock, on whichever
+/// CPU runs the caller.
+///
+/// A parked task is handed between CPUs without a lost or doubled wakeup.
+/// The CPU that takes the receive marks it parking while it still owns the
+/// task, releases the task, then calls [`Channel::parked`]. A sender that
+/// finds the wait parking leaves the reply for that call, which then queues
+/// the task. A sender that finds it parked queues the task itself. The CPU
+/// that next runs the task takes the reply with [`Channel::resume`].
+pub struct Channel {
+    mailboxes: [crate::ipc::Mailbox; 2],
+    waits: [Wait; 2],
+}
+
+impl Channel {
+    /// The handles of each role: its send handle, then its receive handle.
+    pub const HANDLES: [(u64, u64); 2] = [
+        (crate::user::SEND_HANDLE, crate::user::REPLY_RECEIVE_HANDLE),
+        (crate::user::REPLY_SEND_HANDLE, crate::user::RECEIVE_HANDLE),
+    ];
+
+    pub const fn new() -> Self {
+        Self {
+            mailboxes: [crate::ipc::Mailbox::new(), crate::ipc::Mailbox::new()],
+            waits: [Wait::None; 2],
+        }
+    }
+
+    /// Serve an IPC call by the task in `role`, which its CPU still owns.
+    pub fn call(&mut self, role: usize, operation: u64, handle: u64, value: u64) -> ChannelCall {
+        use crate::ipc::{Capability, EMPTY, RECEIVE, RECEIVE_WAIT, Right, SEND};
+        assert_eq!(self.waits[role], Wait::None, "a waiting task made a call");
+        let (send, receive) = Self::HANDLES[role];
+        let (capability, mailbox) = if handle == receive {
+            (
+                Capability {
+                    handle,
+                    right: Right::Receive,
+                },
+                1 - role,
+            )
+        } else {
+            (
+                Capability {
+                    handle: send,
+                    right: Right::Send,
+                },
+                role,
+            )
+        };
+        let reply = self.mailboxes[mailbox].call(capability, operation, handle, value);
+        if operation == RECEIVE_WAIT && handle == receive && reply.status == EMPTY {
+            self.waits[role] = Wait::Parking;
+            return ChannelCall::Park;
+        }
+        let delivered = operation == SEND && handle == send && reply.status == crate::ipc::OK;
+        let wake = delivered
+            && self.deliver(1 - role, |mailboxes| {
+                mailboxes[role].call(
+                    Capability {
+                        handle: Self::HANDLES[1 - role].1,
+                        right: Right::Receive,
+                    },
+                    RECEIVE,
+                    Self::HANDLES[1 - role].1,
+                    0,
+                )
+            });
+        ChannelCall::Done { reply, wake }
+    }
+
+    /// After releasing a parking task, learn whether it was woken meanwhile.
+    /// Returns true if its server must queue it now.
+    pub fn parked(&mut self, role: usize) -> bool {
+        match self.waits[role] {
+            Wait::Parking => {
+                self.waits[role] = Wait::Parked;
+                false
+            }
+            Wait::Woken(reply) => {
+                self.waits[role] = Wait::Ready(reply);
+                true
+            }
+            wait => panic!("unexpected wait {wait:?} after parking"),
+        }
+    }
+
+    /// Before a task's next slice, take the reply that woke it, if any.
+    pub fn resume(&mut self, role: usize) -> Option<crate::ipc::Reply> {
+        match self.waits[role] {
+            Wait::Ready(reply) => {
+                self.waits[role] = Wait::None;
+                Some(reply)
+            }
+            Wait::None => None,
+            wait => panic!("a waiting task was scheduled: {wait:?}"),
+        }
+    }
+
+    /// The task in `role` exits: revoke both of its mailbox sides. Returns
+    /// true if this woke a parked peer, which the caller must queue.
+    pub fn close(&mut self, role: usize) -> bool {
+        use crate::ipc::Right;
+        self.mailboxes[role].close(Right::Send);
+        self.mailboxes[1 - role].close(Right::Receive);
+        self.waits[role] = Wait::None;
+        self.deliver(1 - role, |_| crate::ipc::Reply::status(crate::ipc::CLOSED))
+    }
+
+    /// Give a waiting receiver its reply. Returns true if its server must
+    /// queue it now.
+    fn deliver(
+        &mut self,
+        role: usize,
+        reply: impl FnOnce(&mut [crate::ipc::Mailbox; 2]) -> crate::ipc::Reply,
+    ) -> bool {
+        match self.waits[role] {
+            Wait::Parking => {
+                self.waits[role] = Wait::Woken(reply(&mut self.mailboxes));
+                false
+            }
+            Wait::Parked => {
+                self.waits[role] = Wait::Ready(reply(&mut self.mailboxes));
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Default for Channel {
+    fn default() -> Self {
+        Self::new()
+    }
+}

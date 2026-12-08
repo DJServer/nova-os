@@ -11,17 +11,23 @@
 //! The AP that ran a slice also settles the system call that ended it, while
 //! it still owns the task. It serves yields and denials itself and hands
 //! console writes to the BSP through a second queue. See ADR 0082.
+//!
+//! In an IPC batch, each client and echo task pair shares a channel. The AP
+//! that runs a task serves its IPC calls under the channel's lock. A receive
+//! that must wait parks the task off the queues, and the send or exit that
+//! answers it queues the task on the serving AP's queue. See ADR 0110.
 
 use core::{
     fmt::Write,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use nova_abi::{
     FrameAllocator,
     smp::{
-        ApCall, CpuMask, CpuQueues, IdleSet, RunQueue, USER_QUEUE_MARKER, USER_QUEUE_MODE, ap_call,
+        ApCall, Channel, ChannelCall, CpuMask, CpuQueues, IdleSet, RunQueue, SpinLock,
+        USER_IPC_MODE, USER_QUEUE_MARKER, USER_QUEUE_MODE, ap_call,
     },
-    user::{EXIT_VECTOR, STACK_TOP, TASK_OK},
+    user::{EXIT_VECTOR, IPC_VECTOR, STACK_TOP, TASK_OK},
 };
 use nova_hal::x86::{
     Register, UserContext,
@@ -69,6 +75,22 @@ static DENIALS: AtomicUsize = AtomicUsize::new(0);
 // Tasks an AP took from another CPU's queue. Each steal happens before the
 // stolen task's final FINISHED increment.
 static STEALS: AtomicUsize = AtomicUsize::new(0);
+// The startup mode of the current batch. The BSP sets it while every AP is
+// idle with empty queues, before it queues the batch.
+static MODE: AtomicU64 = AtomicU64::new(0);
+/// The channel of each IPC pair. Any CPU that runs one of the pair's tasks
+/// takes its lock with interrupts masked.
+static CHANNELS: [SpinLock<Channel>; MAX_TASKS / 2] =
+    [const { SpinLock::new(Channel::new()) }; MAX_TASKS / 2];
+// IPC outcomes of the current batch, counted before the counting task's
+// final FINISHED increment like the other outcomes.
+static MESSAGES: AtomicUsize = AtomicUsize::new(0);
+static PARKS: AtomicUsize = AtomicUsize::new(0);
+static WAKES: AtomicUsize = AtomicUsize::new(0);
+static REMOTE_WAKES: AtomicUsize = AtomicUsize::new(0);
+static CLOSED_SEEN: AtomicUsize = AtomicUsize::new(0);
+/// The CPU slot on which each task last parked.
+static PARKED_ON: [AtomicUsize; slices::TASKS] = [const { AtomicUsize::new(0) }; slices::TASKS];
 // A batch that did not finish cleanly keeps its table entries and frames.
 // Later batches then skip. Only the BSP accesses it.
 static KEPT: AtomicBool = AtomicBool::new(false);
@@ -87,6 +109,21 @@ pub(super) struct Outcomes {
     pub denials: usize,
     /// Tasks taken from another CPU's queue.
     pub steals: usize,
+    pub ipc: IpcOutcomes,
+}
+
+/// Counted IPC outcomes of a finished batch.
+pub(super) struct IpcOutcomes {
+    /// Words delivered by sends.
+    pub messages: usize,
+    /// Receives that parked their task.
+    pub parks: usize,
+    /// Parked tasks queued again, and those queued by another CPU than the
+    /// one they parked on.
+    pub wakes: usize,
+    pub remote_wakes: usize,
+    /// Receives answered with CLOSED after the peer exited.
+    pub closed: usize,
 }
 
 impl Batch {
@@ -109,7 +146,12 @@ pub(super) fn launch(
         return Err("earlier tasks are still reserved");
     }
     assert!(!QUEUES.has_work() && SERVICE.is_empty());
-    let count = (ap.count + 1).min(MAX_TASKS);
+    let ipc = mode == USER_IPC_MODE;
+    let mut count = (ap.count + 1).min(MAX_TASKS);
+    if ipc {
+        // IPC tasks come in client and echo pairs.
+        count &= !1;
+    }
     let mut spaces: [Option<TaskAddressSpace>; MAX_TASKS] = [const { None }; MAX_TASKS];
     for space in &mut spaces[..count] {
         match template.allocate(allocator, window) {
@@ -129,6 +171,13 @@ pub(super) fn launch(
     YIELDS.store(0, Ordering::Relaxed);
     DENIALS.store(0, Ordering::Relaxed);
     STEALS.store(0, Ordering::Relaxed);
+    MODE.store(mode, Ordering::Relaxed);
+    for counter in [&MESSAGES, &PARKS, &WAKES, &REMOTE_WAKES, &CLOSED_SEEN] {
+        counter.store(0, Ordering::Relaxed);
+    }
+    for channel in &CHANNELS {
+        channel.with(|channel| *channel = Channel::new());
+    }
     for (offset, space) in spaces.iter_mut().filter_map(Option::take).enumerate() {
         let id = FIRST + offset;
         let context = UserContext::initial(space.entry, STACK_TOP, id as u64, 0)
@@ -197,6 +246,13 @@ pub(super) fn wait(
         yields: YIELDS.load(Ordering::Relaxed),
         denials: DENIALS.load(Ordering::Relaxed),
         steals: STEALS.load(Ordering::Relaxed),
+        ipc: IpcOutcomes {
+            messages: MESSAGES.load(Ordering::Relaxed),
+            parks: PARKS.load(Ordering::Relaxed),
+            wakes: WAKES.load(Ordering::Relaxed),
+            remote_wakes: REMOTE_WAKES.load(Ordering::Relaxed),
+            closed: CLOSED_SEEN.load(Ordering::Relaxed),
+        },
     })
 }
 
@@ -337,17 +393,80 @@ pub(super) fn has_work() -> bool {
     QUEUES.has_work()
 }
 
-/// What happens to a task after its slice.
+/// What happens to a task after its slice. `wake` asks the AP to queue the
+/// task's IPC peer, which the call made ready.
 enum Next {
-    Run,
+    Run { wake: bool },
+    Park,
     Forward,
-    Exit,
+    Exit { wake: bool },
     Fail,
+}
+
+/// An IPC task's channel and role: odd identifiers are clients, role 0.
+fn channel(id: usize) -> (&'static SpinLock<Channel>, usize) {
+    let index = id - FIRST;
+    (&CHANNELS[index / 2], index % 2)
+}
+
+fn peer(id: usize) -> usize {
+    FIRST + ((id - FIRST) ^ 1)
+}
+
+fn ipc_batch() -> bool {
+    MODE.load(Ordering::Relaxed) == USER_IPC_MODE
+}
+
+/// Before a slice, deliver the reply that woke a parked IPC task.
+pub(super) fn prepare(id: usize, context: &mut UserContext) {
+    if !ipc_batch() {
+        return;
+    }
+    let (channel, role) = channel(id);
+    if let Some(reply) = channel.with(|channel| channel.resume(role)) {
+        if reply.status == nova_abi::ipc::CLOSED {
+            CLOSED_SEEN.fetch_add(1, Ordering::Relaxed);
+        }
+        context.set_ipc_reply(reply);
+    }
+}
+
+/// Serve an IPC task's call on its channel while this AP owns the task.
+fn decide_ipc(task: &mut Suspended<'_>, id: usize) -> Option<Next> {
+    let (channel, role) = channel(id);
+    if task.stop.vector == EXIT_VECTOR {
+        return Some(Next::Exit {
+            wake: channel.with(|channel| channel.close(role)),
+        });
+    }
+    if task.stop.vector != IPC_VECTOR {
+        return None;
+    }
+    let operation = task.context.operation();
+    let (handle, value) = task.context.arguments();
+    Some(
+        match channel.with(|channel| channel.call(role, operation, handle, value)) {
+            ChannelCall::Done { reply, wake } => {
+                if operation == nova_abi::ipc::SEND && reply.status == nova_abi::ipc::OK {
+                    MESSAGES.fetch_add(1, Ordering::Relaxed);
+                }
+                if reply.status == nova_abi::ipc::CLOSED {
+                    CLOSED_SEEN.fetch_add(1, Ordering::Relaxed);
+                }
+                task.context.set_ipc_reply(reply);
+                Next::Run { wake }
+            }
+            ChannelCall::Park => {
+                PARKS.fetch_add(1, Ordering::Relaxed);
+                Next::Park
+            }
+        },
+    )
 }
 
 /// Decide a slice's outcome as the task's execution owner. A call the AP
 /// serves itself gets its status here.
-fn decide(task: Suspended<'_>) -> Next {
+fn decide(mut task: Suspended<'_>, id: usize) -> Next {
     // The timer preempts a slice. A producer may also take this CPU from the
     // idle set just before the CPU finds the work itself, so its wake IPI can
     // arrive during a slice. The trap entry already acknowledged either.
@@ -356,21 +475,26 @@ fn decide(task: Suspended<'_>) -> Next {
         .any(|&vector| task.stop.vector == u64::from(vector))
     {
         INTERRUPTED.fetch_add(1, Ordering::Relaxed);
-        return Next::Run;
+        return Next::Run { wake: false };
+    }
+    if ipc_batch()
+        && let Some(next) = decide_ipc(&mut task, id)
+    {
+        return next;
     }
     match ap_call(task.stop.vector, task.context.operation()) {
         Some(ApCall::Yield) => {
             task.context.set_status(TASK_OK);
             YIELDS.fetch_add(1, Ordering::Relaxed);
-            Next::Run
+            Next::Run { wake: false }
         }
         Some(ApCall::Deny(status)) => {
             task.context.set_status(status);
             DENIALS.fetch_add(1, Ordering::Relaxed);
-            Next::Run
+            Next::Run { wake: false }
         }
         Some(ApCall::Forward) => Next::Forward,
-        Some(ApCall::Exit) => Next::Exit,
+        Some(ApCall::Exit) => Next::Exit { wake: false },
         None => Next::Fail,
     }
 }
@@ -383,17 +507,51 @@ fn decide(task: Suspended<'_>) -> Next {
 /// after `slices::suspend`, with its local APIC mapped.
 pub(super) unsafe fn settle(id: usize, cpu: usize) {
     // SAFETY: The caller's contract is `depart`'s.
-    match unsafe { slices::depart(id, cpu, decide) } {
-        Some(Next::Run) => {
-            if QUEUES.push(cpu, id) > 1 {
-                // SAFETY: Each CPU owns its own ICR. This ready AP confirmed
-                // its local APIC mode and runs on the bootstrap root.
-                unsafe { super::this_apic().with_sender(|sender| wake_idle(sender, 1)) };
+    match unsafe { slices::depart(id, cpu, |task| decide(task, id)) } {
+        Some(Next::Run { wake }) => {
+            QUEUES.push(cpu, id);
+            if wake {
+                queue_woken(peer(id), cpu);
+            }
+            share_surplus(cpu);
+        }
+        Some(Next::Park) => {
+            PARKED_ON[id].store(cpu, Ordering::Relaxed);
+            let (channel, role) = channel(id);
+            // A reply that arrived while this AP still owned the task left
+            // it ready, and this AP queues it.
+            if channel.with(|channel| channel.parked(role)) {
+                queue_woken(id, cpu);
+                share_surplus(cpu);
             }
         }
         Some(Next::Forward) => assert!(SERVICE.push(id as u8)),
-        Some(Next::Exit) => finish(false),
+        Some(Next::Exit { wake }) => {
+            if wake {
+                queue_woken(peer(id), cpu);
+                share_surplus(cpu);
+            }
+            finish(false);
+        }
         Some(Next::Fail) | None => finish(true),
+    }
+}
+
+/// Queue a parked task that a call on AP `cpu` made ready.
+fn queue_woken(id: usize, cpu: usize) {
+    WAKES.fetch_add(1, Ordering::Relaxed);
+    if PARKED_ON[id].load(Ordering::Relaxed) != cpu {
+        REMOTE_WAKES.fetch_add(1, Ordering::Relaxed);
+    }
+    QUEUES.push(cpu, id);
+}
+
+/// Wake an idle CPU to steal if AP `cpu`'s queue holds more than one task.
+fn share_surplus(cpu: usize) {
+    if QUEUES.len(cpu) > 1 {
+        // SAFETY: Each CPU owns its own ICR. This ready AP confirmed its
+        // local APIC mode and runs on the bootstrap root.
+        unsafe { super::this_apic().with_sender(|sender| wake_idle(sender, 1)) };
     }
 }
 

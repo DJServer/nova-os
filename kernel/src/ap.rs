@@ -16,12 +16,14 @@ use nova_hal::x86::{
 use crate::paging::{AP_STACK_ADDRESS, FrameWindow, LOCAL_APIC_ADDRESS};
 
 mod call_probe;
+mod ipc_probe;
 mod queue_probe;
 mod residency_probe;
 mod shootdown;
 mod slices;
 mod user_probe;
 pub(crate) use call_probe::verify as verify_system_calls;
+pub(crate) use ipc_probe::verify as verify_ipc;
 pub(crate) use queue_probe::verify as verify_run_queue;
 pub(crate) use residency_probe::verify as verify_task_residency;
 pub(crate) use user_probe::verify as verify_user_dispatch;
@@ -543,6 +545,7 @@ unsafe fn serve(slot: *mut Slot) -> ! {
                     launch.root,
                     &lapic,
                     Some(user_probe::PREEMPT_TICKS),
+                    queue_probe::prepare,
                 )
             };
             // This AP never claimed the refused task.

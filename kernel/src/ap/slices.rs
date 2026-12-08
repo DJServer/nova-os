@@ -124,7 +124,9 @@ pub(super) unsafe fn edit<T>(
     result
 }
 
-/// Start a slice of task `id` on this AP, or refuse it.
+/// Start a slice of task `id` on this AP, or refuse it. Once this AP owns
+/// the task, `prepare` may change its context, for example to deliver the
+/// reply that woke it.
 ///
 /// # Safety
 /// The entry is published and stays so until the task is retired. Call on
@@ -136,6 +138,7 @@ pub(super) unsafe fn start(
     kernel_root: u64,
     lapic: &lapic::LocalApic,
     preempt: Option<u32>,
+    prepare: impl FnOnce(usize, &mut UserContext),
 ) -> u64 {
     let task = entry(id);
     // SAFETY: The caller confirmed publication.
@@ -155,6 +158,7 @@ pub(super) unsafe fn start(
         if (*task).slices == (*task).finish_on {
             (*task).context.set_register(Register::High(11), 1);
         }
+        prepare(id, &mut (*task).context);
         (*task).context
     };
     match preempt {

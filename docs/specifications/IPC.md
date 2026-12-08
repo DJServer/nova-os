@@ -14,6 +14,10 @@ After a service stops, its client can request one replacement. This resets that 
 
 The interface passes values in registers and uses fixed kernel storage on the bootstrap CPU. See [the register protocol](ABI.md) and [ADR 0010](../adr/0010-capability-mailbox.md).
 
+## Application-processor channels
+
+The AP probe tasks of an IPC batch use the same operations, handles and statuses without the BSP ([ADR 0110](../adr/0110-ap-ipc.md)). Each client and echo task pair shares one channel of two one-word mailboxes. The client sends on 0x10 and receives on 0x40, and the echo task receives on 0x20 and sends on 0x30. The AP that runs the caller serves each call under the channel's lock. A receive-wait on an empty open mailbox parks the task off every run queue. The peer's next successful send consumes the word into the parked receive's result, and the peer's exit completes it with Closed. The CPU that served that send or exit queues the receiver on its own run queue, unless the receiver's own CPU is still releasing it, in which case that CPU queues it. A task's exit closes its send side and its receive side.
+
 ## Supervised worker grants
 
 `init` grants a pending worker a request and reply mailbox. Only `init` may send a request or read a reply. Only the selected worker may read the request or send the reply. The kernel checks both caller identity and endpoint direction. A third task and a caller with an expired handle receive Denied before a mailbox changes. Each mailbox holds at most one word. Managed receive-wait consumes a queued word or reports closure immediately, and returns Would block on an empty open mailbox.
