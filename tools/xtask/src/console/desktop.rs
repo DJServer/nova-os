@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use nova_abi::desktop::{self, Control, Desktop, Rect};
+use nova_abi::desktop::{self, App, Control, Desktop, Rect};
 
 use super::{Guest, SHELL_PROMPT};
 use crate::{Result, release};
@@ -170,6 +170,8 @@ pub fn test(disk: &Path) -> Result<()> {
     test_restart(&mut guest)?;
     guest.deadline = std::time::Instant::now() + Duration::from_secs(60);
     test_window_controls(&mut guest, disk)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(60);
+    test_launcher(&mut guest, disk)?;
     type_line(&mut guest, "halt")?;
     guest.exit(59)?;
     check_clients(&clients, &isolated, &layout)?;
@@ -906,6 +908,211 @@ fn test_window_controls(guest: &mut Guest, disk: &Path) -> Result<()> {
     guest.prompt(6)?;
     println!(
         "Desktop window controls: verified minimize, focus, maximize, restore, close and relaunch."
+    );
+    Ok(())
+}
+
+fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
+    type_line(guest, "run desktop")?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 9)?;
+    let layout = parse_layout(
+        trace
+            .rsplit_once("Starting desktop.")
+            .ok_or("missing desktop run")?
+            .1,
+    )?;
+    let scale = layout.title / 12;
+    let (width, height) = layout.screen;
+    let mut model = Desktop::new(desktop::geometry(
+        width as usize,
+        height as usize,
+        scale as usize,
+    ))
+    .ok_or("invalid desktop geometry")?;
+    model.enable_notes();
+    let center = |rect: Rect| {
+        (
+            (rect.x + rect.width / 2) as i64,
+            (rect.y + rect.height / 2) as i64,
+        )
+    };
+    let button = center(model.launcher_button());
+    let mut cursor = layout.cursor;
+    let third = model.window(2).frame;
+    let pixel = |(left, top): (i64, i64), x: i64, y: i64| {
+        (left + (1 + x) * scale, top + layout.title + y * scale)
+    };
+    let origin = (third.x as i64, third.y as i64);
+    let first_sample = pixel(layout.first, 80, 20);
+    let original_note = pixel(layout.second, 4, 16);
+    let third_ink = pixel(origin, 4, 18);
+    let gap = (
+        origin.0 + third.width as i64 / 2,
+        origin.1 + third.height as i64 - 4 * scale,
+    );
+    let task = model.task_button(2);
+    let task_sample = (task.x as i64 + scale, task.y as i64 + scale);
+    for window in 1..=2 {
+        wait_for(guest, &format!("Desktop: window {window} frame 1\r\n"))?;
+    }
+
+    click_at(guest, &mut cursor, button)?;
+    wait_for(guest, "Desktop: launcher opened\r\n")?;
+    let choice = model.launcher_item(App::Notes);
+    let item_sample = (choice.x as i64 + scale, choice.y as i64 + scale);
+    let menu = disk.with_extension("desktop-launcher-menu.ppm");
+    capture(guest, &menu)?;
+    check(
+        &menu,
+        &[(
+            item_sample,
+            [0x32, 0x44, 0x58],
+            "the enabled Notes menu entry",
+        )],
+    )?;
+    guest.keys(&["esc"])?;
+    wait_for(guest, "Desktop: launcher dismissed\r\n")?;
+    guest.keys(&["h"])?;
+    wait_for(guest, "Desktop: window 2 frame 2\r\n")?;
+
+    click_at(guest, &mut cursor, button)?;
+    guest.prompt_text("Desktop: launcher opened\r\n", 2)?;
+    click_at(guest, &mut cursor, center(choice))?;
+    wait_for(guest, "Desktop: window 3 opened\r\n")?;
+    wait_for(guest, "Task spawn: id=4 executable=3 ")?;
+    wait_for(guest, "Desktop: window 3 frame 1\r\n")?;
+    let three = disk.with_extension("desktop-launcher-three.ppm");
+    capture(guest, &three)?;
+    check(
+        &three,
+        &[
+            (first_sample, CLIENT_BACKGROUNDS[0], "the original demo"),
+            (original_note, CLIENT_TEXT[1], "the original note"),
+            (third_ink, CLIENT_BACKGROUNDS[1], "the new blank note"),
+        ],
+    )?;
+    guest.keys(&["x"])?;
+    wait_for(guest, "Desktop: window 3 frame 2\r\n")?;
+    capture(guest, &three)?;
+    check(
+        &three,
+        &[(third_ink, CLIENT_TEXT[1], "typed text in the new note")],
+    )?;
+
+    // A full launcher stays open and starts no task.
+    click_at(guest, &mut cursor, button)?;
+    guest.prompt_text("Desktop: launcher opened\r\n", 3)?;
+    let full = disk.with_extension("desktop-launcher-full.ppm");
+    capture(guest, &full)?;
+    let row_height = choice.height as i64;
+    let full_item_sample = (item_sample.0, item_sample.1 - row_height);
+    check(
+        &full,
+        &[(
+            full_item_sample,
+            [0x24, 0x31, 0x43],
+            "the disabled app entry at capacity",
+        )],
+    )?;
+    let demo = model.launcher_item(App::Demo);
+    let mut full_demo = center(demo);
+    full_demo.1 -= row_height;
+    click_at(guest, &mut cursor, full_demo)?;
+    wait_for(
+        guest,
+        &format!("Desktop: release at {},{}\r\n", cursor.0, cursor.1),
+    )?;
+    if guest
+        .trace()?
+        .rsplit_once("Starting desktop.")
+        .is_some_and(|(_, current)| current.matches("Task spawn: ").count() != 3)
+    {
+        return Err("the full launcher changed the client count".into());
+    }
+    guest.keys(&["esc"])?;
+    wait_after(
+        guest,
+        "Desktop: launcher opened",
+        3,
+        "Desktop: launcher dismissed\r\n",
+    )?;
+
+    click_at(
+        guest,
+        &mut cursor,
+        center(model.control(2, Control::Minimize)),
+    )?;
+    wait_for(guest, "Desktop: window 3 minimized\r\n")?;
+    let minimized = disk.with_extension("desktop-launcher-minimized.ppm");
+    capture(guest, &minimized)?;
+    check(&minimized, &[(gap, DESK, "the minimized third frame")])?;
+    click_at(guest, &mut cursor, center(task))?;
+    wait_for(guest, "Desktop: window 3 restored\r\n")?;
+    let restored = disk.with_extension("desktop-launcher-restored.ppm");
+    capture(guest, &restored)?;
+    check(
+        &restored,
+        &[
+            (third_ink, CLIENT_TEXT[1], "the retained second note"),
+            (
+                original_note,
+                CLIENT_TEXT[1],
+                "the original note after restoration",
+            ),
+        ],
+    )?;
+
+    click_at(guest, &mut cursor, center(model.control(2, Control::Close)))?;
+    wait_for(guest, "Desktop: window 3 closed\r\n")?;
+    wait_for(guest, "Buffer release: id=4 ")?;
+    wait_for(guest, "Desktop client collected: id=4")?;
+    let closed = disk.with_extension("desktop-launcher-closed.ppm");
+    capture(guest, &closed)?;
+    check(
+        &closed,
+        &[
+            (gap, DESK, "the closed third frame"),
+            (task_sample, CONSOLE, "the removed third task button"),
+            (
+                original_note,
+                CLIENT_TEXT[1],
+                "the original note after closing",
+            ),
+        ],
+    )?;
+
+    click_at(guest, &mut cursor, button)?;
+    guest.prompt_text("Desktop: launcher opened\r\n", 4)?;
+    click_at(guest, &mut cursor, center(demo))?;
+    wait_for(guest, "Task spawn: id=5 executable=0 ")?;
+    wait_after(
+        guest,
+        "Task spawn: id=5 ",
+        1,
+        "Desktop: window 3 frame 1\r\n",
+    )?;
+    let reused = disk.with_extension("desktop-launcher-reused.ppm");
+    capture(guest, &reused)?;
+    check(
+        &reused,
+        &[
+            (
+                pixel(origin, 70, 36),
+                [0x22, 0x50, 0x4c],
+                "the demo in the reused window",
+            ),
+            (
+                original_note,
+                CLIENT_TEXT[1],
+                "the original note after reusing the slot",
+            ),
+        ],
+    )?;
+
+    guest.keys(&["esc"])?;
+    guest.prompt(7)?;
+    println!(
+        "Desktop launcher: three clients, capacity limit and independent slot reuse verified."
     );
     Ok(())
 }

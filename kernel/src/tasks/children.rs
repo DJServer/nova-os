@@ -39,22 +39,33 @@ mod repository;
 use channel::Grant;
 
 pub(super) const PARENT_SLOT: usize = 0;
-/// Children of the programs that use the fixed slots.
-pub(super) const CHILD_CAPACITY: usize = 2;
+/// Children of the other programs that use fixed slots.
+const CHILD_CAPACITY: usize = 2;
+const DESKTOP_CHILDREN: usize = nova_abi::desktop::WINDOWS;
 const FIRST_CHILD_SLOT: usize = 1;
+const _: () = assert!(FIRST_CHILD_SLOT + DESKTOP_CHILDREN <= super::TASK_COUNT);
 const _: () = assert!(FIRST_CHILD_SLOT + CHILD_CAPACITY <= super::TASK_COUNT);
 /// Children of the domain supervisor, in paged slots above the fixed ones
 /// (ADR 0103).
-pub(super) const PAGED_CHILDREN: usize = MAX_TASKS - super::TASK_COUNT;
+const PAGED_CHILDREN: usize = MAX_TASKS - super::TASK_COUNT;
+
+/// Maximum children whose records and task quota a program may use.
+pub(super) fn capacity(program: Program) -> usize {
+    match program {
+        Program::Desktop => DESKTOP_CHILDREN,
+        _ if program.supervises_domains() => PAGED_CHILDREN,
+        _ if program.manages_children() => CHILD_CAPACITY,
+        _ => 0,
+    }
+}
 
 /// Whether task slot `slot` can hold a child of `program`. The domain
-/// supervisor's children use the paged slots; every other program's use
-/// the fixed child slots.
+/// supervisor's children use paged slots.
 pub(super) fn is_child_slot(program: Program, slot: usize) -> bool {
     if program.supervises_domains() {
         (super::TASK_COUNT..MAX_TASKS).contains(&slot)
     } else {
-        (FIRST_CHILD_SLOT..FIRST_CHILD_SLOT + CHILD_CAPACITY).contains(&slot)
+        (FIRST_CHILD_SLOT..FIRST_CHILD_SLOT + capacity(program)).contains(&slot)
     }
 }
 
@@ -775,7 +786,7 @@ fn spawn(
                 let name = fs
                     .executable_name(index)
                     .expect("validated catalog executable");
-                (CHILD_CAPACITY, None, Some((template, name)))
+                (DESKTOP_CHILDREN, None, Some((template, name)))
             }
             (Program::Domains | Program::Tenants, 0) => {
                 // The domain supervisor's children use paged slots.

@@ -265,12 +265,7 @@ impl State {
             capacity = capacity.min(DOMAINS_CAPACITY);
         }
         let first_tasks = frames.iter().flatten().count() as u64;
-        let children = match program {
-            Program::Domains | Program::Tenants => children::PAGED_CHILDREN,
-            _ if program.manages_children() => children::CHILD_CAPACITY,
-            _ => 0,
-        };
-        let tasks_capacity = first_tasks + children as u64;
+        let tasks_capacity = first_tasks + children::capacity(program) as u64;
         let (buffers, mut grants) = if program.shares_buffers() {
             let buffers = MAX_BUFFERS as u64;
             (buffers, buffers * buffers::GRANTS as u64)

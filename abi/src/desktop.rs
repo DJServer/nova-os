@@ -1,4 +1,4 @@
-//! State of the framebuffer desktop prototype: a cursor and two windows.
+//! State of the framebuffer desktop prototype: windows, cursor and launcher.
 //!
 //! The model keeps the cursor inside the screen, keeps each window's title
 //! bar on screen, raises and focuses the window under a left press, drags a
@@ -13,7 +13,10 @@ use crate::{
     surface::{self, Image},
 };
 
-pub const WINDOWS: usize = 2;
+/// Maximum simultaneous windows, including minimized windows.
+pub const WINDOWS: usize = 3;
+/// Startup windows double as pinned shortcuts when closed.
+const PINNED: usize = 2;
 /// Bytes of text a window keeps.
 pub const TEXT: usize = 24;
 
@@ -88,6 +91,7 @@ pub struct Window {
     text: [u8; TEXT],
     length: usize,
     visibility: Visibility,
+    application: App,
     restore: Option<Rect>,
 }
 
@@ -96,12 +100,31 @@ impl Window {
         self.visibility
     }
 
+    pub fn application(&self) -> App {
+        self.application
+    }
+
     pub fn maximized(&self) -> bool {
         self.restore.is_some()
     }
 
     pub fn text(&self) -> &[u8] {
         &self.text[..self.length]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum App {
+    Demo,
+    Notes,
+}
+
+impl App {
+    fn label(self) -> &'static [u8] {
+        match self {
+            Self::Demo => b"DEMO",
+            Self::Notes => b"NOTES",
+        }
     }
 }
 
@@ -167,6 +190,9 @@ pub enum Target {
     Resize(usize),
     Control(usize, Control),
     Taskbar(usize),
+    Launcher,
+    Launch(App),
+    DismissLauncher,
 }
 
 /// What a pointer packet did, for diagnostics.
@@ -188,6 +214,9 @@ pub enum Event {
         width: usize,
         height: usize,
     },
+    Launcher {
+        open: bool,
+    },
     Window {
         window: usize,
         action: WindowAction,
@@ -205,7 +234,8 @@ pub struct Desktop {
     geometry: Geometry,
     cursor: (usize, usize),
     windows: [Window; WINDOWS],
-    labels: [&'static [u8]; WINDOWS],
+    notes_available: bool,
+    launcher_open: bool,
     /// Window indices from back to front. The front window has focus.
     order: [usize; WINDOWS],
     drag: Option<Drag>,
@@ -234,9 +264,16 @@ impl Desktop {
         Some(Self {
             geometry,
             cursor: (width / 2, height / 2),
-            windows: core::array::from_fn(|index| Self::new_window(geometry, index)),
-            labels: [b"WINDOW 1", b"WINDOW 2"],
-            order: [0, 1],
+            windows: core::array::from_fn(|index| {
+                let mut window = Self::new_window(geometry, index, App::Demo);
+                if index >= PINNED {
+                    window.visibility = Visibility::Closed;
+                }
+                window
+            }),
+            notes_available: false,
+            launcher_open: false,
+            order: core::array::from_fn(|index| index),
             drag: None,
             armed: None,
             buttons: 0,
@@ -255,25 +292,63 @@ impl Desktop {
         &self.windows[index]
     }
 
-    pub fn set_label(&mut self, index: usize, label: &'static [u8]) {
-        self.labels[index] = label;
+    /// Make Notes available in the launcher and in its startup window.
+    pub fn enable_notes(&mut self) {
+        self.notes_available = true;
+        self.windows[1].application = App::Notes;
     }
 
-    /// Window indices from back to front.
-    pub fn order(&self) -> [usize; WINDOWS] {
+    /// Open window indices from back to front, including minimized windows.
+    pub fn order(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
         self.order
+            .iter()
+            .copied()
+            .filter(|&index| !self.closed(index))
     }
 
-    fn new_window(geometry: Geometry, index: usize) -> Window {
+    fn default_app(&self, index: usize) -> App {
+        if index == 1 && self.notes_available {
+            App::Notes
+        } else {
+            App::Demo
+        }
+    }
+
+    fn new_window(geometry: Geometry, index: usize, application: App) -> Window {
         let Geometry { width, height, .. } = geometry;
-        let (x, y) = [(width / 10, height / 6), (width * 2 / 5, height * 3 / 10)][index];
+        let (x, y) = [
+            (width / 10, height / 6),
+            (width * 2 / 5, height * 3 / 10),
+            (width / 4, height * 9 / 20),
+        ][index];
         Window {
             frame: Rect::new(x, y, width * 3 / 8, height * 3 / 8),
             text: [0; TEXT],
             length: 0,
             visibility: Visibility::Visible,
+            application,
             restore: None,
         }
+    }
+
+    fn window_label(&self, index: usize) -> &'static [u8] {
+        let app = if self.closed(index) {
+            self.default_app(index)
+        } else {
+            self.windows[index].application
+        };
+        match app {
+            App::Demo => [b"WINDOW 1", b"WINDOW 2", b"WINDOW 3"][index],
+            App::Notes => [b"NOTES 1".as_slice(), b"NOTES", b"NOTES 2"][index],
+        }
+    }
+
+    fn closed(&self, index: usize) -> bool {
+        self.windows[index].visibility == Visibility::Closed
+    }
+
+    fn free_window(&self) -> Option<usize> {
+        (0..WINDOWS).find(|&index| self.closed(index))
     }
 
     pub fn focus(&self) -> Option<usize> {
@@ -298,12 +373,78 @@ impl Desktop {
         Rect::new(0, height - title, width, title)
     }
 
+    pub fn launcher_button(&self) -> Rect {
+        let bar = self.taskbar();
+        let gap = bar.height / 6;
+        Rect::new(gap, bar.y + gap, bar.height * 4, bar.height - 2 * gap)
+    }
+
+    pub fn launcher_open(&self) -> bool {
+        self.launcher_open
+    }
+
+    fn applications(&self) -> &'static [App] {
+        if self.notes_available {
+            &[App::Demo, App::Notes]
+        } else {
+            &[App::Demo]
+        }
+    }
+
+    fn launcher_bounds(&self) -> Rect {
+        let bar = self.taskbar();
+        let gap = bar.height / 6;
+        let rows = self.applications().len() + usize::from(self.free_window().is_none());
+        let height = bar.height * rows + 2 * gap;
+        Rect::new(
+            gap,
+            bar.y - height,
+            (bar.width - 2 * gap).min(bar.height * 10),
+            height,
+        )
+    }
+
+    pub fn launcher_item(&self, app: App) -> Rect {
+        let item = match app {
+            App::Demo => 0,
+            App::Notes => 1,
+        };
+        let panel = self.launcher_bounds();
+        let height = self.geometry.title;
+        let gap = height / 6;
+        Rect::new(
+            panel.x + gap,
+            panel.y + gap + item * height,
+            panel.width - 2 * gap,
+            height,
+        )
+    }
+
+    pub fn dismiss_launcher(&mut self) -> Update {
+        self.set_launcher(false)
+    }
+
+    fn set_launcher(&mut self, open: bool) -> Update {
+        self.launcher_open = open;
+        self.armed = None;
+        Update {
+            damage: self.launcher_bounds().union(self.launcher_button()),
+            event: Some(Event::Launcher { open }),
+        }
+    }
+
+    fn has_task_button(&self, index: usize) -> bool {
+        index < PINNED || !self.closed(index)
+    }
+
     pub fn task_button(&self, index: usize) -> Rect {
         let bar = self.taskbar();
         let gap = bar.height / 6;
-        let width = (bar.width.saturating_sub(3 * gap) / WINDOWS).min(bar.height * 5);
+        let launcher = self.launcher_button();
+        let start = launcher.x + launcher.width + gap;
+        let width = ((bar.width - start - WINDOWS * gap) / WINDOWS).min(bar.height * 5);
         Rect::new(
-            gap + index * (width + gap),
+            start + index * (width + gap),
             bar.y + gap,
             width,
             bar.height - 2 * gap,
@@ -352,12 +493,25 @@ impl Desktop {
 
     /// The front-most window under a point.
     pub fn hit(&self, x: usize, y: usize) -> Target {
+        if self.launcher_button().contains(x, y) {
+            return Target::Launcher;
+        }
+        if self.launcher_open {
+            return self
+                .applications()
+                .iter()
+                .copied()
+                .find(|&app| self.launcher_item(app).contains(x, y))
+                .map_or(Target::DismissLauncher, Target::Launch);
+        }
         if self.taskbar().contains(x, y) {
             return (0..WINDOWS)
-                .find(|&index| self.task_button(index).contains(x, y))
+                .find(|&index| {
+                    self.has_task_button(index) && self.task_button(index).contains(x, y)
+                })
                 .map_or(Target::Desktop, Target::Taskbar);
         }
-        for &index in self.order.iter().rev() {
+        for index in self.order().rev() {
             if !self.visible(index) {
                 continue;
             }
@@ -418,12 +572,21 @@ impl Desktop {
                         damage = damage.union(self.control(index, control))
                     }
                     Target::Taskbar(index) => damage = damage.union(self.task_button(index)),
+                    Target::Launcher => damage = damage.union(self.launcher_button()),
+                    Target::Launch(app) => damage = damage.union(self.launcher_item(app)),
                     _ => {}
                 }
             }
         }
         if pressed {
-            if matches!(target, Target::Control(..) | Target::Taskbar(_)) {
+            if matches!(
+                target,
+                Target::Control(..)
+                    | Target::Taskbar(_)
+                    | Target::Launcher
+                    | Target::Launch(_)
+                    | Target::DismissLauncher
+            ) {
                 self.armed = Some(target);
             }
             if let Target::Title(index) | Target::Body(index) | Target::Resize(index) = target {
@@ -454,9 +617,9 @@ impl Desktop {
                 None
             };
             event = Some(match (action, self.drag.take()) {
-                (Some((window, action, redraw)), _) => {
-                    damage = damage.union(redraw);
-                    Event::Window { window, action }
+                (Some(action), _) => {
+                    damage = damage.union(action.damage);
+                    action.event.expect("click actions emit an event")
                 }
                 (None, Some(drag)) => {
                     let frame = self.windows[drag.window].frame;
@@ -523,14 +686,23 @@ impl Desktop {
 
     fn activate(&mut self, index: usize) -> Rect {
         let mut damage = self.windows[index].frame.union(self.taskbar());
-        if let Some(previous) = self.focus() {
+        if let Some(previous) = self
+            .order()
+            .rev()
+            .find(|&other| other != index && self.visible(other))
+        {
             damage = damage.union(self.title_bar(previous));
         }
         self.raise(index);
         damage
     }
 
-    fn click(&mut self, target: Target) -> Option<(usize, WindowAction, Rect)> {
+    fn click(&mut self, target: Target) -> Option<Update> {
+        match target {
+            Target::Launcher => return Some(self.set_launcher(!self.launcher_open)),
+            Target::DismissLauncher => return Some(self.dismiss_launcher()),
+            _ => {}
+        }
         let (index, action, damage) = match target {
             Target::Control(index, Control::Minimize) => {
                 let window = &mut self.windows[index];
@@ -567,15 +739,32 @@ impl Desktop {
                         WindowAction::Restored
                     }
                     Visibility::Closed => {
-                        self.windows[index] = Self::new_window(self.geometry, index);
+                        self.windows[index] =
+                            Self::new_window(self.geometry, index, self.default_app(index));
                         WindowAction::Opened
                     }
                 };
                 (index, action, self.activate(index))
             }
+            Target::Launch(app) => {
+                let index = self.free_window()?;
+                let popup = self.dismiss_launcher().damage;
+                self.windows[index] = Self::new_window(self.geometry, index, app);
+                (
+                    index,
+                    WindowAction::Opened,
+                    popup.union(self.activate(index)),
+                )
+            }
             _ => return None,
         };
-        Some((index, action, damage))
+        Some(Update {
+            damage,
+            event: Some(Event::Window {
+                window: index,
+                action,
+            }),
+        })
     }
 
     fn raise(&mut self, index: usize) {
@@ -812,6 +1001,9 @@ pub fn render_with(
     if !desktop.taskbar().intersect(area).is_empty() {
         render_taskbar(&mut canvas, desktop, scale);
     }
+    if desktop.launcher_open() && !desktop.launcher_bounds().intersect(area).is_empty() {
+        render_launcher(&mut canvas, desktop, scale);
+    }
     let (x, y) = desktop.cursor();
     for (row, cells) in CURSOR.iter().enumerate() {
         for (column, cell) in cells.iter().enumerate() {
@@ -868,7 +1060,7 @@ fn render_window(
         .x
         .saturating_sub(x + inset)
         / (6 * scale);
-    let label = desktop.labels[index];
+    let label = desktop.window_label(index);
     draw_text(
         canvas,
         x + inset,
@@ -970,7 +1162,21 @@ fn render_taskbar(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
     canvas.fill_rect(bar.x, bar.y, bar.width, bar.height, colors::LABEL);
     canvas.fill_rect(bar.x, bar.y, bar.width, scale, colors::BORDER);
     let hover = desktop.hit(desktop.cursor.0, desktop.cursor.1);
-    for (index, label) in desktop.labels.iter().enumerate() {
+    let launcher = desktop.launcher_button();
+    let fill = match (desktop.launcher_open(), hover == Target::Launcher) {
+        (_, true) => 0x50_69_7f,
+        (true, false) => 0x2b_53_59,
+        _ => 0x32_44_58,
+    };
+    canvas.fill_rect(
+        launcher.x,
+        launcher.y,
+        launcher.width,
+        launcher.height,
+        fill,
+    );
+    draw_button_label(canvas, launcher, scale, colors::CURSOR, b"APPS");
+    for index in (0..WINDOWS).filter(|&index| desktop.has_task_button(index)) {
         let button = desktop.task_button(index);
         let target = Target::Taskbar(index);
         let focused = desktop.focus() == Some(index);
@@ -1000,16 +1206,60 @@ fn render_taskbar(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
         } else {
             colors::CURSOR
         };
-        let inset = 3 * scale;
-        let columns = button.width.saturating_sub(2 * inset) / (6 * scale);
-        draw_text(
-            canvas,
-            button.x + inset,
-            button.y + button.height.saturating_sub(7 * scale) / 2,
-            scale,
-            ink,
-            &label[..label.len().min(columns)],
+        draw_button_label(canvas, button, scale, ink, desktop.window_label(index));
+    }
+}
+
+fn draw_button_label(
+    canvas: &mut impl Canvas,
+    button: Rect,
+    scale: usize,
+    color: u32,
+    label: &[u8],
+) {
+    let inset = 3 * scale;
+    let columns = button.width.saturating_sub(2 * inset) / (6 * scale);
+    draw_text(
+        canvas,
+        button.x + inset,
+        button.y + button.height.saturating_sub(7 * scale) / 2,
+        scale,
+        color,
+        &label[..label.len().min(columns)],
+    );
+}
+
+fn render_launcher(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
+    let panel = desktop.launcher_bounds();
+    canvas.fill_rect(panel.x, panel.y, panel.width, panel.height, colors::BORDER);
+    let full = desktop.free_window().is_none();
+    let hover = desktop.hit(desktop.cursor.0, desktop.cursor.1);
+    for &app in desktop.applications() {
+        let row = desktop.launcher_item(app);
+        let target = Target::Launch(app);
+        let fill = match (full, hover == target, desktop.armed == Some(target)) {
+            (true, _, _) => 0x24_31_43,
+            (false, true, true) => 0x22_5b_58,
+            (false, true, false) => 0x50_69_7f,
+            _ => 0x32_44_58,
+        };
+        let ink = if full {
+            colors::UNFOCUSED
+        } else {
+            colors::CURSOR
+        };
+        canvas.fill_rect(row.x, row.y, row.width, row.height, fill);
+        draw_button_label(canvas, row, scale, ink, app.label());
+    }
+    if full {
+        let mut row = desktop.launcher_item(
+            *desktop
+                .applications()
+                .last()
+                .expect("demo is always available"),
         );
+        row.y += row.height;
+        draw_button_label(canvas, row, scale, colors::UNFOCUSED, b"ALL WINDOWS IN USE");
     }
 }
 

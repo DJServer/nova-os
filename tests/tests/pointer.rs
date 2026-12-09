@@ -1,5 +1,7 @@
 use nova_abi::{
-    desktop::{Control, Desktop, Event, Geometry, Rect, TEXT, Target, Visibility, WindowAction},
+    desktop::{
+        App, Control, Desktop, Event, Geometry, Rect, TEXT, Target, Visibility, WindowAction,
+    },
     pointer::{LEFT, Packet, PacketDecoder, RIGHT},
 };
 
@@ -97,7 +99,7 @@ fn layout_overlaps_two_windows_with_the_second_in_front() {
     let desktop = desktop();
     assert_eq!(desktop.window(0).frame, Rect::new(80, 100, 300, 225));
     assert_eq!(desktop.window(1).frame, Rect::new(320, 180, 300, 225));
-    assert_eq!(desktop.order(), [0, 1]);
+    assert_eq!(desktop.order().collect::<Vec<_>>(), [0, 1]);
     assert_eq!(desktop.focus(), Some(1));
     assert_eq!(desktop.cursor(), (400, 300));
     // The overlap belongs to the front window.
@@ -233,7 +235,7 @@ fn resizing_an_exposed_grip_raises_the_back_window() {
             target: Target::Resize(0)
         })
     );
-    assert_eq!(desktop.order(), [1, 0]);
+    assert_eq!(desktop.order().collect::<Vec<_>>(), [1, 0]);
     desktop.pointer(step(32, 24, 0));
     assert_eq!(desktop.window(0).frame, Rect::new(80, 100, 332, 249));
 }
@@ -253,7 +255,7 @@ fn press_raises_and_focuses_and_keys_reach_the_focused_window() {
             target: Target::Body(0)
         })
     );
-    assert_eq!(desktop.order(), [1, 0]);
+    assert_eq!(desktop.order().collect::<Vec<_>>(), [1, 0]);
     assert_eq!(desktop.focus(), Some(0));
     assert!(press.damage.contains(80, 100));
     assert!(press.damage.contains(619, 180));
@@ -379,6 +381,103 @@ fn click(desktop: &mut Desktop, target: Rect) -> Event {
 
 fn assert_action(desktop: &mut Desktop, target: Rect, action: WindowAction) {
     assert_eq!(click(desktop, target), Event::Window { window: 1, action });
+}
+
+#[test]
+fn launcher_opens_an_independent_window_and_reuses_its_closed_slot() {
+    let mut desktop = desktop();
+    desktop.enable_notes();
+    let button = desktop.launcher_button();
+    let task = desktop.task_button(2);
+    assert_eq!(desktop.hit(task.x, task.y), Target::Desktop);
+    desktop.key(b'o');
+
+    assert_eq!(click(&mut desktop, button), Event::Launcher { open: true });
+    let notes = desktop.launcher_item(App::Notes);
+    assert_eq!(
+        click(&mut desktop, notes),
+        Event::Window {
+            window: 2,
+            action: WindowAction::Opened
+        }
+    );
+    assert_eq!(desktop.window(2).application(), App::Notes);
+    assert_eq!(desktop.focus(), Some(2));
+    assert_eq!(desktop.hit(task.x, task.y), Target::Taskbar(2));
+    desktop.key(b'n');
+    assert_eq!(desktop.window(1).text(), b"o");
+    assert_eq!(desktop.window(2).text(), b"n");
+
+    assert_eq!(click(&mut desktop, button), Event::Launcher { open: true });
+    let demo = desktop.launcher_item(App::Demo);
+    assert!(matches!(
+        click(&mut desktop, demo),
+        Event::Release { moved: None, .. }
+    ));
+    assert_eq!(desktop.focus(), Some(2));
+    assert!(desktop.launcher_open());
+    assert_eq!(
+        desktop.dismiss_launcher().event,
+        Some(Event::Launcher { open: false })
+    );
+
+    let minimize = desktop.control(2, Control::Minimize);
+    assert_eq!(
+        click(&mut desktop, minimize),
+        Event::Window {
+            window: 2,
+            action: WindowAction::Minimized
+        }
+    );
+    assert_eq!(desktop.focus(), Some(1));
+    assert_eq!(
+        click(&mut desktop, task),
+        Event::Window {
+            window: 2,
+            action: WindowAction::Restored
+        }
+    );
+    assert_eq!(desktop.window(2).text(), b"n");
+    let close = desktop.control(2, Control::Close);
+    click(&mut desktop, close);
+    assert_eq!(desktop.hit(task.x, task.y), Target::Desktop);
+
+    click(&mut desktop, button);
+    let demo = desktop.launcher_item(App::Demo);
+    assert_eq!(
+        click(&mut desktop, demo),
+        Event::Window {
+            window: 2,
+            action: WindowAction::Opened
+        }
+    );
+    assert_eq!(desktop.window(2).application(), App::Demo);
+    assert!(desktop.window(2).text().is_empty());
+    assert_eq!(desktop.window(1).text(), b"o");
+}
+
+#[test]
+fn launcher_dismisses_over_a_window_without_starting_a_client_gesture() {
+    let mut desktop = desktop();
+    let button = desktop.launcher_button();
+    click(&mut desktop, button);
+    let body = Rect::new(100, 200, 1, 1);
+    aim(&mut desktop, body);
+    assert_eq!(desktop.hovered_surface(2), None);
+    let press = desktop.pointer(step(0, 0, LEFT));
+    assert!(matches!(
+        press.event,
+        Some(Event::Press {
+            target: Target::DismissLauncher,
+            ..
+        })
+    ));
+    assert_eq!(
+        desktop.pointer(step(0, 0, 0)).event,
+        Some(Event::Launcher { open: false })
+    );
+    assert_eq!(desktop.focus(), Some(1));
+    assert_eq!(desktop.hit(body.x, body.y), Target::Body(0));
 }
 
 #[test]

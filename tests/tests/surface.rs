@@ -203,7 +203,7 @@ fn render(
     width: usize,
     height: usize,
     scale: usize,
-    surfaces: [Option<&dyn Image>; 2],
+    surfaces: [Option<&dyn Image>; desktop::WINDOWS],
 ) -> (Pixels, Desktop) {
     let desktop = Desktop::new(desktop::geometry(width, height, scale)).unwrap();
     let mut pixels = Pixels {
@@ -225,7 +225,7 @@ fn render(
 #[test]
 fn render_with_shows_a_surface_in_its_window_body() {
     let image = pattern();
-    let (pixels, desktop) = render(1280, 800, 2, [None, Some(&image)]);
+    let (pixels, desktop) = render(1280, 800, 2, [None, Some(&image), None]);
     let title = desktop.geometry().title;
     let frame = desktop.window(1).frame;
     let (left, top) = (frame.x + 2, frame.y + title);
@@ -243,14 +243,14 @@ fn render_with_shows_a_surface_in_its_window_body() {
     assert_eq!(pixels.at(first.x + 2, first.y + title), colors::BODY);
 
     // Runs of equal pixels merge: three rectangles per surface row.
-    let (plain, _) = render(1280, 800, 2, [None, None]);
+    let (plain, _) = render(1280, 800, 2, [None; desktop::WINDOWS]);
     assert_eq!(pixels.calls, plain.calls + 3 * HEIGHT);
 }
 
 #[test]
 fn render_with_clips_a_surface_to_its_window() {
     let image = [0x22; WIDTH * HEIGHT];
-    let (pixels, desktop) = render(320, 200, 2, [Some(&image), Some(&image)]);
+    let (pixels, desktop) = render(320, 200, 2, [Some(&image), Some(&image), None]);
     let title = desktop.geometry().title;
     for index in 0..2 {
         let frame = desktop.window(index).frame;
@@ -312,7 +312,7 @@ fn surface_points_follow_the_rendered_surface() {
     // The point names the pixel that render_with draws there.
     let mut image = [0; WIDTH * HEIGHT];
     image[30 * WIDTH + 60] = 0x77;
-    let (pixels, _) = render(1280, 800, 2, [None, Some(&image)]);
+    let (pixels, _) = render(1280, 800, 2, [None, Some(&image), None]);
     assert_eq!(pixels.at(left + 121, top + 61), 0x77);
     assert_eq!(pixels.at(left + 119, top + 61), 0);
 }

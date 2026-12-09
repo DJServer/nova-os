@@ -1,8 +1,8 @@
 //! The user-space desktop. One image plays three roles:
 //!
 //! - **Server with clients.** Started by the boot console's `run desktop`, it
-//!   may share buffers. It gives each of two clients a surface buffer,
-//!   composites their presented frames into the windows and sends keys,
+//!   may share buffers. It starts two clients and can launch another
+//!   from the Apps menu. It gives each client its own surface and sends keys,
 //!   focus changes and presses to their window, and ungrabbed pointer
 //!   motion to the visible surface under it. A
 //!   press on a surface holds the pointer for its client, which then receives
@@ -32,14 +32,16 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 use nova_abi::{
-    desktop::{self, Desktop, Event, Rect, SurfaceGrab, Target, Visibility, WINDOWS, WindowAction},
+    desktop::{
+        self, App, Desktop, Event, Rect, SurfaceGrab, Target, Visibility, WINDOWS, WindowAction,
+    },
     display::{ESCAPE, InputEvent},
     keyboard::NavigationKey,
     paint::{self, Canvas, draw_text},
     surface::Event as ClientEvent,
     surface::{self, Image, Surface, SurfaceCanvas},
     trail::Trail,
-    user::{TASK_BUSY, TASK_DENIED},
+    user::{TASK_BUSY, TASK_DENIED, TASK_NOT_FOUND},
 };
 use nova_user::{
     console::Console,
@@ -149,8 +151,29 @@ impl Client {
     }
 }
 
+struct Session {
+    model: Desktop,
+    screen: display::Display,
+    band: Vec<u32>,
+    scale: usize,
+    clients: Option<Clients>,
+    notes: Option<u64>,
+}
+
 fn server() -> u64 {
-    let mut screen = match display::attach() {
+    // Keep the session off the one-page user stack. Fallible allocation
+    // gives the same failure path as allocating the paint band.
+    let mut session = Vec::new();
+    let Some(session) = initialize(&mut session) else {
+        return 1;
+    };
+    run_server(session)
+}
+
+/// Return the initialization stack to the task before entering the paint loop.
+#[inline(never)]
+fn initialize(session: &mut Vec<Session>) -> Option<&mut Session> {
+    let screen = match display::attach() {
         Ok(screen) => screen,
         Err(status) => {
             let reason = match status {
@@ -159,40 +182,59 @@ fn server() -> u64 {
                 _ => "unavailable",
             };
             let _ = writeln!(Console, "Display {reason}.");
-            return 1;
+            return None;
         }
     };
     let (width, height) = screen.dimensions();
     let scale = desktop::text_scale(width, height);
     let Some(mut model) = Desktop::new(desktop::geometry(width, height, scale)) else {
         let _ = writeln!(Console, "Display too small.");
-        return 1;
+        return None;
     };
     let mut band = Vec::new();
-    if band.try_reserve_exact(BAND_PIXELS).is_err() {
+    if session.try_reserve_exact(1).is_err() || band.try_reserve_exact(BAND_PIXELS).is_err() {
         let _ = writeln!(Console, "Desktop memory unavailable.");
-        return 1;
+        return None;
     }
     band.resize(BAND_PIXELS, 0);
+    let notes = display::find_executable("notes.elf");
+    let clients = match start_clients(&mut model, notes) {
+        Ok(clients) => clients,
+        Err(reason) => {
+            let _ = writeln!(Console, "Desktop clients unavailable: {reason}.");
+            return None;
+        }
+    };
+    session.push(Session {
+        model,
+        screen,
+        band,
+        scale,
+        clients,
+        notes,
+    });
+    session.last_mut()
+}
+
+fn run_server(session: &mut Session) -> u64 {
+    let Session {
+        model,
+        screen,
+        band,
+        scale,
+        clients,
+        notes,
+    } = session;
+    let (scale, notes) = (*scale, *notes);
+    let (width, height) = screen.dimensions();
     let mut painter = Painter {
-        screen: &mut screen,
-        band: &mut band,
+        screen,
+        band,
         scale,
         repaints: 0,
         damaged: 0,
     };
-    let notes = display::find_executable("notes.elf");
-    let mut clients = match start_clients(model.focus(), notes) {
-        Ok(clients) => clients,
-        Err(reason) => {
-            let _ = writeln!(Console, "Desktop clients unavailable: {reason}.");
-            return 1;
-        }
-    };
-    if clients.is_some() && notes.is_some() {
-        model.set_label(1, b"NOTES");
-    }
-    painter.draw(&model, &clients, Rect::new(0, 0, width, height));
+    painter.draw(model, clients, Rect::new(0, 0, width, height));
     let (x, y) = model.cursor();
     let (first, second) = (model.window(0).frame, model.window(1).frame);
     let _ = writeln!(
@@ -213,12 +255,19 @@ fn server() -> u64 {
     // The client surface that a press holds the pointer for.
     let mut grab = None;
     let mut hover = None;
-    if let Some(clients) = &mut clients {
+    if let Some(clients) = clients.as_mut() {
         update_hover(clients, &mut hover, model.hovered_surface(scale));
     }
     loop {
         let (update, key) = match display::read_input() {
+            Some(InputEvent::Key(ESCAPE)) if model.launcher_open() => {
+                previous = model.focus();
+                (model.dismiss_launcher(), false)
+            }
             Some(InputEvent::Key(ESCAPE)) => break,
+            Some(InputEvent::Key(_) | InputEvent::Navigation(_)) if model.launcher_open() => {
+                continue;
+            }
             // Test images fault the server on a grave accent (ADR 0090).
             #[cfg(feature = "desktop-fault-probe")]
             Some(InputEvent::Key(b'`')) => {
@@ -226,10 +275,10 @@ fn server() -> u64 {
                 // retires this task and nothing runs after it.
                 unsafe { core::arch::asm!("ud2", options(nomem, nostack, noreturn)) }
             }
-            Some(InputEvent::Key(byte)) => match &mut clients {
+            Some(InputEvent::Key(byte)) => match clients.as_mut() {
                 Some(clients) => {
                     if let Some(focus) = model.focus()
-                        && let Some(client) = &mut clients[focus]
+                        && let Some(client) = clients[focus].as_mut()
                     {
                         client.send(focus, ClientEvent::Key(byte));
                     }
@@ -238,9 +287,9 @@ fn server() -> u64 {
                 None => (model.key(byte), true),
             },
             Some(InputEvent::Navigation(key)) => {
-                if let Some(clients) = &mut clients {
+                if let Some(clients) = clients.as_mut() {
                     if let Some(focus) = model.focus()
-                        && let Some(client) = &mut clients[focus]
+                        && let Some(client) = clients[focus].as_mut()
                     {
                         client.send(focus, ClientEvent::Navigation(key));
                     }
@@ -271,7 +320,7 @@ fn server() -> u64 {
                     }
                 }
                 let painted = !damage.is_empty();
-                painter.draw(&model, &clients, core::mem::take(&mut damage));
+                painter.draw(model, clients, core::mem::take(&mut damage));
                 for (window, frame) in presented.into_iter().flatten() {
                     let _ = writeln!(Console, "Desktop: window {} frame {frame}", window + 1);
                 }
@@ -283,7 +332,7 @@ fn server() -> u64 {
         };
         damage = damage.union(update.damage);
         let mut event = update.event;
-        if let Some(clients) = &mut clients
+        if let Some(clients) = clients.as_mut()
             && let Some(Event::Window { window, action }) = event
         {
             match action {
@@ -299,38 +348,40 @@ fn server() -> u64 {
                         return 1;
                     }
                 }
-                WindowAction::Opened => match open_client(window, true, notes) {
-                    Ok(client) => clients[window] = Some(client),
-                    Err(reason) => {
-                        damage = damage.union(model.close_window(window));
-                        let _ = writeln!(
-                            Console,
-                            "Desktop: window {} launch failed: {reason}",
-                            window + 1
-                        );
-                        event = None;
+                WindowAction::Opened => {
+                    match open_client(window, model.window(window).application(), true, notes) {
+                        Ok(client) => clients[window] = Some(client),
+                        Err(reason) => {
+                            damage = damage.union(model.close_window(window));
+                            let _ = writeln!(
+                                Console,
+                                "Desktop: window {} launch failed: {reason}",
+                                window + 1
+                            );
+                            event = None;
+                        }
                     }
-                },
+                }
                 _ => {}
             }
         }
         let typed = key && !update.damage.is_empty();
         if update.event.is_some() || typed {
             // Paint before reporting, so the report describes the screen.
-            painter.draw(&model, &clients, core::mem::take(&mut damage));
+            painter.draw(model, clients, core::mem::take(&mut damage));
         }
         if let Some(event) = event {
-            report(&model, event);
+            report(model, event);
         } else if typed && let Some(focus) = model.focus() {
             let text = core::str::from_utf8(model.window(focus).text()).unwrap_or("");
             let _ = writeln!(Console, "Desktop: window {} text \"{text}\"", focus + 1);
         }
         // Route pointer results after reporting them.
-        if let Some(clients) = &mut clients
+        if let Some(clients) = clients.as_mut()
             && !key
         {
             update_hover(clients, &mut hover, model.hovered_surface(scale));
-            route(clients, &mut grab, &model, previous, event, scale);
+            route(clients, &mut grab, model, previous, event, scale);
         }
     }
     let _ = writeln!(
@@ -345,28 +396,40 @@ fn server() -> u64 {
 }
 
 /// Return `None` in the standalone desktop, where buffers cannot be shared.
-fn start_clients(
-    focus: Option<usize>,
-    notes: Option<u64>,
-) -> Result<Option<Clients>, &'static str> {
+fn start_clients(model: &mut Desktop, notes: Option<u64>) -> Result<Option<Clients>, &'static str> {
     let first = match display::create_buffer(surface::PAGES) {
         Ok(address) => address,
         Err(TASK_DENIED) => return Ok(None),
         Err(_) => return Err("no surface buffer"),
     };
-    Ok(Some([
-        Some(start_client(0, focus == Some(0), notes, first)?),
-        Some(open_client(1, focus == Some(1), notes)?),
-    ]))
+    if notes.is_some() {
+        model.enable_notes();
+    }
+    let focus = model.focus();
+    let mut clients: Clients = [const { None }; WINDOWS];
+    clients[0] = Some(start_client(0, App::Demo, focus == Some(0), notes, first)?);
+    clients[1] = Some(open_client(
+        1,
+        model.window(1).application(),
+        focus == Some(1),
+        notes,
+    )?);
+    Ok(Some(clients))
 }
 
-fn open_client(index: usize, focused: bool, notes: Option<u64>) -> Result<Client, &'static str> {
+fn open_client(
+    index: usize,
+    app: App,
+    focused: bool,
+    notes: Option<u64>,
+) -> Result<Client, &'static str> {
     let address = display::create_buffer(surface::PAGES).map_err(|_| "no surface buffer")?;
-    start_client(index, focused, notes, address)
+    start_client(index, app, focused, notes, address)
 }
 
 fn start_client(
     index: usize,
+    app: App,
     focused: bool,
     notes: Option<u64>,
     address: u64,
@@ -378,10 +441,11 @@ fn start_client(
         surface.initialize();
         surface.send_event(ClientEvent::Focus(focused));
     }
-    let spawn = match (index, notes) {
-        (0, _) => display::spawn_client("client 1"),
-        (_, Some(notes)) => display::spawn(notes, ""),
-        (_, None) => display::spawn_client("client 2"),
+    let spawn = match app {
+        App::Demo => display::spawn_client(["client 1", "client 2", "client 3"][index]),
+        App::Notes => notes
+            .ok_or(TASK_NOT_FOUND)
+            .and_then(|notes| display::spawn(notes, "")),
     };
     let id = match spawn {
         Ok(id) => id,
@@ -602,6 +666,10 @@ fn report(model: &Desktop, event: Event) {
             )
         }
         Event::Press { .. } => return,
+        Event::Launcher { open } => {
+            let state = if open { "opened" } else { "dismissed" };
+            writeln!(Console, "Desktop: launcher {state}")
+        }
         Event::Window { window, action } => {
             writeln!(Console, "Desktop: window {} {}", window + 1, action.label())
         }
@@ -628,7 +696,11 @@ fn report(model: &Desktop, event: Event) {
 }
 
 /// Client colors: background and text.
-const CLIENT_COLORS: [(u32, u32); WINDOWS] = [(0x30_50_a0, 0xff_ff_ff), (0x80_30_50, 0xff_e0_80)];
+const CLIENT_COLORS: [(u32, u32); WINDOWS] = [
+    (0x30_50_a0, 0xff_ff_ff),
+    (0x80_30_50, 0xff_e0_80),
+    (0x22_50_4c, 0xdc_ff_f4),
+];
 const CLIENT_TEXT: usize = 15;
 /// Rows of the bar a focused client draws along its bottom edge.
 const FOCUS_BAR: usize = 2;
@@ -637,6 +709,7 @@ fn client(number: &str) -> u64 {
     let index = match number {
         "1" => 0,
         "2" => 1,
+        "3" => 2,
         _ => return 2,
     };
     window::run(&mut TestClient {
@@ -667,7 +740,8 @@ struct TestClient {
 impl Application for TestClient {
     fn event(&mut self, event: ClientEvent) -> bool {
         match event {
-            // A deliberate fault, to show that the desktop survives it.
+            // QEMU's probe checks that the desktop survives a client fault.
+            #[cfg(feature = "desktop-fault-probe")]
             ClientEvent::Key(b'!') => {
                 // SAFETY: UD2 raises an invalid-opcode exception; the kernel
                 // retires this task and nothing runs after it.
