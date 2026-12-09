@@ -53,6 +53,7 @@ impl Application for NotesWindow {
     fn event(&mut self, event: Event) -> bool {
         match event {
             Event::Key(byte) => return self.notes.key(byte),
+            Event::Navigation(key) => return self.notes.navigation_key(key),
             Event::Focus(focused) => self.focused = focused,
             Event::Press { x, y } => {
                 let (x, y) = (usize::from(x), usize::from(y));

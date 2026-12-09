@@ -2296,11 +2296,13 @@ pub fn test_keyboard(disk: &Path) -> Result<()> {
         "o",
         "shift-x",
         "backspace",
+        "shift-y",
+        "delete",
         "n",
         "ret",
     ])?;
     let trace = guest.prompt(2)?;
-    if !trace.contains("nova> versioX\x08 \x08n\r\nVersion: NovaOS ")
+    if !trace.contains("nova> versioX\x08 \x08Y\x08 \x08n\r\nVersion: NovaOS ")
         || !trace.contains(" x86_64\r\nnova> ")
     {
         return Err(format!(

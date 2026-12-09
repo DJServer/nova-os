@@ -34,6 +34,7 @@ use core::{
 use nova_abi::{
     desktop::{self, Desktop, Event, Rect, SurfaceGrab, Target, WINDOWS},
     display::{ESCAPE, InputEvent},
+    keyboard::NavigationKey,
     paint::{self, Canvas, draw_text},
     surface::Event as ClientEvent,
     surface::{self, Image, Surface, SurfaceCanvas},
@@ -214,6 +215,17 @@ fn server() -> u64 {
                 }
                 None => (model.key(byte), true),
             },
+            Some(InputEvent::Navigation(key)) => {
+                if let Some(clients) = &mut clients {
+                    let focus = model.focus();
+                    clients[focus].send(focus, ClientEvent::Navigation(key));
+                    continue;
+                }
+                if key != NavigationKey::Delete {
+                    continue;
+                }
+                (model.key(0x7f), true)
+            }
             Some(InputEvent::Pointer(packet)) => {
                 packets = packets.wrapping_add(1);
                 previous = model.focus();
@@ -554,7 +566,11 @@ impl Application for TestClient {
                 // retires this task and nothing runs after it.
                 unsafe { core::arch::asm!("ud2", options(nomem, nostack, noreturn)) }
             }
-            ClientEvent::Key(8 | 0x7f) if self.length != 0 => self.length -= 1,
+            ClientEvent::Key(8 | 0x7f) | ClientEvent::Navigation(NavigationKey::Delete)
+                if self.length != 0 =>
+            {
+                self.length -= 1;
+            }
             ClientEvent::Key(byte @ b' '..=b'~') if self.length < CLIENT_TEXT => {
                 self.text[self.length] = byte;
                 self.length += 1;

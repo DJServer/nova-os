@@ -1,4 +1,7 @@
-use nova_abi::notes::{COLUMNS, LINES, Notes};
+use nova_abi::{
+    keyboard::NavigationKey,
+    notes::{COLUMNS, LINES, Notes},
+};
 
 fn typed(keys: &[u8]) -> Notes {
     let mut notes = Notes::new();
@@ -100,4 +103,41 @@ fn a_full_line_allows_deletion_and_replacement_at_the_caret() {
     assert!(notes.key(b'z'));
     assert_eq!(notes.line(0), b"aaaazaaaaaaaaaa");
     assert_eq!(notes.caret(), (0, 5));
+}
+
+#[test]
+fn arrows_and_row_edges_move_the_caret_across_bounded_rows() {
+    use NavigationKey::*;
+
+    let mut notes = typed(b"abc\rd");
+    assert!(notes.navigation_key(Up));
+    assert_eq!(notes.caret(), (0, 1));
+    assert!(!notes.navigation_key(Up));
+    assert!(notes.navigation_key(End));
+    assert_eq!(notes.caret(), (0, 3));
+    assert!(notes.navigation_key(Down));
+    assert_eq!(notes.caret(), (1, 1));
+    assert!(!notes.navigation_key(Right));
+    assert!(notes.navigation_key(Home));
+    assert_eq!(notes.caret(), (1, 0));
+    assert!(notes.navigation_key(Left));
+    assert_eq!(notes.caret(), (0, 3));
+    assert!(notes.navigation_key(Right));
+    assert_eq!(notes.caret(), (1, 0));
+    assert!(!notes.navigation_key(Down));
+}
+
+#[test]
+fn forward_delete_erases_at_the_caret_without_moving_it() {
+    let mut notes = typed(b"abc\rde");
+    assert!(notes.place_caret(0, 1));
+    assert!(notes.navigation_key(NavigationKey::Delete));
+    assert_eq!(notes.line(0), b"ac");
+    assert_eq!(notes.caret(), (0, 1));
+    assert!(notes.key(8));
+    assert_eq!(notes.line(0), b"c");
+    assert_eq!(notes.caret(), (0, 0));
+    assert!(notes.navigation_key(NavigationKey::End));
+    assert!(!notes.navigation_key(NavigationKey::Delete));
+    assert_eq!(notes.line(1), b"de");
 }

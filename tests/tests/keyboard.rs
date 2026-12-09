@@ -1,4 +1,4 @@
-use nova_abi::keyboard::{Key, Keyboard};
+use nova_abi::keyboard::{Key, Keyboard, NavigationKey};
 
 #[test]
 fn types_lowercase_and_edits_commands() {
@@ -20,7 +20,20 @@ fn decodes_shift_caps_and_extended_sequences() {
     .into_iter()
     .filter_map(|scan| keyboard.decode(scan))
     .collect();
-    assert_eq!(bytes, b"A!aAa\r\x7f ".map(Key::Byte));
+    assert_eq!(
+        bytes,
+        [
+            Key::Byte(b'A'),
+            Key::Byte(b'!'),
+            Key::Byte(b'a'),
+            Key::Byte(b'A'),
+            Key::Byte(b'a'),
+            Key::Navigation(NavigationKey::Up),
+            Key::Byte(b'\r'),
+            Key::Navigation(NavigationKey::Delete),
+            Key::Byte(b' ')
+        ]
+    );
 }
 
 #[test]
@@ -38,9 +51,31 @@ fn reports_navigation_without_emitting_text_or_key_releases() {
         [
             Key::PageUp,
             Key::PageDown,
-            Key::End,
+            Key::Navigation(NavigationKey::End),
             Key::Escape,
             Key::Byte(b'a')
         ]
     );
+}
+
+#[test]
+fn desktop_navigation_requires_an_extended_make_code() {
+    use NavigationKey::*;
+
+    let mut keyboard = Keyboard::default();
+    for (scan, key) in [
+        (0x4b, Left),
+        (0x4d, Right),
+        (0x48, Up),
+        (0x50, Down),
+        (0x47, Home),
+        (0x4f, End),
+        (0x53, Delete),
+    ] {
+        assert_eq!(keyboard.decode(scan), None);
+        assert_eq!(keyboard.decode(0xe0), None);
+        assert_eq!(keyboard.decode(scan), Some(Key::Navigation(key)));
+        assert_eq!(keyboard.decode(0xe0), None);
+        assert_eq!(keyboard.decode(scan | 0x80), None);
+    }
 }

@@ -2,6 +2,7 @@ use nova_abi::{
     desktop::{self, Desktop, Rect, colors},
     display::{DISPLAY_BASE, ESCAPE, InputEvent},
     framebuffer::Layout,
+    keyboard::NavigationKey,
     paint::{self, Band, Canvas, Clip},
     pointer::{LEFT, MIDDLE, Packet},
 };
@@ -34,6 +35,20 @@ fn input_events_round_trip_through_one_register() {
     // Unknown kinds and stray bits are rejected.
     for word in [0, 3 << 56, 1 << 56 | 1 << 8, 2 << 56 | 1 << 40, u64::MAX] {
         assert_eq!(InputEvent::decode(word), None, "{word:#x}");
+    }
+}
+
+#[test]
+fn navigation_has_a_separate_register_kind_from_text() {
+    use NavigationKey::*;
+
+    for key in [Left, Right, Up, Down, Home, End, Delete] {
+        let event = InputEvent::Navigation(key);
+        assert_eq!(event.encode(), 3 << 56 | u64::from(key as u8));
+        assert_eq!(InputEvent::decode(event.encode()), Some(event));
+    }
+    for word in [3 << 56, 3 << 56 | 8, 3 << 56 | 0x101] {
+        assert_eq!(InputEvent::decode(word), None);
     }
 }
 

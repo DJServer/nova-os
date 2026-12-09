@@ -3,7 +3,10 @@ use core::{
     mem::MaybeUninit,
 };
 
-use nova_abi::{Summary, keyboard::Key};
+use nova_abi::{
+    Summary,
+    keyboard::{Key, NavigationKey},
+};
 use nova_hal::{Serial, SerialReceiveError, framebuffer::Framebuffer, keyboard::Ps2Keyboard, x86};
 
 use crate::{
@@ -80,6 +83,7 @@ pub fn read_byte(serial: &mut Serial) -> Result<u8, SerialReceiveError> {
             }
             match key {
                 Key::Byte(byte) => Some(byte),
+                Key::Navigation(NavigationKey::Delete) => Some(0x7f),
                 _ => None,
             }
         }) {
@@ -135,6 +139,7 @@ pub(crate) fn read_input() -> Option<u64> {
             let event = match keyboard.poll_input() {
                 Some(Input::Key(Key::Byte(byte))) => InputEvent::Key(byte),
                 Some(Input::Key(Key::Escape)) => InputEvent::Key(ESCAPE),
+                Some(Input::Key(Key::Navigation(key))) => InputEvent::Navigation(key),
                 Some(Input::Pointer(packet)) => InputEvent::Pointer(packet),
                 Some(Input::Key(_)) => continue,
                 None => continue,

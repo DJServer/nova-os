@@ -1,5 +1,5 @@
 use nova_abi::{
-    keyboard::Key,
+    keyboard::{Key, NavigationKey},
     scrollback::{COLUMNS, MAX_VISIBLE_ROWS, Scrollback},
 };
 
@@ -47,8 +47,10 @@ impl ScreenConsole {
         let changed = match key {
             Key::PageUp => self.history.page_up(),
             Key::PageDown => self.history.page_down(),
-            Key::End | Key::Byte(_) => self.history.end(),
-            Key::Escape => false,
+            Key::Navigation(NavigationKey::End | NavigationKey::Delete) | Key::Byte(_) => {
+                self.history.end()
+            }
+            Key::Escape | Key::Navigation(_) => false,
         };
         if changed {
             self.redraw();
@@ -70,7 +72,7 @@ impl ScreenConsole {
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
-        self.navigate(Key::End);
+        self.navigate(Key::Navigation(NavigationKey::End));
         for &byte in bytes {
             match byte {
                 b'\r' => self.column = 0,

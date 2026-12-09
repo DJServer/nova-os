@@ -20,7 +20,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::{FRAME_SIZE, paint::Canvas};
+use crate::{FRAME_SIZE, keyboard::NavigationKey, paint::Canvas};
 
 /// Pages in one surface buffer.
 pub const PAGES: u64 = 4;
@@ -28,7 +28,7 @@ pub const WIDTH: usize = 96;
 pub const HEIGHT: usize = 40;
 
 /// The protocol this module implements.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// "NS" in the high half of the protocol word, the version in the low half.
 pub const PROTOCOL: u32 = 0x4e53 << 16 | VERSION;
 
@@ -60,6 +60,8 @@ pub const SIZE: u32 = (HEIGHT as u32) << 16 | WIDTH as u32;
 pub enum Event {
     /// A key byte: printable ASCII, Carriage Return or Backspace.
     Key(u8),
+    /// A navigation or forward-delete key.
+    Navigation(NavigationKey),
     /// The client's window gained (true) or lost (false) the focus.
     Focus(bool),
     /// A primary-button press at a surface pixel.
@@ -83,10 +85,12 @@ const MOVE: u32 = 4;
 const RELEASE: u32 = 5;
 const HOVER: u32 = 6;
 const LEAVE: u32 = 7;
+const NAVIGATION: u32 = 8;
 const COORDINATE: u32 = 0xfff;
 
 impl Event {
-    /// The kind in bits 31–28. A key carries its byte in bits 7–0, a focus
+    /// The kind in bits 31–28. A key carries its byte or navigation code
+    /// in bits 7–0, a focus
     /// change its state in bit 0. Pointer positions use X in bits 23–12
     /// and Y in bits 11–0. Leave has no payload.
     pub fn encode(self) -> u32 {
@@ -95,6 +99,7 @@ impl Event {
         };
         match self {
             Self::Key(byte) => KEY << 28 | u32::from(byte),
+            Self::Navigation(key) => NAVIGATION << 28 | u32::from(key as u8),
             Self::Focus(gained) => FOCUS << 28 | u32::from(gained),
             Self::Press { x, y } => point(PRESS, x, y),
             Self::Move { x, y } => point(MOVE, x, y),
@@ -109,6 +114,9 @@ impl Event {
         let payload = word & 0x0fff_ffff;
         match word >> 28 {
             KEY if payload <= 0xff => Some(Self::Key(payload as u8)),
+            NAVIGATION if payload <= 0xff => {
+                NavigationKey::decode(payload as u8).map(Self::Navigation)
+            }
             FOCUS if payload <= 1 => Some(Self::Focus(payload == 1)),
             LEAVE if payload == 0 => Some(Self::Leave),
             kind @ (PRESS | MOVE | RELEASE | HOVER) if payload >> 24 == 0 => {

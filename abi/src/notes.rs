@@ -1,6 +1,8 @@
 //! The text model of the notes window application: two lines of printable
 //! characters edited with the keys the desktop routes to its client.
 
+use crate::keyboard::NavigationKey;
+
 /// Lines a note holds.
 pub const LINES: usize = 2;
 /// Characters per line: the width of a surface in 6-pixel cells, less the
@@ -65,8 +67,7 @@ impl Notes {
                 return self.place_caret(line + 1, self.lengths[line + 1]);
             }
             BACKSPACE | DELETE if column != 0 => {
-                self.text[line].copy_within(column..length, column - 1);
-                self.lengths[line] -= 1;
+                self.remove_at(column - 1);
                 self.column -= 1;
             }
             BACKSPACE | DELETE if length == 0 && line != 0 => {
@@ -75,6 +76,36 @@ impl Notes {
             _ => return false,
         }
         true
+    }
+
+    /// Move the caret with the keyboard, or delete the character to its right.
+    pub fn navigation_key(&mut self, key: NavigationKey) -> bool {
+        use NavigationKey::*;
+
+        let (line, column) = self.caret();
+        let length = self.lengths[line];
+        let (line, column) = match key {
+            Left if column == 0 && line != 0 => (line - 1, self.lengths[line - 1]),
+            Left => (line, column.saturating_sub(1)),
+            Right if column == length && line + 1 < LINES => (line + 1, 0),
+            Right => (line, column + 1),
+            Up => (line.saturating_sub(1), column),
+            Down => ((line + 1).min(LINES - 1), column),
+            Home => (line, 0),
+            End => (line, length),
+            Delete if column < length => {
+                self.remove_at(column);
+                return true;
+            }
+            Delete => return false,
+        };
+        self.place_caret(line, column)
+    }
+
+    fn remove_at(&mut self, column: usize) {
+        let line = self.line;
+        self.text[line].copy_within(column + 1..self.lengths[line], column);
+        self.lengths[line] -= 1;
     }
 
     /// The characters of line `index`.

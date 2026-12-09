@@ -585,6 +585,47 @@ fn test_notes_editing(
             ),
             (pixel(16, 26), background, "the emptied third cell"),
         ],
+    )?;
+
+    // Change both rows using only the keyboard. The first sequence changes
+    // "ok" into "xk", the second changes "hix" into "hiyx".
+    guest.keys(&["home", "delete", "end", "left", "x"])?;
+    guest.keys(&["up", "right", "y", "down"])?;
+    settle(guest)?;
+    let navigated = disk.with_extension("desktop-notes-keyboard.ppm");
+    capture(guest, &navigated)?;
+    check(
+        &navigated,
+        &[
+            (pixel(10, 16), background, "the gap at the left of i"),
+            (pixel(12, 16), foreground, "the i before the inserted y"),
+            (
+                pixel(16, 18),
+                foreground,
+                "the y inserted into the first row",
+            ),
+            (
+                pixel(24, 20),
+                foreground,
+                "the original x shifted right on the first row",
+            ),
+            (
+                pixel(4, 28),
+                foreground,
+                "the x inserted at the start of the second row",
+            ),
+            (pixel(10, 26), foreground, "the k retained after Delete"),
+            (
+                pixel(15, 27),
+                foreground,
+                "the caret clamped to the short row",
+            ),
+            (
+                pixel(21, 17),
+                background,
+                "the caret removed from the first row",
+            ),
+        ],
     )
 }
 

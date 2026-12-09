@@ -3,8 +3,36 @@ pub enum Key {
     Byte(u8),
     PageUp,
     PageDown,
-    End,
+    Navigation(NavigationKey),
     Escape,
+}
+
+/// Navigation keys shared by the display input and client surface protocols.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NavigationKey {
+    Left = 1,
+    Right = 2,
+    Up = 3,
+    Down = 4,
+    Home = 5,
+    End = 6,
+    Delete = 7,
+}
+
+impl NavigationKey {
+    pub fn decode(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Left),
+            2 => Some(Self::Right),
+            3 => Some(Self::Up),
+            4 => Some(Self::Down),
+            5 => Some(Self::Home),
+            6 => Some(Self::End),
+            7 => Some(Self::Delete),
+            _ => None,
+        }
+    }
 }
 
 /// Decoder for the translated PS/2 scan-code set used by the PC controller.
@@ -36,10 +64,15 @@ impl Keyboard {
         if core::mem::take(&mut self.extended) {
             return match scan {
                 0x1c => Some(Key::Byte(b'\r')),
+                0x47 => Some(Key::Navigation(NavigationKey::Home)),
+                0x48 => Some(Key::Navigation(NavigationKey::Up)),
                 0x49 => Some(Key::PageUp),
-                0x4f => Some(Key::End),
+                0x4b => Some(Key::Navigation(NavigationKey::Left)),
+                0x4d => Some(Key::Navigation(NavigationKey::Right)),
+                0x4f => Some(Key::Navigation(NavigationKey::End)),
+                0x50 => Some(Key::Navigation(NavigationKey::Down)),
                 0x51 => Some(Key::PageDown),
-                0x53 => Some(Key::Byte(0x7f)),
+                0x53 => Some(Key::Navigation(NavigationKey::Delete)),
                 _ => None,
             };
         }

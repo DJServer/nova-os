@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use nova_abi::{
     desktop::{self, Desktop, Rect, colors},
+    keyboard::NavigationKey,
     paint::{Canvas, draw_text},
     surface::{
         self, ACKNOWLEDGED, EVENT_HEAD, EVENT_TAIL, EVENTS, Event, HEIGHT, Image, PRESENTED,
@@ -126,9 +127,9 @@ fn clients_check_the_protocol_and_size() {
     assert!(!surface.compatible());
     surface.initialize();
     assert!(surface.compatible());
-    assert_eq!(words[PROTOCOL_WORD].load(Ordering::Relaxed), 0x4e53_0003);
+    assert_eq!(words[PROTOCOL_WORD].load(Ordering::Relaxed), 0x4e53_0004);
     assert_eq!(words[SIZE_WORD].load(Ordering::Relaxed), 40 << 16 | 96);
-    for old in [0x4e53_0001, 0x4e53_0002] {
+    for old in [0x4e53_0001, 0x4e53_0002, 0x4e53_0003] {
         words[PROTOCOL_WORD].store(old, Ordering::Relaxed);
         assert!(!surface.compatible());
     }
@@ -396,6 +397,16 @@ fn idle_events_leave_room_for_keyboard_input() {
     assert_eq!(surface.next_event(), key(b'y'));
     assert!(surface.send_event_if_idle(Event::Leave));
     assert_eq!(surface.next_event(), Some(Some(Event::Leave)));
+}
+
+#[test]
+fn surface_navigation_codes_are_distinct_and_bounded() {
+    let event = Event::Navigation(NavigationKey::Delete);
+    assert_eq!(event.encode(), 0x8000_0007);
+    assert_eq!(Event::decode(event.encode()), Some(event));
+    for word in [0x8000_0000, 0x8000_0008, 0x8000_0101] {
+        assert_eq!(Event::decode(word), None);
+    }
 }
 
 #[test]
