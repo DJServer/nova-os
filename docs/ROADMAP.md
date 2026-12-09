@@ -1,5 +1,7 @@
 # Roadmap
 
+The [design principles](DESIGN_PRINCIPLES.md) govern all new milestones; long-term AI, desktop and compatibility research is described in the vision and does not supersede the active hosting release criteria.
+
 NovaOS is a server operating system for hosting, built to control and isolate each tenant's CPU, memory and disk resources ([Vision](VISION.md)). See the [NovaOS 0.2.0 Tenant Isolation Preview roadmap](ROADMAP-TENANT-ISOLATION.md) for planned work and release acceptance criteria. The superseded [Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) records Milestones 067 to 092.
 
 | Milestone | Scope and evidence |
