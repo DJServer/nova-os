@@ -311,23 +311,86 @@ impl Runtime {
     }
 
     /// Take a task for the BSP, whose current task cannot go on: the head of
-    /// its run queue, else a lent task called back. When every live task
-    /// waits, no send can answer them, so the parked waiter with the lowest
-    /// slot is answered with empty and runs (ADR 0114). Return `None` only
-    /// when no task is live besides the current one.
-    fn take_any(&mut self) -> Option<(usize, u64, x86::UserContext)> {
+    /// its run queue. While tasks are lent, the BSP idles until an AP
+    /// returns one or a lent task answers a waiter (ADR 0115). When every
+    /// live task waits, no send can answer them, so the parked waiter with
+    /// the lowest slot is answered with empty and runs (ADR 0114).
+    fn take_or_idle(&mut self) -> Next {
         if let Some(next) = self.take_next() {
-            return Some(next);
+            return Next::Run(next);
         }
-        if let Some((index, context)) = self.tasks.recall_any() {
-            return Some((index, self.task(index).root(), context));
-        }
-        // The answered waiter is the only queued task.
         #[cfg(feature = "serial-console")]
-        if mailboxes::break_wait(self) {
-            return self.take_next();
+        {
+            if self.tasks.any_lent() {
+                return Next::Idle;
+            }
+            // The answered waiter is the only queued task.
+            if mailboxes::break_wait(self) {
+                return Next::Run(self.take_next().expect("an answered waiter is queued"));
+            }
         }
-        None
+        Next::Done
+    }
+}
+
+/// What the BSP does when its current task cannot go on.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the context moves once per switch, as an Option of it did before"
+)]
+enum Next {
+    /// Run this task: its slot, root and context.
+    Run((usize, u64, x86::UserContext)),
+    /// Wait for a lent task to come back or to answer a waiter.
+    #[cfg_attr(not(feature = "serial-console"), expect(dead_code))]
+    Idle,
+    /// No other task is live.
+    Done,
+}
+
+/// Polls of an idle BSP between two checks under the kernel lock, unless
+/// its run queue fills first.
+const IDLE_POLLS: u32 = 256;
+
+/// Take the BSP's next task when its current one cannot go on: it waits on
+/// a mailbox or for a child, or it retired. While only lent tasks can make
+/// progress, the BSP leaves the current task's root and execution, so that
+/// an AP may run it once it is answered, and polls with interrupts masked
+/// instead of calling a lent task back (ADR 0115). Return `None` when no
+/// other task is live.
+fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
+    let mut idled = false;
+    loop {
+        match with_runtime_mut(Runtime::take_or_idle) {
+            Next::Run(next) => return Some(next),
+            Next::Done => return None,
+            Next::Idle => {
+                if !idled {
+                    idled = true;
+                    leave_current();
+                    crate::ap::loans::note_idle();
+                }
+                // Look at the run queue without the lock, which the APs
+                // need, and check under it now and then: the last lent
+                // task may have parked instead of queuing.
+                for _ in 0..IDLE_POLLS {
+                    if !slots::Tasks::queue_is_empty() {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+}
+
+/// Leave the BSP's current task, if any: switch to the bootstrap root and
+/// release the task's execution.
+fn leave_current() {
+    let cpu = this_cpu();
+    if with_runtime(|runtime| runtime.current(cpu).is_some()) {
+        enter_bootstrap_root();
+        with_runtime_mut(|runtime| runtime.release_current(cpu));
     }
 }
 
@@ -1577,19 +1640,19 @@ pub fn terminal_trap(
             children::cancel_all(serial);
         }
     }
-    let (next, clients_clean) = with_runtime_mut(|runtime| {
+    let clients_clean = with_runtime_mut(|runtime| {
         if !managed_child {
             runtime.clients_clean &= clean;
         }
         if index == 0 && !exited {
             runtime.parent_faulted = true;
         }
-        // With nothing queued, a task lent to an AP comes back to run here,
-        // or a waiter that no task can answer any more.
-        let next = runtime.take_any();
-        assert!(next.is_some() || runtime.tasks.live().next().is_none());
-        (next, runtime.clients_clean)
+        runtime.clients_clean
     });
+    // With nothing queued, the BSP waits for lent tasks, or answers a waiter
+    // that no task can answer any more.
+    let next = next_for_bsp();
+    assert!(next.is_some() || with_runtime(|runtime| runtime.tasks.live().next().is_none()));
     if let Some((_, root, next)) = next {
         resume_task(root, &next);
     }
@@ -1634,7 +1697,7 @@ fn report_loans(serial: &mut Serial) {
     };
     writeln!(
         serial,
-        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered.",
+        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks.",
         loans.slices,
         loans.cpus,
         loans.served,
@@ -1645,7 +1708,8 @@ fn report_loans(serial: &mut Serial) {
         loans.deferred,
         loans.preempted,
         loans.recalled,
-        loans.cancelled
+        loans.cancelled,
+        loans.idled
     )
     .unwrap();
 }

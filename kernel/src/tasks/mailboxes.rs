@@ -31,7 +31,7 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Programs, Runtime, children, domains, enter_bootstrap_root, switch_tracked_root,
+    Programs, Runtime, children, domains, enter_bootstrap_root, next_for_bsp, switch_tracked_root,
     switch_user_frame, with_runtime, with_runtime_mut,
 };
 use crate::paging;
@@ -210,16 +210,16 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
                     Err(status) => Err((status, 0)),
                     Ok(None) => {
                         runtime.tasks.park(index, *context);
-                        // The waiter itself can be answered, so some task
-                        // always runs next.
-                        let next = runtime.take_any().expect("no task can run");
-                        Ok((next, runtime.tasks.lend()))
+                        Ok(runtime.tasks.lend())
                     }
                 });
                 match waited {
                     Err(reply) => reply,
-                    Ok(((_, root, next), offered)) => {
+                    Ok(offered) => {
                         crate::ap::loans::wake(offered);
+                        // The waiter itself can be answered, so some task
+                        // always runs next.
+                        let (_, root, next) = next_for_bsp().expect("no task can run");
                         switch_user_frame(context, root, next);
                         return true;
                     }

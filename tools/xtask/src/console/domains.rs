@@ -55,9 +55,21 @@ pub fn test(disk: &Path) -> Result<()> {
         )
         .into());
     }
+    // While the supervisor waits for the relay, the BSP idles beside it
+    // instead of calling it back, and the relay's waits are served on its
+    // AP (ADR 0115).
+    if loans.idled == 0 || loans.waited == 0 {
+        return Err(format!(
+            "four CPUs: the BSP idled {} times and APs served {} waits. See {}",
+            loans.idled,
+            loans.waited,
+            guest.log.display()
+        )
+        .into());
+    }
     println!(
-        "Domains: APs ran {} slices of ordinary tasks, {} preempted, and served {} calls, {} of them mailbox waits, on four CPUs.",
-        loans.slices, loans.preempted, loans.served, loans.waited
+        "Domains: APs ran {} slices of ordinary tasks, {} preempted, and served {} calls, {} of them mailbox waits, on four CPUs; the BSP idled {} times and recalled {} running tasks.",
+        loans.slices, loans.preempted, loans.served, loans.waited, loans.idled, loans.recalled
     );
     super::four_cpus(super::verify_runtime_lock(&trace, 2), &log)?;
     guest.send(b"halt\r")?;

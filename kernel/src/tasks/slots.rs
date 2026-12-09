@@ -364,19 +364,6 @@ impl Tasks {
         self.recall_from(usize::from(cpu)).1
     }
 
-    /// Take back lent tasks until one that does not wait comes back, for a
-    /// BSP that has no runnable task but still has live ones.
-    pub(super) fn recall_any(&mut self) -> Option<(usize, x86::UserContext)> {
-        loop {
-            let cpu = self.loans.iter().position(Option::is_some)?;
-            if let (slot, Some(context)) = self.recall_from(cpu) {
-                // The BSP runs it now.
-                self.task_mut(slot).restart = false;
-                return Some((slot, context));
-            }
-        }
-    }
-
     /// The context with which task `slot`, which its AP just returned, goes
     /// on: with the answer of its wait if one arrived. Return `None` and
     /// park the context if the task still waits.

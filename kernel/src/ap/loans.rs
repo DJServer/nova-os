@@ -104,6 +104,7 @@ static SERVED: AtomicU64 = AtomicU64::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static YIELDED: AtomicU64 = AtomicU64::new(0);
 static WAITED: AtomicU64 = AtomicU64::new(0);
+static IDLED: AtomicU64 = AtomicU64::new(0);
 static CPUS: AtomicCpuMask = AtomicCpuMask::new();
 
 /// Lend tasks to APs from now on. The BSP calls this once, after the AP
@@ -116,7 +117,7 @@ pub(crate) fn enable() {
 pub(crate) fn reset() {
     for counter in [
         &SLICES, &CALLS, &FAULTS, &PREEMPTED, &RECALLED, &CANCELLED, &SERVED, &DEFERRED, &YIELDED,
-        &WAITED,
+        &WAITED, &IDLED,
     ] {
         counter.store(0, Ordering::Relaxed);
     }
@@ -173,6 +174,12 @@ pub(crate) unsafe fn offer(
 }
 
 /// Wake the APs offered tasks. Call after releasing the kernel lock.
+/// Count a time the BSP idled beside lent tasks instead of calling one
+/// back (ADR 0115).
+pub(crate) fn note_idle() {
+    IDLED.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn wake(cpus: CpuMask) {
     if cpus.is_empty() {
         return;
@@ -498,6 +505,7 @@ pub(crate) struct Counts {
     pub deferred: u64,
     pub yielded: u64,
     pub waited: u64,
+    pub idled: u64,
 }
 
 #[cfg(feature = "serial-console")]
@@ -514,5 +522,6 @@ pub(crate) fn counts() -> Option<Counts> {
         deferred: DEFERRED.load(Ordering::Relaxed),
         yielded: YIELDED.load(Ordering::Relaxed),
         waited: WAITED.load(Ordering::Relaxed),
+        idled: IDLED.load(Ordering::Relaxed),
     })
 }

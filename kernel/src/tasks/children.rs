@@ -231,6 +231,12 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
                 switch_user_frame(context, root, next);
                 return;
             }
+            Ok(Wait::Other) => {
+                let (_, root, next) =
+                    super::next_for_bsp().expect("a live child runs or its wait is answered");
+                switch_user_frame(context, root, next);
+                return;
+            }
             Err(status) => Err(status),
         },
         _ => Err(TASK_INVALID_OPERATION),
@@ -1236,6 +1242,8 @@ fn report_revocation(serial: &mut Serial, grant: Option<Grant>) {
 enum Wait {
     Ready(Completion),
     Switch(u64, x86::UserContext),
+    /// The child waits on a mailbox, so the BSP takes whichever task can run.
+    Other,
 }
 
 fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait, u64> {
@@ -1260,24 +1268,18 @@ fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait
                     context: *context,
                 });
                 // The child runs next, unless it waits on a mailbox; then
-                // any task that can run does (ADR 0114).
-                let (root, next) = match runtime.take_runnable(slot) {
-                    Some(next) => next,
-                    None => {
-                        let (_, root, next) = runtime
-                            .take_any()
-                            .expect("a live child runs or its wait is answered");
-                        (root, next)
-                    }
-                };
-                Ok(Wait::Switch(root, next))
+                // any task that can run does (ADR 0114, ADR 0115).
+                Ok(match runtime.take_runnable(slot) {
+                    Some((root, next)) => Wait::Switch(root, next),
+                    None => Wait::Other,
+                })
             }
             State::Pending { .. } => Err(TASK_BUSY),
             State::Empty => unreachable!(),
         };
         Ok((wait?, slot))
     })?;
-    if matches!(result, Wait::Switch(..)) {
+    if matches!(result, Wait::Switch(..) | Wait::Other) {
         writeln!(serial, "Task wait: id={id} blocked").unwrap();
     } else {
         collect_slot(slot);
