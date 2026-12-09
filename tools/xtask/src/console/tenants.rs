@@ -47,21 +47,26 @@ pub fn test(disk: &Path) -> Result<()> {
     // The tenants' mailbox calls and yields need only the runtime, so their
     // APs serve most of them (ADR 0113), and the tenants wait on their
     // mailboxes from their APs (ADR 0114).
-    if loans.served <= loans.calls || loans.waited == 0 {
+    // The grower's heap growth is served on its AP too, and resumes its
+    // slice without a fault (ADR 0117).
+    if loans.served <= loans.calls || loans.waited == 0 || loans.heaps == 0 || loans.faults != 0 {
         return Err(format!(
-            "four CPUs: APs served {} tenant calls, {} of them waits, and restarted {} on the BSP. See {}",
+            "four CPUs: APs served {} tenant calls, {} of them waits and {} heap changes, and restarted {} on the BSP after {} faults. See {}",
             loans.served,
             loans.waited,
+            loans.heaps,
             loans.calls,
+            loans.faults,
             log.display()
         )
         .into());
     }
     println!(
-        "Tenants: an AP checked {snapshots} runtime snapshots and APs ran {} tenant slices and served {} calls, {} of them mailbox waits, on four CPUs; the BSP idled {} times, woken {} times by APs and {} times by the PIT, and recalled {} running tasks.",
+        "Tenants: an AP checked {snapshots} runtime snapshots and APs ran {} tenant slices and served {} calls, {} of them mailbox waits and {} heap changes, on four CPUs; the BSP idled {} times, woken {} times by APs and {} times by the PIT, and recalled {} running tasks.",
         loans.slices,
         loans.served,
         loans.waited,
+        loans.heaps,
         loans.idled,
         loans.wakes,
         loans.idle_ticks,

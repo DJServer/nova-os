@@ -1586,7 +1586,9 @@ impl FrameWindow {
 
     fn set_entry(&mut self, value: u64) {
         // SAFETY: The active control page maps its own leaf table. This aligned PTE
-        // is only updated by the BSP, and the flush covers the scratch address.
+        // is only updated by the CPU that holds the kernel lock, and the flush
+        // drops any translation of the scratch address this CPU cached before,
+        // including a speculative one of another CPU's mapping (ADR 0117).
         unsafe {
             window_entry().write_volatile(value);
             x86::invalidate_page(FRAME_WINDOW_ADDRESS);

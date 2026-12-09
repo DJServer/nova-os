@@ -105,6 +105,7 @@ static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static YIELDED: AtomicU64 = AtomicU64::new(0);
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static IDLED: AtomicU64 = AtomicU64::new(0);
+static HEAPS: AtomicU64 = AtomicU64::new(0);
 static CPUS: AtomicCpuMask = AtomicCpuMask::new();
 
 /// Lend tasks to APs from now on. The BSP calls this once, after the AP
@@ -135,6 +136,7 @@ pub(crate) fn reset() {
         &WAITED,
         &IDLED,
         &IDLE_TICKS,
+        &HEAPS,
         &BSP_WAKES,
     ] {
         counter.store(0, Ordering::Relaxed);
@@ -515,6 +517,10 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
             wake_bsp();
             match served {
                 crate::tasks::Served::Resume => Call::Resume,
+                crate::tasks::Served::Heap => {
+                    HEAPS.fetch_add(1, Ordering::Relaxed);
+                    Call::Resume
+                }
                 crate::tasks::Served::Yield => Call::Yielded,
                 crate::tasks::Served::Wait => Call::Waited,
             }
@@ -575,6 +581,7 @@ pub(crate) struct Counts {
     pub idled: u64,
     pub idle_ticks: u64,
     pub wakes: u64,
+    pub heaps: u64,
 }
 
 #[cfg(feature = "serial-console")]
@@ -594,5 +601,6 @@ pub(crate) fn counts() -> Option<Counts> {
         idled: IDLED.load(Ordering::Relaxed),
         idle_ticks: IDLE_TICKS.load(Ordering::Relaxed),
         wakes: BSP_WAKES.load(Ordering::Relaxed),
+        heaps: HEAPS.load(Ordering::Relaxed),
     })
 }

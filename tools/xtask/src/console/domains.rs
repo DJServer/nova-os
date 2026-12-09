@@ -58,8 +58,13 @@ pub fn test(disk: &Path) -> Result<()> {
     // While the supervisor waits for the relay, the BSP idles beside it
     // instead of calling it back, and the relay's waits are served on its
     // AP (ADR 0115). The idle BSP halts, and the relay's AP wakes it
-    // sooner than the PIT does (ADR 0116).
-    if loans.idled == 0 || loans.waited == 0 || loans.wakes <= loans.idle_ticks {
+    // more often than the PIT does at half its rate (ADR 0116). A missing
+    // acknowledgement lets only the first wake through.
+    if loans.idled == 0
+        || loans.waited == 0
+        || loans.wakes < 2
+        || 2 * loans.wakes <= loans.idle_ticks
+    {
         return Err(format!(
             "four CPUs: the BSP idled {} times and was woken {} times by APs and {} times by the PIT, and APs served {} waits. See {}",
             loans.idled,
@@ -71,11 +76,12 @@ pub fn test(disk: &Path) -> Result<()> {
         .into());
     }
     println!(
-        "Domains: APs ran {} slices of ordinary tasks, {} preempted, and served {} calls, {} of them mailbox waits, on four CPUs; the BSP idled {} times, woken {} times by APs and {} times by the PIT, and recalled {} running tasks.",
+        "Domains: APs ran {} slices of ordinary tasks, {} preempted, and served {} calls, {} of them mailbox waits and {} heap changes, on four CPUs; the BSP idled {} times, woken {} times by APs and {} times by the PIT, and recalled {} running tasks.",
         loans.slices,
         loans.preempted,
         loans.served,
         loans.waited,
+        loans.heaps,
         loans.idled,
         loans.wakes,
         loans.idle_ticks,

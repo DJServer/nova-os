@@ -249,12 +249,13 @@ static RUNTIME: KernelLock<RuntimeSlot> = KernelLock::new(RuntimeSlot(None));
 /// The runtime slot behind the kernel lock.
 struct RuntimeSlot(Option<Runtime>);
 
-// SAFETY: The lock serializes every access. Parts of the runtime are still
-// bound to the BSP: the frame window maps its scratch page with a local
-// invalidation only, and the device rings belong to the BSP's drivers. Only
-// the BSP uses them, because only the BSP runs ordinary tasks and the
-// console. Another CPU reads only task records and their atomics
-// (`check_runtime`).
+// SAFETY: The lock serializes every access. The frame window maps its
+// scratch page with a local invalidation after each change, which suffices
+// for any CPU that maps it under the lock under the bootstrap root: no CPU
+// touches the window outside its own mapping (ADR 0117). The device rings
+// belong to the BSP's drivers, and only the BSP serves the calls that use
+// them. APs serve lent tasks' mailbox, yield and heap calls, and an observer
+// AP reads task records and their atomics (`check_runtime`).
 unsafe impl Send for RuntimeSlot {}
 
 #[expect(
@@ -615,11 +616,19 @@ pub(crate) fn serve_lent_call(
     wanted: impl Fn() -> bool,
     enter: impl FnOnce(),
 ) -> Option<Served> {
-    use nova_abi::user::{TASK_MAILBOX_RECEIVE, TASK_MAILBOX_SEND, TASK_MAILBOX_WAIT, TASK_YIELD};
+    use nova_abi::user::{
+        TASK_HEAP_GROW, TASK_HEAP_SHRINK, TASK_MAILBOX_RECEIVE, TASK_MAILBOX_SEND,
+        TASK_MAILBOX_WAIT, TASK_YIELD,
+    };
     let operation = context.operation();
     if !matches!(
         operation,
-        TASK_MAILBOX_SEND | TASK_MAILBOX_RECEIVE | TASK_MAILBOX_WAIT | TASK_YIELD
+        TASK_MAILBOX_SEND
+            | TASK_MAILBOX_RECEIVE
+            | TASK_MAILBOX_WAIT
+            | TASK_YIELD
+            | TASK_HEAP_GROW
+            | TASK_HEAP_SHRINK
     ) {
         return None;
     }
@@ -657,10 +666,55 @@ pub(crate) fn serve_lent_call(
         context.set_value(0);
         return Some(Served::Yield);
     }
+    if matches!(operation, TASK_HEAP_GROW | TASK_HEAP_SHRINK) {
+        serve_heap(runtime, context, cpu, slot);
+        return Some(Served::Heap);
+    }
     if mailboxes::serve(runtime, context, slot) {
         Some(Served::Wait)
     } else {
         Some(Served::Resume)
+    }
+}
+
+/// Serve a heap growth or shrink of task `slot`, lent to AP `cpu`, which
+/// holds the kernel lock (ADR 0117). The frame window is used under the
+/// lock only, so any CPU may map it: each mapping invalidates the window's
+/// page on the CPU that maps it.
+#[cfg(feature = "serial-console")]
+fn serve_heap(runtime: &mut Runtime, context: &mut x86::UserContext, cpu: usize, slot: usize) {
+    let kernel_root = runtime.programs.kernel_root;
+    let space = runtime.tasks.space(slot).expect("a lent task is live");
+    let task_root = space.root();
+    // SAFETY: The AP is in ring zero with interrupts masked. The bootstrap
+    // root maps its code, stack and data, and the frame window.
+    unsafe { x86::switch_root(kernel_root) };
+    // SAFETY: CR3 now names the bootstrap root and flushed the task's
+    // translations. The AP keeps the task's execution; only the pin goes,
+    // so that its tables may change.
+    assert!(unsafe { space.unpin_after_switch(cpu) });
+    let result = resize_heap(
+        runtime,
+        slot,
+        context.operation(),
+        context.first_argument(),
+        Some(cpu),
+    );
+    let space = runtime.tasks.space(slot).expect("a lent task is live");
+    assert!(
+        space.pin_on(cpu),
+        "the lent task's root cannot be entered again"
+    );
+    // SAFETY: The AP pinned the task's root again, and the root maps the
+    // AP's stack. A shrink's unmapped pages left no translation: the switch
+    // away flushed them.
+    unsafe { x86::switch_root(task_root) };
+    match result {
+        Ok(value) => {
+            context.set_status(nova_abi::user::TASK_OK);
+            context.set_value(value);
+        }
+        Err(status) => context.set_status(status),
     }
 }
 
@@ -680,6 +734,8 @@ pub(crate) fn serve_lent_call(
 pub(crate) enum Served {
     /// The slice goes on.
     Resume,
+    /// A heap change was served, and the slice goes on (ADR 0117).
+    Heap,
     /// The task yielded, which ends the slice.
     Yield,
     /// The task waits on a mailbox, which ends the slice; its AP's return
@@ -1011,12 +1067,40 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
 
 fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) -> Result<u64, u64> {
     enter_bootstrap_root();
-    let result = with_runtime_mut(|runtime| {
+    let result = with_runtime_mut(|runtime| resize_heap(runtime, index, operation, pages, None));
+    switch_tracked_root(user_root);
+    result
+}
+
+/// The address space of task `index` for a heap change: on the BSP, after
+/// calling the task back if it is lent; on the AP `cpu` the task is lent
+/// to, as it is (ADR 0117).
+fn heap_space(
+    tasks: &mut slots::Tasks,
+    index: usize,
+    lent_to: Option<usize>,
+) -> &mut TaskAddressSpace {
+    match lent_to {
+        #[cfg(feature = "serial-console")]
+        Some(cpu) => tasks.lent_space_mut(index, cpu),
+        _ => tasks.space_mut(index),
+    }
+    .expect("heap caller must be live")
+}
+
+/// Grow or shrink the heap of task `index` by `pages`, under the bootstrap
+/// root that maps the frame window, with the task's root pinned nowhere.
+/// `lent_to` names the AP that serves the call of its lent task.
+fn resize_heap(
+    runtime: &mut Runtime,
+    index: usize,
+    operation: u64,
+    pages: u64,
+    lent_to: Option<usize>,
+) -> Result<u64, u64> {
+    {
         let programs = &mut runtime.programs;
-        let task = runtime
-            .tasks
-            .space_mut(index)
-            .expect("heap caller must be live");
+        let task = heap_space(&mut runtime.tasks, index, lent_to);
         #[cfg(feature = "serial-console")]
         let before = task.allocated_frames() as u64;
         if operation == nova_abi::user::TASK_HEAP_SHRINK {
@@ -1045,10 +1129,7 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
             )?;
             frames
         };
-        let task = runtime
-            .tasks
-            .space_mut(index)
-            .expect("heap caller must be live");
+        let task = heap_space(&mut runtime.tasks, index, lent_to);
         #[cfg(feature = "serial-console")]
         let recycled = programs.allocator.recycled_frames();
         let result = task.grow_heap(pages, &mut programs.allocator, &mut programs.window);
@@ -1072,9 +1153,7 @@ fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) ->
                 .grow(&mut runtime.tasks, index, after - before);
         }
         result
-    });
-    switch_tracked_root(user_root);
-    result
+    }
 }
 
 /// The argument vector of a program's first task, if it has one: the
@@ -1706,10 +1785,11 @@ fn report_loans(serial: &mut Serial) {
     };
     writeln!(
         serial,
-        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
+        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
         loans.slices,
         loans.cpus,
         loans.served,
+        loans.heaps,
         loans.yielded,
         loans.waited,
         loans.calls,

@@ -214,6 +214,22 @@ impl Tasks {
         self.get_mut(slot)?.space.as_mut()
     }
 
+    /// The address space of slot `slot`, lent to AP `cpu`, for a change that
+    /// AP makes while it serves the task's call. The task stays lent: no
+    /// other CPU runs it, and its root is pinned only on that AP (ADR 0117).
+    #[cfg(feature = "serial-console")]
+    pub(super) fn lent_space_mut(
+        &mut self,
+        slot: usize,
+        cpu: usize,
+    ) -> Option<&mut TaskAddressSpace> {
+        assert!(
+            self.is_lent_to(slot, cpu),
+            "an AP changed a task it does not hold"
+        );
+        self.get_mut(slot)?.space.as_mut()
+    }
+
     /// Every slot that has a record, fixed slots first.
     pub(super) fn slots(&self) -> impl Iterator<Item = usize> + '_ {
         let fixed = 0..TASK_COUNT;
