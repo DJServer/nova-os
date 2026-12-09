@@ -58,8 +58,14 @@ pub fn test(disk: &Path) -> Result<()> {
         .into());
     }
     println!(
-        "Tenants: an AP checked {snapshots} runtime snapshots and APs ran {} tenant slices and served {} calls, {} of them mailbox waits, on four CPUs; the BSP idled {} times and recalled {} running tasks.",
-        loans.slices, loans.served, loans.waited, loans.idled, loans.recalled
+        "Tenants: an AP checked {snapshots} runtime snapshots and APs ran {} tenant slices and served {} calls, {} of them mailbox waits, on four CPUs; the BSP idled {} times, woken {} times by APs and {} times by the PIT, and recalled {} running tasks.",
+        loans.slices,
+        loans.served,
+        loans.waited,
+        loans.idled,
+        loans.wakes,
+        loans.idle_ticks,
+        loans.recalled
     );
     guest.send(b"halt\r")?;
     guest.exit(59)?;

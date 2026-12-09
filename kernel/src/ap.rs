@@ -620,6 +620,8 @@ unsafe fn settle_loan(cpu: usize, again: bool, root: u64) {
         // that the BSP unmapped before this acquisition.
         unsafe { x86::switch_root(root) }
     });
+    // The returned task is queued or parked; the idle BSP looks again.
+    loans::wake_bsp();
 }
 
 /// The APIC ID of an AP's CPU slot.

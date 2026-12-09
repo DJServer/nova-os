@@ -33,7 +33,7 @@ pub use nova_abi::user::{
     IPC_VECTOR as USER_IPC_VECTOR, RUN_SERVICE_VECTOR as USER_RUN_SERVICE_VECTOR,
     TASK_CONTROL_VECTOR as USER_TASK_CONTROL_VECTOR,
 };
-const IDT_ENTRIES: usize = USER_TASK_CONTROL_VECTOR as usize + 1;
+const IDT_ENTRIES: usize = 256;
 const DOUBLE_FAULT_IST: u8 = 1;
 pub const DOUBLE_FAULT_VECTOR: u64 = 8;
 pub const TSS_SELECTOR: u16 = 0x18;
@@ -315,6 +315,8 @@ unsafe extern "C" {
     fn nova_task_control_stub();
     fn nova_timer_stub();
     fn nova_spurious_pic_stub();
+    fn nova_bsp_wake_stub();
+    fn nova_bsp_spurious_stub();
     fn nova_resume_user(context: *const UserContext) -> !;
 }
 
@@ -385,6 +387,19 @@ pub unsafe fn install_exception_tables(double_fault_stack_top: u64, kernel_stack
                 nova_task_control_stub as *const () as u64,
                 0,
                 3,
+            ));
+        // APs wake the idle BSP through its local APIC (ADR 0116).
+        idt.add(lapic::WAKE_VECTOR as usize)
+            .write(Gate::for_handler(
+                nova_bsp_wake_stub as *const () as u64,
+                0,
+                0,
+            ));
+        idt.add(lapic::SPURIOUS_VECTOR as usize)
+            .write(Gate::for_handler(
+                nova_bsp_spurious_stub as *const () as u64,
+                0,
+                0,
             ));
     };
     let gdtr = TableRegister {
@@ -649,4 +664,17 @@ pub fn connection_nonce() -> u32 {
         return (timestamp as u32).rotate_left(11) ^ (timestamp >> 32) as u32;
     }
     0
+}
+
+/// Halt until the next interrupt, then mask interrupts again. The one
+/// instruction shadow of STI delays a pending interrupt until HLT, so an
+/// interrupt that arrived before the call still ends the halt.
+///
+/// # Safety
+/// Call at ring zero with interrupts masked. Every unmasked interrupt source
+/// must have a gate that returns to ring zero without switching context.
+pub unsafe fn wait_for_interrupt() {
+    // SAFETY: The caller is at ring zero and its gates return here. Memory
+    // is not `nomem`: the handlers that run inside change it.
+    unsafe { core::arch::asm!("sti", "hlt", "cli", options(nostack)) }
 }

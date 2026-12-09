@@ -32,7 +32,7 @@
 use core::{
     cell::UnsafeCell,
     mem::MaybeUninit,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence},
 };
 
 use nova_abi::smp::{AtomicCpuMask, CpuMask, MAX_CPUS};
@@ -110,14 +110,32 @@ static CPUS: AtomicCpuMask = AtomicCpuMask::new();
 /// Lend tasks to APs from now on. The BSP calls this once, after the AP
 /// probes, when an AP is ready.
 pub(crate) fn enable() {
+    BSP_APIC.store(
+        nova_hal::x86::local_apic_id().expect("the BSP has a local APIC"),
+        Ordering::Relaxed,
+    );
+    // SAFETY: The BSP runs this in ring zero with interrupts masked, after
+    // installing its wake and spurious gates with its descriptor tables.
+    unsafe { super::this_apic().enable_bsp_receiver() };
     ENABLED.store(true, Ordering::Relaxed);
 }
 
 /// Reset the counts at a program start, when no task is lent.
 pub(crate) fn reset() {
     for counter in [
-        &SLICES, &CALLS, &FAULTS, &PREEMPTED, &RECALLED, &CANCELLED, &SERVED, &DEFERRED, &YIELDED,
-        &WAITED, &IDLED,
+        &SLICES,
+        &CALLS,
+        &FAULTS,
+        &PREEMPTED,
+        &RECALLED,
+        &CANCELLED,
+        &SERVED,
+        &DEFERRED,
+        &YIELDED,
+        &WAITED,
+        &IDLED,
+        &IDLE_TICKS,
+        &BSP_WAKES,
     ] {
         counter.store(0, Ordering::Relaxed);
     }
@@ -173,13 +191,60 @@ pub(crate) unsafe fn offer(
     loan.state.store(OFFERED, Ordering::SeqCst);
 }
 
-/// Wake the APs offered tasks. Call after releasing the kernel lock.
 /// Count a time the BSP idled beside lent tasks instead of calling one
 /// back (ADR 0115).
 pub(crate) fn note_idle() {
     IDLED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether the BSP halts in its idle loop and wants a wake from the AP
+/// that changes the runtime next (ADR 0116).
+static BSP_IDLE: AtomicBool = AtomicBool::new(false);
+/// The BSP's APIC ID, recorded when lending starts.
+static BSP_APIC: AtomicU32 = AtomicU32::new(0);
+/// PIT ticks and AP wakes that the idle BSP received.
+static IDLE_TICKS: AtomicU64 = AtomicU64::new(0);
+static BSP_WAKES: AtomicU64 = AtomicU64::new(0);
+
+/// Mark the BSP idle before its last look at the run queue, or busy again.
+/// An AP that changes the runtime after that look sees the mark.
+pub(crate) fn set_bsp_idle(idle: bool) {
+    BSP_IDLE.store(idle, Ordering::SeqCst);
+    fence(Ordering::SeqCst);
+}
+
+/// Wake the idle BSP after this AP released the kernel lock, having
+/// returned a task or served a call that may have queued one.
+pub(super) fn wake_bsp() {
+    fence(Ordering::SeqCst);
+    if !BSP_IDLE.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: This AP is in ring zero with interrupts masked, and the BSP
+    // installed its wake gate and enabled its receiver before lending.
+    unsafe {
+        super::this_apic().with_sender(|sender| {
+            // A lost wake costs at most one PIT period: the idle BSP checks
+            // the runtime again at each tick.
+            let _ = sender.wake(BSP_APIC.load(Ordering::Relaxed));
+        });
+    }
+}
+
+/// Count a PIT tick that found the BSP idle.
+pub(crate) fn note_idle_tick() {
+    IDLE_TICKS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nova_bsp_wake_handler() {
+    // SAFETY: Only the BSP has this gate, and its local APIC delivered the
+    // wake through the mode every CPU confirmed.
+    unsafe { super::this_apic() }.end_of_interrupt();
+    BSP_WAKES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Wake the APs offered tasks. Call after releasing the kernel lock.
 pub(crate) fn wake(cpus: CpuMask) {
     if cpus.is_empty() {
         return;
@@ -446,6 +511,8 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
     match served {
         Some(served) => {
             SERVED.fetch_add(1, Ordering::Relaxed);
+            // A send may have answered a waiter the idle BSP can now run.
+            wake_bsp();
             match served {
                 crate::tasks::Served::Resume => Call::Resume,
                 crate::tasks::Served::Yield => Call::Yielded,
@@ -506,6 +573,8 @@ pub(crate) struct Counts {
     pub yielded: u64,
     pub waited: u64,
     pub idled: u64,
+    pub idle_ticks: u64,
+    pub wakes: u64,
 }
 
 #[cfg(feature = "serial-console")]
@@ -523,5 +592,7 @@ pub(crate) fn counts() -> Option<Counts> {
         yielded: YIELDED.load(Ordering::Relaxed),
         waited: WAITED.load(Ordering::Relaxed),
         idled: IDLED.load(Ordering::Relaxed),
+        idle_ticks: IDLE_TICKS.load(Ordering::Relaxed),
+        wakes: BSP_WAKES.load(Ordering::Relaxed),
     })
 }
