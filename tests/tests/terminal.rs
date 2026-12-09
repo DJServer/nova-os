@@ -1,6 +1,7 @@
 use nova_abi::{
     keyboard::NavigationKey,
-    terminal::{Input, Path, Transcript},
+    terminal::{Input, Transcript},
+    vfs::AbsolutePath,
 };
 
 #[test]
@@ -69,7 +70,7 @@ fn transcript_evicts_the_oldest_bytes_when_full() {
 
 #[test]
 fn terminal_paths_resolve_relative_names_without_leaving_the_root() {
-    let root = Path::default();
+    let root = AbsolutePath::default();
     assert_eq!(root.resolve("../../boot//.").unwrap().text(), "/boot");
     let data = root.resolve("data/notes").unwrap();
     assert_eq!(data.resolve("../foo.txt").unwrap().text(), "/data/foo.txt");

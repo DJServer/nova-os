@@ -179,6 +179,9 @@ pub const TASK_DOMAIN_CPU_QUOTAS: u64 = 71;
 /// TASK_PLATFORM_UNAVAILABLE without one. See ADR 0122.
 pub const TASK_CLOCK: u64 = 72;
 pub const DESKTOP_TERMINAL_MODE: &str = "terminal";
+/// Start the desktop image in Files mode with scoped VFS metadata access.
+pub const TASK_DESKTOP_SPAWN_FILES: u64 = 73;
+pub const DESKTOP_FILES_MODE: &str = "files";
 /// Mailbox send right (ADR 0104).
 pub const MAILBOX_SEND: u64 = 1;
 /// Mailbox receive right (ADR 0104).

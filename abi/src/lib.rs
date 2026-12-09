@@ -9,6 +9,7 @@ pub mod desktop;
 pub mod display;
 pub mod domains;
 pub mod elf;
+pub mod file_browser;
 pub mod framebuffer;
 pub mod glyphs;
 pub mod ipc;

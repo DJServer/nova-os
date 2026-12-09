@@ -120,6 +120,7 @@ pub enum App {
     Demo,
     Notes,
     Terminal,
+    Files,
 }
 
 impl App {
@@ -128,6 +129,7 @@ impl App {
             Self::Demo => b"DEMO",
             Self::Notes => b"NOTES",
             Self::Terminal => b"TERMINAL",
+            Self::Files => b"FILES",
         }
     }
 }
@@ -240,6 +242,7 @@ pub struct Desktop {
     windows: [Window; WINDOWS],
     notes_available: bool,
     terminal_available: bool,
+    files_available: bool,
     launcher_open: bool,
     /// Window indices from back to front. The front window has focus.
     order: [usize; WINDOWS],
@@ -278,6 +281,7 @@ impl Desktop {
             }),
             notes_available: false,
             terminal_available: false,
+            files_available: false,
             launcher_open: false,
             order: core::array::from_fn(|index| index),
             drag: None,
@@ -306,6 +310,10 @@ impl Desktop {
 
     pub fn enable_terminal(&mut self) {
         self.terminal_available = true;
+    }
+
+    pub fn enable_files(&mut self) {
+        self.files_available = true;
     }
 
     /// Open window indices from back to front, including minimized windows.
@@ -350,7 +358,7 @@ impl Desktop {
         match app {
             App::Demo => [b"WINDOW 1", b"WINDOW 2", b"WINDOW 3"][index],
             App::Notes => [b"NOTES 1".as_slice(), b"NOTES", b"NOTES 2"][index],
-            App::Terminal => app.label(),
+            App::Terminal | App::Files => app.label(),
         }
     }
 
@@ -394,20 +402,29 @@ impl Desktop {
         self.launcher_open
     }
 
-    fn applications(&self) -> &'static [App] {
-        match (self.notes_available, self.terminal_available) {
-            (true, true) => &[App::Demo, App::Notes, App::Terminal],
-            (true, false) => &[App::Demo, App::Notes],
-            (false, true) => &[App::Demo, App::Terminal],
-            (false, false) => &[App::Demo],
-        }
+    fn applications(&self) -> impl DoubleEndedIterator<Item = App> + '_ {
+        [App::Demo, App::Notes, App::Terminal, App::Files]
+            .into_iter()
+            .filter(|app| match app {
+                App::Demo => true,
+                App::Notes => self.notes_available,
+                App::Terminal => self.terminal_available,
+                App::Files => self.files_available,
+            })
+    }
+
+    fn launcher_row_height(&self) -> usize {
+        let bar = self.taskbar();
+        let gap = bar.height / 6;
+        let rows = self.applications().count() + usize::from(self.free_window().is_none());
+        (bar.y.saturating_sub(2 * gap) / rows).min(bar.height)
     }
 
     fn launcher_bounds(&self) -> Rect {
         let bar = self.taskbar();
         let gap = bar.height / 6;
-        let rows = self.applications().len() + usize::from(self.free_window().is_none());
-        let height = bar.height * rows + 2 * gap;
+        let rows = self.applications().count() + usize::from(self.free_window().is_none());
+        let height = self.launcher_row_height() * rows + 2 * gap;
         Rect::new(
             gap,
             bar.y - height,
@@ -417,14 +434,12 @@ impl Desktop {
     }
 
     pub fn launcher_item(&self, app: App) -> Rect {
-        let item = match app {
-            App::Demo => 0,
-            App::Notes => 1,
-            App::Terminal => 1 + usize::from(self.notes_available),
+        let Some(item) = self.applications().position(|entry| entry == app) else {
+            return Rect::default();
         };
         let panel = self.launcher_bounds();
-        let height = self.geometry.title;
-        let gap = height / 6;
+        let height = self.launcher_row_height();
+        let gap = self.taskbar().height / 6;
         Rect::new(
             panel.x + gap,
             panel.y + gap + item * height,
@@ -512,8 +527,6 @@ impl Desktop {
         if self.launcher_open {
             return self
                 .applications()
-                .iter()
-                .copied()
                 .find(|&app| self.launcher_item(app).contains(x, y))
                 .map_or(Target::DismissLauncher, Target::Launch);
         }
@@ -1299,7 +1312,7 @@ fn render_launcher(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
     canvas.fill_rect(panel.x, panel.y, panel.width, panel.height, colors::BORDER);
     let full = desktop.free_window().is_none();
     let hover = desktop.hit(desktop.cursor.0, desktop.cursor.1);
-    for &app in desktop.applications() {
+    for app in desktop.applications() {
         let row = desktop.launcher_item(app);
         let target = Target::Launch(app);
         let fill = match (full, hover == target, desktop.armed == Some(target)) {
@@ -1318,9 +1331,9 @@ fn render_launcher(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
     }
     if full {
         let mut row = desktop.launcher_item(
-            *desktop
+            desktop
                 .applications()
-                .last()
+                .next_back()
                 .expect("demo is always available"),
         );
         row.y += row.height;

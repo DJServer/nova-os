@@ -11,6 +11,7 @@ use std::{
 
 use nova_abi::{
     desktop::{self, App, Control, Desktop, Rect},
+    file_browser::{self, Action, PADDING, ROW_HEIGHT},
     glyphs::glyph,
     storage::data::{Kind, Volume},
 };
@@ -39,7 +40,7 @@ pub fn test(disk: &Path) -> Result<()> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let backing = disk.with_extension(format!("desktop-terminal-{nonce}.img"));
     let _scratch = Scratch::new(&backing);
-    terminal_disk(&backing)?;
+    window_data_disk(&backing)?;
     let mut command = qemu(disk, 128)?;
     storage::attach_vfs(&mut command, &backing)?;
     let mut guest = Guest::start_configured(command, disk, "desktop", true)?;
@@ -243,7 +244,7 @@ pub fn test(disk: &Path) -> Result<()> {
             ),
         ],
     )?;
-    Ok(())
+    test_files(disk)
 }
 
 fn parse_layout(trace: &str) -> Result<Layout> {
@@ -956,6 +957,7 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
     .ok_or("invalid desktop geometry")?;
     model.enable_notes();
     model.enable_terminal();
+    model.enable_files();
     let center = |rect: Rect| {
         (
             (rect.x + rect.width / 2) as i64,
@@ -1161,6 +1163,7 @@ fn test_responsive_notes(guest: &mut Guest, disk: &Path) -> Result<()> {
     .ok_or("invalid desktop geometry")?;
     geometry.enable_notes();
     geometry.enable_terminal();
+    geometry.enable_files();
     let center = |rect: Rect| {
         (
             (rect.x + rect.width / 2) as i64,
@@ -1336,7 +1339,7 @@ fn test_responsive_notes(guest: &mut Guest, disk: &Path) -> Result<()> {
     Ok(())
 }
 
-fn terminal_disk(path: &Path) -> Result<()> {
+fn window_data_disk(path: &Path) -> Result<()> {
     vfs_disk::create(path, vfs_disk::Format::Raw)?;
     let file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut volume = Volume::open(storage::DiskFile(file))
@@ -1367,6 +1370,7 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
     .ok_or("invalid desktop geometry")?;
     model.enable_notes();
     model.enable_terminal();
+    model.enable_files();
     let center = |rect: Rect| {
         (
             (rect.x + rect.width / 2) as i64,
@@ -1476,8 +1480,25 @@ fn check_terminal_row(
     row: i64,
     expected: &[u8],
 ) -> Result<()> {
+    check_gui_text(
+        path,
+        (left + 4 * scale, top + (4 + row * 9) * scale),
+        scale,
+        expected,
+        BODY,
+        CONSOLE,
+    )
+}
+
+fn check_gui_text(
+    path: &Path,
+    start: (i64, i64),
+    scale: i64,
+    expected: &[u8],
+    ink: [u8; 3],
+    background: [u8; 3],
+) -> Result<()> {
     let (width, _, pixels) = release::read_screen(path)?;
-    let start = (left + 4 * scale, top + (4 + row * 9) * scale);
     for (index, &byte) in expected.iter().enumerate() {
         for (y, mask) in glyph(byte).into_iter().enumerate() {
             for x in 0..5 {
@@ -1486,12 +1507,12 @@ fn check_terminal_row(
                     start.1 + y as i64 * scale,
                 );
                 let lit = mask & (1 << (4 - x)) != 0;
-                let expected_pixel = if lit { BODY } else { CONSOLE };
+                let expected_pixel = if lit { ink } else { background };
                 if release::screen_pixel(width, &pixels, point.0 as usize, point.1 as usize)
                     != expected_pixel
                 {
                     return Err(format!(
-                        "terminal row {row} does not show {:?} at {},{}. See {}",
+                        "expected {:?} at {},{}. See {}",
                         String::from_utf8_lossy(expected),
                         point.0,
                         point.1,
@@ -1502,6 +1523,259 @@ fn check_terminal_row(
             }
         }
     }
+    Ok(())
+}
+
+const FILE_SELECTION: [u8; 3] = [0x35, 0x61, 0x69];
+const FILE_PANEL: [u8; 3] = [0x20, 0x30, 0x40];
+
+struct FilesScene {
+    layout: file_browser::Layout,
+    origin: (i64, i64),
+    scale: i64,
+    cursor: (i64, i64),
+}
+
+impl FilesScene {
+    fn point(&self, x: usize, y: usize) -> (i64, i64) {
+        (
+            self.origin.0 + x as i64 * self.scale,
+            self.origin.1 + y as i64 * self.scale,
+        )
+    }
+
+    fn click(&mut self, guest: &mut Guest, rect: Rect) -> Result<()> {
+        let center = self.point(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        click_at(guest, &mut self.cursor, center)?;
+        settle(guest)
+    }
+
+    fn action(&mut self, guest: &mut Guest, action: Action) -> Result<()> {
+        self.click(guest, self.layout.button(action))
+    }
+
+    fn row(&mut self, guest: &mut Guest, row: usize) -> Result<()> {
+        let list = self.layout.list;
+        self.click(
+            guest,
+            Rect::new(list.x, list.y + row * ROW_HEIGHT, list.width, ROW_HEIGHT),
+        )
+    }
+
+    fn text(
+        &self,
+        image: &Path,
+        (x, y): (usize, usize),
+        bytes: &[u8],
+        ink: [u8; 3],
+        behind: [u8; 3],
+    ) -> Result<()> {
+        check_gui_text(image, self.point(x, y), self.scale, bytes, ink, behind)
+    }
+
+    fn path(&self, image: &Path, path: &[u8]) -> Result<()> {
+        self.text(image, (PADDING, 4), path, ACCENT, CONSOLE)
+    }
+
+    fn check_row(&self, image: &Path, row: usize, label: &[u8], background: [u8; 3]) -> Result<()> {
+        self.text(
+            image,
+            (
+                self.layout.list.x,
+                self.layout.list.y + row * ROW_HEIGHT + 2,
+            ),
+            label,
+            BODY,
+            background,
+        )
+    }
+
+    fn footer(&self, image: &Path, status: &[u8]) -> Result<()> {
+        self.text(
+            image,
+            (self.layout.footer.x + 2, self.layout.footer.y + 2),
+            status,
+            BODY,
+            FILE_PANEL,
+        )
+    }
+}
+
+fn open_files(guest: &mut Guest) -> Result<FilesScene> {
+    type_line(guest, "run desktop")?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 1)?;
+    let (_, current) = trace
+        .rsplit_once("Starting desktop.")
+        .ok_or("missing desktop run")?;
+    let layout = parse_layout(current)?;
+    let scale = layout.title / 12;
+    let mut model = Desktop::new(desktop::geometry(
+        layout.screen.0 as usize,
+        layout.screen.1 as usize,
+        scale as usize,
+    ))
+    .ok_or("invalid desktop geometry")?;
+    model.enable_notes();
+    model.enable_terminal();
+    model.enable_files();
+    let center = |rect: Rect| {
+        (
+            (rect.x + rect.width / 2) as i64,
+            (rect.y + rect.height / 2) as i64,
+        )
+    };
+    let mut cursor = layout.cursor;
+    wait_for(guest, "Desktop: window 2 frame 1\r\n")?;
+    click_at(guest, &mut cursor, center(model.launcher_button()))?;
+    wait_for(guest, "Desktop: launcher opened\r\n")?;
+    click_at(guest, &mut cursor, center(model.launcher_item(App::Files)))?;
+    wait_for(guest, "Desktop: window 3 opened\r\n")?;
+    wait_for(guest, "Task spawn: id=4 executable=0 ")?;
+    wait_for(
+        guest,
+        "Files: write, remove and cross-directory rename denied.\r\n",
+    )?;
+    wait_for(guest, "Desktop: window 3 frame 1\r\n")?;
+    let frame = model.window(2).frame;
+    let extent = desktop::body_extent(&model, 2, scale as usize).ok_or("missing file view")?;
+    Ok(FilesScene {
+        layout: file_browser::Layout::new(extent),
+        origin: (frame.x as i64 + scale, frame.y as i64 + layout.title),
+        scale,
+        cursor,
+    })
+}
+
+pub fn test_files(disk: &Path) -> Result<()> {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let backing = disk.with_extension(format!("desktop-files-{nonce}.img"));
+    let _scratch = Scratch::new(&backing);
+    window_data_disk(&backing)?;
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = Guest::start_configured(command, disk, "desktop-files", true)?;
+    guest.prompt(1)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(90);
+    exercise_files(&mut guest, disk)?;
+    type_line(&mut guest, "halt")?;
+    guest.exit(59)?;
+    test_files_reboot(disk, &backing)
+}
+
+fn exercise_files(guest: &mut Guest, disk: &Path) -> Result<()> {
+    let mut scene = open_files(guest)?;
+    scene.action(guest, Action::NewFolder)?;
+    type_line(guest, "work")?;
+    settle(guest)?;
+    let created = disk.with_extension("desktop-files-created.ppm");
+    capture(guest, &created)?;
+    scene.path(&created, b"/data")?;
+    scene.check_row(&created, 2, b"work", FILE_SELECTION)?;
+    scene.footer(&created, b"Folder created")?;
+
+    guest.keys(&["ret"])?;
+    settle(guest)?;
+    scene.action(guest, Action::NewFile)?;
+    guest.keys(&["n", "e", "w", "dot", "t", "x", "t"])?;
+    scene.click(guest, scene.layout.save)?;
+    let folder = disk.with_extension("desktop-files-folder.ppm");
+    capture(guest, &folder)?;
+    scene.path(&folder, b"/data/work")?;
+    scene.check_row(&folder, 0, b"new.txt", FILE_SELECTION)?;
+    scene.footer(&folder, b"File created")?;
+
+    scene.action(guest, Action::Up)?;
+    scene.row(guest, 0)?;
+    scene.action(guest, Action::Rename)?;
+    guest.keys(&[
+        "home", "delete", "delete", "delete", "delete", "delete", "delete", "g", "u", "i", "d",
+        "e", "ret",
+    ])?;
+    settle(guest)?;
+    let renamed = disk.with_extension("desktop-files-renamed.ppm");
+    capture(guest, &renamed)?;
+    scene.check_row(&renamed, 0, b"guide.txt", FILE_SELECTION)?;
+    scene.footer(&renamed, b"Renamed")?;
+
+    scene.action(guest, Action::Open)?;
+    move_to(guest, &mut scene.cursor, (20, 20))?;
+    let preview = disk.with_extension("desktop-files-preview.ppm");
+    capture(guest, &preview)?;
+    scene.path(&preview, b"/data/guide.txt")?;
+    scene.check_row(&preview, 0, b"mounted file", CONSOLE)?;
+
+    scene.click(guest, scene.layout.back)?;
+    scene.action(guest, Action::NewFile)?;
+    type_line(guest, "guide.txt")?;
+    settle(guest)?;
+    let collision = disk.with_extension("desktop-files-collision.ppm");
+    capture(guest, &collision)?;
+    scene.footer(&collision, b"Name already exists")?;
+    scene.click(guest, scene.layout.cancel)?;
+
+    scene.action(guest, Action::Up)?;
+    scene.row(guest, 0)?;
+    scene.action(guest, Action::Open)?;
+    scene.action(guest, Action::NewFile)?;
+    let boot = disk.with_extension("desktop-files-boot.ppm");
+    capture(guest, &boot)?;
+    scene.path(&boot, b"/boot")?;
+    scene.check_row(&boot, 0, b"desktop.elf", CONSOLE)?;
+    let create = scene.layout.button(Action::NewFile);
+    check(
+        &boot,
+        &[(
+            scene.point(create.x + 1, create.y + 1),
+            FILE_PANEL,
+            "the disabled create action on /boot",
+        )],
+    )?;
+
+    guest.keys(&["esc"])?;
+    guest.prompt(2)?;
+    Ok(())
+}
+
+fn test_files_reboot(disk: &Path, backing: &Path) -> Result<()> {
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, backing)?;
+    let mut guest = Guest::start_configured(command, disk, "desktop-files-reboot", true)?;
+    guest.prompt(1)?;
+    let mut scene = open_files(&mut guest)?;
+    let reopened = disk.with_extension("desktop-files-reboot.ppm");
+    capture(&mut guest, &reopened)?;
+    scene.path(&reopened, b"/data")?;
+    scene.check_row(&reopened, 0, b"guide.txt", CONSOLE)?;
+    scene.check_row(&reopened, 2, b"work", CONSOLE)?;
+
+    scene.row(&mut guest, 2)?;
+    scene.action(&mut guest, Action::Open)?;
+    move_to(&mut guest, &mut scene.cursor, (20, 20))?;
+    let folder = disk.with_extension("desktop-files-folder-reboot.ppm");
+    capture(&mut guest, &folder)?;
+    scene.path(&folder, b"/data/work")?;
+    scene.check_row(&folder, 0, b"new.txt", CONSOLE)?;
+    guest.keys(&["esc"])?;
+    guest.prompt(2)?;
+    type_line(&mut guest, "halt")?;
+    guest.exit(59)?;
+
+    let mut volume = vfs_disk::open(backing)?;
+    if volume.lookup(["readme.txt"]) != Err(nova_abi::storage::data::Error::NotFound) {
+        return Err("the old filename remains on the volume".into());
+    }
+    let read = |error| format!("read Files backing volume: {error:?}");
+    let renamed = volume.lookup(["guide.txt"]).map_err(read)?;
+    let created = volume.lookup(["work", "new.txt"]).map_err(read)?;
+    let expected = b"mounted file\nsecond row\n";
+    let mut actual = [0; 64];
+    let count = volume.read_at(renamed.id, 0, &mut actual).map_err(read)?;
+    if created.kind != Kind::File || created.len != 0 || &actual[..count] != expected {
+        return Err("the Files mutations did not preserve the expected volume contents".into());
+    }
+    println!(
+        "Desktop Files: create, rename, collision, preview and persistence verified after reboot."
+    );
     Ok(())
 }
 

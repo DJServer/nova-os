@@ -1,6 +1,6 @@
 use super::{
     Program, TASK_COUNT,
-    children::{can_read_desktop_vfs, check_file_access},
+    children::{Access, check_file_access, desktop_vfs_access},
     enter_bootstrap_root, switch_tracked_root, with_runtime, with_runtime_mut,
 };
 use crate::storage::{VolumeDisk, data_status, with_writable_disk};
@@ -27,15 +27,17 @@ pub(super) fn control(
     if owner >= TASK_COUNT {
         return Err(TASK_DENIED);
     }
-    let boot = with_runtime(|runtime| {
-        if runtime.program != Program::Shell && !can_read_desktop_vfs(runtime, owner) {
+    let (boot, desktop_metadata) = with_runtime(|runtime| {
+        let desktop = desktop_vfs_access(runtime, owner);
+        if runtime.program != Program::Shell && desktop.is_none() {
             return Err(TASK_DENIED);
         }
-        runtime
+        let boot = runtime
             .programs
             .ramfs
             .map(|ramfs| ramfs.mount())
-            .ok_or(TASK_NOT_FOUND)
+            .ok_or(TASK_NOT_FOUND)?;
+        Ok((boot, desktop == Some(Access::DesktopFiles)))
     })?;
     match operation {
         TASK_VFS_CLOSE => {
@@ -52,7 +54,8 @@ pub(super) fn control(
     if matches!(
         operation,
         TASK_VFS_CREATE | TASK_VFS_WRITE | TASK_VFS_RENAME | TASK_VFS_REMOVE
-    ) && !can_write
+    ) && !(can_write
+        || (desktop_metadata && matches!(operation, TASK_VFS_CREATE | TASK_VFS_RENAME)))
     {
         return Err(TASK_DENIED);
     }
@@ -120,7 +123,9 @@ pub(super) fn control(
                             handles.open(owner, boot, path, value).map_err(status)
                         }
                     }
-                    TASK_VFS_RENAME => rename(handles, path, packet_path(second)?),
+                    TASK_VFS_RENAME => {
+                        rename(handles, path, packet_path(second)?, desktop_metadata)
+                    }
                     TASK_VFS_CREATE => create(handles, path, value),
                     TASK_VFS_REMOVE => remove(handles, path),
                     _ => unreachable!("dispatched VFS path"),
@@ -249,14 +254,22 @@ fn create(handles: &mut TaskHandles, path: Path<'_>, kind: u64) -> Result<u64, u
     })
 }
 
-fn rename(handles: &mut TaskHandles, source: Path<'_>, target: Path<'_>) -> Result<u64, u64> {
+fn rename(
+    handles: &mut TaskHandles,
+    source: Path<'_>,
+    target: Path<'_>,
+    same_directory: bool,
+) -> Result<u64, u64> {
     let (source, target) = match (source.relative_to(DATA), target.relative_to(DATA)) {
         (Some(source), Some(target)) => (source, target),
         (None, None) => return Err(TASK_VFS_READ_ONLY),
         _ => return Err(TASK_VFS_CROSS_MOUNT),
     };
-    writable_path(source)?;
+    let (source_parent, _) = split_parent(source)?;
     let (parent, name) = split_parent(target)?;
+    if same_directory && source_parent != parent {
+        return Err(TASK_DENIED);
+    }
     with_data(handles, |_, volume| {
         let source = volume.lookup(components(source)).map_err(data_status)?;
         let parent = volume.lookup(components(parent)).map_err(data_status)?;
@@ -280,7 +293,7 @@ fn remove(handles: &mut TaskHandles, path: Path<'_>) -> Result<u64, u64> {
 }
 
 fn data_present() -> bool {
-    // SAFETY: The shell gate runs on the BSP with interrupts masked.
+    // SAFETY: The VFS gate runs on the BSP with interrupts masked.
     unsafe {
         with_writable_disk(|disk| disk.is_ok_and(|mut disk| Volume::probe(&mut disk) == Ok(true)))
     }

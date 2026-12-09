@@ -6,7 +6,8 @@ use nova_abi::{
     keyboard::NavigationKey,
     paint::Canvas,
     surface::{Event, Extent, MAX_COMMANDS, RASTER_EXTENT, SurfaceCanvas},
-    terminal::{COLUMNS, Input, LINE_BYTES, Path, Transcript},
+    terminal::{COLUMNS, Input, LINE_BYTES, Transcript},
+    vfs::AbsolutePath,
 };
 use nova_user::{
     vfs::{Error, Handle, MAX_NAME, MAX_READ, READ, TRAVERSE},
@@ -25,6 +26,7 @@ const HISTORY_BYTES: usize = 4096;
 const MAX_OUTPUT_BYTES: usize = 4096;
 const _: () = assert!(MAX_ROWS * (COLUMNS.div_ceil(4) + 1) + 2 <= MAX_COMMANDS);
 
+#[inline(never)]
 pub fn run() -> u64 {
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(HISTORY_BYTES).is_err() {
@@ -36,7 +38,7 @@ pub fn run() -> u64 {
     window::run(&mut Terminal {
         transcript,
         input: Input::default(),
-        cwd: Path::default(),
+        cwd: AbsolutePath::default(),
         extent: RASTER_EXTENT,
         back: 0,
         focused: false,
@@ -46,7 +48,7 @@ pub fn run() -> u64 {
 struct Terminal<'a> {
     transcript: Transcript<'a>,
     input: Input,
-    cwd: Path,
+    cwd: AbsolutePath,
     extent: Extent,
     back: usize,
     focused: bool,
@@ -114,7 +116,7 @@ impl Terminal<'_> {
         Ok(())
     }
 
-    fn resolve(&self, path: &str) -> Result<Path, Error> {
+    fn resolve(&self, path: &str) -> Result<AbsolutePath, Error> {
         self.cwd.resolve(path).ok_or(Error::InvalidPath)
     }
 

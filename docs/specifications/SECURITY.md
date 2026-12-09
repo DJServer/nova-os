@@ -20,6 +20,8 @@ The desktop server from the boot console holds the same display rights in its pa
 
 The Desktop parent can start a dedicated Terminal child with permission to read files and traverse directories through task-local VFS handles. The shell-writer grant continues to govern file writes. [Graphical Terminal](../adr/gui-terminal.md)
 
+The Desktop parent gives the built-in Files child explicit metadata authority to create entries and rename them within one directory under `/data`. The VFS still protects the system subtree and checks the mount and parent before committing a change. Write handles and removal require the shell-writer grant. [Files](../adr/gui-file-manager.md)
+
 Each console run starts with fresh IPC connection state and user contexts after every previous task and wait has retired. A new run may reuse a physical root or a numeric handle. Its authority belongs to the newly initialized task.
 
 The active workload grants the standalone task byte-write authority and grants the demo tasks service operations and mailbox IPC. The byte gate validates the complete register value and accepts printable ASCII and the kernel's newline sequence. The shell alone can echo Backspace. The gate never dereferences application buffers.

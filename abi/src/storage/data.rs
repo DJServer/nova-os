@@ -20,6 +20,8 @@ const MAP_MAGIC: &[u8; 8] = b"NOVA-VMP";
 const MAPS: usize = 16;
 const BLOCKS_PER_MAP: usize = 63;
 pub const MAX_FILE_BYTES: usize = MAPS * BLOCKS_PER_MAP * SECTOR_BYTES;
+/// Maximum catalog entries in the data volume.
+pub const MAX_ENTRIES: usize = catalog::RECORDS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

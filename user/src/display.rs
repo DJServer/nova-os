@@ -208,6 +208,11 @@ pub fn spawn_terminal() -> Result<u64, u64> {
     reply(control(user::TASK_DESKTOP_SPAWN_TERMINAL, 0, 0, 0))
 }
 
+/// Start the Files client with scoped VFS metadata access.
+pub fn spawn_files() -> Result<u64, u64> {
+    reply(control(user::TASK_DESKTOP_SPAWN_FILES, 0, 0, 0))
+}
+
 /// Return the RAM filesystem catalog index of the executable `name`. Catalog
 /// entries start at index 1.
 pub fn find_executable(name: &str) -> Option<u64> {

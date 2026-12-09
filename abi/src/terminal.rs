@@ -1,6 +1,6 @@
 //! Bounded terminal input, output and path handling shared with host tests.
 
-use crate::{keyboard::NavigationKey, ramfs, vfs::MAX_PATH};
+use crate::{keyboard::NavigationKey, vfs::MAX_PATH};
 
 pub const LINE_BYTES: usize = MAX_PATH + 8;
 pub const COLUMNS: usize = 100;
@@ -163,62 +163,5 @@ pub struct Row {
 impl Row {
     pub fn text(&self) -> &[u8] {
         &self.bytes[..self.length]
-    }
-}
-
-/// An absolute, canonical name understood by the existing VFS.
-#[derive(Clone, Debug)]
-pub struct Path {
-    bytes: [u8; MAX_PATH],
-    length: usize,
-}
-
-impl Default for Path {
-    fn default() -> Self {
-        let mut result = Self {
-            bytes: [0; MAX_PATH],
-            length: 1,
-        };
-        result.bytes[0] = b'/';
-        result
-    }
-}
-
-impl Path {
-    pub fn text(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.length]).expect("VFS names are ASCII")
-    }
-
-    pub fn resolve(&self, input: &str) -> Option<Self> {
-        let mut path = if input.starts_with('/') {
-            Self::default()
-        } else {
-            self.clone()
-        };
-        for component in input.split('/') {
-            match component {
-                "" | "." => {}
-                ".." => {
-                    path.length = path.bytes[..path.length]
-                        .iter()
-                        .rposition(|&byte| byte == b'/')
-                        .unwrap_or(0)
-                        .max(1);
-                }
-                name if ramfs::valid_name(name) => {
-                    if path.length > 1 {
-                        *path.bytes.get_mut(path.length)? = b'/';
-                        path.length += 1;
-                    }
-                    let end = path.length + name.len();
-                    path.bytes
-                        .get_mut(path.length..end)?
-                        .copy_from_slice(name.as_bytes());
-                    path.length = end;
-                }
-                _ => return None,
-            }
-        }
-        Some(path)
     }
 }

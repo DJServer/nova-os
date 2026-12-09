@@ -53,6 +53,74 @@ impl<'a> Path<'a> {
     }
 }
 
+/// An absolute, canonical name understood by the existing VFS.
+#[derive(Clone, Debug)]
+pub struct AbsolutePath {
+    bytes: [u8; MAX_PATH],
+    length: usize,
+}
+
+impl Default for AbsolutePath {
+    fn default() -> Self {
+        let mut result = Self {
+            bytes: [0; MAX_PATH],
+            length: 1,
+        };
+        result.bytes[0] = b'/';
+        result
+    }
+}
+
+impl AbsolutePath {
+    pub fn text(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.length]).expect("VFS names are ASCII")
+    }
+
+    pub fn child(&self, name: &str) -> Option<Self> {
+        let mut child = self.clone();
+        child.append(name)?;
+        Some(child)
+    }
+
+    fn append(&mut self, name: &str) -> Option<()> {
+        if !ramfs::valid_name(name) {
+            return None;
+        }
+        if self.length > 1 {
+            *self.bytes.get_mut(self.length)? = b'/';
+            self.length += 1;
+        }
+        let end = self.length + name.len();
+        self.bytes
+            .get_mut(self.length..end)?
+            .copy_from_slice(name.as_bytes());
+        self.length = end;
+        Some(())
+    }
+
+    pub fn resolve(&self, input: &str) -> Option<Self> {
+        let mut path = if input.starts_with('/') {
+            Self::default()
+        } else {
+            self.clone()
+        };
+        for component in input.split('/') {
+            match component {
+                "" | "." => {}
+                ".." => {
+                    path.length = path.bytes[..path.length]
+                        .iter()
+                        .rposition(|&byte| byte == b'/')
+                        .unwrap_or(0)
+                        .max(1);
+                }
+                name => path.append(name)?,
+            }
+        }
+        Some(path)
+    }
+}
+
 /// This namespace has a synthetic root and a single immutable boot mount.
 pub struct BootMount<'a>(Archive<'a>);
 

@@ -119,6 +119,17 @@ pub(super) enum Access {
     Repository,
     Display,
     DesktopTerminal,
+    DesktopFiles,
+}
+
+impl Access {
+    fn desktop_startup(self) -> Option<&'static str> {
+        match self {
+            Self::DesktopTerminal => Some(nova_abi::user::DESKTOP_TERMINAL_MODE),
+            Self::DesktopFiles => Some(nova_abi::user::DESKTOP_FILES_MODE),
+            _ => None,
+        }
+    }
 }
 
 impl State {
@@ -201,16 +212,22 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
                 },
             },
         ),
-        nova_abi::user::TASK_DESKTOP_SPAWN_TERMINAL => spawn(
-            &mut serial,
-            caller_root,
-            0,
-            SpawnPayload::Arguments {
-                address: 0,
-                length: 0,
-                access: Access::DesktopTerminal,
-            },
-        ),
+        nova_abi::user::TASK_DESKTOP_SPAWN_TERMINAL | nova_abi::user::TASK_DESKTOP_SPAWN_FILES => {
+            spawn(
+                &mut serial,
+                caller_root,
+                0,
+                SpawnPayload::Arguments {
+                    address: 0,
+                    length: 0,
+                    access: if operation == nova_abi::user::TASK_DESKTOP_SPAWN_FILES {
+                        Access::DesktopFiles
+                    } else {
+                        Access::DesktopTerminal
+                    },
+                },
+            )
+        }
         TASK_SPAWN_DISK | TASK_SPAWN_PACKAGE => spawn(
             &mut serial,
             caller_root,
@@ -436,16 +453,18 @@ pub(super) fn check_file_access(index: usize, writing: bool) -> Result<(), u64> 
     })
 }
 
-/// The current Desktop program's explicitly granted terminal task.
-pub(super) fn can_read_desktop_vfs(runtime: &super::Runtime, index: usize) -> bool {
-    runtime.program == Program::Desktop
-        && matches!(
-            child_state(runtime, index),
-            Some(State::Running {
-                access: Access::DesktopTerminal,
-                ..
-            })
-        )
+/// Access granted to a built-in file client of the current Desktop program.
+pub(super) fn desktop_vfs_access(runtime: &super::Runtime, index: usize) -> Option<Access> {
+    if runtime.program != Program::Desktop {
+        return None;
+    }
+    match child_state(runtime, index) {
+        Some(State::Running {
+            access: access @ (Access::DesktopTerminal | Access::DesktopFiles),
+            ..
+        }) => Some(*access),
+        _ => None,
+    }
 }
 
 /// Allow a running shell child spawned with the display grant, or the
@@ -775,16 +794,10 @@ fn spawn(
                 ..
             }
         );
-        let terminal = matches!(
-            payload,
-            SpawnPayload::Arguments {
-                access: Access::DesktopTerminal,
-                ..
-            }
-        );
+        let desktop_mode = matches!(payload, SpawnPayload::Arguments { access, .. } if access.desktop_startup().is_some());
         let allowed = match runtime.program {
-            Program::Shell => !terminal,
-            Program::Desktop => arguments || (terminal && executable == 0),
+            Program::Shell => !desktop_mode,
+            Program::Desktop => arguments || (desktop_mode && executable == 0),
             // The domain supervisor starts tenants from its own image.
             Program::Domains | Program::Tenants => arguments,
             _ => matches!(payload, SpawnPayload::Legacy(_)),
@@ -929,8 +942,8 @@ fn spawn(
             } = payload
             {
                 let mut line = [0; MAX_ARGUMENT_BYTES];
-                let bytes = if access == Access::DesktopTerminal {
-                    nova_abi::user::DESKTOP_TERMINAL_MODE.as_bytes()
+                let bytes = if let Some(mode) = access.desktop_startup() {
+                    mode.as_bytes()
                 } else {
                     let length = usize::try_from(length).map_err(|_| TASK_BAD_ARGUMENT)?;
                     let bytes = line.get_mut(..length).ok_or(TASK_BAD_ARGUMENT)?;

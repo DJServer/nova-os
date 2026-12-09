@@ -26,6 +26,7 @@
 
 extern crate alloc;
 
+mod files_window;
 mod terminal;
 
 use alloc::vec::Vec;
@@ -41,7 +42,7 @@ use nova_abi::{
     surface::Event as ClientEvent,
     surface::{self, Extent, Frame, Layout, Surface, SurfaceCanvas},
     trail::Trail,
-    user::{DESKTOP_TERMINAL_MODE, TASK_BUSY, TASK_DENIED, TASK_NOT_FOUND},
+    user::{DESKTOP_FILES_MODE, DESKTOP_TERMINAL_MODE, TASK_BUSY, TASK_DENIED, TASK_NOT_FOUND},
 };
 use nova_user::{
     console::Console,
@@ -67,9 +68,11 @@ static FRAMES: [[AtomicU32; surface::PAYLOAD_WORDS]; WINDOWS] =
     [const { [const { AtomicU32::new(0) }; surface::PAYLOAD_WORDS] }; WINDOWS];
 
 fn main(args: Args<'_>) -> u64 {
+    // Keep the mode-specific frames separate on the one-page user stack.
     match args.arguments() {
         ["client", number] => client(number),
         [DESKTOP_TERMINAL_MODE] => terminal::run(),
+        [DESKTOP_FILES_MODE] => files_window::run(),
         _ => server(),
     }
 }
@@ -195,6 +198,7 @@ struct Session {
     notes: Option<u64>,
 }
 
+#[inline(never)]
 fn server() -> u64 {
     // Keep the session off the one-page user stack. Fallible allocation
     // gives the same failure path as allocating the paint band.
@@ -457,6 +461,7 @@ fn start_clients(
         model.enable_notes();
     }
     model.enable_terminal();
+    model.enable_files();
     let focus = model.focus();
     let mut clients: Clients = [const { None }; WINDOWS];
     clients[0] = Some(start_client(
@@ -481,7 +486,7 @@ fn open_client(
     let app = model.window(index).application();
     let layout = match app {
         App::Demo => Layout::Raster,
-        App::Notes | App::Terminal => {
+        App::Notes | App::Terminal | App::Files => {
             Layout::Commands(desktop::body_extent(model, index, scale).ok_or("invalid viewport")?)
         }
     };
@@ -510,6 +515,7 @@ fn start_client(
             .ok_or(TASK_NOT_FOUND)
             .and_then(|notes| display::spawn(notes, "")),
         App::Terminal => display::spawn_terminal(),
+        App::Files => display::spawn_files(),
     };
     let id = match spawn {
         Ok(id) => id,
@@ -793,6 +799,7 @@ const CLIENT_TEXT: usize = 15;
 /// Rows of the bar a focused client draws along its bottom edge.
 const FOCUS_BAR: usize = 2;
 
+#[inline(never)]
 fn client(number: &str) -> u64 {
     let index = match number {
         "1" => 0,

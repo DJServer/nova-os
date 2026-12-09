@@ -6,6 +6,7 @@ Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53
 
 ## Parallel desktop development
 
+- [Files](milestones/gui-file-manager.md) browses and previews files and applies scoped creation and renaming on the writable VFS volume. The acceptance run verifies that its changes survive a reboot.
 - [Graphical Terminal](milestones/gui-terminal.md) starts from Apps and supports command editing, output history and read-only navigation of the boot and data volumes.
 - [Responsive Notes](milestones/gui-responsive-notes.md) draws into the current window body and reflows text on resize. The caret and clicks use that layout, and each instance keeps its own note.
 - [Application launcher](milestones/gui-application-launcher.md) opens a second Notes or Demo instance and supports up to three independent windows. A closed window frees its slot for either app.
