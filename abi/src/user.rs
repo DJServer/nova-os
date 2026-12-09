@@ -162,6 +162,11 @@ pub const TASK_MAILBOX_WAIT: u64 = 67;
 /// Start the desktop image in Terminal mode with read-only VFS access.
 /// Only the Desktop parent may issue this operation.
 pub const TASK_DESKTOP_SPAWN_TERMINAL: u64 = 68;
+/// Return the CPU time, in nanoseconds, of the domain in capability slot RDI
+/// and every domain below it, with the domain's own time in the auxiliary
+/// value. The time covers retired tasks and live tasks up to their last
+/// release of a CPU, kernel work on their behalf included. See ADR 0121.
+pub const TASK_DOMAIN_TIME: u64 = 69;
 pub const DESKTOP_TERMINAL_MODE: &str = "terminal";
 /// Mailbox send right (ADR 0104).
 pub const MAILBOX_SEND: u64 = 1;

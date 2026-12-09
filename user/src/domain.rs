@@ -98,6 +98,22 @@ pub fn charged(resource: Resource, slot: u64) -> Result<Memory, u64> {
     Ok(Memory { total, own })
 }
 
+/// The CPU time of a domain, in nanoseconds (ADR 0121).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Time {
+    /// Time of the domain and every domain below it.
+    pub total: u64,
+    /// Time of the domain itself, with the descendants it outlived.
+    pub own: u64,
+}
+
+/// Read the CPU time of the domain in `slot`: its retired tasks, its live
+/// tasks up to their last release of a CPU, and its freed descendants.
+pub fn time(slot: u64) -> Result<Time, u64> {
+    let (total, own) = result(control(user::TASK_DOMAIN_TIME, slot, 0, 0))?;
+    Ok(Time { total, own })
+}
+
 /// A domain's guarantee and limit of one resource.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Quotas {

@@ -1,0 +1,25 @@
+use nova_abi::time::{CALIBRATION_COUNTS, PIT_HZ, calibrated_hz, nanoseconds, pit_nanoseconds};
+
+#[test]
+fn calibration_scales_cycles_by_the_pit_clock() {
+    // A 3 GHz counter over the calibration window.
+    let counts = u64::from(CALIBRATION_COUNTS);
+    let cycles = 3_000_000_000 * counts / PIT_HZ;
+    let hz = calibrated_hz(cycles, counts).unwrap();
+    assert!(hz.abs_diff(3_000_000_000) < 300_000, "{hz}");
+    assert_eq!(calibrated_hz(PIT_HZ, PIT_HZ), Some(PIT_HZ));
+    assert_eq!(calibrated_hz(0, counts), None);
+    assert_eq!(calibrated_hz(cycles, 0), None);
+    assert_eq!(calibrated_hz(u64::MAX, 1), None);
+}
+
+#[test]
+fn cycles_convert_to_nanoseconds() {
+    assert_eq!(nanoseconds(3_000_000_000, 3_000_000_000), 1_000_000_000);
+    assert_eq!(nanoseconds(3, 3_000_000_000), 1);
+    assert_eq!(nanoseconds(2, 3_000_000_000), 0);
+    assert_eq!(nanoseconds(5, 0), 0);
+    assert_eq!(nanoseconds(u64::MAX, 1), u64::MAX);
+    let window = pit_nanoseconds(u64::from(CALIBRATION_COUNTS));
+    assert!(window.abs_diff(10_000_000) < 1_000, "{window}");
+}

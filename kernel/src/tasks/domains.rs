@@ -29,8 +29,8 @@ use nova_abi::{
     user::{
         TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CREATE,
         TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS,
-        TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK,
-        TASK_OVER_LIMIT, TASK_OVERCOMMIT,
+        TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN, TASK_DOMAIN_TIME, TASK_NO_MEMORY, TASK_NOT_FOUND,
+        TASK_OK, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
     },
 };
 use nova_hal::{Serial, x86};
@@ -512,7 +512,8 @@ impl State {
     /// Its capability table is uncharged with it, and returns at
     /// [`State::release_table`]. A paged record stays charged until its
     /// parent collects it.
-    pub(super) fn retire(&mut self, tasks: &mut Tasks, slot: usize, reclaimed: u64) {
+    /// Its CPU time, `cycles`, stays with its domain (ADR 0121).
+    pub(super) fn retire(&mut self, tasks: &mut Tasks, slot: usize, reclaimed: u64, cycles: u64) {
         let charge = &mut tasks.task_mut(slot).charge;
         let domain = charge.domain.take().expect("a live task has a domain");
         assert_eq!(
@@ -523,6 +524,13 @@ impl State {
         let table = charge.table_frames();
         self.uncharge(Resource::Frames, domain, reclaimed + table);
         self.uncharge(Resource::Tasks, domain, 1);
+        self.tree.charge_time(domain, cycles);
+    }
+
+    /// The CPU time, in TSC cycles, that every domain holds: after
+    /// [`Self::finish`], that of every retired task.
+    pub(super) fn time(&self) -> u64 {
+        self.tree.total_time(ROOT)
     }
 
     /// Return the capability table of retired task slot `slot`, after its
@@ -715,7 +723,11 @@ pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index
     let operation = context.operation();
     if !matches!(
         operation,
-        TASK_DOMAIN_QUERY | TASK_DOMAIN_MEMORY | TASK_DOMAIN_QUOTAS | TASK_DOMAIN_RELEASE
+        TASK_DOMAIN_QUERY
+            | TASK_DOMAIN_MEMORY
+            | TASK_DOMAIN_QUOTAS
+            | TASK_DOMAIN_RELEASE
+            | TASK_DOMAIN_TIME
     ) {
         return false;
     }
@@ -726,6 +738,7 @@ pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index
         match operation {
             TASK_DOMAIN_QUERY => query_in(runtime, index, slot),
             TASK_DOMAIN_RELEASE => release_in(runtime, index, slot),
+            TASK_DOMAIN_TIME => time_in(runtime, index, slot),
             _ => match Resource::decode(slot) {
                 None => Err(TASK_BAD_ARGUMENT),
                 Some((resource, slot)) if operation == TASK_DOMAIN_MEMORY => {
@@ -759,6 +772,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             | TASK_DOMAIN_CONFIGURE
             | TASK_DOMAIN_QUOTAS
             | TASK_DOMAIN_RELEASE
+            | TASK_DOMAIN_TIME
     ) {
         return false;
     }
@@ -775,6 +789,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             TASK_DOMAIN_SPAWN => spawn(&mut serial, index, slot, argument, length, caller_root),
             TASK_DOMAIN_QUERY => query(index, slot),
             TASK_DOMAIN_RELEASE => release(index, slot),
+            TASK_DOMAIN_TIME => with_runtime(|runtime| time_in(runtime, index, slot)),
             _ => match Resource::decode(slot) {
                 None => Err(TASK_BAD_ARGUMENT),
                 Some((resource, slot)) => match operation {
@@ -888,6 +903,39 @@ fn query_in(runtime: &Runtime, index: usize, slot: u64) -> Result<(u64, u64), u6
             u64::from(capability.rights) | (state.tree.subtree_len(top) as u64) << 8,
         ))
     }
+}
+
+/// The CPU time of the domain in the caller's slot `slot` and below it, and
+/// of the domain itself, in nanoseconds (ADR 0121): what retired tasks and
+/// freed descendants left, and what live tasks were charged so far.
+fn time_in(runtime: &Runtime, index: usize, slot: u64) -> Result<(u64, u64), u64> {
+    let state = &runtime.domains;
+    let capability = state
+        .capabilities(index)
+        .check(&state.tree, slot, rights::READ)
+        .map_err(status)?;
+    let top = capability.domain.index();
+    let (mut total, mut own) = (state.tree.total_time(top), state.tree.own_time(top));
+    for task in runtime.tasks.slots() {
+        let Some(domain) = runtime.tasks.task(task).charge.domain else {
+            continue;
+        };
+        if !state.tree.within(domain, top) {
+            continue;
+        }
+        let cycles = runtime
+            .tasks
+            .space(task)
+            .map_or(0, crate::paging::TaskAddressSpace::cycles);
+        total = total.saturating_add(cycles);
+        if domain == top {
+            own = own.saturating_add(cycles);
+        }
+    }
+    Ok((
+        crate::cputime::as_nanoseconds(total),
+        crate::cputime::as_nanoseconds(own),
+    ))
 }
 
 /// Empty the caller's capability slot. The domain stays.

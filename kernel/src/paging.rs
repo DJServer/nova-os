@@ -150,6 +150,13 @@ pub struct DisplayMapping {
 pub struct TaskAddressSpace {
     frames: TaskFrames,
     residency: Residency,
+    /// The TSC when the execution owner claimed the task, zero if the claim
+    /// was not timed. Only the owner writes it, between its claim and its
+    /// release (ADR 0121).
+    claimed: AtomicU64,
+    /// TSC cycles charged to the task at its releases. Only the owner adds
+    /// to it; the residency's release publishes each add.
+    cycles: AtomicU64,
     stack: usize,
     data: Option<usize>,
     heap: Heap,
@@ -170,12 +177,33 @@ impl TaskAddressSpace {
         frame_address(&self.frames, 0)
     }
 
+    /// Claim the task's execution for CPU `cpu`, the caller, and start
+    /// timing it (ADR 0121).
     pub(crate) fn claim_execution(&self, cpu: usize) -> bool {
-        self.residency.claim_execution(cpu)
+        let claimed = self.residency.claim_execution(cpu);
+        if claimed {
+            self.claimed.store(crate::cputime::now(), Ordering::Relaxed);
+        }
+        claimed
     }
 
+    /// Release CPU `cpu`'s execution of the task and charge the task and
+    /// the CPU the cycles since the claim.
     pub(crate) fn release_execution(&self, cpu: usize) -> bool {
+        if self.residency.execution_cpu() == Some(cpu) {
+            let claimed = self.claimed.swap(0, Ordering::Relaxed);
+            if claimed != 0 {
+                let cycles = crate::cputime::now().saturating_sub(claimed);
+                self.cycles.fetch_add(cycles, Ordering::Relaxed);
+                crate::cputime::charge(cpu, cycles);
+            }
+        }
         self.residency.release_execution(cpu)
+    }
+
+    /// The TSC cycles the task was charged up to its last release.
+    pub(crate) fn cycles(&self) -> u64 {
+        self.cycles.load(Ordering::Relaxed)
     }
 
     pub(crate) fn execution_cpu(&self) -> Option<usize> {
@@ -923,6 +951,8 @@ impl<'a> TaskTemplate<'a> {
         Ok(TaskAddressSpace {
             frames,
             residency: Residency::new(),
+            claimed: AtomicU64::new(0),
+            cycles: AtomicU64::new(0),
             stack,
             data: (self.writable_pages != 0).then_some(data_start),
             heap: Heap {

@@ -596,8 +596,11 @@ pub unsafe fn start(
     // All returning user entries preserve the legacy FP state.
     unsafe {
         x86::enable_user_floating_point();
+        // No task runs yet and PIT channel 2 has no other user.
+        crate::cputime::calibrate(serial);
         x86::start_timer();
     }
+    crate::cputime::begin_program();
     writeln!(serial, "Scheduler: PIT IRQ0 at {} Hz", x86::TIMER_HZ).unwrap();
     if multi {
         for index in 1..TASK_COUNT {
@@ -1770,6 +1773,9 @@ fn retire(runtime: &mut Runtime, serial: &mut Serial, cpu: usize, index: usize, 
     }
     let retired = task.root();
     assert_ne!(retired, active);
+    // The release above charged the task's last cycles (ADR 0121).
+    let cycles = task.cycles();
+    crate::cputime::retire(cycles);
     let initial_frames = task.initial_frame_count();
     let unlisted = task.unlisted_frames();
     let programs = &mut runtime.programs;
@@ -1779,7 +1785,7 @@ fn retire(runtime: &mut Runtime, serial: &mut Serial, cpu: usize, index: usize, 
     #[cfg(feature = "serial-console")]
     runtime
         .domains
-        .retire(&mut runtime.tasks, index, count as u64);
+        .retire(&mut runtime.tasks, index, count as u64, cycles);
     if runtime.program.uses_services() && !is_client(index) {
         let mut restart_frames = addresses;
         restart_frames[initial_frames..].fill(None);
@@ -1977,6 +1983,9 @@ pub fn terminal_trap(
         if runtime.program.supervises_domains() {
             report_loans(serial);
         }
+        // SAFETY: The BSP is in ring zero with IF clear, no task is live and
+        // nothing else uses PIT channel 2.
+        unsafe { crate::cputime::report(serial, Some(runtime.domains.time())) };
         report_observer(serial);
         // SAFETY: The active root is the bootstrap root and no user task remains.
         unsafe { x86::mask_timer() };

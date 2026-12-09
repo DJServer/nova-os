@@ -185,6 +185,9 @@ pub struct Record {
     /// False from destroy until the record is freed.
     live: bool,
     accounts: [Account; RESOURCES],
+    /// CPU time, in TSC cycles, of the domain's retired tasks and of its
+    /// freed descendants (ADR 0121). It has no guarantee or limit yet.
+    time: u64,
 }
 
 /// Where the records live: slots `0..MAX_DOMAINS`, each empty or holding
@@ -397,6 +400,27 @@ impl<S: Store> Domains<S> {
         }
     }
 
+    /// Charge `cycles` of CPU time to slot `index` itself (ADR 0121).
+    pub fn charge_time(&mut self, index: usize, cycles: u64) {
+        let time = &mut self.record_mut(index).time;
+        *time = time.saturating_add(cycles);
+    }
+
+    /// The CPU time charged to slot `index` itself, freed descendants
+    /// included.
+    pub fn own_time(&self, index: usize) -> u64 {
+        self.record(index).time
+    }
+
+    /// The CPU time charged to slot `top` and every domain below it.
+    pub fn total_time(&self, top: usize) -> u64 {
+        let mut total = 0_u64;
+        self.walk(top, |index| {
+            total = total.saturating_add(self.record(index).time)
+        });
+        total
+    }
+
     /// The domains in slot `top`'s subtree, `top` included.
     pub fn subtree_len(&self, top: usize) -> usize {
         let mut count = 0;
@@ -483,6 +507,9 @@ impl<S: Store> Domains<S> {
             "a destroyed domain kept a charge"
         );
         let parent = usize::from(record.parent);
+        // The parent keeps the CPU time its subtree used (ADR 0121).
+        let time = &mut self.record_mut(parent).time;
+        *time = time.saturating_add(record.time);
         if record.previous != NONE {
             self.record_mut(usize::from(record.previous)).next = record.next;
         } else if self.record(parent).first_child == index as u16 {
@@ -712,6 +739,7 @@ impl Record {
             depth,
             live: true,
             accounts: [Account::default(); RESOURCES],
+            time: 0,
         }
     }
 }

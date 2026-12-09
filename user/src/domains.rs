@@ -52,7 +52,7 @@ fn main(args: Args<'_>) -> u64 {
     let result = match args.arguments() {
         ["spin"] => spin(),
         ["heap"] => heap(),
-        ["hog"] => hog(),
+        ["hog", report] => hog(report),
         ["victim"] => victim(),
         ["breeder"] => breeder(),
         ["claimant"] => claimant(),
@@ -239,6 +239,7 @@ fn supervise() -> Result<(), &'static str> {
     mail_guarantee()?;
     computed()?;
     relayed()?;
+    timed()?;
     let end = memory(ROOT, "read the root's frames at the end")?;
     let _ = writeln!(Console, "Domains: root holds {} frames again.", end.total);
     if end != start {
@@ -435,6 +436,86 @@ fn computed() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Run the same known busy loop, a `compute` task, twice in a fresh tenant
+/// and read the tenant's CPU time after each (ADR 0121). Equal work must
+/// be charged about equal time wherever it ran, and the root must keep the
+/// tenant's time once the tenant is gone.
+fn timed() -> Result<(), &'static str> {
+    let (tenant, _) = expect(domain::create(ROOT), "create the timed tenant")?;
+    let fresh = expect(domain::time(tenant), "read a new tenant's CPU time")?;
+    if fresh != (domain::Time { total: 0, own: 0 }) {
+        return Err("a new tenant has CPU time");
+    }
+    let mut used = [0_u64; 2];
+    let mut before = 0;
+    for share in &mut used {
+        let task = expect(domain::spawn(tenant, "compute"), "spawn a timed computer")?;
+        if expect(domain::wait(task), "collect a timed computer")? != TASK_EXITED {
+            return Err("a timed compute task failed");
+        }
+        let now = expect(domain::time(tenant), "read the timed tenant's CPU time")?;
+        if now.own != now.total || now.total <= before {
+            return Err("the timed tenant was not charged its task's time");
+        }
+        *share = now.total - before;
+        before = now.total;
+    }
+    let (least, most) = (used[0].min(used[1]), used[0].max(used[1]));
+    // Under TCG the host may preempt a vCPU's thread inside a charged
+    // interval, so the bound is loose.
+    if most > 3 * least {
+        return Err("equal work was charged unequal CPU time");
+    }
+    let root = expect(domain::time(ROOT), "read the root's CPU time")?;
+    if root.total < before {
+        return Err("the root's CPU time misses its tenant's");
+    }
+    if expect(domain::destroy(tenant), "destroy the timed tenant")? != (0, 1) {
+        return Err("the timed tenant was not torn down");
+    }
+    let after = expect(domain::time(ROOT), "read the root's CPU time again")?;
+    // A live task's time shows before it retires.
+    let (spinning, _) = expect(domain::create(ROOT), "create the spinning tenant")?;
+    let spinner = expect(domain::spawn(spinning, "busy"), "spawn the timed busy task")?;
+    let mut live = 0;
+    // Each yield lets the busy task run up to a timer tick.
+    for _ in 0..1_000 {
+        live = expect(
+            domain::time(spinning),
+            "read the spinning tenant's CPU time",
+        )?
+        .total;
+        if live != 0 {
+            break;
+        }
+        domain::yield_now();
+    }
+    if live == 0 {
+        return Err("a live task's CPU time did not show");
+    }
+    if expect(domain::destroy(spinning), "destroy the spinning tenant")? != (1, 1)
+        || expect(domain::wait(spinner), "collect the timed busy task")? != TASK_CANCELLED
+    {
+        return Err("the spinning tenant was not torn down");
+    }
+    if after.total < root.total || after.own < root.own + before {
+        return Err("the root lost its tenant's CPU time");
+    }
+    let _ = writeln!(
+        Console,
+        "Domains: two equal compute tasks were charged {} us and {} us of CPU time; the root kept {} us after their tenant went.",
+        used[0] / 1000,
+        used[1] / 1000,
+        before / 1000,
+    );
+    let _ = writeln!(
+        Console,
+        "Domains: a live busy task showed {} us of CPU time before its tenant went.",
+        live / 1000,
+    );
+    Ok(())
+}
+
 /// Yield until the domain is destroyed, which cancels this task.
 fn spin() -> Result<(), &'static str> {
     loop {
@@ -498,9 +579,28 @@ fn guarantees(start: Memory) -> Result<(), &'static str> {
         "Domains: the victim is guaranteed {VICTIM_FRAMES} frames; {spare} remain to guarantee."
     );
 
-    // The adversary takes every frame that no guarantee reserves.
-    let hog = expect(domain::spawn(adversary, "hog"), "spawn the adversary")?;
-    let full = capacity - VICTIM_FRAMES;
+    // The adversary takes every frame that no guarantee reserves, then
+    // reports on a mailbox that the victim's guarantee holds, so that the
+    // supervisor tears it down only after its report.
+    let report = expect(
+        domain::create_mailbox(victim),
+        "create the adversary's report mailbox",
+    )?;
+    let mut line = Line {
+        bytes: [0; 64],
+        length: 0,
+    };
+    write!(line, "hog {report}").map_err(|_| "format the adversary's line")?;
+    let hog = expect(
+        domain::spawn(adversary, line.as_str()),
+        "spawn the adversary",
+    )?;
+    expect(
+        domain::grant_mailbox(report, hog, MAILBOX_SEND),
+        "grant the adversary its report mailbox",
+    )?;
+    // The mailbox's frame is the one charged frame of the victim's guarantee.
+    let full = capacity - VICTIM_FRAMES + 1;
     let mut used = memory(ROOT, "read the root's frames")?;
     for _ in 0..100_000 {
         if used.total == full {
@@ -538,10 +638,17 @@ fn guarantees(start: Memory) -> Result<(), &'static str> {
     if expect(domain::wait(task), "wait for the victim")? != TASK_EXITED {
         return Err("the victim did not get its guarantee");
     }
+    if wait_value(report)? != HOG_REPORTED {
+        return Err("the adversary reported wrongly");
+    }
     let (tasks, _) = expect(domain::destroy(adversary), "destroy the adversary")?;
     if tasks != 1 || expect(domain::wait(hog), "collect the adversary")? != TASK_CANCELLED {
         return Err("the adversary was not torn down");
     }
+    expect(
+        domain::destroy_mailbox(report),
+        "destroy the adversary's report mailbox",
+    )?;
     expect(domain::destroy(victim), "destroy the victim")?;
 
     // Teardown returned both domains' guarantees and frames.
@@ -1452,7 +1559,13 @@ fn claimant() -> Result<(), &'static str> {
 }
 
 /// Grow the heap a page at a time until memory runs out, then hold it.
-fn hog() -> Result<(), &'static str> {
+/// The value an adversary sends once it has reported.
+const HOG_REPORTED: u64 = 1;
+
+/// Grow the heap until memory runs out, report, tell the supervisor on
+/// mailbox `report` once its grant arrives, then spin.
+fn hog(report: &str) -> Result<(), &'static str> {
+    let report = report.parse().map_err(|_| "parse the report handle")?;
     let mut pages = 0;
     let status = loop {
         match domain::grow_heap(1) {
@@ -1466,6 +1579,14 @@ fn hog() -> Result<(), &'static str> {
     );
     if status != TASK_NO_MEMORY {
         return Err("the adversary stopped for the wrong reason");
+    }
+    loop {
+        match domain::send(report, HOG_REPORTED) {
+            Ok(()) => break,
+            // The supervisor grants the mailbox after the spawn.
+            Err(TASK_DENIED) => domain::yield_now(),
+            Err(_) => return Err("send the adversary's report"),
+        }
     }
     spin()
 }

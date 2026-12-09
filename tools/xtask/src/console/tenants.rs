@@ -92,6 +92,15 @@ pub fn test(disk: &Path) -> Result<()> {
     // The hoarder destroys its churned mailboxes from its AP, and the BSP
     // flushes their record pages before it touches mailboxes again
     // (ADR 0119).
+    // Tenants' slices on APs are charged there (ADR 0121).
+    let time = super::four_cpus(super::verify_cpu_time(&trace), &log)?;
+    if time.aps == 0 {
+        return Err(format!(
+            "four CPUs: no CPU time was charged on an AP. See {}",
+            log.display()
+        )
+        .into());
+    }
     let (unmaps, flushes) = super::four_cpus(super::verify_object_pages(&trace), &log)?;
     if unmaps < 64 || flushes == 0 {
         return Err(format!(

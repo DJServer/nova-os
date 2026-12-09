@@ -6,6 +6,7 @@ use core::{
 pub mod ap;
 pub mod lapic;
 mod timer;
+pub mod tsc;
 pub use timer::{TIMER_HZ, acknowledge_timer, mask_timer, start_timer};
 
 core::arch::global_asm!(

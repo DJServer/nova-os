@@ -608,6 +608,60 @@ pub(crate) fn verify_object_pages(trace: &str) -> Result<(u64, u64)> {
     Ok((unmaps, flushes))
 }
 
+/// The CPU time report of ADR 0121, in microseconds.
+pub(crate) struct CpuTime {
+    pub aps: u64,
+    pub retired: u64,
+}
+
+/// The program's last CPU time line is whole and consistent: no CPU was
+/// charged more than the elapsed time, the CPUs charged what the retired
+/// tasks held, their domains hold the same, and a fresh 10 ms PIT window
+/// measured with the calibrated TSC frequency lasts 9 to 11 ms.
+pub(crate) fn verify_cpu_time(trace: &str) -> Result<CpuTime> {
+    const PREFIX: &str = "CPU time: tasks were charged ";
+    let summary = trace
+        .lines()
+        .rev()
+        .find_map(|line| line.trim_end().strip_prefix(PREFIX))
+        .ok_or("missing the CPU time report")?;
+    let numbers: Vec<u64> = summary
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|word| !word.is_empty())
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()?;
+    let [
+        bsp,
+        aps,
+        cpus,
+        busiest,
+        elapsed,
+        retired,
+        domains,
+        10,
+        window,
+    ] = numbers[..]
+    else {
+        return Err(format!("unexpected CPU time summary: {summary:?}").into());
+    };
+    if summary
+        != format!(
+            "{bsp} us on the BSP and {aps} us on {cpus} APs, at most {busiest} us on one, of {elapsed} us elapsed; retired tasks held {retired} us and their domains {domains} us; a 10 ms PIT window measured {window} us."
+        )
+        || retired == 0
+        || bsp > elapsed
+        || busiest > elapsed
+        || aps > cpus * busiest
+        // Each figure is rounded down to a microsecond on its own.
+        || retired.abs_diff(bsp + aps) > 1
+        || domains != retired
+        || !(9_000..=11_000).contains(&window)
+    {
+        return Err(format!("unexpected CPU time summary: {summary:?}").into());
+    }
+    Ok(CpuTime { aps, retired })
+}
+
 /// The task placement report of ADR 0118.
 pub(crate) struct Placement {
     pub placed: u64,

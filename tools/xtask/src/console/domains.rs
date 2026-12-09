@@ -93,6 +93,14 @@ pub fn test(disk: &Path) -> Result<()> {
     }
     println!("Domains: {} children exited on their APs.", loans.exited);
     // Ordinary tasks join their APs' run queues (ADR 0118).
+    let time = super::four_cpus(super::verify_cpu_time(&trace), &log)?;
+    if time.aps == 0 {
+        return Err(format!(
+            "four CPUs: no CPU time was charged on an AP. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
     let placement = super::four_cpus(super::verify_placement(&trace), &log)?;
     if placement.own == 0 {
         return Err(format!(
@@ -239,33 +247,33 @@ fn verify(trace: &str) -> Result<()> {
             "Domains: teardown cancelled 3 children and returned their records.",
             "Domain create: id=2 parent=0 task=1",
             "Domain configure: id=2 mailboxes guarantee=0 limit=2",
-            "Mailbox create: handle=1 domain=2 ",
             "Mailbox create: handle=2 domain=2 ",
-            "Mailbox send: handle=1 value=41",
+            "Mailbox create: handle=3 domain=2 ",
+            "Mailbox send: handle=2 value=41",
             "Domain spawn: task=14 domain=2",
-            "Mailbox grant: handle=2 id=14 rights=s",
-            "Mailbox grant: handle=1 id=14 rights=r",
-            "Mailbox receive: handle=1 value=41",
-            "Mailbox send: handle=2 value=42",
-            "Mailbox receive: handle=2 value=42",
+            "Mailbox grant: handle=3 id=14 rights=s",
+            "Mailbox grant: handle=2 id=14 rights=r",
+            "Mailbox receive: handle=2 value=41",
+            "Mailbox send: handle=3 value=42",
+            "Mailbox receive: handle=3 value=42",
             "Domains: a tenant's mailboxes carried 41 and 42; it holds 2 mailboxes and 2 grants.",
-            "Mailbox release: handle=1 id=14",
             "Mailbox release: handle=2 id=14",
+            "Mailbox release: handle=3 id=14",
             "Task cancel: id=14",
-            "Mailbox destroy: handle=1 revoked=0",
             "Mailbox destroy: handle=2 revoked=0",
+            "Mailbox destroy: handle=3 revoked=0",
             "Domain destroy: id=2 domains=1 tasks=1 frames=14",
             "Domains: teardown destroyed both mailboxes; their handles are unknown.",
             "Domain create: id=2 parent=0 task=1",
             "Domain configure: id=2 mailboxes guarantee=1 limit=3",
             "Domain configure: id=3 mailboxes guarantee=1 limit=1",
-            "Mailbox create: handle=3 domain=4 ",
             "Mailbox create: handle=4 domain=4 ",
-            "Mailbox create: handle=5 domain=3 ",
+            "Mailbox create: handle=5 domain=4 ",
+            "Mailbox create: handle=6 domain=3 ",
             "Domains: the adversary created 2 mailboxes; the victim still got its guaranteed one.",
-            "Mailbox destroy: handle=3 revoked=0",
             "Mailbox destroy: handle=4 revoked=0",
             "Mailbox destroy: handle=5 revoked=0",
+            "Mailbox destroy: handle=6 revoked=0",
             "Domain destroy: id=2 domains=3 tasks=0 frames=5",
             "Domains: root holds ",
         ],
@@ -317,11 +325,24 @@ fn verify(trace: &str) -> Result<()> {
     in_order(
         trace,
         &[
+            "Mailbox create: handle=1 domain=2 ",
             "Domain spawn: task=5 domain=3",
             "Domains: the adversary grew 1 heap pages before memory ran out.",
+            "Mailbox send: handle=1 value=1",
+            "Mailbox receive: handle=1 value=1",
             "Task cancel: id=5",
+            "Mailbox destroy: handle=1 revoked=0",
         ],
     )?;
+    // The adversary may report before or after its grant, but sends after.
+    in_order(
+        trace,
+        &[
+            "Mailbox grant: handle=1 id=5 rights=s",
+            "Mailbox send: handle=1 value=1",
+        ],
+    )?;
+    verify_timed(trace)?;
     if !trace.contains("\nDomains: two tenant tasks computed matching checksums.\r\n") {
         return Err("the compute tasks did not report matching checksums".into());
     }
@@ -338,10 +359,10 @@ fn verify(trace: &str) -> Result<()> {
     let exchanged: Vec<String> = (100..108)
         .flat_map(|value| {
             [
-                format!("Mailbox send: handle=6 value={value}\n"),
-                format!("Mailbox receive: handle=6 value={value}\n"),
-                format!("Mailbox send: handle=7 value={}\n", value + 1),
-                format!("Mailbox receive: handle=7 value={}\n", value + 1),
+                format!("Mailbox send: handle=7 value={value}\n"),
+                format!("Mailbox receive: handle=7 value={value}\n"),
+                format!("Mailbox send: handle=8 value={}\n", value + 1),
+                format!("Mailbox receive: handle=8 value={}\n", value + 1),
             ]
         })
         .collect();
@@ -353,12 +374,12 @@ fn verify(trace: &str) -> Result<()> {
     in_order(
         relay,
         &[
-            "Mailbox send: handle=7 value=108\n",
-            "Mailbox wait: handle=6\n",
-            "Mailbox wait: handle=8 empty\n",
-            "Mailbox destroy: handle=6 revoked=1\n",
-            "Mailbox wait: handle=6 ended\n",
-            "Mailbox destroy: handle=8 revoked=0\n",
+            "Mailbox send: handle=8 value=108\n",
+            "Mailbox wait: handle=7\n",
+            "Mailbox wait: handle=9 empty\n",
+            "Mailbox destroy: handle=7 revoked=1\n",
+            "Mailbox wait: handle=7 ended\n",
+            "Mailbox destroy: handle=9 revoked=0\n",
         ],
     )?;
     if !trace.contains(
@@ -366,7 +387,8 @@ fn verify(trace: &str) -> Result<()> {
     ) {
         return Err("the relay's waits did not end as expected".into());
     }
-    if trace.matches("Task cancel: ").count() != 10 {
+    // Ten cancels, and the busy task of the CPU time check (ADR 0121).
+    if trace.matches("Task cancel: ").count() != 11 {
         return Err("teardown cancelled the wrong number of tasks".into());
     }
     // The cancelled spinner's frames return, and tenant C takes them again.
@@ -507,4 +529,49 @@ fn number_after(trace: &str, prefix: &str, key: &str) -> Result<u64> {
         .take_while(char::is_ascii_digit)
         .collect();
     Ok(digits.parse()?)
+}
+
+/// The same compute task, run twice, was charged about the same CPU time,
+/// the root kept both runs after their tenant went, and the kernel's CPU
+/// time report holds (ADR 0121).
+fn verify_timed(trace: &str) -> Result<()> {
+    const PREFIX: &str = "Domains: two equal compute tasks were charged ";
+    let summary = trace
+        .lines()
+        .find_map(|line| line.trim_end().strip_prefix(PREFIX))
+        .ok_or("missing the CPU time of the timed tenant")?;
+    let numbers: Vec<u64> = summary
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|word| !word.is_empty())
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()?;
+    let [first, second, kept] = numbers[..] else {
+        return Err(format!("unexpected timed tenant summary: {summary:?}").into());
+    };
+    let (least, most) = (first.min(second), first.max(second));
+    if summary
+        != format!(
+            "{first} us and {second} us of CPU time; the root kept {kept} us after their tenant went."
+        )
+        || least == 0
+        // Under TCG a host thread's preemption counts as the guest CPU's
+        // time, so equal work may differ by more than the guest's own noise.
+        || most > 3 * least
+        || kept.abs_diff(first + second) > 1
+    {
+        return Err(format!("unexpected timed tenant summary: {summary:?}").into());
+    }
+    if !trace.lines().any(|line| {
+        line.starts_with("Domains: a live busy task showed ")
+            && line
+                .trim_end()
+                .ends_with(" us of CPU time before its tenant went.")
+    }) {
+        return Err("a live task's CPU time did not show".into());
+    }
+    let report = super::verify_cpu_time(trace)?;
+    if report.retired < kept {
+        return Err("the CPU time report holds less than the timed tenant used".into());
+    }
+    Ok(())
 }

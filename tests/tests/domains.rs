@@ -626,3 +626,27 @@ fn the_compute_checksum_matches_its_precomputed_value() {
     // The sequence depends on every round.
     assert_ne!(checksum(COMPUTE_ROUNDS - 1), COMPUTED);
 }
+
+#[test]
+fn cpu_time_adds_up_the_subtree_and_stays_with_the_parent() {
+    let mut domains = tree();
+    let tenant = create(&mut domains, ROOT);
+    let child = create(&mut domains, tenant.index());
+    let other = create(&mut domains, ROOT);
+    domains.charge_time(tenant.index(), 10);
+    domains.charge_time(child.index(), 100);
+    domains.charge_time(other.index(), 1);
+    assert_eq!(domains.own_time(tenant.index()), 10);
+    assert_eq!(domains.total_time(tenant.index()), 110);
+    assert_eq!(domains.total_time(ROOT), 111);
+    // A destroyed domain still counts until its record is freed, and its
+    // parent keeps the time afterwards.
+    assert_eq!(remove(&mut domains, child), 1);
+    assert_eq!(domains.own_time(tenant.index()), 110);
+    assert_eq!(domains.total_time(tenant.index()), 110);
+    assert_eq!(remove(&mut domains, tenant), 1);
+    assert_eq!(domains.own_time(ROOT), 110);
+    assert_eq!(domains.total_time(ROOT), 111);
+    domains.charge_time(other.index(), u64::MAX);
+    assert_eq!(domains.own_time(other.index()), u64::MAX);
+}
