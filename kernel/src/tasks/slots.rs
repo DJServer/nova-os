@@ -25,6 +25,10 @@
 //! mailbox's end answers the wait, which queues it again. A task that waits
 //! from a lent slice stays lent until its AP returns it, and an answer that
 //! arrives first waits in the record (ADR 0114).
+//!
+//! A task whose domain, or a domain above it, reached its CPU limit for the
+//! period is throttled instead of queued: its record keeps its context, off
+//! the run queues, until the next period queues it again (ADR 0122).
 
 use nova_abi::{
     objects::MAX_TASKS as MAX_SLOTS,
@@ -70,6 +74,9 @@ pub(super) struct Task {
     /// The saved context belongs to a task that waits on a mailbox, and its
     /// slot is not queued. A record has room for one saved context only.
     parked: bool,
+    /// The saved context belongs to a task whose domain reached its CPU
+    /// limit, and its slot is not queued until the next period.
+    throttled: bool,
     /// The task's state as a child of the program's first task.
     #[cfg(feature = "serial-console")]
     pub(super) child: super::children::State,
@@ -89,6 +96,7 @@ impl Task {
             waiting: None,
             answer: None,
             parked: false,
+            throttled: false,
             #[cfg(feature = "serial-console")]
             child: super::children::State::Empty,
             #[cfg(feature = "serial-console")]
@@ -98,7 +106,14 @@ impl Task {
 
     /// Whether the task waits to be scheduled.
     fn is_runnable(&self) -> bool {
-        self.saved.is_some() && !self.parked
+        self.saved.is_some() && !self.parked && !self.throttled
+    }
+
+    /// Whether the task's domain or one above it reached its CPU limit.
+    fn over_cpu_limit(&self) -> bool {
+        self.space
+            .as_ref()
+            .is_some_and(TaskAddressSpace::over_cpu_limit)
     }
 
     /// Whether nothing remains in the record.
@@ -110,6 +125,7 @@ impl Task {
             && self.waiting.is_none()
             && self.answer.is_none()
             && !self.parked
+            && !self.throttled
             && matches!(self.child, super::children::State::Empty)
             && self.charge.is_empty()
     }
@@ -264,12 +280,23 @@ impl Tasks {
 
     /// Save `context` for slot `slot` and queue it on the CPU that
     /// [`Self::placement`] chooses, preferring AP `preferred`.
+    /// A task over its domain's CPU limit is throttled instead.
     fn place(&mut self, slot: usize, context: x86::UserContext, preferred: Option<usize>) {
         let cpu = self.placement(slot, preferred);
         let record = self.task_mut(slot);
         assert!(record.saved.is_none(), "task already runnable or parked");
         assert!(record.lent.is_none(), "a lent task was made runnable");
         record.saved = Some(context);
+        // The period counters charge the task's domain from now on.
+        #[cfg(feature = "serial-console")]
+        if let (Some(domain), Some(space)) = (record.charge.domain, record.space.as_ref()) {
+            space.set_domain(domain as u16);
+        }
+        if record.over_cpu_limit() {
+            record.throttled = true;
+            crate::cputime::note_throttle();
+            return;
+        }
         READY.push(cpu, slot);
         if cpu != super::BOOTSTRAP_CPU_SLOT {
             loans::note_placed();
@@ -342,7 +369,12 @@ impl Tasks {
     /// runs it rather than idle (ADR 0120).
     #[cfg(feature = "serial-console")]
     pub(super) fn steal_for_bsp(&mut self) -> Option<(usize, x86::UserContext)> {
-        let (slot, _) = READY.steal(super::BOOTSTRAP_CPU_SLOT)?;
+        let slot = loop {
+            let (slot, _) = READY.steal(super::BOOTSTRAP_CPU_SLOT)?;
+            if !self.throttle_queued(slot) {
+                break slot;
+            }
+        };
         let task = self.task_mut(slot);
         task.restart = false;
         let context = task.saved.take().expect("a queued task must be runnable");
@@ -363,6 +395,11 @@ impl Tasks {
         if task.parked {
             return None;
         }
+        // A throttled task is not queued either.
+        if task.throttled {
+            task.throttled = false;
+            return task.saved.take();
+        }
         let context = task.saved.take();
         assert_eq!(
             READY.remove(slot).is_some(),
@@ -382,7 +419,12 @@ impl Tasks {
 
     /// Take the head of the BSP's run queue and its saved context.
     fn pop_queued(&mut self) -> Option<(usize, x86::UserContext)> {
-        let slot = READY.pop(super::BOOTSTRAP_CPU_SLOT)?;
+        let slot = loop {
+            let slot = READY.pop(super::BOOTSTRAP_CPU_SLOT)?;
+            if !self.throttle_queued(slot) {
+                break slot;
+            }
+        };
         let context = self
             .task_mut(slot)
             .saved
@@ -443,17 +485,22 @@ impl Tasks {
     /// from those placed while no AP served loans, which
     /// [`Self::pop_lendable`] takes.
     fn pop_placed(&mut self, cpu: usize) -> Option<(usize, x86::UserContext)> {
-        let slot = match READY.pop(cpu) {
-            Some(slot) => {
-                loans::note_own();
-                slot
-            }
-            None => {
-                let mut victims = READY.queued_cpus();
-                victims.remove(super::BOOTSTRAP_CPU_SLOT);
-                let (slot, _) = READY.steal_among(cpu, &victims)?;
-                loans::note_stolen();
-                slot
+        let slot = loop {
+            let slot = match READY.pop(cpu) {
+                Some(slot) => {
+                    loans::note_own();
+                    slot
+                }
+                None => {
+                    let mut victims = READY.queued_cpus();
+                    victims.remove(super::BOOTSTRAP_CPU_SLOT);
+                    let (slot, _) = READY.steal_among(cpu, &victims)?;
+                    loans::note_stolen();
+                    slot
+                }
+            };
+            if !self.throttle_queued(slot) {
+                break slot;
             }
         };
         let context = self
@@ -462,6 +509,39 @@ impl Tasks {
             .take()
             .expect("a queued task must be runnable");
         Some((slot, context))
+    }
+
+    /// Throttle slot `slot`, just taken off a run queue, if its domain
+    /// reached its CPU limit while it waited there. Return whether it did.
+    fn throttle_queued(&mut self, slot: usize) -> bool {
+        let task = self.task_mut(slot);
+        if !task.over_cpu_limit() {
+            return false;
+        }
+        task.throttled = true;
+        crate::cputime::note_throttle();
+        true
+    }
+
+    /// Queue every throttled task again, at the start of a period. A task
+    /// whose domain is still over its limit stays throttled.
+    pub(super) fn unthrottle_all(&mut self) {
+        // Each slot is visited once, so a task throttled again stays.
+        for slot in 0..MAX_SLOTS {
+            if !self.get(slot).is_some_and(|task| task.throttled) {
+                continue;
+            }
+            let task = self.task_mut(slot);
+            task.throttled = false;
+            let context = task.saved.take().expect("a throttled task has a context");
+            self.place(slot, context, None);
+        }
+    }
+
+    #[cfg(feature = "serial-console")]
+    /// Whether any task waits for the next period.
+    pub(super) fn any_throttled(&self) -> bool {
+        self.slots().any(|slot| self.task(slot).throttled)
     }
 
     /// Take a runnable task of a paged slot from the head of the queue,
@@ -676,6 +756,14 @@ impl Tasks {
             }
             if task.parked && (task.waiting.is_none() || task.saved.is_none()) {
                 return Err("a parked task does not wait or has no context");
+            }
+            if task.throttled
+                && (task.saved.is_none()
+                    || task.parked
+                    || task.waiting.is_some()
+                    || task.lent.is_some())
+            {
+                return Err("a throttled task has no context, waits or is lent");
             }
             if task.answer.is_some() && (task.waiting.is_some() || task.lent.is_none()) {
                 return Err("a delivered answer waits for no lent task");

@@ -27,10 +27,11 @@ use nova_abi::{
     },
     objects::{self, Filled, MAX_BUFFERS, MAX_MAILBOXES, MAX_TASKS},
     user::{
-        TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CREATE,
-        TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS,
-        TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN, TASK_DOMAIN_TIME, TASK_NO_MEMORY, TASK_NOT_FOUND,
-        TASK_OK, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
+        TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CPU,
+        TASK_DOMAIN_CPU_QUOTAS, TASK_DOMAIN_CREATE, TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY,
+        TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN,
+        TASK_DOMAIN_TIME, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_OVER_LIMIT,
+        TASK_OVERCOMMIT,
     },
 };
 use nova_hal::{Serial, x86};
@@ -40,6 +41,7 @@ use super::{
     slots::Tasks, switch_tracked_root, with_runtime, with_runtime_mut,
 };
 use crate::paging;
+use nova_abi::time::CPU_PERIOD_US;
 
 const _: () = assert!(MAX_DOMAINS.is_multiple_of(64));
 
@@ -176,7 +178,7 @@ fn unmap_table(programs: &mut Programs, slot: usize, frame: PhysicalFrame) {
 /// (ADR 0103).
 pub(super) struct Charge {
     /// The domain slot of the live task.
-    domain: Option<usize>,
+    pub(super) domain: Option<usize>,
     /// The frames of the live task's address space, all charged to its
     /// domain.
     frames: u64,
@@ -303,6 +305,11 @@ impl State {
             capacities,
             system,
         );
+        let mut tree = tree;
+        // Every CPU that runs tasks gives one period per period; the system
+        // domain keeps a tenth of one CPU (ADR 0122).
+        let cpus = 1 + crate::ap::loans::idle_cpus().count() as u64;
+        tree.set_cpu_capacity(cpus * CPU_PERIOD_US, CPU_PERIOD_US / 10);
         let mut state = Self { tree, target: None };
         for (slot, frames) in frames.into_iter().enumerate() {
             if let Some(frames) = frames {
@@ -773,6 +780,8 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             | TASK_DOMAIN_QUOTAS
             | TASK_DOMAIN_RELEASE
             | TASK_DOMAIN_TIME
+            | TASK_DOMAIN_CPU
+            | TASK_DOMAIN_CPU_QUOTAS
     ) {
         return false;
     }
@@ -790,6 +799,8 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             TASK_DOMAIN_QUERY => query(index, slot),
             TASK_DOMAIN_RELEASE => release(index, slot),
             TASK_DOMAIN_TIME => with_runtime(|runtime| time_in(runtime, index, slot)),
+            TASK_DOMAIN_CPU => configure_cpu(&mut serial, index, slot, argument, length),
+            TASK_DOMAIN_CPU_QUOTAS => with_runtime(|runtime| cpu_quotas_in(runtime, index, slot)),
             _ => match Resource::decode(slot) {
                 None => Err(TASK_BAD_ARGUMENT),
                 Some((resource, slot)) => match operation {
@@ -837,7 +848,10 @@ fn create(
         runtime.expected_returned_frames += 1 - reused;
         let state = &mut runtime.domains;
         let id = match state.tree.create(parent, new) {
-            Ok(id) => id,
+            Ok(id) => {
+                crate::cputime::add_domain(new, Some(parent.index()));
+                id
+            }
             Err(error) => {
                 unmap_record_page(&mut runtime.programs, new);
                 return Err(match error {
@@ -1136,6 +1150,72 @@ fn configure(
         .unwrap();
     }
     Err(refused)
+}
+
+/// Set the CPU guarantee and limit, in microseconds per period, of the
+/// domain in `slot`, with the rules of [`configure`] (ADR 0122). A limit
+/// below the root's capacity throttles the domain's subtree.
+fn configure_cpu(
+    serial: &mut Serial,
+    index: usize,
+    slot: u64,
+    guarantee: u64,
+    limit: u64,
+) -> Result<(u64, u64), u64> {
+    let result = with_runtime_mut(|runtime| {
+        let state = &mut runtime.domains;
+        let domain = state
+            .capabilities(index)
+            .check(&state.tree, slot, rights::CONFIGURE)
+            .map_err(status)?
+            .domain
+            .index();
+        let caller = domain_of(&runtime.tasks, index);
+        if matches!(domain, ROOT | SYSTEM) || state.tree.within(caller, domain) {
+            return Err(TASK_DENIED);
+        }
+        state
+            .tree
+            .configure_cpu(domain, guarantee, limit)
+            .map_err(|error| quota_status(Resource::Tasks, error))?;
+        let capacity = state.tree.cpu_quota(ROOT).limit;
+        crate::cputime::set_limit(domain, (limit < capacity).then_some(limit));
+        Ok(domain)
+    });
+    match result {
+        Ok(domain) => {
+            writeln!(
+                serial,
+                "Domain configure: id={domain} cpu guarantee={guarantee} limit={limit}"
+            )
+            .unwrap();
+            Ok((0, 0))
+        }
+        Err(status) => {
+            if matches!(status, TASK_OVERCOMMIT | TASK_BAD_ARGUMENT) {
+                writeln!(
+                    serial,
+                    "Domain configure refused: cpu guarantee={guarantee} limit={limit} status={status}"
+                )
+                .unwrap();
+            }
+            Err(status)
+        }
+    }
+}
+
+/// The CPU guarantee and limit, in microseconds per period, of the domain
+/// in `slot`.
+fn cpu_quotas_in(runtime: &Runtime, index: usize, slot: u64) -> Result<(u64, u64), u64> {
+    let state = &runtime.domains;
+    let domain = state
+        .capabilities(index)
+        .check(&state.tree, slot, rights::READ)
+        .map_err(status)?
+        .domain
+        .index();
+    let quota = state.tree.cpu_quota(domain);
+    Ok((quota.guarantee, quota.limit))
 }
 
 /// The guarantee and limit of `resource` for the domain in `slot`.

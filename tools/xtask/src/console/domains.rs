@@ -343,6 +343,7 @@ fn verify(trace: &str) -> Result<()> {
         ],
     )?;
     verify_timed(trace)?;
+    verify_limited(trace)?;
     if !trace.contains("\nDomains: two tenant tasks computed matching checksums.\r\n") {
         return Err("the compute tasks did not report matching checksums".into());
     }
@@ -572,6 +573,47 @@ fn verify_timed(trace: &str) -> Result<()> {
     let report = super::verify_cpu_time(trace)?;
     if report.retired < kept {
         return Err("the CPU time report holds less than the timed tenant used".into());
+    }
+    Ok(())
+}
+
+/// Pull every number out of the line that starts with `prefix`.
+fn numbers_after(trace: &str, prefix: &str) -> Result<Vec<u64>> {
+    let line = trace
+        .lines()
+        .rev()
+        .find_map(|line| line.trim_end().strip_prefix(prefix))
+        .ok_or_else(|| format!("missing {prefix:?}"))?;
+    Ok(line
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|word| !word.is_empty())
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+/// A tenant limited to 20 ms of CPU time per 100 ms period ran work worth
+/// several periods' limits within its limit per period, plus a tick or
+/// slice per task and period; and the kernel throttled tasks (ADR 0122).
+fn verify_limited(trace: &str) -> Result<()> {
+    const PERIOD: u64 = 100_000;
+    const LIMIT: u64 = 20_000;
+    let numbers = numbers_after(trace, "Domains: a tenant limited to ")?;
+    let [20, 100, used, elapsed] = numbers[..] else {
+        return Err(format!("unexpected CPU limit summary: {numbers:?}").into());
+    };
+    let periods = elapsed / PERIOD + 1;
+    // The burn tasks need several periods' limits of CPU time.
+    if used < 3 * LIMIT || used > periods * (LIMIT + 2 * 10_000) {
+        return Err(
+            format!("the limited tenant used {used} us of CPU time in {elapsed} us").into(),
+        );
+    }
+    let numbers = numbers_after(trace, "CPU limits: ")?;
+    let [rolled, 100, throttled] = numbers[..] else {
+        return Err(format!("unexpected CPU limits report: {numbers:?}").into());
+    };
+    if rolled < 10 || throttled == 0 {
+        return Err(format!("{rolled} periods rolled and {throttled} throttles").into());
     }
     Ok(())
 }

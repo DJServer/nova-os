@@ -186,8 +186,20 @@ pub struct Record {
     live: bool,
     accounts: [Account; RESOURCES],
     /// CPU time, in TSC cycles, of the domain's retired tasks and of its
-    /// freed descendants (ADR 0121). It has no guarantee or limit yet.
+    /// freed descendants (ADR 0121).
     time: u64,
+    /// CPU time quotas per period (ADR 0122).
+    cpu: CpuQuota,
+}
+
+/// A domain's CPU guarantee and limit, in microseconds of CPU time per
+/// period across the machine, and the guarantees carved from it for its
+/// children (ADR 0122).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CpuQuota {
+    pub guarantee: u64,
+    pub limit: u64,
+    carved: u64,
 }
 
 /// Where the records live: slots `0..MAX_DOMAINS`, each empty or holding
@@ -328,6 +340,7 @@ impl<S: Store> Domains<S> {
         for (account, parent) in record.accounts.iter_mut().zip(&above.accounts) {
             account.limit = parent.limit;
         }
+        record.cpu.limit = above.cpu.limit;
         let first = above.first_child;
         record.next = first;
         if first != NONE {
@@ -406,6 +419,63 @@ impl<S: Store> Domains<S> {
         *time = time.saturating_add(cycles);
     }
 
+    /// Give the root `capacity` microseconds of CPU time per period as its
+    /// guarantee and limit, and guarantee the system domain `system` of
+    /// them (ADR 0122). Call before any domain is created.
+    pub fn set_cpu_capacity(&mut self, capacity: u64, system: u64) {
+        assert!(system <= capacity && self.live == 2);
+        self.record_mut(ROOT).cpu = CpuQuota {
+            guarantee: capacity,
+            limit: capacity,
+            carved: system,
+        };
+        self.record_mut(SYSTEM).cpu = CpuQuota {
+            guarantee: system,
+            limit: capacity,
+            carved: 0,
+        };
+    }
+
+    /// The CPU quotas of slot `index`.
+    pub fn cpu_quota(&self, index: usize) -> CpuQuota {
+        self.record(index).cpu
+    }
+
+    /// Set the CPU guarantee and limit of slot `index`, in microseconds per
+    /// period, under the rules of the other resources: a guarantee within
+    /// the limit, a limit within the parent's, the guarantees of siblings
+    /// within the parent's guarantee, and no less than the domain's
+    /// children hold (ADR 0122).
+    pub fn configure_cpu(
+        &mut self,
+        index: usize,
+        guarantee: u64,
+        limit: u64,
+    ) -> Result<(), QuotaError> {
+        assert!(index != ROOT, "the root's quotas are the capacity");
+        if guarantee > limit {
+            return Err(QuotaError::Invalid);
+        }
+        let parent = usize::from(self.record(index).parent);
+        let above = self.record(parent).cpu;
+        let own = self.record(index).cpu;
+        if limit > above.limit
+            || above.carved - own.guarantee + guarantee > above.guarantee
+            || own.carved > guarantee
+            || self
+                .children(index)
+                .any(|child| self.record(child).cpu.limit > limit)
+        {
+            return Err(QuotaError::Overcommit);
+        }
+        let carved = &mut self.record_mut(parent).cpu.carved;
+        *carved = *carved - own.guarantee + guarantee;
+        let cpu = &mut self.record_mut(index).cpu;
+        cpu.guarantee = guarantee;
+        cpu.limit = limit;
+        Ok(())
+    }
+
     /// The CPU time charged to slot `index` itself, freed descendants
     /// included.
     pub fn own_time(&self, index: usize) -> u64 {
@@ -459,6 +529,8 @@ impl<S: Store> Domains<S> {
         let detached = self.record_mut(top);
         detached.next = NONE;
         detached.previous = NONE;
+        // The destroyed subtree's CPU guarantee returns to the parent.
+        self.record_mut(parent).cpu.carved -= record.cpu.guarantee;
         for resource in Resource::ALL {
             let account = record.accounts[resource.index()];
             let unused = account.unused + account.reserved_below;
@@ -740,6 +812,7 @@ impl Record {
             live: true,
             accounts: [Account::default(); RESOURCES],
             time: 0,
+            cpu: CpuQuota::default(),
         }
     }
 }

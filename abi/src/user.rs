@@ -167,6 +167,17 @@ pub const TASK_DESKTOP_SPAWN_TERMINAL: u64 = 68;
 /// value. The time covers retired tasks and live tasks up to their last
 /// release of a CPU, kernel work on their behalf included. See ADR 0121.
 pub const TASK_DOMAIN_TIME: u64 = 69;
+/// Set the CPU guarantee (RSI) and limit (RDX) of the domain in capability
+/// slot RDI, in microseconds of CPU time per period of
+/// `time::CPU_PERIOD_US` across the machine. The rules of
+/// TASK_DOMAIN_CONFIGURE apply. See ADR 0122.
+pub const TASK_DOMAIN_CPU: u64 = 70;
+/// Return the CPU guarantee of the domain in capability slot RDI, with its
+/// limit in the auxiliary value, in microseconds per period. See ADR 0122.
+pub const TASK_DOMAIN_CPU_QUOTAS: u64 = 71;
+/// Return the nanoseconds since the kernel calibrated its time source, or
+/// TASK_PLATFORM_UNAVAILABLE without one. See ADR 0122.
+pub const TASK_CLOCK: u64 = 72;
 pub const DESKTOP_TERMINAL_MODE: &str = "terminal";
 /// Mailbox send right (ADR 0104).
 pub const MAILBOX_SEND: u64 = 1;

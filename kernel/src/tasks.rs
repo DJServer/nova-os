@@ -306,6 +306,14 @@ impl Runtime {
 
     /// Take the task at the head of the BSP's run queue. The current task,
     /// if it stays runnable, is queued at the tail afterwards.
+    /// Start the next CPU period if the current one ended, and queue the
+    /// tasks that waited for it (ADR 0122).
+    fn roll_cpu_period(&mut self) {
+        if crate::cputime::roll_period() {
+            self.tasks.unthrottle_all();
+        }
+    }
+
     fn take_next(&mut self) -> Option<(usize, u64, x86::UserContext)> {
         let (index, context) = self.tasks.pop_runnable()?;
         Some((index, self.task(index).root(), context))
@@ -319,6 +327,7 @@ impl Runtime {
     /// task waits, no send can answer them, so the parked waiter with the
     /// lowest slot is answered with empty and runs (ADR 0114).
     fn take_or_idle(&mut self) -> Next {
+        self.roll_cpu_period();
         if let Some(next) = self.take_next() {
             return Next::Run(next);
         }
@@ -330,7 +339,9 @@ impl Runtime {
             if let Some((index, context)) = self.tasks.steal_for_bsp() {
                 return Next::Steal((index, self.task(index).root(), context), offered);
             }
-            if self.tasks.any_lent() {
+            // Throttled tasks run again next period, which a PIT tick of
+            // the idle BSP starts (ADR 0122). Until then no wait is broken.
+            if self.tasks.any_lent() || self.tasks.any_throttled() {
                 return Next::Idle(offered);
             }
             // The answered waiter is the only queued task.
@@ -696,6 +707,7 @@ pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
         enter();
         // The runtime recalls every lent task before its program ends.
         if let Some(runtime) = slot.0.as_mut() {
+            runtime.roll_cpu_period();
             runtime.tasks.settle_loan(cpu, again);
         }
     });
@@ -1107,6 +1119,9 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
         nova_abi::user::TASK_SECURE_RANDOM => {
             Some(x86::secure_random().ok_or(nova_abi::user::TASK_PLATFORM_UNAVAILABLE))
         }
+        nova_abi::user::TASK_CLOCK => Some(
+            crate::cputime::clock_nanoseconds().ok_or(nova_abi::user::TASK_PLATFORM_UNAVAILABLE),
+        ),
         nova_abi::user::TASK_UNIX_TIME => {
             // SAFETY: The BSP owns the RTC selector within this interrupt gate.
             Some(
@@ -1554,17 +1569,31 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     // SAFETY: This ring-zero interrupt gate masks interrupts and handles IRQ0.
     unsafe { x86::acknowledge_timer() };
 
-    let (next, offered) = with_runtime_mut(|runtime| {
+    let (next, offered, throttled) = with_runtime_mut(|runtime| {
+        // The tick charges the running task first, so that the limits see
+        // its time before the next task is chosen (ADR 0122).
+        runtime.task(current).charge_running(BOOTSTRAP_CPU_SLOT);
+        runtime.roll_cpu_period();
         let next = runtime.take_next();
-        if next.is_some() {
+        // A task whose domain reached its CPU limit stops at the tick even
+        // when nothing else waits (ADR 0122).
+        let throttled = next.is_none() && runtime.task(current).over_cpu_limit();
+        if next.is_some() || throttled {
             let waiting = current < TASK_COUNT && runtime.waiting_ipc[current].is_some();
             assert!(!waiting);
             runtime.tasks.set_runnable(current, *context);
         }
         // Each tick offers runnable tasks to idle APs (ADR 0112).
-        (next, runtime.tasks.lend())
+        (next, runtime.tasks.lend(), throttled)
     });
     crate::ap::loans::wake(offered);
+    if throttled {
+        // The BSP runs another task, or idles until one is runnable.
+        let (_, next_root, next) =
+            next_for_bsp().expect("a throttled task keeps the program alive");
+        switch_user_frame(context, next_root, next);
+        return;
+    }
     let Some((next_task, next_root, next)) = next else {
         // A tick hands an ordinary task the BSP ran to an AP.
         #[cfg(feature = "serial-console")]

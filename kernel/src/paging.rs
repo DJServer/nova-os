@@ -3,7 +3,7 @@ use core::{
     mem::size_of,
     ops::Range,
     ptr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU16, AtomicU64, Ordering},
 };
 #[cfg(feature = "serial-console")]
 use nova_abi::buffers;
@@ -157,6 +157,10 @@ pub struct TaskAddressSpace {
     /// TSC cycles charged to the task at its releases. Only the owner adds
     /// to it; the residency's release publishes each add.
     cycles: AtomicU64,
+    /// The task's domain slot for the period counters, or
+    /// `cputime::NO_DOMAIN`. Set under the kernel lock when the task is
+    /// queued, read at releases (ADR 0122).
+    domain: AtomicU16,
     stack: usize,
     data: Option<usize>,
     heap: Heap,
@@ -196,14 +200,52 @@ impl TaskAddressSpace {
                 let cycles = crate::cputime::now().saturating_sub(claimed);
                 self.cycles.fetch_add(cycles, Ordering::Relaxed);
                 crate::cputime::charge(cpu, cycles);
+                crate::cputime::charge_domain(self.domain.load(Ordering::Relaxed), cycles);
             }
         }
         self.residency.release_execution(cpu)
     }
 
+    /// Charge the task the cycles since CPU `cpu`, the caller and its
+    /// execution owner, claimed it or last charged it, and keep the claim:
+    /// the period counters then hold its time at every tick (ADR 0122).
+    pub(crate) fn charge_running(&self, cpu: usize) {
+        if self.residency.execution_cpu() != Some(cpu) {
+            return;
+        }
+        let claimed = self.claimed.load(Ordering::Relaxed);
+        if claimed == 0 {
+            return;
+        }
+        let now = crate::cputime::now();
+        let cycles = now.saturating_sub(claimed);
+        self.claimed.store(now, Ordering::Relaxed);
+        self.cycles.fetch_add(cycles, Ordering::Relaxed);
+        crate::cputime::charge(cpu, cycles);
+        crate::cputime::charge_domain(self.domain.load(Ordering::Relaxed), cycles);
+    }
+
     /// The TSC cycles the task was charged up to its last release.
     pub(crate) fn cycles(&self) -> u64 {
         self.cycles.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "serial-console")]
+    /// Record the task's domain slot for the period counters.
+    pub(crate) fn set_domain(&self, domain: u16) {
+        self.domain.store(domain, Ordering::Relaxed);
+    }
+
+    /// Whether the task's domain or one above it reached its CPU limit,
+    /// counting the cycles since a claim that was not released yet.
+    pub(crate) fn over_cpu_limit(&self) -> bool {
+        let claimed = self.claimed.load(Ordering::Relaxed);
+        let running = if claimed == 0 {
+            0
+        } else {
+            crate::cputime::now().saturating_sub(claimed)
+        };
+        crate::cputime::over_limit(self.domain.load(Ordering::Relaxed), running)
     }
 
     pub(crate) fn execution_cpu(&self) -> Option<usize> {
@@ -953,6 +995,7 @@ impl<'a> TaskTemplate<'a> {
             residency: Residency::new(),
             claimed: AtomicU64::new(0),
             cycles: AtomicU64::new(0),
+            domain: AtomicU16::new(crate::cputime::NO_DOMAIN),
             stack,
             data: (self.writable_pages != 0).then_some(data_start),
             heap: Heap {

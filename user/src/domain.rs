@@ -114,6 +114,24 @@ pub fn time(slot: u64) -> Result<Time, u64> {
     Ok(Time { total, own })
 }
 
+/// Set the CPU guarantee and limit of the domain in `slot`, in
+/// microseconds of CPU time per period (ADR 0122).
+pub fn configure_cpu(slot: u64, guarantee: u64, limit: u64) -> Result<(), u64> {
+    result(control(user::TASK_DOMAIN_CPU, slot, guarantee, limit)).map(|_| ())
+}
+
+/// Read the CPU guarantee and limit of the domain in `slot`, in
+/// microseconds per period.
+pub fn cpu_quotas(slot: u64) -> Result<Quotas, u64> {
+    let (guarantee, limit) = result(control(user::TASK_DOMAIN_CPU_QUOTAS, slot, 0, 0))?;
+    Ok(Quotas { guarantee, limit })
+}
+
+/// Nanoseconds since the kernel calibrated its time source.
+pub fn clock() -> Result<u64, u64> {
+    result(control(user::TASK_CLOCK, 0, 0, 0)).map(|(value, _)| value)
+}
+
 /// A domain's guarantee and limit of one resource.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Quotas {

@@ -27,6 +27,7 @@
 #![no_main]
 
 use core::fmt::Write;
+use nova_abi::time::CPU_PERIOD_US;
 use nova_abi::{
     domains::{Resource, rights},
     user::{COMPUTE_ROUNDS, COMPUTED, checksum},
@@ -63,6 +64,7 @@ fn main(args: Args<'_>) -> u64 {
         ["grower"] => grower(),
         ["compute"] => compute(),
         ["busy"] => busy(),
+        ["burn"] => burn(),
         ["relay", request, reply] => relay(request, reply),
         [] => supervise(),
         _ => Err("unknown role"),
@@ -240,6 +242,7 @@ fn supervise() -> Result<(), &'static str> {
     computed()?;
     relayed()?;
     timed()?;
+    limited()?;
     let end = memory(ROOT, "read the root's frames at the end")?;
     let _ = writeln!(Console, "Domains: root holds {} frames again.", end.total);
     if end != start {
@@ -513,6 +516,79 @@ fn timed() -> Result<(), &'static str> {
         "Domains: a live busy task showed {} us of CPU time before its tenant went.",
         live / 1000,
     );
+    Ok(())
+}
+
+/// The CPU limit of the `limited` tenant, in microseconds per period: a
+/// fifth of one CPU.
+const LIMITED_US: u64 = 20_000;
+/// A `burn` task's work, in `compute` workloads.
+const BURN_COMPUTES: u64 = 5;
+
+/// Work out the compute checksum [`BURN_COMPUTES`] times: a fixed amount of
+/// CPU work without system calls.
+fn burn() -> Result<(), &'static str> {
+    for _ in 0..BURN_COMPUTES {
+        compute()?;
+    }
+    Ok(())
+}
+
+/// Run two `burn` tasks below a tenant whose CPU limit is a fifth of one
+/// CPU, while the supervisor waits for them, so that nothing else runs,
+/// and check that the tenant's CPU time per period stayed near its limit
+/// (ADR 0122).
+fn limited() -> Result<(), &'static str> {
+    let (tenant, _) = expect(domain::create(ROOT), "create the limited tenant")?;
+    refused(
+        domain::configure_cpu(tenant, 2 * LIMITED_US, LIMITED_US),
+        TASK_BAD_ARGUMENT,
+        "a CPU guarantee above its limit was accepted",
+    )?;
+    let capacity = expect(domain::cpu_quotas(ROOT), "read the CPU capacity")?.limit;
+    refused(
+        domain::configure_cpu(tenant, capacity, capacity),
+        TASK_OVERCOMMIT,
+        "the system domain's CPU reserve was guaranteed away",
+    )?;
+    expect(
+        domain::configure_cpu(tenant, 0, LIMITED_US),
+        "limit the tenant's CPU time",
+    )?;
+    let quotas = expect(domain::cpu_quotas(tenant), "read the tenant's CPU quotas")?;
+    if (quotas.guarantee, quotas.limit) != (0, LIMITED_US) {
+        return Err("the tenant's CPU quotas differ");
+    }
+    // The tasks run in a subdomain, which the tenant's limit bounds too.
+    let (below, _) = expect(domain::create(tenant), "create the limited subdomain")?;
+    let start = expect(domain::clock(), "read the clock")?;
+    let first = expect(domain::spawn(below, "burn"), "spawn a limited burn task")?;
+    let second = expect(domain::spawn(below, "burn"), "spawn a limited burn task")?;
+    for task in [first, second] {
+        if expect(domain::wait(task), "collect a limited burn task")? != TASK_EXITED {
+            return Err("a limited burn task failed");
+        }
+    }
+    let elapsed = expect(domain::clock(), "read the clock")? - start;
+    let used = expect(domain::time(tenant), "read the limited tenant's time")?.total;
+    if expect(domain::destroy(tenant), "destroy the limited tenant")? != (0, 2) {
+        return Err("the limited tenant was not torn down");
+    }
+    let _ = writeln!(
+        Console,
+        "Domains: a tenant limited to {} ms per {} ms used {} us of CPU time in {} us.",
+        LIMITED_US / 1000,
+        CPU_PERIOD_US / 1000,
+        used / 1000,
+        elapsed / 1000,
+    );
+    // At most the limit in every period the run touched, plus what a task
+    // runs past the limit before its CPU notices: a tick or a slice for
+    // each of the two tasks in each period.
+    let periods = elapsed / (CPU_PERIOD_US * 1000) + 1;
+    if used > periods * (LIMITED_US + 2 * 10_000) * 1000 {
+        return Err("the limited tenant passed its CPU limit");
+    }
     Ok(())
 }
 

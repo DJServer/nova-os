@@ -3,6 +3,11 @@
 //! time and the kernel work done while the CPU owns it. Retirement moves a
 //! task's cycles to its domain.
 //!
+//! A domain's CPU limit bounds the time its subtree is charged per period
+//! (ADR 0122). Each release adds its cycles to the period counters of the
+//! task's domain and every domain above it; the scheduler throttles a task
+//! whose domain or an ancestor reached its limit until the next period.
+//!
 //! Ownership: the frequency and the startup flags are written once by the
 //! BSP before any task runs. Each CPU adds only to its own slot of
 //! [`CHARGED`]. The program counters are reset by the BSP at a program's
@@ -10,10 +15,11 @@
 //! retired; between those points only atomic adds change them.
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
+use nova_abi::domains::MAX_DOMAINS;
 use nova_abi::smp::MAX_CPUS;
-use nova_abi::time::{calibrated_hz, pit_nanoseconds};
+use nova_abi::time::{CPU_PERIOD_US, calibrated_hz, pit_nanoseconds};
 use nova_hal::{Serial, x86};
 
 /// The calibrated TSC frequency in Hz, or zero without a usable TSC.
@@ -25,6 +31,24 @@ static PROGRAM_START: AtomicU64 = AtomicU64::new(0);
 static CHARGED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Cycles of the running program's retired tasks.
 static RETIRED: AtomicU64 = AtomicU64::new(0);
+
+/// No domain or no parent.
+pub const NO_DOMAIN: u16 = u16::MAX;
+/// The TSC when the current period started.
+static PERIOD_START: AtomicU64 = AtomicU64::new(0);
+/// Cycles each domain's subtree was charged in the current period. Any CPU
+/// adds at a release; the CPU that rolls the period clears them under the
+/// kernel lock, so a release racing the roll may land in either period.
+static USED: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(0) }; MAX_DOMAINS];
+/// Each domain's parent, or [`NO_DOMAIN`] for the root. Written under the
+/// kernel lock when a domain is created, read at releases.
+static PARENT: [AtomicU16; MAX_DOMAINS] = [const { AtomicU16::new(NO_DOMAIN) }; MAX_DOMAINS];
+/// Each domain's limit in cycles per period, `u64::MAX` for none. Written
+/// under the kernel lock.
+static LIMIT: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(u64::MAX) }; MAX_DOMAINS];
+/// Periods rolled and tasks throttled in the running program.
+static PERIODS: AtomicU64 = AtomicU64::new(0);
+static THROTTLES: AtomicU64 = AtomicU64::new(0);
 
 /// The TSC frequency in Hz, zero if CPU time is not measured.
 pub fn hz() -> u64 {
@@ -40,6 +64,19 @@ pub fn now() -> u64 {
     // SAFETY: A nonzero frequency means the BSP found a TSC, and every
     // caller runs in ring zero.
     unsafe { x86::tsc::read() }.max(1)
+}
+
+/// The TSC when the calibration finished.
+static CLOCK_START: AtomicU64 = AtomicU64::new(0);
+
+/// Nanoseconds since the calibration, if CPU time is measured.
+pub fn clock_nanoseconds() -> Option<u64> {
+    (hz() != 0).then(|| {
+        nova_abi::time::nanoseconds(
+            now().wrapping_sub(CLOCK_START.load(Ordering::Relaxed)),
+            hz(),
+        )
+    })
 }
 
 /// Calibrate the TSC against PIT channel 2 once, on the first program's
@@ -72,6 +109,7 @@ pub unsafe fn calibrate(serial: &mut Serial) {
     let invariant = x86::tsc::invariant();
     INVARIANT.store(invariant, Ordering::Relaxed);
     HZ.store(hz, Ordering::Relaxed);
+    CLOCK_START.store(now(), Ordering::Relaxed);
     writeln!(
         serial,
         "CPU time: TSC at {} kHz, calibrated over {} us of PIT channel 2; invariant TSC: {}.",
@@ -90,6 +128,92 @@ pub fn begin_program() {
     }
     RETIRED.store(0, Ordering::Relaxed);
     PROGRAM_START.store(now(), Ordering::Relaxed);
+    PERIOD_START.store(now(), Ordering::Relaxed);
+    PERIODS.store(0, Ordering::Relaxed);
+    THROTTLES.store(0, Ordering::Relaxed);
+    for used in &USED {
+        used.store(0, Ordering::Relaxed);
+    }
+    // The permanent domains: the root, and the system domain below it.
+    // Created domains are recorded by `add_domain`.
+    add_domain(nova_abi::domains::ROOT, None);
+    add_domain(nova_abi::domains::SYSTEM, Some(nova_abi::domains::ROOT));
+}
+
+/// Cycles in `us` microseconds, at least one, or `u64::MAX` for `None`.
+fn cycles_of(us: Option<u64>) -> u64 {
+    us.map_or(u64::MAX, |us| {
+        u64::try_from(u128::from(us) * u128::from(hz()) / 1_000_000)
+            .unwrap_or(u64::MAX)
+            .max(1)
+    })
+}
+
+/// Record domain `index` below `parent`, with no limit and nothing used.
+/// Call under the kernel lock when the domain is created.
+pub fn add_domain(index: usize, parent: Option<usize>) {
+    PARENT[index].store(
+        parent.map_or(NO_DOMAIN, |parent| parent as u16),
+        Ordering::Relaxed,
+    );
+    LIMIT[index].store(u64::MAX, Ordering::Relaxed);
+    USED[index].store(0, Ordering::Relaxed);
+}
+
+#[cfg(feature = "serial-console")]
+/// Set domain `index`'s CPU limit to `us` microseconds per period, or none.
+/// Call under the kernel lock.
+pub fn set_limit(index: usize, us: Option<u64>) {
+    LIMIT[index].store(cycles_of(us), Ordering::Relaxed);
+}
+
+/// Add `cycles` to the period counters of `domain` and every domain above
+/// it. Any CPU calls this as it releases a task of `domain`.
+pub fn charge_domain(domain: u16, cycles: u64) {
+    let mut current = domain;
+    while current != NO_DOMAIN {
+        let index = usize::from(current);
+        USED[index].fetch_add(cycles, Ordering::Relaxed);
+        current = PARENT[index].load(Ordering::Relaxed);
+    }
+}
+
+/// Whether `domain` or a domain above it reached its limit this period,
+/// counting `extra` cycles not charged yet.
+pub fn over_limit(domain: u16, extra: u64) -> bool {
+    let mut current = domain;
+    while current != NO_DOMAIN {
+        let index = usize::from(current);
+        let limit = LIMIT[index].load(Ordering::Relaxed);
+        if limit != u64::MAX && USED[index].load(Ordering::Relaxed).saturating_add(extra) >= limit {
+            return true;
+        }
+        current = PARENT[index].load(Ordering::Relaxed);
+    }
+    false
+}
+
+/// Start a new period if the current one ended, clearing every domain's
+/// counter, and return whether it did. Call under the kernel lock.
+pub fn roll_period() -> bool {
+    let period = cycles_of(Some(CPU_PERIOD_US));
+    let now = now();
+    let start = PERIOD_START.load(Ordering::Relaxed);
+    if hz() == 0 || now.wrapping_sub(start) < period {
+        return false;
+    }
+    // Skipped periods are not owed: the next one starts now.
+    PERIOD_START.store(now, Ordering::Relaxed);
+    for used in &USED {
+        used.store(0, Ordering::Relaxed);
+    }
+    PERIODS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Count a task the scheduler throttled.
+pub fn note_throttle() {
+    THROTTLES.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Record that CPU `cpu`, the caller, charged `cycles` to a task.
@@ -156,6 +280,14 @@ pub unsafe fn report(serial: &mut Serial, domains: Option<u64>) {
         us(retired),
         domains.map_or(0, us),
         window / 1000,
+    )
+    .unwrap();
+    writeln!(
+        serial,
+        "CPU limits: {} periods of {} ms rolled and tasks were throttled {} times.",
+        PERIODS.load(Ordering::Relaxed),
+        CPU_PERIOD_US / 1000,
+        THROTTLES.load(Ordering::Relaxed),
     )
     .unwrap();
 }

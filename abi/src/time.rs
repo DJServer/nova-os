@@ -2,6 +2,10 @@
 //! kernel counts CPU time in TSC cycles and converts it to nanoseconds with
 //! the frequency it calibrated against the PIT at startup.
 
+/// The CPU scheduling period: domains' CPU guarantees and limits are
+/// microseconds of CPU time per period (ADR 0122).
+pub const CPU_PERIOD_US: u64 = 100_000;
+
 /// The PIT's input clock in Hz.
 pub const PIT_HZ: u64 = 1_193_182;
 

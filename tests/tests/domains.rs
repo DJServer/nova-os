@@ -650,3 +650,57 @@ fn cpu_time_adds_up_the_subtree_and_stays_with_the_parent() {
     domains.charge_time(other.index(), u64::MAX);
     assert_eq!(domains.own_time(other.index()), u64::MAX);
 }
+
+#[test]
+fn cpu_quotas_follow_the_tree() {
+    let mut domains = tree();
+    // Four CPUs of 100 ms periods, 10 ms of them guaranteed to the system.
+    domains.set_cpu_capacity(400_000, 10_000);
+    let tenant = create(&mut domains, ROOT);
+    let quota = domains.cpu_quota(tenant.index());
+    assert_eq!((quota.guarantee, quota.limit), (0, 400_000));
+    assert_eq!(
+        domains.configure_cpu(tenant.index(), 30_000, 20_000),
+        Err(QuotaError::Invalid)
+    );
+    assert_eq!(
+        domains.configure_cpu(tenant.index(), 0, 400_001),
+        Err(QuotaError::Overcommit)
+    );
+    // Only the capacity less the system's reserve can be guaranteed.
+    assert_eq!(
+        domains.configure_cpu(tenant.index(), 390_001, 400_000),
+        Err(QuotaError::Overcommit)
+    );
+    domains
+        .configure_cpu(tenant.index(), 300_000, 350_000)
+        .unwrap();
+    let child = create(&mut domains, tenant.index());
+    assert_eq!(domains.cpu_quota(child.index()).limit, 350_000);
+    domains
+        .configure_cpu(child.index(), 200_000, 300_000)
+        .unwrap();
+    // A parent keeps what its children hold.
+    assert_eq!(
+        domains.configure_cpu(tenant.index(), 100_000, 350_000),
+        Err(QuotaError::Overcommit)
+    );
+    assert_eq!(
+        domains.configure_cpu(tenant.index(), 300_000, 250_000),
+        Err(QuotaError::Invalid)
+    );
+    assert_eq!(
+        domains.configure_cpu(tenant.index(), 200_000, 299_999),
+        Err(QuotaError::Overcommit)
+    );
+    let other = create(&mut domains, ROOT);
+    assert_eq!(
+        domains.configure_cpu(other.index(), 90_001, 100_000),
+        Err(QuotaError::Overcommit)
+    );
+    // Destroying a tenant returns its guarantee.
+    remove(&mut domains, tenant);
+    domains
+        .configure_cpu(other.index(), 390_000, 400_000)
+        .unwrap();
+}
