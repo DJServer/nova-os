@@ -87,6 +87,11 @@ pub fn test(disk: &Path) -> Result<()> {
         loans.idle_ticks,
         loans.recalled
     );
+    // The supervisor's children exit on their APs (ADR 0120).
+    if loans.exited == 0 {
+        return Err(format!("four CPUs: no child exited on an AP. See {}", log.display()).into());
+    }
+    println!("Domains: {} children exited on their APs.", loans.exited);
     // Ordinary tasks join their APs' run queues (ADR 0118).
     let placement = super::four_cpus(super::verify_placement(&trace), &log)?;
     if placement.own == 0 {

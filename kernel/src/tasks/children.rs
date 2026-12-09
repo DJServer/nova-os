@@ -1243,21 +1243,95 @@ pub(super) fn finish_channel(serial: &mut Serial, slot: usize, clean: bool) {
     {
         let _ = stream.close();
     }
-    let revoked = with_runtime_mut(|runtime| {
-        runtime.children.staging.retire(slot);
-        let grant = slot
-            .checked_sub(FIRST_CHILD_SLOT)
-            .and_then(|child| runtime.children.grants.get_mut(child))?;
-        if clean {
-            if let Some(grant) = grant {
-                grant.finish();
-            }
-            None
-        } else {
-            grant.take()
-        }
-    });
+    let revoked = with_runtime_mut(|runtime| finish_grant(runtime, slot, clean));
     report_revocation(serial, revoked);
+}
+
+/// End child `slot`'s staging and IPC grant, under the kernel lock. Return
+/// the grant an unclean end revokes.
+fn finish_grant(runtime: &mut super::Runtime, slot: usize, clean: bool) -> Option<Grant> {
+    runtime.children.staging.retire(slot);
+    let grant = slot
+        .checked_sub(FIRST_CHILD_SLOT)
+        .and_then(|child| runtime.children.grants.get_mut(child))?;
+    if clean {
+        if let Some(grant) = grant {
+            grant.finish();
+        }
+        None
+    } else {
+        grant.take()
+    }
+}
+
+/// Whether child `slot` holds a TCP stream, whose close needs the BSP's
+/// network driver.
+pub(super) fn holds_stream(runtime: &super::Runtime, slot: usize) -> bool {
+    runtime
+        .children
+        .stream
+        .as_ref()
+        .is_some_and(|stream| stream.slot == slot)
+}
+
+/// End child `slot`, which exited on AP and was retired, under the kernel
+/// lock that the AP holds: its channel, its completion for the parent and
+/// its slot (ADR 0120). The AP is on the bootstrap root.
+pub(super) fn finish_on_ap(
+    runtime: &mut super::Runtime,
+    serial: &mut Serial,
+    slot: usize,
+    clean: bool,
+    completion: Completion,
+) {
+    report_revocation(serial, finish_grant(runtime, slot, clean));
+    super::retire_on_ap(runtime, serial, slot);
+    if record_completion(runtime, slot, completion) {
+        collect(runtime, slot);
+    }
+}
+
+/// Record child `slot`'s completion under the kernel lock: answer the
+/// parent's wait for it, or keep it. Return whether the parent took it.
+fn record_completion(runtime: &mut super::Runtime, slot: usize, completion: Completion) -> bool {
+    let state = &mut runtime.tasks.task_mut(slot).child;
+    let State::Running { id, .. } = mem::replace(state, State::Empty) else {
+        panic!("missing active child");
+    };
+    let waited = if let Some(Waiter {
+        mut context,
+        detailed,
+        ..
+    }) = runtime
+        .children
+        .waiter
+        .take_if(|waiter| waiter.slot == slot)
+    {
+        completion.reply(&mut context, detailed);
+        runtime.tasks.set_runnable(PARENT_SLOT, context);
+        true
+    } else {
+        runtime.tasks.task_mut(slot).child = State::Finished { id, completion };
+        false
+    };
+    report_completion(id, completion);
+    waited
+}
+
+fn report_completion(id: u64, completion: Completion) {
+    let state = match completion.outcome {
+        TASK_EXITED => "exited",
+        TASK_FAILED => "failed",
+        TASK_FAULTED => "faulted",
+        _ => unreachable!(),
+    };
+    // SAFETY: The caller is in ring zero with interrupts masked, and
+    // formatted writes hold COM1's transmit lock on any CPU.
+    writeln!(
+        unsafe { Serial::use_initialized() },
+        "Task child: id={id} {state}"
+    )
+    .unwrap();
 }
 
 fn report_revocation(serial: &mut Serial, grant: Option<Grant>) {
@@ -1324,39 +1398,10 @@ fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait
     Ok(result)
 }
 
-pub(super) fn complete(serial: &mut Serial, slot: usize, completion: Completion) {
-    let (id, waited) = with_runtime_mut(|runtime| {
-        let state = &mut runtime.tasks.task_mut(slot).child;
-        let State::Running { id, .. } = mem::replace(state, State::Empty) else {
-            panic!("missing active child");
-        };
-        if let Some(Waiter {
-            mut context,
-            detailed,
-            ..
-        }) = runtime
-            .children
-            .waiter
-            .take_if(|waiter| waiter.slot == slot)
-        {
-            completion.reply(&mut context, detailed);
-            runtime.tasks.set_runnable(PARENT_SLOT, context);
-            (id, true)
-        } else {
-            runtime.tasks.task_mut(slot).child = State::Finished { id, completion };
-            (id, false)
-        }
-    });
-    if waited {
+pub(super) fn complete(_serial: &mut Serial, slot: usize, completion: Completion) {
+    if with_runtime_mut(|runtime| record_completion(runtime, slot, completion)) {
         collect_slot(slot);
     }
-    let state = match completion.outcome {
-        TASK_EXITED => "exited",
-        TASK_FAILED => "failed",
-        TASK_FAULTED => "faulted",
-        _ => unreachable!(),
-    };
-    writeln!(serial, "Task child: id={id} {state}").unwrap();
 }
 
 pub(super) fn cancel_all(serial: &mut Serial) {

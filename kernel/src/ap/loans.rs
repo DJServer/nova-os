@@ -104,6 +104,7 @@ static SERVED: AtomicU64 = AtomicU64::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static YIELDED: AtomicU64 = AtomicU64::new(0);
 static WAITED: AtomicU64 = AtomicU64::new(0);
+static EXITED: AtomicU64 = AtomicU64::new(0);
 static IDLED: AtomicU64 = AtomicU64::new(0);
 static HEAPS: AtomicU64 = AtomicU64::new(0);
 /// Placement counts (ADR 0118).
@@ -143,6 +144,7 @@ pub(crate) fn reset() {
         &DEFERRED,
         &YIELDED,
         &WAITED,
+        &EXITED,
         &IDLED,
         &IDLE_TICKS,
         &HEAPS,
@@ -535,6 +537,9 @@ pub(super) enum Call {
     Yielded,
     /// A served mailbox wait, which ends the slice (ADR 0114).
     Waited,
+    /// A served exit: the task is retired and the loan consumed (ADR 0120).
+    #[cfg_attr(not(feature = "serial-console"), expect(dead_code))]
+    Exited,
 }
 
 /// Serve the system call that just entered ring zero from the lent slice,
@@ -546,10 +551,15 @@ pub(super) enum Call {
 /// the task's root still active and interrupts masked.
 pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u64) -> Call {
     let loan = &LOANS[cpu];
-    if vector != nova_abi::user::TASK_CONTROL_VECTOR
-        || loan.state.load(Ordering::Relaxed) != RUNNING
-        || !context.is_user()
-    {
+    if loan.state.load(Ordering::Relaxed) != RUNNING || !context.is_user() {
+        return Call::Restart;
+    }
+    #[cfg(feature = "serial-console")]
+    if vector == nova_abi::user::EXIT_VECTOR {
+        // SAFETY: As this function's contract.
+        return unsafe { serve_exit(cpu, context) };
+    }
+    if vector != nova_abi::user::TASK_CONTROL_VECTOR {
         return Call::Restart;
     }
     // SAFETY: This AP owns the running record and the space stays live.
@@ -591,6 +601,56 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
             Call::Restart
         }
     }
+}
+
+/// Retire the lent task whose slice just executed its exit, on this AP
+/// (ADR 0120). The runtime leaves the task's root, releases its pin and
+/// execution and consumes the loan before it retires the task, so the AP
+/// owns nothing of it afterwards. Return [`Call::Restart`] if the runtime
+/// leaves the exit to the BSP.
+///
+/// # Safety
+/// As [`serve_call`].
+#[cfg(feature = "serial-console")]
+unsafe fn serve_exit(cpu: usize, context: &UserContext) -> Call {
+    let loan = &LOANS[cpu];
+    // SAFETY: This AP owns the running record and the space stays live
+    // until the runtime retires it under the lock.
+    let (slot, root) = unsafe { (loan.slot.get().read(), (*loan.space.get().read()).root()) };
+    let exited = crate::tasks::serve_lent_exit(
+        cpu,
+        slot,
+        context,
+        || loan.wanted.load(Ordering::Acquire),
+        // SAFETY: The task's root stays active until the runtime leaves it.
+        || unsafe { x86::switch_root(root) },
+    );
+    if !exited {
+        if loan.wanted.load(Ordering::Relaxed) {
+            DEFERRED.fetch_add(1, Ordering::Relaxed);
+        }
+        return Call::Restart;
+    }
+    SERVED.fetch_add(1, Ordering::Relaxed);
+    EXITED.fetch_add(1, Ordering::Relaxed);
+    // The AP's next settle, which takes its next task, wakes the idle BSP
+    // for a parent that waited for this child.
+    Call::Exited
+}
+
+/// Consume the loan of AP `cpu`, whose lent task exited on it: the record
+/// becomes free without a return (ADR 0120).
+///
+/// # Safety
+/// The caller holds the kernel lock on AP `cpu`, which owns the running
+/// record, and the AP left the task's root and released its execution.
+#[cfg(feature = "serial-console")]
+pub(crate) unsafe fn consume(cpu: usize) {
+    let loan = &LOANS[cpu];
+    assert_eq!(loan.state.load(Ordering::Relaxed), RUNNING);
+    loan.wanted.store(false, Ordering::Relaxed);
+    // A free record belongs to the lock holder, which this AP is.
+    loan.state.store(FREE, Ordering::Release);
 }
 
 /// Go on with the lent slice after [`serve_call`] served its call. The
@@ -637,6 +697,7 @@ pub(crate) struct Counts {
     pub deferred: u64,
     pub yielded: u64,
     pub waited: u64,
+    pub exited: u64,
     pub idled: u64,
     pub idle_ticks: u64,
     pub wakes: u64,
@@ -664,6 +725,7 @@ pub(crate) fn counts() -> Option<Counts> {
         deferred: DEFERRED.load(Ordering::Relaxed),
         yielded: YIELDED.load(Ordering::Relaxed),
         waited: WAITED.load(Ordering::Relaxed),
+        exited: EXITED.load(Ordering::Relaxed),
         idled: IDLED.load(Ordering::Relaxed),
         idle_ticks: IDLE_TICKS.load(Ordering::Relaxed),
         wakes: BSP_WAKES.load(Ordering::Relaxed),

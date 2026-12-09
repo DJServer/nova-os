@@ -313,9 +313,9 @@ impl Runtime {
 
     /// Take a task for the BSP, whose current task cannot go on: the head of
     /// its run queue. Otherwise idle APs are offered the tasks placed on
-    /// them, and while tasks are lent, the BSP idles until an AP returns one
-    /// or a lent task answers a waiter (ADR 0115, ADR 0118). With no AP to
-    /// take them, the BSP runs tasks placed on APs itself. When every live
+    /// them, the BSP runs a task still queued on an AP, and while tasks are
+    /// lent and none is queued, the BSP idles until an AP returns one or a
+    /// lent task answers a waiter (ADR 0115, ADR 0118, ADR 0120). When every live
     /// task waits, no send can answer them, so the parked waiter with the
     /// lowest slot is answered with empty and runs (ADR 0114).
     fn take_or_idle(&mut self) -> Next {
@@ -324,12 +324,14 @@ impl Runtime {
         }
         #[cfg(feature = "serial-console")]
         {
+            // Idle APs take their own queues first; the BSP then runs what
+            // is left rather than idle beside queued work (ADR 0120).
             let offered = self.tasks.lend();
+            if let Some((index, context)) = self.tasks.steal_for_bsp() {
+                return Next::Steal((index, self.task(index).root(), context), offered);
+            }
             if self.tasks.any_lent() {
                 return Next::Idle(offered);
-            }
-            if let Some((index, context)) = self.tasks.steal_for_bsp() {
-                return Next::Run((index, self.task(index).root(), context));
             }
             // The answered waiter is the only queued task.
             if mailboxes::break_wait(self) {
@@ -376,14 +378,16 @@ pub(crate) fn placed_work() -> bool {
     slots::Tasks::placed_work()
 }
 
-/// What the BSP does when its current task cannot go on.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the context moves once per switch, as an Option of it did before"
-)]
+/// What the BSP does when its current task cannot go on. Two variants
+/// carry a context, which moves once per switch, as an Option of it did
+/// before.
 enum Next {
     /// Run this task: its slot, root and context.
     Run((usize, u64, x86::UserContext)),
+    /// Wake these APs, offered tasks, and run this task, which was queued on
+    /// an AP (ADR 0120).
+    #[cfg_attr(not(feature = "serial-console"), expect(dead_code))]
+    Steal((usize, u64, x86::UserContext), CpuMask),
     /// Wake these APs, offered tasks, and wait for a lent task to come
     /// back or to answer a waiter.
     #[cfg_attr(not(feature = "serial-console"), expect(dead_code))]
@@ -404,6 +408,10 @@ fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
     loop {
         match with_runtime_mut(Runtime::take_or_idle) {
             Next::Run(next) => return Some(next),
+            Next::Steal(next, offered) => {
+                crate::ap::loans::wake(offered);
+                return Some(next);
+            }
             Next::Done => return None,
             Next::Idle(offered) => {
                 crate::ap::loans::wake(offered);
@@ -796,6 +804,84 @@ pub(crate) fn serve_lent_call(
     } else {
         Some(Served::Resume)
     }
+}
+
+/// Retire on AP `cpu` the lent child `slot` whose slice executed its exit
+/// with `context`, if the runtime can end it there: a child of a domain
+/// supervisor without a TCP stream. Poll the kernel lock as for calls, and
+/// give up when `wanted` says that its holder recalls the task. Run `enter`
+/// once the lock is held. Return false to restart the exit on the BSP
+/// (ADR 0120).
+#[cfg(feature = "serial-console")]
+pub(crate) fn serve_lent_exit(
+    cpu: usize,
+    slot: usize,
+    context: &x86::UserContext,
+    wanted: impl Fn() -> bool,
+    enter: impl FnOnce(),
+) -> bool {
+    use nova_abi::user::{TASK_EXITED, TASK_FAILED};
+    let mut guard = loop {
+        if let Some(guard) = RUNTIME.try_lock(cpu) {
+            break guard;
+        }
+        if wanted() {
+            return false;
+        }
+        core::hint::spin_loop();
+    };
+    enter();
+    let Some(runtime) = guard.0.as_mut() else {
+        return false;
+    };
+    assert!(
+        runtime.tasks.is_lent_to(slot, cpu),
+        "an AP served a task it does not hold"
+    );
+    if !runtime.program.supervises_domains()
+        || slot == children::PARENT_SLOT
+        || children::holds_stream(runtime, slot)
+    {
+        return false;
+    }
+    let space = runtime.tasks.space(slot).expect("a lent task is live");
+    let root = space.root();
+    // SAFETY: The AP is in ring zero with interrupts masked. The bootstrap
+    // root maps its code, stack and data, and the frame window.
+    unsafe { x86::switch_root(runtime.programs.kernel_root) };
+    // SAFETY: CR3 names the bootstrap root and flushed the task's
+    // translations. The task never runs again, so its execution goes too.
+    assert!(unsafe { space.unpin_after_switch(cpu) } && space.release_execution(cpu));
+    runtime.tasks.consume_loan(slot, cpu);
+    let status = context.operation();
+    let clean = status == 0;
+    // SAFETY: The AP is in ring zero with interrupts masked, and formatted
+    // writes hold COM1's transmit lock on any CPU.
+    let mut serial = unsafe { Serial::use_initialized() };
+    writeln!(
+        serial,
+        "Task {} exit: CPL=3 CR3=0x{root:x} status={status} rsp0=verified",
+        slot + 1
+    )
+    .unwrap();
+    let unmaps = crate::paging::object_unmaps();
+    let completion = children::Completion {
+        outcome: if clean { TASK_EXITED } else { TASK_FAILED },
+        detail: status,
+    };
+    children::finish_on_ap(runtime, &mut serial, slot, clean, completion);
+    crate::ap::loans::note_object_unmaps(crate::paging::object_unmaps() - unmaps);
+    true
+}
+
+/// Retire task `slot`, which exited on the AP that holds the kernel lock,
+/// on the bootstrap root (ADR 0120).
+#[cfg(feature = "serial-console")]
+fn retire_on_ap(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
+    let kernel_root = runtime.programs.kernel_root;
+    // No CPU slot of an AP holds a current task; `retire` checks that no
+    // CPU runs it.
+    retire(runtime, serial, BOOTSTRAP_CPU_SLOT, slot, kernel_root);
 }
 
 /// Serve a heap growth or shrink of task `slot`, lent to AP `cpu`, which
@@ -1912,7 +1998,7 @@ fn report_loans(serial: &mut Serial) {
     };
     writeln!(
         serial,
-        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes and {} object calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
+        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes and {} object calls, {} slices ended at a served yield, {} at a served mailbox wait and {} at a served exit; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
         loans.slices,
         loans.cpus,
         loans.served,
@@ -1920,6 +2006,7 @@ fn report_loans(serial: &mut Serial) {
         loans.objects,
         loans.yielded,
         loans.waited,
+        loans.exited,
         loans.calls,
         loans.faults,
         loans.deferred,

@@ -112,6 +112,11 @@ struct Slot {
     // for the slice or zero for a queued task. Only the AP accesses them,
     // from its command loop and its ring-three entry.
     running: (usize, u64),
+    // The context of a lent slice that executed its exit, saved by the
+    // ring-three entry for the kernel stack that serves the exit. Only the
+    // AP accesses it.
+    #[cfg(feature = "serial-console")]
+    exited: core::mem::MaybeUninit<x86::UserContext>,
 }
 
 impl Slot {
@@ -131,6 +136,8 @@ impl Slot {
                 interruptible: false,
             },
             state: AtomicU8::new(0),
+            #[cfg(feature = "serial-console")]
+            exited: core::mem::MaybeUninit::uninit(),
             descriptors: ap::Descriptors::EMPTY,
             events: lapic::Events::new(),
             sample: Mailbox::new(),
@@ -682,6 +689,23 @@ extern "C" fn nova_ap_user_trap(context: *const x86::UserContext, vector: u64, e
     };
     // SAFETY: Only this AP accesses its running record.
     let (task, generation) = unsafe { (&raw const (*slot).running).read() };
+    #[cfg(feature = "serial-console")]
+    if generation == LOAN_GENERATION && vector == nova_abi::user::EXIT_VECTOR {
+        // Retiring a task needs more stack than the interrupt stack has, so
+        // the exit is served on the AP's kernel stack (ADR 0120).
+        // SAFETY: Only this AP accesses its saved exit context. The task's
+        // root is active and pinned, and it maps this AP's stacks and slot.
+        // Nothing on the interrupt stack is used again.
+        unsafe {
+            (&raw mut (*slot).exited).write(core::mem::MaybeUninit::new(saved));
+            x86::enter_address_space(
+                x86::active_root(),
+                (launch.stack() + STACK_BYTES as u64) as usize,
+                serve_exit,
+                slot.cast(),
+            )
+        }
+    }
     let suspended = if generation == LOAN_GENERATION {
         // SAFETY: This AP runs the loan it started, whose root is still
         // active, in its ring-three entry with interrupts masked.
@@ -703,6 +727,49 @@ extern "C" fn nova_ap_user_trap(context: *const x86::UserContext, vector: u64, e
     }
     // SAFETY: The bootstrap root maps this AP's stack, slot and code. Nothing
     // on the interrupt stack or the abandoned kernel stack is used again.
+    unsafe {
+        x86::enter_address_space(
+            launch.root,
+            (launch.stack() + STACK_BYTES as u64) as usize,
+            after_user,
+            slot.cast(),
+        )
+    }
+}
+
+/// Serve the exit of this AP's lent slice on its kernel stack, still on the
+/// task's root (ADR 0120). A retired task's AP takes its next task; an exit
+/// left to the BSP ends the slice like an unserved call.
+#[cfg(feature = "serial-console")]
+extern "C" fn serve_exit(_root: u64, slot: *mut ()) -> ! {
+    let slot = slot.cast::<Slot>();
+    // SAFETY: The trap handler passed this AP's persistent slot, and the
+    // launch data is immutable after publication.
+    let launch = unsafe { (&raw const (*slot).launch).read() };
+    // SAFETY: The ring-three entry saved this exit's context just before.
+    let mut context = unsafe { (&raw const (*slot).exited).read().assume_init() };
+    let vector = nova_abi::user::EXIT_VECTOR;
+    // SAFETY: This AP runs the loan it started, whose root is still active,
+    // with interrupts masked.
+    let call = unsafe { loans::serve_call(launch.cpu_slot, &mut context, vector) };
+    if call == loans::Call::Exited {
+        // The runtime retired the task, left its root and consumed the loan.
+        // SAFETY: This ready AP is on the bootstrap root, which maps an
+        // xAPIC aperture, with interrupts masked.
+        unsafe {
+            this_apic().stop_timer();
+            settle_loan(launch.cpu_slot, true, launch.root);
+            serve(slot)
+        }
+    }
+    // SAFETY: As above.
+    if !unsafe { loans::suspend(launch.cpu_slot, context, vector, call) } {
+        // SAFETY: The slot state is atomic and lives through the boot.
+        unsafe { (*slot).state.store(FAILED, Ordering::Release) };
+        nova_hal::halt();
+    }
+    // SAFETY: The bootstrap root maps this AP's stack, slot and code, and
+    // nothing on this stack is used again.
     unsafe {
         x86::enter_address_space(
             launch.root,

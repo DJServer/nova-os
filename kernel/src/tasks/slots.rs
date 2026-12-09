@@ -339,7 +339,7 @@ impl Tasks {
     }
 
     /// Take, for the BSP, a task placed on an AP that no AP took: the BSP
-    /// runs it when no AP is idle and none runs a lent task.
+    /// runs it rather than idle (ADR 0120).
     #[cfg(feature = "serial-console")]
     pub(super) fn steal_for_bsp(&mut self) -> Option<(usize, x86::UserContext)> {
         let (slot, _) = READY.steal(super::BOOTSTRAP_CPU_SLOT)?;
@@ -614,6 +614,21 @@ impl Tasks {
         if again && self.loans[cpu].is_none() && self.lendable() {
             self.lend_to(cpu);
         }
+    }
+
+    /// End the loan of task `slot` to AP `cpu`, which ran its exit and left
+    /// its root, without a return: the task is retired next (ADR 0120).
+    #[cfg(feature = "serial-console")]
+    pub(super) fn consume_loan(&mut self, slot: usize, cpu: usize) {
+        assert!(
+            self.is_lent_to(slot, cpu),
+            "an AP consumed a task it does not hold"
+        );
+        self.loans[cpu] = None;
+        self.task_mut(slot).lent = None;
+        // SAFETY: The caller holds the kernel lock on AP `cpu`, which left
+        // the task's root and released its execution.
+        unsafe { loans::consume(cpu) };
     }
 
     /// Whether slot `slot` is lent to AP `cpu`.

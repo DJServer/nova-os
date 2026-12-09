@@ -503,6 +503,7 @@ pub(crate) struct Loans {
     pub heaps: u64,
     pub faults: u64,
     pub objects: u64,
+    pub exited: u64,
 }
 
 pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
@@ -514,7 +515,7 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         .collect::<std::result::Result<_, _>>()?;
     let number = |index: usize| numbers.get(index).copied().unwrap_or(0);
     let expected = format!(
-        "{} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes and {} object calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
+        "{} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes and {} object calls, {} slices ended at a served yield, {} at a served mailbox wait and {} at a served exit; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
         number(0),
         number(1),
         number(2),
@@ -531,6 +532,7 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         number(13),
         number(14),
         number(15),
+        number(16),
     );
     let [
         slices,
@@ -540,6 +542,7 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         objects,
         yielded,
         waited,
+        exited,
         calls,
         faults,
         deferred,
@@ -553,14 +556,14 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
     else {
         return Err(format!("unexpected AP loan summary: {summary:?}").into());
     };
-    // Every slice ends once: at a served yield or mailbox wait, an unserved
-    // call, a fault or an interrupt.
+    // Every slice ends once: at a served yield, mailbox wait or exit, an
+    // unserved call, a fault or an interrupt.
     if summary != expected
         || slices == 0
         || cpus == 0
-        || yielded + waited + heaps + objects > served
+        || yielded + waited + exited + heaps + objects > served
         || deferred > calls
-        || yielded + waited + calls + faults + preempted != slices
+        || yielded + waited + exited + calls + faults + preempted != slices
     {
         return Err(format!("unexpected AP loan summary: {summary:?}").into());
     }
@@ -577,6 +580,7 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         heaps,
         faults,
         objects,
+        exited,
     })
 }
 
