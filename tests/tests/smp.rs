@@ -762,7 +762,8 @@ mod channel {
     /// takes a task from its queue or steals, serves the call under the
     /// channel lock, parks or requeues the task, and queues any task it
     /// woke on its own queue. Every client gets each reply exactly once and
-    /// every echo task ends with CLOSED.
+    /// every echo task ends with CLOSED: from a resume if it parked before
+    /// its client closed, or at once from its next receive otherwise.
     #[test]
     fn concurrent_cpus_exchange_messages_without_lost_wakeups() {
         const PAIRS: usize = 64;
@@ -848,6 +849,16 @@ mod channel {
                                 if woke_on_close {
                                     queues.push(cpu, peer);
                                 }
+                            }
+                            // The client closed before this echo task asked
+                            // again: its receive ends at once with CLOSED,
+                            // without parking first.
+                            Some(ChannelCall::Done { reply, wake }) if reply.status == CLOSED => {
+                                assert_eq!(role, ECHO);
+                                assert!(!wake);
+                                tasks[id].with(|task| task.done = true);
+                                assert!(!channels[pair].with(|channel| channel.close(role)));
+                                finished.fetch_add(1, Ordering::SeqCst);
                             }
                             Some(ChannelCall::Done { reply, wake }) => {
                                 assert_eq!(reply.status, OK);
