@@ -436,7 +436,7 @@ fn hover_follows_visible_surfaces_without_raising_the_window() {
     };
     // The unraised first window may hover without taking key focus.
     assert_eq!(move_to(&mut desktop, 100, 65, 0), Some((0, (67, 20))));
-    assert_eq!(desktop.focus(), 1);
+    assert_eq!(desktop.focus(), Some(1));
     // The second title occludes a pixel of the first client's surface.
     assert_eq!(
         desktop::surface_point(&desktop, 0, 128, 65, 1),

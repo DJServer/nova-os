@@ -177,6 +177,16 @@ pub fn grant_buffer(id: u64, address: u64) -> Result<u64, u64> {
     ))
 }
 
+/// Cancel and collect one of the desktop server's client tasks.
+pub fn close_client(id: u64) -> Result<u64, u64> {
+    reply(control(user::TASK_DESKTOP_CLOSE_CLIENT, id, 0, 0))
+}
+
+/// Destroy an owned shared buffer after its client has retired.
+pub fn destroy_buffer(address: u64) -> Result<u64, u64> {
+    reply(control(user::TASK_BUFFER_DESTROY, address, 0, 0))
+}
+
 /// Return this task's grant number `index`: its address and its detail.
 pub fn query_grant(index: u64) -> Result<(u64, u64), u64> {
     let (status, address, detail) = control(user::TASK_BUFFER_QUERY, index, 0, 0);

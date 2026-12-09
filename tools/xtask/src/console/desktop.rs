@@ -8,6 +8,8 @@ use std::{
     time::Duration,
 };
 
+use nova_abi::desktop::{self, Control, Desktop, Rect};
+
 use super::{Guest, SHELL_PROMPT};
 use crate::{Result, release};
 
@@ -166,6 +168,8 @@ pub fn test(disk: &Path) -> Result<()> {
     // Three desktop runs follow; give them their own time.
     guest.deadline = std::time::Instant::now() + Duration::from_secs(90);
     test_restart(&mut guest)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(60);
+    test_window_controls(&mut guest, disk)?;
     type_line(&mut guest, "halt")?;
     guest.exit(59)?;
     check_clients(&clients, &isolated, &layout)?;
@@ -197,7 +201,7 @@ pub fn test(disk: &Path) -> Result<()> {
     // display, the console must not draw its reports there.
     check_region(
         &dragged,
-        (16, 16, 28, layout.screen.1 - 16),
+        (16, 16, 28, layout.screen.1 - layout.title),
         DESK,
         "the desktop beside the suspended console",
     )?;
@@ -712,6 +716,203 @@ fn test_restart(guest: &mut Guest) -> Result<()> {
         )
         .into());
     }
+    Ok(())
+}
+
+/// Exercise window chrome with live clients and check that close collects
+/// just the selected child and lets the launcher start a fresh instance.
+fn test_window_controls(guest: &mut Guest, disk: &Path) -> Result<()> {
+    type_line(guest, "run desktop")?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 8)?;
+    let layout = parse_layout(
+        trace
+            .rsplit_once("Starting desktop.")
+            .ok_or("missing desktop run")?
+            .1,
+    )?;
+    let (width, height) = layout.screen;
+    let scale = layout.title / 12;
+    let model = Desktop::new(desktop::geometry(
+        width as usize,
+        height as usize,
+        scale as usize,
+    ))
+    .ok_or("invalid desktop geometry")?;
+    let center = |rect: Rect| {
+        (
+            (rect.x + rect.width / 2) as i64,
+            (rect.y + rect.height / 2) as i64,
+        )
+    };
+    let (left, top) = layout.second;
+    let right = left + layout.size.0;
+    let note_ink = |x, y| (x + 5 * scale, y + layout.title + 16 * scale);
+    let vacated = (right - 10 * scale, top + layout.title + 24 * scale);
+    let title = (right - 2 * scale, top + scale);
+    let minimize = center(model.control(1, Control::Minimize));
+    let maximize = center(model.control(1, Control::Maximize));
+    let close = center(model.control(1, Control::Close));
+    let launcher = center(model.task_button(1));
+    let mut cursor = layout.cursor;
+    for window in 1..=2 {
+        wait_for(guest, &format!("Desktop: window {window} frame 1\r\n"))?;
+    }
+    guest.keys(&["h"])?;
+    wait_for(guest, "Desktop: window 2 frame 2\r\n")?;
+
+    // Dragging away from a pressed close button cancels it.
+    move_to(guest, &mut cursor, close)?;
+    guest.send(b"mouse_button 1\n")?;
+    move_to(guest, &mut cursor, (close.0, close.1 + layout.title))?;
+    guest.send(b"mouse_button 0\n")?;
+    wait_for(
+        guest,
+        &format!("Desktop: release at {},{}\r\n", cursor.0, cursor.1),
+    )?;
+    guest.keys(&["i"])?;
+    wait_for(guest, "Desktop: window 2 frame 3\r\n")?;
+
+    click_at(guest, &mut cursor, minimize)?;
+    wait_for(guest, "Desktop: window 2 minimized\r\n")?;
+    wait_for(guest, "Desktop: window 1 frame 2\r\n")?;
+    guest.keys(&["x"])?;
+    wait_for(guest, "Desktop: window 1 frame 3\r\n")?;
+    let minimized = disk.with_extension("desktop-window-minimized.ppm");
+    capture(guest, &minimized)?;
+    check(
+        &minimized,
+        &[(vacated, DESK, "where the minimized notes window stood")],
+    )?;
+
+    click_at(guest, &mut cursor, launcher)?;
+    wait_for(guest, "Desktop: window 2 restored\r\n")?;
+    let restored = disk.with_extension("desktop-window-restored.ppm");
+    capture(guest, &restored)?;
+    check(
+        &restored,
+        &[
+            (title, ACCENT, "the focused, restored title"),
+            (note_ink(left, top), CLIENT_TEXT[1], "the preserved note"),
+        ],
+    )?;
+
+    click_at(guest, &mut cursor, maximize)?;
+    wait_for(guest, "Desktop: window 2 maximized\r\n")?;
+    let maximized = disk.with_extension("desktop-window-maximized.ppm");
+    capture(guest, &maximized)?;
+    check(
+        &maximized,
+        &[
+            (
+                (width - 2 * scale, scale),
+                ACCENT,
+                "the title at the top edge",
+            ),
+            (
+                (width - 2 * scale, height - layout.title - 2 * scale),
+                BODY,
+                "the body above the taskbar",
+            ),
+            (
+                (width - 2 * scale, height - 2 * scale),
+                CONSOLE,
+                "the taskbar below the window",
+            ),
+            (note_ink(0, 0), CLIENT_TEXT[1], "the maximized note"),
+        ],
+    )?;
+    click_at(
+        guest,
+        &mut cursor,
+        (width - right + maximize.0, maximize.1 - top),
+    )?;
+    wait_after(
+        guest,
+        "Desktop: window 2 maximized",
+        1,
+        "Desktop: window 2 restored\r\n",
+    )?;
+    capture(guest, &restored)?;
+    check(
+        &restored,
+        &[
+            (title, ACCENT, "the title returned to its previous frame"),
+            (
+                (width - 2 * scale, scale),
+                DESK,
+                "the work area after returning to normal size",
+            ),
+        ],
+    )?;
+
+    click_at(guest, &mut cursor, close)?;
+    wait_for(guest, "Desktop: window 2 closed\r\n")?;
+    let trace = guest.trace()?;
+    let (_, latest) = trace
+        .rsplit_once("Starting desktop.")
+        .ok_or("missing desktop run")?;
+    if ![
+        "Buffer release: id=3 ",
+        "Task cancel: id=3",
+        "Desktop client collected: id=3",
+        "Buffer destroy: ",
+    ]
+    .into_iter()
+    .all(|entry| latest.contains(entry))
+        || latest.contains("Task cancel: id=2")
+    {
+        return Err("closing Notes did not retire just its own task and surface".into());
+    }
+    let closed = disk.with_extension("desktop-window-closed.ppm");
+    capture(guest, &closed)?;
+    check(
+        &closed,
+        &[(vacated, DESK, "where the closed notes window stood")],
+    )?;
+
+    click_at(guest, &mut cursor, launcher)?;
+    wait_for(guest, "Desktop: window 2 opened\r\n")?;
+    wait_after(
+        guest,
+        "Desktop: window 2 opened",
+        1,
+        "Desktop: window 2 frame 1\r\n",
+    )?;
+    wait_for(guest, "Task spawn: id=4 executable=3 ")?;
+    let reopened = disk.with_extension("desktop-window-reopened.ppm");
+    capture(guest, &reopened)?;
+    check(
+        &reopened,
+        &[
+            (
+                note_ink(left, top),
+                CLIENT_BACKGROUNDS[1],
+                "the empty note in a new instance",
+            ),
+            (title, ACCENT, "the reopened window's title"),
+        ],
+    )?;
+
+    // A client may already have faulted when its window is closed.
+    click_at(guest, &mut cursor, center(model.task_button(0)))?;
+    wait_for(guest, "Desktop: window 1 activated\r\n")?;
+    guest.keys(&["shift-1"])?;
+    wait_for(guest, "Task child: id=2 faulted")?;
+    click_at(guest, &mut cursor, center(model.control(0, Control::Close)))?;
+    wait_for(guest, "Desktop: window 1 closed\r\n")?;
+    wait_for(guest, "Desktop client collected: id=2")?;
+
+    guest.keys(&["esc"])?;
+    guest.prompt(6)?;
+    println!(
+        "Desktop window controls: verified minimize, focus, maximize, restore, close and relaunch."
+    );
+    Ok(())
+}
+
+fn click_at(guest: &mut Guest, cursor: &mut (i64, i64), target: (i64, i64)) -> Result<()> {
+    move_to(guest, cursor, target)?;
+    guest.send(b"mouse_button 1\nmouse_button 0\n")?;
     Ok(())
 }
 

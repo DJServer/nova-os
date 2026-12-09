@@ -87,11 +87,60 @@ pub struct Window {
     pub frame: Rect,
     text: [u8; TEXT],
     length: usize,
+    visibility: Visibility,
+    restore: Option<Rect>,
 }
 
 impl Window {
+    pub fn visibility(&self) -> Visibility {
+        self.visibility
+    }
+
+    pub fn maximized(&self) -> bool {
+        self.restore.is_some()
+    }
+
     pub fn text(&self) -> &[u8] {
         &self.text[..self.length]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Visibility {
+    Visible,
+    Minimized,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Control {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+const CONTROLS: [Control; 3] = [Control::Minimize, Control::Maximize, Control::Close];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowAction {
+    Minimized,
+    Maximized,
+    Restored,
+    Closed,
+    Opened,
+    Activated,
+}
+
+impl WindowAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minimized => "minimized",
+            Self::Maximized => "maximized",
+            Self::Restored => "restored",
+            Self::Closed => "closed",
+            Self::Opened => "opened",
+            Self::Activated => "activated",
+        }
     }
 }
 
@@ -116,6 +165,8 @@ pub enum Target {
     Title(usize),
     Body(usize),
     Resize(usize),
+    Control(usize, Control),
+    Taskbar(usize),
 }
 
 /// What a pointer packet did, for diagnostics.
@@ -137,6 +188,10 @@ pub enum Event {
         width: usize,
         height: usize,
     },
+    Window {
+        window: usize,
+        action: WindowAction,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -150,9 +205,11 @@ pub struct Desktop {
     geometry: Geometry,
     cursor: (usize, usize),
     windows: [Window; WINDOWS],
+    labels: [&'static [u8]; WINDOWS],
     /// Window indices from back to front. The front window has focus.
     order: [usize; WINDOWS],
     drag: Option<Drag>,
+    armed: Option<Target>,
     buttons: u8,
 }
 
@@ -166,29 +223,22 @@ impl Desktop {
             title,
             cursor,
         } = geometry;
-        let (window_width, window_height) = (width * 3 / 8, height * 3 / 8);
-        if window_width < 2 * title
-            || window_height <= 2 * title
+        if width * 3 / 8 < 2 * title
+            || height * 3 / 8 <= 2 * title
             || cursor.0 >= width
             || cursor.1 >= height
             || title < 2
         {
             return None;
         }
-        let window = |x, y| Window {
-            frame: Rect::new(x, y, window_width, window_height),
-            text: [0; TEXT],
-            length: 0,
-        };
         Some(Self {
             geometry,
             cursor: (width / 2, height / 2),
-            windows: [
-                window(width / 10, height / 6),
-                window(width * 2 / 5, height * 3 / 10),
-            ],
+            windows: core::array::from_fn(|index| Self::new_window(geometry, index)),
+            labels: [b"WINDOW 1", b"WINDOW 2"],
             order: [0, 1],
             drag: None,
+            armed: None,
             buttons: 0,
         })
     }
@@ -205,13 +255,76 @@ impl Desktop {
         &self.windows[index]
     }
 
+    pub fn set_label(&mut self, index: usize, label: &'static [u8]) {
+        self.labels[index] = label;
+    }
+
     /// Window indices from back to front.
     pub fn order(&self) -> [usize; WINDOWS] {
         self.order
     }
 
-    pub fn focus(&self) -> usize {
-        self.order[WINDOWS - 1]
+    fn new_window(geometry: Geometry, index: usize) -> Window {
+        let Geometry { width, height, .. } = geometry;
+        let (x, y) = [(width / 10, height / 6), (width * 2 / 5, height * 3 / 10)][index];
+        Window {
+            frame: Rect::new(x, y, width * 3 / 8, height * 3 / 8),
+            text: [0; TEXT],
+            length: 0,
+            visibility: Visibility::Visible,
+            restore: None,
+        }
+    }
+
+    pub fn focus(&self) -> Option<usize> {
+        self.order
+            .iter()
+            .rev()
+            .copied()
+            .find(|&index| self.visible(index))
+    }
+
+    fn visible(&self, index: usize) -> bool {
+        self.windows[index].visibility == Visibility::Visible
+    }
+
+    pub fn taskbar(&self) -> Rect {
+        let Geometry {
+            width,
+            height,
+            title,
+            ..
+        } = self.geometry;
+        Rect::new(0, height - title, width, title)
+    }
+
+    pub fn task_button(&self, index: usize) -> Rect {
+        let bar = self.taskbar();
+        let gap = bar.height / 6;
+        let width = (bar.width.saturating_sub(3 * gap) / WINDOWS).min(bar.height * 5);
+        Rect::new(
+            gap + index * (width + gap),
+            bar.y + gap,
+            width,
+            bar.height - 2 * gap,
+        )
+    }
+
+    pub fn control(&self, index: usize, control: Control) -> Rect {
+        let title = self.title_bar(index);
+        let width = ((2 * title.height - 1) / CONTROLS.len()).max(1);
+        let side = title.height / 6;
+        let from_right = match control {
+            Control::Close => 1,
+            Control::Maximize => 2,
+            Control::Minimize => 3,
+        };
+        Rect::new(
+            title.x + title.width - from_right * width,
+            title.y + side,
+            width,
+            title.height - 2 * side,
+        )
     }
 
     pub fn cursor_box(&self) -> Rect {
@@ -239,11 +352,24 @@ impl Desktop {
 
     /// The front-most window under a point.
     pub fn hit(&self, x: usize, y: usize) -> Target {
+        if self.taskbar().contains(x, y) {
+            return (0..WINDOWS)
+                .find(|&index| self.task_button(index).contains(x, y))
+                .map_or(Target::Desktop, Target::Taskbar);
+        }
         for &index in self.order.iter().rev() {
+            if !self.visible(index) {
+                continue;
+            }
             if self.title_bar(index).contains(x, y) {
+                for control in CONTROLS {
+                    if self.control(index, control).contains(x, y) {
+                        return Target::Control(index, control);
+                    }
+                }
                 return Target::Title(index);
             }
-            if self.resize_grip(index).contains(x, y) {
+            if !self.windows[index].maximized() && self.resize_grip(index).contains(x, y) {
                 return Target::Resize(index);
             }
             if self.windows[index].frame.contains(x, y) {
@@ -269,6 +395,7 @@ impl Desktop {
     /// left button, then report the result of a move or resize.
     pub fn pointer(&mut self, packet: Packet) -> Update {
         let before = self.cursor_box();
+        let old_target = self.hit(self.cursor.0, self.cursor.1);
         let (width, height) = (self.geometry.width, self.geometry.height);
         self.cursor = (
             offset(self.cursor.0, packet.dx, width - 1),
@@ -283,13 +410,25 @@ impl Desktop {
         if let Some(drag) = self.drag {
             damage = damage.union(self.drag_window(drag));
         }
+        let target = self.hit(x, y);
+        for chrome in [old_target, target] {
+            if pressed || released || old_target != target {
+                match chrome {
+                    Target::Control(index, control) => {
+                        damage = damage.union(self.control(index, control))
+                    }
+                    Target::Taskbar(index) => damage = damage.union(self.task_button(index)),
+                    _ => {}
+                }
+            }
+        }
         if pressed {
-            let target = self.hit(x, y);
+            if matches!(target, Target::Control(..) | Target::Taskbar(_)) {
+                self.armed = Some(target);
+            }
             if let Target::Title(index) | Target::Body(index) | Target::Resize(index) = target {
-                if self.focus() != index {
-                    self.raise(index);
-                    damage = damage.union(self.windows[index].frame);
-                    damage = damage.union(self.windows[self.order[0]].frame);
+                if self.focus() != Some(index) {
+                    damage = damage.union(self.activate(index));
                 }
                 let frame = self.windows[index].frame;
                 let action = match target {
@@ -308,8 +447,18 @@ impl Desktop {
             }
             event = Some(Event::Press { x, y, target });
         } else if released {
-            event = Some(match self.drag.take() {
-                Some(drag) => {
+            let armed = self.armed.take();
+            let action = if armed == Some(target) {
+                self.click(target)
+            } else {
+                None
+            };
+            event = Some(match (action, self.drag.take()) {
+                (Some((window, action, redraw)), _) => {
+                    damage = damage.union(redraw);
+                    Event::Window { window, action }
+                }
+                (None, Some(drag)) => {
                     let frame = self.windows[drag.window].frame;
                     match drag.action {
                         DragAction::Move { .. } => Event::Release {
@@ -324,7 +473,7 @@ impl Desktop {
                         },
                     }
                 }
-                None => Event::Release { x, y, moved: None },
+                (None, None) => Event::Release { x, y, moved: None },
             });
         }
         Update { damage, event }
@@ -333,7 +482,9 @@ impl Desktop {
     /// Append a typed byte to the focused window. Backspace removes the last
     /// byte; other control bytes and bytes past the capacity are ignored.
     pub fn key(&mut self, byte: u8) -> Update {
-        let focus = self.focus();
+        let Some(focus) = self.focus() else {
+            return Update::default();
+        };
         let window = &mut self.windows[focus];
         let changed = match byte {
             8 | 0x7f if window.length != 0 => {
@@ -357,6 +508,76 @@ impl Desktop {
         }
     }
 
+    /// Roll back a launch if the desktop server could not start its client.
+    pub fn close_window(&mut self, index: usize) -> Rect {
+        let frame = self.windows[index].frame;
+        self.windows[index].visibility = Visibility::Closed;
+        self.with_focus_damage(frame)
+    }
+
+    fn with_focus_damage(&self, frame: Rect) -> Rect {
+        let damage = frame.union(self.taskbar());
+        self.focus()
+            .map_or(damage, |index| damage.union(self.title_bar(index)))
+    }
+
+    fn activate(&mut self, index: usize) -> Rect {
+        let mut damage = self.windows[index].frame.union(self.taskbar());
+        if let Some(previous) = self.focus() {
+            damage = damage.union(self.title_bar(previous));
+        }
+        self.raise(index);
+        damage
+    }
+
+    fn click(&mut self, target: Target) -> Option<(usize, WindowAction, Rect)> {
+        let (index, action, damage) = match target {
+            Target::Control(index, Control::Minimize) => {
+                let window = &mut self.windows[index];
+                window.visibility = Visibility::Minimized;
+                let frame = window.frame;
+                (
+                    index,
+                    WindowAction::Minimized,
+                    self.with_focus_damage(frame),
+                )
+            }
+            Target::Control(index, Control::Maximize) => {
+                let work_area = Rect::new(0, 0, self.geometry.width, self.taskbar().y);
+                let window = &mut self.windows[index];
+                let old = window.frame;
+                let action = if let Some(restore) = window.restore.take() {
+                    window.frame = restore;
+                    WindowAction::Restored
+                } else {
+                    window.restore = Some(old);
+                    window.frame = work_area;
+                    WindowAction::Maximized
+                };
+                (index, action, old.union(self.activate(index)))
+            }
+            Target::Control(index, Control::Close) => {
+                (index, WindowAction::Closed, self.close_window(index))
+            }
+            Target::Taskbar(index) => {
+                let action = match self.windows[index].visibility {
+                    Visibility::Visible => WindowAction::Activated,
+                    Visibility::Minimized => {
+                        self.windows[index].visibility = Visibility::Visible;
+                        WindowAction::Restored
+                    }
+                    Visibility::Closed => {
+                        self.windows[index] = Self::new_window(self.geometry, index);
+                        WindowAction::Opened
+                    }
+                };
+                (index, action, self.activate(index))
+            }
+            _ => return None,
+        };
+        Some((index, action, damage))
+    }
+
     fn raise(&mut self, index: usize) {
         let position = self
             .order
@@ -368,30 +589,39 @@ impl Desktop {
 
     /// Move or resize from the grabbed edge and repaint both affected frames.
     fn drag_window(&mut self, drag: Drag) -> Rect {
-        let Geometry {
-            width,
-            height,
-            title,
-            ..
-        } = self.geometry;
-        let frame = &mut self.windows[drag.window].frame;
+        let width = self.geometry.width;
+        let title = self.geometry.title;
+        let bottom = self.taskbar().y;
+        let window = &mut self.windows[drag.window];
+        let frame = &mut window.frame;
         let before = *frame;
         let (x, y) = self.cursor;
         match drag.action {
-            DragAction::Move { offset } => {
+            DragAction::Move { mut offset } => {
+                if let Some(restore) = window.restore {
+                    if (x, y) == (frame.x + offset.0, frame.y + offset.1) {
+                        return Rect::default();
+                    }
+                    window.restore = None;
+                    offset.0 = offset.0 * restore.width / frame.width;
+                    *frame = restore;
+                    self.drag = Some(Drag {
+                        action: DragAction::Move { offset },
+                        ..drag
+                    });
+                }
                 frame.x = x.saturating_sub(offset.0).min(width - frame.width);
-                frame.y = y.saturating_sub(offset.1).min(height - title);
+                frame.y = y.saturating_sub(offset.1).min(bottom - title);
             }
             DragAction::Resize { inset } => {
                 let minimum = 2 * title;
                 frame.width = (x + inset.0)
                     .saturating_sub(frame.x)
                     .clamp(minimum, width - frame.x);
-                // A title drag can place a window partly below the screen.
-                // Keep the minimum body height even in that position.
+                // A title drag can place the body partly below the work area.
                 frame.height = (y + inset.1)
                     .saturating_sub(frame.y)
-                    .clamp(minimum, (height - frame.y).max(minimum));
+                    .clamp(minimum, (bottom - frame.y).max(minimum));
             }
         }
         if *frame == before {
@@ -450,7 +680,7 @@ pub fn geometry(width: usize, height: usize, scale: usize) -> Geometry {
 }
 
 /// Repaint `damage`, clipped to the screen: the desktop color, then each
-/// window that intersects it from back to front, then the cursor.
+/// visible window that intersects it from back to front, the taskbar, then the cursor.
 pub fn render(canvas: &mut (impl Canvas + ?Sized), desktop: &Desktop, damage: Rect, scale: usize) {
     render_with(canvas, desktop, damage, scale, [None; WINDOWS]);
 }
@@ -494,10 +724,16 @@ fn surface_area(
     window: usize,
     scale: usize,
 ) -> Option<(usize, usize, usize, usize)> {
+    if !desktop.visible(window) {
+        return None;
+    }
     let frame = desktop.window(window).frame;
     let title = desktop.geometry().title;
     let width = frame.width.checked_sub(2 * scale)?;
-    let height = frame.height.checked_sub(title + scale)?;
+    let bottom = (frame.y + frame.height)
+        .saturating_sub(scale)
+        .min(desktop.taskbar().y);
+    let height = bottom.checked_sub(frame.y + title)?;
     let columns = width.checked_div(scale)?.min(surface::WIDTH);
     let rows = (height / scale).min(surface::HEIGHT);
     (columns != 0 && rows != 0).then_some((frame.x + scale, frame.y + title, columns, rows))
@@ -569,9 +805,12 @@ pub fn render_with(
     let mut canvas = Clip::new(canvas, area);
     canvas.fill_rect(area.x, area.y, area.width, area.height, colors::DESK);
     for index in desktop.order() {
-        if !desktop.window(index).frame.intersect(area).is_empty() {
+        if desktop.visible(index) && !desktop.window(index).frame.intersect(area).is_empty() {
             render_window(&mut canvas, desktop, index, scale, surfaces[index]);
         }
+    }
+    if !desktop.taskbar().intersect(area).is_empty() {
+        render_taskbar(&mut canvas, desktop, scale);
     }
     let (x, y) = desktop.cursor();
     for (row, cells) in CURSOR.iter().enumerate() {
@@ -603,7 +842,7 @@ fn render_window(
     let title = desktop.geometry().title;
     let border = scale;
     canvas.fill_rect(x, y, width, height, colors::BORDER);
-    let color = if desktop.focus() == index {
+    let color = if desktop.focus() == Some(index) {
         colors::FOCUSED
     } else {
         colors::UNFOCUSED
@@ -624,15 +863,23 @@ fn render_window(
     );
     let inset = 4 * scale;
     let columns = (width - 2 * inset) / (6 * scale);
-    let label = [b'W', b'I', b'N', b'D', b'O', b'W', b' ', b'1' + index as u8];
+    let title_columns = desktop
+        .control(index, Control::Minimize)
+        .x
+        .saturating_sub(x + inset)
+        / (6 * scale);
+    let label = desktop.labels[index];
     draw_text(
         canvas,
         x + inset,
         y + (title - 7 * scale).div_ceil(2),
         scale,
         colors::LABEL,
-        &label[..label.len().min(columns)],
+        &label[..label.len().min(title_columns)],
     );
+    for control in CONTROLS {
+        render_control(canvas, desktop, index, control, scale);
+    }
     let body = Rect::new(
         x + border,
         y + title,
@@ -652,6 +899,9 @@ fn render_window(
             &text[..text.len().min(columns)],
         );
     }
+    if window.maximized() {
+        return;
+    }
     let grip = desktop.resize_grip(index);
     canvas.fill_rect(grip.x, grip.y, grip.width, grip.height, colors::UNFOCUSED);
     for (column, row) in [(2, 4), (3, 3), (4, 2), (4, 4)] {
@@ -661,6 +911,104 @@ fn render_window(
             scale,
             scale,
             colors::LABEL,
+        );
+    }
+}
+
+fn render_control(
+    canvas: &mut impl Canvas,
+    desktop: &Desktop,
+    index: usize,
+    control: Control,
+    scale: usize,
+) {
+    let button = desktop.control(index, control);
+    let hovered =
+        desktop.hit(desktop.cursor.0, desktop.cursor.1) == Target::Control(index, control);
+    let pressed = desktop.armed == Some(Target::Control(index, control));
+    let background = match (hovered, pressed, control) {
+        (true, true, Control::Close) => 0xa3_32_43,
+        (true, false, Control::Close) => 0xc5_3c_4f,
+        (true, true, _) => 0x68_82_94,
+        (true, false, _) => 0xe6_ec_f2,
+        _ => 0xc6_d7_e2,
+    };
+    canvas.fill_rect(
+        button.x,
+        button.y,
+        button.width - 1,
+        button.height,
+        background,
+    );
+    let glyph = match control {
+        Control::Minimize => [0, 0, 0, 0, 0b11111],
+        Control::Maximize if desktop.windows[index].maximized() => {
+            [0b01111, 0b01001, 0b11111, 0b10100, 0b11100]
+        }
+        Control::Maximize => [0b11111, 0b10001, 0b10001, 0b10001, 0b11111],
+        Control::Close => [0b10001, 0b01010, 0b00100, 0b01010, 0b10001],
+    };
+    let ink = if hovered && control == Control::Close {
+        colors::CURSOR
+    } else {
+        colors::LABEL
+    };
+    let left = button.x + button.width.saturating_sub(5 * scale) / 2;
+    let top = button.y + button.height.saturating_sub(5 * scale) / 2;
+    let mut clip = Clip::new(canvas, button);
+    for (row, bits) in glyph.into_iter().enumerate() {
+        for column in 0..5 {
+            if bits & (1 << (4 - column)) != 0 {
+                clip.fill_rect(left + column * scale, top + row * scale, scale, scale, ink);
+            }
+        }
+    }
+}
+
+fn render_taskbar(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
+    let bar = desktop.taskbar();
+    canvas.fill_rect(bar.x, bar.y, bar.width, bar.height, colors::LABEL);
+    canvas.fill_rect(bar.x, bar.y, bar.width, scale, colors::BORDER);
+    let hover = desktop.hit(desktop.cursor.0, desktop.cursor.1);
+    for (index, label) in desktop.labels.iter().enumerate() {
+        let button = desktop.task_button(index);
+        let target = Target::Taskbar(index);
+        let focused = desktop.focus() == Some(index);
+        let fill = match (
+            hover == target,
+            desktop.armed == Some(target),
+            desktop.windows[index].visibility,
+        ) {
+            (true, true, _) => 0x22_5b_58,
+            (true, false, _) => 0x50_69_7f,
+            (_, _, _) if focused => 0x2b_53_59,
+            (_, _, Visibility::Visible | Visibility::Minimized) => 0x32_44_58,
+            _ => 0x24_31_43,
+        };
+        canvas.fill_rect(button.x, button.y, button.width, button.height, fill);
+        if focused {
+            canvas.fill_rect(
+                button.x,
+                button.y + button.height - scale,
+                button.width,
+                scale,
+                colors::FOCUSED,
+            );
+        }
+        let ink = if desktop.windows[index].visibility == Visibility::Closed {
+            colors::UNFOCUSED
+        } else {
+            colors::CURSOR
+        };
+        let inset = 3 * scale;
+        let columns = button.width.saturating_sub(2 * inset) / (6 * scale);
+        draw_text(
+            canvas,
+            button.x + inset,
+            button.y + button.height.saturating_sub(7 * scale) / 2,
+            scale,
+            ink,
+            &label[..label.len().min(columns)],
         );
     }
 }

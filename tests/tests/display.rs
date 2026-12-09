@@ -162,7 +162,7 @@ fn render_touches_only_the_damage() {
     }
     // Damage past the screen edge is clipped.
     desktop::render(&mut pixels, &desktop, Rect::new(300, 190, 100, 100), 1);
-    assert_eq!(pixels.at(319, 199), colors::DESK);
+    assert_eq!(pixels.at(319, 199), colors::LABEL);
 }
 
 #[test]

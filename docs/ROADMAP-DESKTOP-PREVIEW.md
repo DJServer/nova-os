@@ -6,6 +6,7 @@ Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53
 
 ## Parallel desktop development
 
+- [Window controls and taskbar](milestones/gui-window-controls.md) add minimization, maximization, restoration, closing and relaunching to the two preview windows. The taskbar switches between applications and restores minimized windows. Closing releases the selected client and its buffer.
 - [Resizable windows](milestones/gui-window-resize.md) extends the user-space desktop from Milestone 092. Drag a window's lower-right grip to resize it while its live client keeps its surface and state.
 - [Pointer hover](milestones/gui-pointer-hover.md) routes ungrabbed motion to the visible client under the pointer. The notes window previews the row under it while keyboard focus stays with the previously focused window.
 - [In-place notes editing](milestones/gui-notes-editing.md) lets a click place an insertion caret on either row. Typing and Backspace preserve the text to its right.

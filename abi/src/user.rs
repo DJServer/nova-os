@@ -149,6 +149,9 @@ pub const TASK_MAILBOX_RECEIVE: u64 = 64;
 /// Destroy the mailbox with handle RDI and revoke its grants. Only the
 /// creator destroys.
 pub const TASK_MAILBOX_DESTROY: u64 = 65;
+/// Cancel and collect the desktop server's child with identity RDI.
+/// Also collects a child that has already exited or faulted.
+pub const TASK_DESKTOP_CLOSE_CLIENT: u64 = 66;
 /// Mailbox send right (ADR 0104).
 pub const MAILBOX_SEND: u64 = 1;
 /// Mailbox receive right (ADR 0104).

@@ -205,6 +205,9 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
         TASK_BUFFER_CREATE | TASK_BUFFER_GRANT | TASK_BUFFER_REVOKE | TASK_BUFFER_DESTROY => {
             super::buffers::control(&mut serial, PARENT_SLOT, caller_root, operation, context)
         }
+        nova_abi::user::TASK_DESKTOP_CLOSE_CLIENT => {
+            close_desktop_client(&mut serial, caller_root, selection)
+        }
         TASK_READ_CONSOLE => read_console(&mut serial),
         TASK_FILE_NAME => file_name(selection, argument),
         TASK_STORAGE => storage(selection, argument),
@@ -225,6 +228,28 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
         Ok(value) => set_reply(context, TASK_OK, value),
         Err(status) => set_reply(context, status, 0),
     }
+}
+
+fn close_desktop_client(serial: &mut Serial, caller_root: u64, id: u64) -> Result<u64, u64> {
+    let (slot, live) = with_runtime(|runtime| {
+        if runtime.program != Program::Desktop {
+            return Err(TASK_DENIED);
+        }
+        let slot = slot_of(runtime, id).ok_or(TASK_NOT_FOUND)?;
+        let live = matches!(
+            runtime.tasks.task(slot).child,
+            State::Pending { .. } | State::Running { .. }
+        );
+        Ok((slot, live))
+    })?;
+    if live {
+        cancel(serial, slot);
+        switch_tracked_root(caller_root);
+    }
+    with_runtime_mut(|runtime| runtime.tasks.task_mut(slot).child = State::Empty);
+    collect_slot(slot);
+    writeln!(serial, "Desktop client collected: id={id}").unwrap();
+    Ok(0)
 }
 
 fn set_reply(context: &mut x86::UserContext, status: u64, value: u64) {

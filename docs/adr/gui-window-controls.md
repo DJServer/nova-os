@@ -1,0 +1,9 @@
+# Desktop decision — Window controls and taskbar
+
+The user-space desktop owns window visibility, stacking order, focus and frame geometry. A title bar has Minimize, Maximize or Restore, and Close buttons. A control activates when the primary button is pressed and released over it. Title drags and lower-right grip drags capture the pointer for the desktop. Body presses remain client gestures. Hover and keyboard routing exclude hidden windows, and focus moves to the topmost visible window when the focused one is hidden.
+
+The bottom taskbar reserves one title-bar height. Its two launch buttons focus visible windows, restore minimized windows or launch new instances of closed applications. Minimize preserves the client, surface, text and frame. Maximize fills the work area above the taskbar and saves the previous frame. The restore button reinstates that frame. Dragging a maximized title restores the normal dimensions at the pointer, then continues the drag. The resize grip is available in the normal frame.
+
+Close retires the window's client. `TASK_DESKTOP_CLOSE_CLIENT` is available to the parent of a Desktop program and accepts only a child identity from that program. It collects an already finished child or uses the existing cancellation and reclamation path for a live one. After the client mapping is retired, the server destroys its own buffer. The launcher allocates and initializes a new surface and starts a new process. If launch fails, the slot returns to closed so the user can retry. The standalone desktop applies the same window actions to its in-process text, with a fresh window on launch.
+
+This preview manages two predefined application slots. Client surfaces remain 96×40 pixels and are clipped at the window frame. Close discards the in-memory state of the preview apps. These apps do not yet have persistent documents or a save prompt.

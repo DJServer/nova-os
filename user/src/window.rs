@@ -56,7 +56,7 @@ pub fn open() -> Result<Surface<'static>, OpenError> {
         return Err(OpenError::Buffer);
     }
     // SAFETY: The grant maps the surface read-write until this task exits;
-    // the server revokes it only by exiting, which cancels this task.
+    // the server retires this task before destroying the surface.
     let surface = unsafe { surface_at(address) };
     if surface.compatible() {
         Ok(surface)
@@ -68,9 +68,9 @@ pub fn open() -> Result<Surface<'static>, OpenError> {
 /// View a mapped surface buffer.
 ///
 /// # Safety
-/// `address` must map a live read-write surface buffer for the rest of the
-/// task's life.
-pub unsafe fn surface_at(address: u64) -> Surface<'static> {
+/// `address` must map a live read-write surface buffer for the lifetime
+/// of the returned surface.
+pub unsafe fn surface_at<'a>(address: u64) -> Surface<'a> {
     // SAFETY: The caller guarantees a live mapping of `surface::PAGES`
     // pages, which holds `surface::WORDS` aligned words.
     let words = unsafe {
@@ -82,8 +82,7 @@ pub unsafe fn surface_at(address: u64) -> Surface<'static> {
     Surface::new(words).expect("surface buffers hold every word")
 }
 
-/// Open the surface and run `application` until the server exits, which
-/// cancels this task. Return an [`OpenError`] code when the surface cannot be
+/// Open the surface and run `application` until the server retires this task. Return an [`OpenError`] code when the surface cannot be
 /// opened.
 pub fn run(application: &mut impl Application) -> u64 {
     let surface = match open() {

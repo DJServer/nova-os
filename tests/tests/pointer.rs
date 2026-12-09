@@ -1,5 +1,5 @@
 use nova_abi::{
-    desktop::{Desktop, Event, Geometry, Rect, TEXT, Target},
+    desktop::{Control, Desktop, Event, Geometry, Rect, TEXT, Target, Visibility, WindowAction},
     pointer::{LEFT, Packet, PacketDecoder, RIGHT},
 };
 
@@ -98,7 +98,7 @@ fn layout_overlaps_two_windows_with_the_second_in_front() {
     assert_eq!(desktop.window(0).frame, Rect::new(80, 100, 300, 225));
     assert_eq!(desktop.window(1).frame, Rect::new(320, 180, 300, 225));
     assert_eq!(desktop.order(), [0, 1]);
-    assert_eq!(desktop.focus(), 1);
+    assert_eq!(desktop.focus(), Some(1));
     assert_eq!(desktop.cursor(), (400, 300));
     // The overlap belongs to the front window.
     assert_eq!(desktop.hit(330, 190), Target::Title(1));
@@ -168,7 +168,7 @@ fn title_drag_moves_the_window_and_keeps_its_title_on_screen() {
     for _ in 0..10 {
         desktop.pointer(step(127, 127, LEFT));
     }
-    assert_eq!(desktop.window(1).frame, Rect::new(500, 576, 300, 225));
+    assert_eq!(desktop.window(1).frame, Rect::new(500, 552, 300, 225));
     desktop.pointer(step(0, 0, 0));
 }
 
@@ -204,14 +204,14 @@ fn resize_grip_keeps_the_window_anchored_and_limits_its_size() {
     );
     desktop.pointer(step(0, 56, 0));
     assert_eq!(desktop.window(1).frame, Rect::new(320, 180, 52, 48));
-    assert_eq!(desktop.hit(368, 195), Target::Title(1));
+    assert_eq!(desktop.hit(368, 195), Target::Control(1, Control::Close));
     assert_eq!(desktop.hit(368, 223), Target::Resize(1));
     desktop.pointer(step(0, 0, LEFT));
     for _ in 0..5 {
         desktop.pointer(step(127, 127, LEFT));
     }
-    assert_eq!(desktop.window(1).frame, Rect::new(320, 180, 480, 420));
-    assert_eq!(desktop.focus(), 1);
+    assert_eq!(desktop.window(1).frame, Rect::new(320, 180, 480, 396));
+    assert_eq!(desktop.focus(), Some(1));
 }
 
 #[test]
@@ -254,8 +254,10 @@ fn press_raises_and_focuses_and_keys_reach_the_focused_window() {
         })
     );
     assert_eq!(desktop.order(), [1, 0]);
-    assert_eq!(desktop.focus(), 0);
-    assert_eq!(press.damage, Rect::new(80, 100, 540, 305));
+    assert_eq!(desktop.focus(), Some(0));
+    assert!(press.damage.contains(80, 100));
+    assert!(press.damage.contains(619, 180));
+    assert!(press.damage.contains(4, 580));
     // A body press does not start a drag.
     desktop.pointer(step(40, 0, LEFT));
     assert_eq!(desktop.window(0).frame.x, 80);
@@ -287,7 +289,96 @@ fn press_raises_and_focuses_and_keys_reach_the_focused_window() {
             target: Target::Desktop
         })
     );
-    assert_eq!(desktop.focus(), 0);
+    assert_eq!(desktop.focus(), Some(0));
+}
+
+#[test]
+fn window_buttons_preserve_state_on_minimize_and_reset_it_on_reopen() {
+    let mut desktop = desktop();
+    let frame = desktop.window(1).frame;
+    let minimize = desktop.control(1, Control::Minimize);
+    let maximize = desktop.control(1, Control::Maximize);
+    let close = desktop.control(1, Control::Close);
+    let task = desktop.task_button(1);
+
+    desktop.key(b'a');
+    assert_action(&mut desktop, minimize, WindowAction::Minimized);
+    assert_eq!(desktop.focus(), Some(0));
+    assert_eq!(desktop.window(1).visibility(), Visibility::Minimized);
+    assert_eq!(desktop.hit(590, 230), Target::Desktop);
+    desktop.key(b'b');
+    assert_eq!(desktop.window(0).text(), b"b");
+
+    assert_action(&mut desktop, task, WindowAction::Restored);
+    assert_eq!(desktop.focus(), Some(1));
+    assert_eq!(desktop.window(1).frame, frame);
+    assert_eq!(desktop.window(1).text(), b"a");
+    assert_action(&mut desktop, maximize, WindowAction::Maximized);
+    let full = Rect::new(0, 0, 800, desktop.taskbar().y);
+    assert_eq!(desktop.window(1).frame, full);
+    assert_eq!(desktop.hit(798, full.height - 1), Target::Body(1));
+
+    let max_minimize = desktop.control(1, Control::Minimize);
+    assert_action(&mut desktop, max_minimize, WindowAction::Minimized);
+    assert_action(&mut desktop, task, WindowAction::Restored);
+    assert_eq!(desktop.window(1).frame, full);
+    let restore = desktop.control(1, Control::Maximize);
+    assert_action(&mut desktop, restore, WindowAction::Restored);
+    assert_eq!(desktop.window(1).frame, frame);
+
+    assert_action(&mut desktop, close, WindowAction::Closed);
+    let first_minimize = desktop.control(0, Control::Minimize);
+    click(&mut desktop, first_minimize);
+    assert_eq!(desktop.focus(), None);
+    assert!(desktop.key(b'c').damage.is_empty());
+    assert_action(&mut desktop, task, WindowAction::Opened);
+    assert_eq!(desktop.window(1).text(), b"");
+    assert_eq!(desktop.window(1).frame, frame);
+}
+
+#[test]
+fn release_off_a_button_cancels_it_and_dragging_a_maximized_title_restores_it() {
+    let mut desktop = desktop();
+    let close = desktop.control(1, Control::Close);
+    aim(&mut desktop, close);
+    desktop.pointer(step(0, 0, LEFT));
+    assert!(matches!(
+        desktop.pointer(step(-100, 50, 0)).event,
+        Some(Event::Release { moved: None, .. })
+    ));
+    assert_eq!(desktop.window(1).visibility(), Visibility::Visible);
+    let maximize = desktop.control(1, Control::Maximize);
+    assert_action(&mut desktop, maximize, WindowAction::Maximized);
+    aim(&mut desktop, Rect::new(400, 7, 1, 1));
+    desktop.pointer(step(0, 0, LEFT));
+    desktop.pointer(step(0, 0, 0));
+    assert!(desktop.window(1).maximized());
+
+    desktop.pointer(step(0, 0, LEFT));
+    desktop.pointer(step(40, 40, LEFT));
+    assert_eq!(desktop.window(1).frame, Rect::new(290, 40, 300, 225));
+    desktop.pointer(step(20, 10, 0));
+    assert_eq!(desktop.window(1).frame, Rect::new(310, 50, 300, 225));
+    assert!(!desktop.window(1).maximized());
+}
+
+fn aim(desktop: &mut Desktop, target: Rect) {
+    let (x, y) = desktop.cursor();
+    desktop.pointer(step(
+        (target.x + target.width / 2) as i16 - x as i16,
+        (target.y + target.height / 2) as i16 - y as i16,
+        0,
+    ));
+}
+
+fn click(desktop: &mut Desktop, target: Rect) -> Event {
+    aim(desktop, target);
+    desktop.pointer(step(0, 0, LEFT));
+    desktop.pointer(step(0, 0, 0)).event.unwrap()
+}
+
+fn assert_action(desktop: &mut Desktop, target: Rect, action: WindowAction) {
+    assert_eq!(click(desktop, target), Event::Window { window: 1, action });
 }
 
 #[test]

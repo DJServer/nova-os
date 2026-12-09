@@ -32,7 +32,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 use nova_abi::{
-    desktop::{self, Desktop, Event, Rect, SurfaceGrab, Target, WINDOWS},
+    desktop::{self, Desktop, Event, Rect, SurfaceGrab, Target, Visibility, WINDOWS, WindowAction},
     display::{ESCAPE, InputEvent},
     keyboard::NavigationKey,
     paint::{self, Canvas, draw_text},
@@ -75,7 +75,8 @@ fn main(args: Args<'_>) -> u64 {
 
 /// The server's side of one client.
 struct Client {
-    surface: Surface<'static>,
+    id: u64,
+    address: u64,
     /// The last frame copied, or zero before the first.
     frame: u32,
     /// Whether the last event was dropped, so a full ring is reported once.
@@ -88,7 +89,21 @@ struct Client {
     moves: u32,
 }
 
+type Clients = [Option<Client>; WINDOWS];
+
 impl Client {
+    fn surface(&self) -> Surface<'_> {
+        // SAFETY: The server owns this mapping. Closing consumes the client
+        // and destroys the buffer only after its other mapping is retired.
+        unsafe { window::surface_at(self.address) }
+    }
+
+    fn close(self) -> Result<(), u64> {
+        display::close_client(self.id)?;
+        display::destroy_buffer(self.address)?;
+        Ok(())
+    }
+
     /// Queue an event after any pending move and report the first event
     /// dropped by a full ring. A move that does not fit is dropped silently:
     /// the event behind it carries a newer position.
@@ -96,7 +111,7 @@ impl Client {
         if !self.flush() {
             self.pending = None;
         }
-        if self.surface.send_event(event) {
+        if self.surface().send_event(event) {
             self.dropping = false;
         } else if !self.dropping {
             self.dropping = true;
@@ -113,7 +128,7 @@ impl Client {
     /// Send at most one hover update into an otherwise empty input ring.
     fn flush_hover(&mut self) {
         if let Some(event) = self.hover
-            && self.surface.send_event_if_idle(event)
+            && self.surface().send_event_if_idle(event)
         {
             self.hover = None;
         }
@@ -125,7 +140,7 @@ impl Client {
         let Some((x, y)) = self.pending else {
             return true;
         };
-        let queued = self.surface.send_event(ClientEvent::Move { x, y });
+        let queued = self.surface().send_event(ClientEvent::Move { x, y });
         if queued {
             self.pending = None;
             self.moves += 1;
@@ -166,13 +181,17 @@ fn server() -> u64 {
         repaints: 0,
         damaged: 0,
     };
-    let mut clients = match start_clients(model.focus()) {
+    let notes = display::find_executable("notes.elf");
+    let mut clients = match start_clients(model.focus(), notes) {
         Ok(clients) => clients,
         Err(reason) => {
             let _ = writeln!(Console, "Desktop clients unavailable: {reason}.");
             return 1;
         }
     };
+    if clients.is_some() && notes.is_some() {
+        model.set_label(1, b"NOTES");
+    }
     painter.draw(&model, &clients, Rect::new(0, 0, width, height));
     let (x, y) = model.cursor();
     let (first, second) = (model.window(0).frame, model.window(1).frame);
@@ -209,16 +228,22 @@ fn server() -> u64 {
             }
             Some(InputEvent::Key(byte)) => match &mut clients {
                 Some(clients) => {
-                    let focus = model.focus();
-                    clients[focus].send(focus, ClientEvent::Key(byte));
+                    if let Some(focus) = model.focus()
+                        && let Some(client) = &mut clients[focus]
+                    {
+                        client.send(focus, ClientEvent::Key(byte));
+                    }
                     continue;
                 }
                 None => (model.key(byte), true),
             },
             Some(InputEvent::Navigation(key)) => {
                 if let Some(clients) = &mut clients {
-                    let focus = model.focus();
-                    clients[focus].send(focus, ClientEvent::Navigation(key));
+                    if let Some(focus) = model.focus()
+                        && let Some(client) = &mut clients[focus]
+                    {
+                        client.send(focus, ClientEvent::Navigation(key));
+                    }
                     continue;
                 }
                 if key != NavigationKey::Delete {
@@ -234,14 +259,16 @@ fn server() -> u64 {
             None => {
                 // Input is idle: queue held moves, take new frames, then
                 // paint what changed.
-                for client in clients.iter_mut().flatten() {
+                for client in clients.iter_mut().flatten().flatten() {
                     if client.flush() {
                         client.flush_hover();
                     }
                 }
                 let presented = clients.as_mut().map_or([None; WINDOWS], collect_frames);
                 for &(window, _) in presented.iter().flatten() {
-                    damage = damage.union(model.window(window).frame);
+                    if model.window(window).visibility() == Visibility::Visible {
+                        damage = damage.union(model.window(window).frame);
+                    }
                 }
                 let painted = !damage.is_empty();
                 painter.draw(&model, &clients, core::mem::take(&mut damage));
@@ -255,15 +282,46 @@ fn server() -> u64 {
             }
         };
         damage = damage.union(update.damage);
+        let mut event = update.event;
+        if let Some(clients) = &mut clients
+            && let Some(Event::Window { window, action }) = event
+        {
+            match action {
+                WindowAction::Closed => {
+                    if let Some(client) = clients[window].take()
+                        && let Err(status) = client.close()
+                    {
+                        let _ = writeln!(
+                            Console,
+                            "Desktop: window {} teardown failed ({status})",
+                            window + 1
+                        );
+                        return 1;
+                    }
+                }
+                WindowAction::Opened => match open_client(window, true, notes) {
+                    Ok(client) => clients[window] = Some(client),
+                    Err(reason) => {
+                        damage = damage.union(model.close_window(window));
+                        let _ = writeln!(
+                            Console,
+                            "Desktop: window {} launch failed: {reason}",
+                            window + 1
+                        );
+                        event = None;
+                    }
+                },
+                _ => {}
+            }
+        }
         let typed = key && !update.damage.is_empty();
         if update.event.is_some() || typed {
             // Paint before reporting, so the report describes the screen.
             painter.draw(&model, &clients, core::mem::take(&mut damage));
         }
-        if let Some(event) = update.event {
+        if let Some(event) = event {
             report(&model, event);
-        } else if typed {
-            let focus = model.focus();
+        } else if typed && let Some(focus) = model.focus() {
             let text = core::str::from_utf8(model.window(focus).text()).unwrap_or("");
             let _ = writeln!(Console, "Desktop: window {} text \"{text}\"", focus + 1);
         }
@@ -272,7 +330,7 @@ fn server() -> u64 {
             && !key
         {
             update_hover(clients, &mut hover, model.hovered_surface(scale));
-            route(clients, &mut grab, &model, previous, update.event, scale);
+            route(clients, &mut grab, &model, previous, event, scale);
         }
     }
     let _ = writeln!(
@@ -286,53 +344,72 @@ fn server() -> u64 {
     0
 }
 
-/// Create a surface per window and start its client. The client of window
-/// `focus` finds the focus in its ring. Return `None` when the kernel does not
-/// let this task share buffers.
-fn start_clients(focus: usize) -> Result<Option<[Client; WINDOWS]>, &'static str> {
+/// Return `None` in the standalone desktop, where buffers cannot be shared.
+fn start_clients(
+    focus: Option<usize>,
+    notes: Option<u64>,
+) -> Result<Option<Clients>, &'static str> {
     let first = match display::create_buffer(surface::PAGES) {
         Ok(address) => address,
         Err(TASK_DENIED) => return Ok(None),
         Err(_) => return Err("no surface buffer"),
     };
-    let addresses = [
-        first,
-        display::create_buffer(surface::PAGES).map_err(|_| "no surface buffer")?,
-    ];
-    // The second window runs the notes application when the RAM filesystem
-    // has it, and a test client otherwise.
-    let notes = display::find_executable("notes.elf");
-    let clients = addresses.map(|address| Client {
-        // SAFETY: The kernel maps this buffer read-write into the server
-        // until the server exits; the server never destroys it.
-        surface: unsafe { window::surface_at(address) },
+    Ok(Some([
+        Some(start_client(0, focus == Some(0), notes, first)?),
+        Some(open_client(1, focus == Some(1), notes)?),
+    ]))
+}
+
+fn open_client(index: usize, focused: bool, notes: Option<u64>) -> Result<Client, &'static str> {
+    let address = display::create_buffer(surface::PAGES).map_err(|_| "no surface buffer")?;
+    start_client(index, focused, notes, address)
+}
+
+fn start_client(
+    index: usize,
+    focused: bool,
+    notes: Option<u64>,
+    address: u64,
+) -> Result<Client, &'static str> {
+    {
+        // SAFETY: The buffer is mapped and owned by this server. This
+        // borrowed view ends before any error path can destroy the buffer.
+        let surface = unsafe { window::surface_at(address) };
+        surface.initialize();
+        surface.send_event(ClientEvent::Focus(focused));
+    }
+    let spawn = match (index, notes) {
+        (0, _) => display::spawn_client("client 1"),
+        (_, Some(notes)) => display::spawn(notes, ""),
+        (_, None) => display::spawn_client("client 2"),
+    };
+    let id = match spawn {
+        Ok(id) => id,
+        Err(_) => {
+            display::destroy_buffer(address).map_err(|_| "buffer cleanup failed")?;
+            return Err("spawn failed");
+        }
+    };
+    let client = Client {
+        id,
+        address,
         frame: 0,
         dropping: false,
         pending: None,
         hover: None,
         moves: 0,
-    });
-    for (index, (client, &address)) in clients.iter().zip(&addresses).enumerate() {
-        // The client sees the header and its first events with the grant.
-        client.surface.initialize();
-        client
-            .surface
-            .send_event(ClientEvent::Focus(index == focus));
-        let id = match (index, notes) {
-            (0, _) => display::spawn_client("client 1"),
-            (_, Some(notes)) => display::spawn(notes, ""),
-            (_, None) => display::spawn_client("client 2"),
-        }
-        .map_err(|_| "spawn failed")?;
-        display::grant_buffer(id, address).map_err(|_| "grant failed")?;
+    };
+    if display::grant_buffer(id, address).is_err() {
+        client.close().map_err(|_| "client cleanup failed")?;
+        return Err("grant failed");
     }
-    Ok(Some(clients))
+    Ok(client)
 }
 
 /// Update only the client under the pointer, and clear the previous client
 /// when the pointer leaves or a grab starts.
 fn update_hover(
-    clients: &mut [Client; WINDOWS],
+    clients: &mut Clients,
     current: &mut Option<(usize, (usize, usize))>,
     next: Option<(usize, (usize, usize))>,
 ) {
@@ -341,11 +418,14 @@ fn update_hover(
     }
     if let Some((window, _)) = *current
         && next.is_none_or(|(next_window, _)| window != next_window)
+        && let Some(client) = &mut clients[window]
     {
-        clients[window].hover = Some(ClientEvent::Leave);
+        client.hover = Some(ClientEvent::Leave);
     }
-    if let Some((window, (x, y))) = next {
-        clients[window].hover = Some(ClientEvent::Hover {
+    if let Some((window, (x, y))) = next
+        && let Some(client) = &mut clients[window]
+    {
+        client.hover = Some(ClientEvent::Hover {
             x: x as u16,
             y: y as u16,
         });
@@ -358,17 +438,32 @@ fn update_hover(
 /// client: send it each new surface pixel under the cursor and the release
 /// that ends the press, clamped to its surface (ADR 0092).
 fn route(
-    clients: &mut [Client; WINDOWS],
+    clients: &mut Clients,
     grab: &mut Option<SurfaceGrab>,
     model: &Desktop,
-    previous: usize,
+    previous: Option<usize>,
     event: Option<Event>,
     scale: usize,
 ) {
     let focus = model.focus();
     if focus != previous {
-        clients[previous].send(previous, ClientEvent::Focus(false));
-        clients[focus].send(focus, ClientEvent::Focus(true));
+        if let Some(previous) = previous
+            && let Some(client) = &mut clients[previous]
+        {
+            client.send(previous, ClientEvent::Focus(false));
+        }
+        if let Some(focus) = focus
+            && !matches!(
+                event,
+                Some(Event::Window {
+                    action: WindowAction::Opened,
+                    ..
+                })
+            )
+            && let Some(client) = &mut clients[focus]
+        {
+            client.send(focus, ClientEvent::Focus(true));
+        }
     }
     let (cursor_x, cursor_y) = model.cursor();
     match (event, grab.take()) {
@@ -380,9 +475,10 @@ fn route(
             }),
             _,
         ) => {
-            if let Some((held, (column, row))) = SurfaceGrab::press(model, window, x, y, scale) {
+            if let Some((held, (column, row))) = SurfaceGrab::press(model, window, x, y, scale)
+                && let Some(client) = &mut clients[window]
+            {
                 let (x, y) = (column as u16, row as u16);
-                let client = &mut clients[window];
                 client.moves = 0;
                 client.send(window, ClientEvent::Press { x, y });
                 *grab = Some(held);
@@ -397,7 +493,9 @@ fn route(
             let window = held.window();
             let (column, row) = held.release(model, x, y, scale);
             let (x, y) = (column as u16, row as u16);
-            let client = &mut clients[window];
+            let client = clients[window]
+                .as_mut()
+                .expect("a grabbed client stays open");
             client.send(window, ClientEvent::Release { x, y });
             let _ = writeln!(
                 Console,
@@ -409,7 +507,10 @@ fn route(
         (_, Some(mut held)) => {
             let window = held.window();
             if let Some(point) = held.motion(model, cursor_x, cursor_y, scale) {
-                clients[window].move_to(point);
+                clients[window]
+                    .as_mut()
+                    .expect("a grabbed client stays open")
+                    .move_to(point);
             }
             *grab = Some(held);
         }
@@ -419,18 +520,20 @@ fn route(
 
 /// Copy each newly presented frame and release its client to draw again.
 /// Return the windows that changed with their frame numbers.
-fn collect_frames(clients: &mut [Client; WINDOWS]) -> [Option<(usize, u32)>; WINDOWS] {
+fn collect_frames(clients: &mut Clients) -> [Option<(usize, u32)>; WINDOWS] {
     let mut presented = [None; WINDOWS];
     for (index, client) in clients.iter_mut().enumerate() {
-        let frame = client.surface.presented();
+        let Some(client) = client else { continue };
+        let surface = client.surface();
+        let frame = surface.presented();
         if frame == client.frame {
             continue;
         }
-        for (copy, pixel) in FRAMES[index].iter().zip(client.surface.pixels()) {
+        for (copy, pixel) in FRAMES[index].iter().zip(surface.pixels()) {
             copy.store(pixel.load(Ordering::Relaxed), Ordering::Relaxed);
         }
+        surface.acknowledge(frame);
         client.frame = frame;
-        client.surface.acknowledge(frame);
         presented[index] = Some((index, frame));
     }
     presented
@@ -447,7 +550,7 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
-    fn draw(&mut self, model: &Desktop, clients: &Option<[Client; WINDOWS]>, damage: Rect) {
+    fn draw(&mut self, model: &Desktop, clients: &Option<Clients>, damage: Rect) {
         let (width, height) = self.screen.dimensions();
         let area = damage.intersect(Rect::new(0, 0, width, height));
         if area.is_empty() {
@@ -456,7 +559,7 @@ impl Painter<'_> {
         let mut surfaces: [Option<&dyn Image>; WINDOWS] = [None; WINDOWS];
         if let Some(clients) = clients {
             for (index, client) in clients.iter().enumerate() {
-                if client.frame != 0 {
+                if client.as_ref().is_some_and(|client| client.frame != 0) {
                     surfaces[index] = Some(&FRAMES[index]);
                 }
             }
@@ -489,14 +592,18 @@ fn report(model: &Desktop, event: Event) {
                 Target::Title(_) => "title",
                 Target::Body(_) => "body",
                 Target::Resize(_) => "resize grip",
-                Target::Desktop => unreachable!(),
+                _ => unreachable!(),
             };
             writeln!(
                 Console,
                 "Desktop: press at {x},{y} on window {} {part}; focus window {}",
                 window + 1,
-                model.focus() + 1
+                model.focus().expect("the pressed window has focus") + 1
             )
+        }
+        Event::Press { .. } => return,
+        Event::Window { window, action } => {
+            writeln!(Console, "Desktop: window {} {}", window + 1, action.label())
         }
         Event::Release { x, y, moved: None } => writeln!(Console, "Desktop: release at {x},{y}"),
         Event::Release {
