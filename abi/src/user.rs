@@ -159,6 +159,10 @@ pub const TASK_DESKTOP_CLOSE_CLIENT: u64 = 66;
 /// task could answer, because every live task waits, ends with TASK_EMPTY.
 /// See ADR 0114.
 pub const TASK_MAILBOX_WAIT: u64 = 67;
+/// Start the desktop image in Terminal mode with read-only VFS access.
+/// Only the Desktop parent may issue this operation.
+pub const TASK_DESKTOP_SPAWN_TERMINAL: u64 = 68;
+pub const DESKTOP_TERMINAL_MODE: &str = "terminal";
 /// Mailbox send right (ADR 0104).
 pub const MAILBOX_SEND: u64 = 1;
 /// Mailbox receive right (ADR 0104).

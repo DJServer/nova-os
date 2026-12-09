@@ -6,7 +6,7 @@
 
 use nova_abi::{
     notes::{FOCUS_BAR, Notes, ROW_HEIGHT, TEXT_LEFT, View},
-    paint::{Canvas, draw_text},
+    paint::Canvas,
     surface::{Event, Extent, RASTER_EXTENT, SurfaceCanvas},
 };
 use nova_user::{
@@ -79,7 +79,7 @@ impl Application for NotesWindow {
     fn paint(&self, canvas: &mut SurfaceCanvas<'_>) {
         let (width, height) = self.extent.size();
         canvas.fill_rect(0, 0, width, height, BACKGROUND);
-        draw_text(canvas, 4, 4, 1, FOREGROUND, b"NOTES");
+        canvas.text(4, 4, FOREGROUND, b"NOTES");
         let view = self.view();
         let hovered = self.hovered_row();
         for (row, text) in view.rows() {
@@ -92,7 +92,7 @@ impl Application for NotesWindow {
                     HOVER_BACKGROUND,
                 );
             }
-            draw_text(canvas, TEXT_LEFT, row, 1, FOREGROUND, text);
+            canvas.text(TEXT_LEFT, row, FOREGROUND, text);
         }
         if self.focused {
             if let Some((x, row)) = view.caret() {

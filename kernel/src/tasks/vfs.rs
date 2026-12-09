@@ -1,6 +1,7 @@
 use super::{
-    Program, TASK_COUNT, children::check_file_access, enter_bootstrap_root, switch_tracked_root,
-    with_runtime, with_runtime_mut,
+    Program, TASK_COUNT,
+    children::{can_read_desktop_vfs, check_file_access},
+    enter_bootstrap_root, switch_tracked_root, with_runtime, with_runtime_mut,
 };
 use crate::storage::{VolumeDisk, data_status, with_writable_disk};
 use nova_abi::{
@@ -27,7 +28,7 @@ pub(super) fn control(
         return Err(TASK_DENIED);
     }
     let boot = with_runtime(|runtime| {
-        if runtime.program != Program::Shell {
+        if runtime.program != Program::Shell && !can_read_desktop_vfs(runtime, owner) {
             return Err(TASK_DENIED);
         }
         runtime

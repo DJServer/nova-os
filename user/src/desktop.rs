@@ -26,6 +26,8 @@
 
 extern crate alloc;
 
+mod terminal;
+
 use alloc::vec::Vec;
 use core::{fmt::Write, sync::atomic::AtomicU32};
 use nova_abi::{
@@ -39,7 +41,7 @@ use nova_abi::{
     surface::Event as ClientEvent,
     surface::{self, Extent, Frame, Layout, Surface, SurfaceCanvas},
     trail::Trail,
-    user::{TASK_BUSY, TASK_DENIED, TASK_NOT_FOUND},
+    user::{DESKTOP_TERMINAL_MODE, TASK_BUSY, TASK_DENIED, TASK_NOT_FOUND},
 };
 use nova_user::{
     console::Console,
@@ -67,6 +69,7 @@ static FRAMES: [[AtomicU32; surface::PAYLOAD_WORDS]; WINDOWS] =
 fn main(args: Args<'_>) -> u64 {
     match args.arguments() {
         ["client", number] => client(number),
+        [DESKTOP_TERMINAL_MODE] => terminal::run(),
         _ => server(),
     }
 }
@@ -107,15 +110,15 @@ impl Client {
     }
 
     fn resize(&mut self, extent: Extent) {
-        if matches!(self.requested, Layout::Rectangles(_)) {
-            self.requested = Layout::Rectangles(extent);
+        if matches!(self.requested, Layout::Commands(_)) {
+            self.requested = Layout::Commands(extent);
         }
     }
 
     /// Keep at most one resize in flight. Retrying a full ring retains the
     /// latest request without racing older pointer events.
     fn flush_resize(&mut self) {
-        if let Layout::Rectangles(extent) = self.requested
+        if let Layout::Commands(extent) = self.requested
             && self.requested != self.sent
             && self
                 .frame
@@ -130,11 +133,11 @@ impl Client {
         let current = self.requested.extent();
         match self.requested {
             Layout::Raster => Some(current),
-            Layout::Rectangles(_) if self.requested == self.sent => self
+            Layout::Commands(_) if self.requested == self.sent => self
                 .frame
                 .filter(|frame| frame.extent() == current)
                 .map(Frame::extent),
-            Layout::Rectangles(_) => None,
+            Layout::Commands(_) => None,
         }
     }
 
@@ -418,7 +421,7 @@ fn run_server(session: &mut Session) -> u64 {
         {
             for (window, client) in clients.iter_mut().enumerate() {
                 if let Some(client) = client
-                    && matches!(client.requested, Layout::Rectangles(_))
+                    && matches!(client.requested, Layout::Commands(_))
                     && let Some(extent) = desktop::body_extent(model, window, scale)
                 {
                     client.resize(extent);
@@ -453,6 +456,7 @@ fn start_clients(
     if notes.is_some() {
         model.enable_notes();
     }
+    model.enable_terminal();
     let focus = model.focus();
     let mut clients: Clients = [const { None }; WINDOWS];
     clients[0] = Some(start_client(
@@ -477,8 +481,8 @@ fn open_client(
     let app = model.window(index).application();
     let layout = match app {
         App::Demo => Layout::Raster,
-        App::Notes => {
-            Layout::Rectangles(desktop::body_extent(model, index, scale).ok_or("invalid viewport")?)
+        App::Notes | App::Terminal => {
+            Layout::Commands(desktop::body_extent(model, index, scale).ok_or("invalid viewport")?)
         }
     };
     let address = display::create_buffer(surface::PAGES).map_err(|_| "no surface buffer")?;
@@ -505,6 +509,7 @@ fn start_client(
         App::Notes => notes
             .ok_or(TASK_NOT_FOUND)
             .and_then(|notes| display::spawn(notes, "")),
+        App::Terminal => display::spawn_terminal(),
     };
     let id = match spawn {
         Ok(id) => id,
@@ -706,7 +711,7 @@ impl Painter<'_> {
                 {
                     surfaces[index] = Some(match client.sent {
                         Layout::Raster => Content::Raster(&FRAMES[index]),
-                        Layout::Rectangles(_) => Content::Rectangles(frame, &FRAMES[index]),
+                        Layout::Commands(_) => Content::Commands(frame, &FRAMES[index]),
                     });
                 }
             }

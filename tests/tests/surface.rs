@@ -131,9 +131,15 @@ fn clients_check_the_protocol_and_size() {
     assert_eq!(surface.initial_layout(), None);
     surface.initialize(Layout::Raster);
     assert_eq!(surface.initial_layout(), Some(Layout::Raster));
-    assert_eq!(words[PROTOCOL_WORD].load(Ordering::Relaxed), 0x4e53_0005);
+    assert_eq!(words[PROTOCOL_WORD].load(Ordering::Relaxed), 0x4e53_0006);
     assert_eq!(words[SIZE_WORD].load(Ordering::Relaxed), 40 << 16 | 96);
-    for old in [0x4e53_0001, 0x4e53_0002, 0x4e53_0003, 0x4e53_0004] {
+    for old in [
+        0x4e53_0001,
+        0x4e53_0002,
+        0x4e53_0003,
+        0x4e53_0004,
+        0x4e53_0005,
+    ] {
         words[PROTOCOL_WORD].store(old, Ordering::Relaxed);
         assert_eq!(surface.initial_layout(), None);
     }
@@ -498,7 +504,7 @@ fn a_rectangle_frame_fills_and_hits_beyond_the_old_raster() {
     let words = words();
     let surface = Surface::new(&words).unwrap();
     let extent = Extent::new(200, 60).unwrap();
-    let layout = Layout::Rectangles(extent);
+    let layout = Layout::Commands(extent);
     surface.initialize(layout);
     assert_eq!(surface.initial_layout(), Some(layout));
     let mut canvas = surface.canvas(layout);
@@ -507,7 +513,7 @@ fn a_rectangle_frame_fills_and_hits_beyond_the_old_raster() {
     let copy = [const { AtomicU32::new(0) }; surface::PAYLOAD_WORDS];
     assert!(
         surface
-            .copy_frame(Layout::Rectangles(Extent::new(201, 60).unwrap()), &copy)
+            .copy_frame(Layout::Commands(Extent::new(201, 60).unwrap()), &copy)
             .is_none()
     );
     let frame = surface.copy_frame(layout, &copy).unwrap();
@@ -524,7 +530,7 @@ fn a_rectangle_frame_fills_and_hits_beyond_the_old_raster() {
         &desktop,
         Rect::new(0, 0, 1280, 800),
         2,
-        [None, Some(Content::Rectangles(frame, &copy)), None],
+        [None, Some(Content::Commands(frame, &copy)), None],
     );
     let point = (body.x + 399, body.y + 119);
     assert_eq!(pixels.at(point.0, point.1), 0x123456);
@@ -538,8 +544,35 @@ fn a_rectangle_frame_fills_and_hits_beyond_the_old_raster() {
         None
     );
 
-    words[surface::PIXELS].store((surface::MAX_RECTANGLES + 1) as u32, Ordering::Relaxed);
+    words[surface::PIXELS].store((surface::MAX_COMMANDS + 1) as u32, Ordering::Relaxed);
     assert!(surface.copy_frame(layout, &copy).is_none());
     words[surface::SIZE_WORD].store(4096 << 16 | 40, Ordering::Relaxed);
     assert_eq!(surface.initial_layout(), None);
+}
+
+#[test]
+fn text_commands_keep_the_preview_font_and_clip_to_the_presented_viewport() {
+    let words = words();
+    let surface = Surface::new(&words).unwrap();
+    let layout = Layout::Commands(Extent::new(110, 52).unwrap());
+    let mut canvas = surface.canvas(layout);
+    canvas.text(104, 47, 0x12_34_56, b"AB");
+    surface.present(canvas);
+    assert_eq!(words[surface::PIXELS].load(Ordering::Relaxed), 1);
+    let copy = [const { AtomicU32::new(0) }; surface::PAYLOAD_WORDS];
+    let frame = surface.copy_frame(layout, &copy).unwrap();
+    let (mut actual, desktop) = render(1280, 800, 2, [None; desktop::WINDOWS]);
+    let outer = desktop::body(desktop.window(1).frame, desktop.geometry().title, 2);
+    desktop::render_with(
+        &mut actual,
+        &desktop,
+        outer,
+        2,
+        [None, Some(Content::Commands(frame, &copy)), None],
+    );
+    let (x, y) = (outer.x + 104 * 2, outer.y + 47 * 2);
+    // A lights the second through fourth columns of its top row.
+    assert_eq!(actual.at(x + 2, y), 0x12_34_56);
+    assert_eq!(actual.at(outer.x + 110 * 2, y), colors::BODY);
+    assert_eq!(actual.at(x + 2, outer.y + 52 * 2), colors::BODY);
 }

@@ -111,8 +111,8 @@ fn take_events(
     let mut changed = false;
     while let Some(event) = surface.next_event() {
         match event {
-            Some(Event::Resize(extent)) if matches!(layout, Layout::Rectangles(_)) => {
-                *layout = Layout::Rectangles(extent);
+            Some(Event::Resize(extent)) if matches!(layout, Layout::Commands(_)) => {
+                *layout = Layout::Commands(extent);
                 application.resize(extent);
                 changed = true;
             }

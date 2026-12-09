@@ -3,7 +3,7 @@
 //!
 //! The server owns the buffer and grants it read-write to the client. The
 //! buffer starts with a header of 32-bit words, followed by raster pixels
-//! or a bounded list of solid rectangles. Both sides access every word atomically, so a
+//! or a bounded list of drawing commands. Both sides access every word atomically, so a
 //! hostile peer can corrupt a frame but cannot cause undefined behavior.
 //!
 //! - **Version.** Before the grant, the server writes the protocol word and
@@ -19,7 +19,12 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::{FRAME_SIZE, keyboard::NavigationKey, paint::Canvas};
+use crate::{
+    FRAME_SIZE,
+    desktop::Rect,
+    keyboard::NavigationKey,
+    paint::{Canvas, Clip, draw_text},
+};
 
 /// Pages in one surface buffer.
 pub const PAGES: u64 = 4;
@@ -27,7 +32,7 @@ pub const WIDTH: usize = 96;
 pub const HEIGHT: usize = 40;
 
 /// The protocol this module implements.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// "NS" in the high half of the protocol word, the version in the low half.
 pub const PROTOCOL: u32 = 0x4e53 << 16 | VERSION;
 
@@ -51,8 +56,11 @@ pub const PIXELS: usize = 32;
 /// Words a surface buffer must hold.
 pub const PAYLOAD_WORDS: usize = WIDTH * HEIGHT;
 pub const WORDS: usize = PIXELS + PAYLOAD_WORDS;
-/// Each command packs its origin, extent and color in three words.
-pub const MAX_RECTANGLES: usize = (PAYLOAD_WORDS - 1) / 3;
+/// Each drawing command takes three words.
+pub const MAX_COMMANDS: usize = (PAYLOAD_WORDS - 1) / 3;
+const RGB: u32 = 0xff_ffff;
+const TEXT_COMMAND: u32 = 1 << 24;
+const TEXT_GLYPHS: usize = 4;
 
 const _: () = assert!(EVENT_RING + EVENTS <= PIXELS);
 const _: () = assert!((WORDS * 4) as u64 <= PAGES * FRAME_SIZE);
@@ -100,14 +108,14 @@ impl Extent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Layout {
     Raster,
-    Rectangles(Extent),
+    Commands(Extent),
 }
 
 impl Layout {
     pub fn extent(self) -> Extent {
         match self {
             Self::Raster => RASTER_EXTENT,
-            Self::Rectangles(extent) => extent,
+            Self::Commands(extent) => extent,
         }
     }
 }
@@ -236,7 +244,7 @@ impl<'a> Surface<'a> {
         SurfaceCanvas {
             words: self.payload(),
             layout,
-            rectangles: 0,
+            commands: 0,
         }
     }
 
@@ -244,7 +252,7 @@ impl<'a> Surface<'a> {
     pub fn initialize(&self, layout: Layout) {
         self.words[SIZE_WORD].store(layout.extent().encode(), Ordering::Relaxed);
         self.words[FORMAT_WORD].store(
-            u32::from(matches!(layout, Layout::Rectangles(_))),
+            u32::from(matches!(layout, Layout::Commands(_))),
             Ordering::Relaxed,
         );
         self.words[PROTOCOL_WORD].store(PROTOCOL, Ordering::Release);
@@ -258,7 +266,7 @@ impl<'a> Surface<'a> {
         let extent = Extent::decode(self.words[SIZE_WORD].load(Ordering::Relaxed))?;
         match self.words[FORMAT_WORD].load(Ordering::Relaxed) {
             0 if extent == RASTER_EXTENT => Some(Layout::Raster),
-            1 => Some(Layout::Rectangles(extent)),
+            1 => Some(Layout::Commands(extent)),
             _ => None,
         }
     }
@@ -270,9 +278,9 @@ impl<'a> Surface<'a> {
         let count = match layout {
             Layout::Raster if extent == RASTER_EXTENT => PAYLOAD_WORDS,
             Layout::Raster => return None,
-            Layout::Rectangles(expected) => {
+            Layout::Commands(expected) => {
                 let count = self.payload()[0].load(Ordering::Relaxed) as usize;
-                if extent != expected || count > MAX_RECTANGLES {
+                if extent != expected || count > MAX_COMMANDS {
                     return None;
                 }
                 1 + count * 3
@@ -296,8 +304,8 @@ impl<'a> Surface<'a> {
     /// Client: publish the pixels drawn since the last frame and return the
     /// new frame number.
     pub fn present(&self, canvas: SurfaceCanvas<'_>) -> u32 {
-        if matches!(canvas.layout, Layout::Rectangles(_)) {
-            self.payload()[0].store(canvas.rectangles as u32, Ordering::Relaxed);
+        if matches!(canvas.layout, Layout::Commands(_)) {
+            self.payload()[0].store(canvas.commands as u32, Ordering::Relaxed);
         }
         self.words[FRAME_SIZE_WORD].store(canvas.layout.extent().encode(), Ordering::Relaxed);
         self.words[PRESENTED]
@@ -377,34 +385,46 @@ impl Frame {
         self.layout.extent()
     }
 
-    /// Paint a rectangle snapshot in logical pixels at the given scale.
-    pub fn paint_rectangles(
+    /// Paint a command snapshot in logical pixels at the given scale.
+    pub fn paint_commands(
         self,
         words: &[AtomicU32; PAYLOAD_WORDS],
-        canvas: &mut impl Canvas,
+        canvas: &mut Clip<'_, impl Canvas>,
         left: usize,
         top: usize,
         scale: usize,
     ) {
-        let Layout::Rectangles(extent) = self.layout else {
+        let Layout::Commands(extent) = self.layout else {
             return;
         };
         let (width, height) = extent.size();
+        let viewport = Rect::new(left, top, width * scale, height * scale);
+        let area = canvas.area().intersect(viewport);
+        let mut clip = Clip::new(canvas, area);
         let (commands, tail) = words[1..self.words].as_chunks::<3>();
         debug_assert!(tail.is_empty());
         for command in commands {
             let origin = command[0].load(Ordering::Relaxed);
-            let size = command[1].load(Ordering::Relaxed);
+            let data = command[1].load(Ordering::Relaxed);
+            let color = command[2].load(Ordering::Relaxed);
             let (x, y) = ((origin & 0xffff) as usize, (origin >> 16) as usize);
-            let (w, h) = ((size & 0xffff) as usize, (size >> 16) as usize);
-            if x < width && y < height {
-                canvas.fill_rect(
-                    left + x * scale,
-                    top + y * scale,
-                    w.min(width - x) * scale,
-                    h.min(height - y) * scale,
-                    command[2].load(Ordering::Relaxed),
-                );
+            if x >= width || y >= height {
+                continue;
+            }
+            let (x, y) = (left + x * scale, top + y * scale);
+            match color & !RGB {
+                0 => {
+                    let (w, h) = ((data & 0xffff) as usize, (data >> 16) as usize);
+                    clip.fill_rect(x, y, w * scale, h * scale, color);
+                }
+                TEXT_COMMAND
+                    if !Rect::new(x, y, TEXT_GLYPHS * 6 * scale, 7 * scale)
+                        .intersect(area)
+                        .is_empty() =>
+                {
+                    draw_text(&mut clip, x, y, scale, color & RGB, &data.to_le_bytes());
+                }
+                _ => {}
             }
         }
     }
@@ -414,7 +434,43 @@ impl Frame {
 pub struct SurfaceCanvas<'a> {
     words: &'a [AtomicU32],
     layout: Layout,
-    rectangles: usize,
+    commands: usize,
+}
+
+impl SurfaceCanvas<'_> {
+    /// Draw fixed-size text. Command surfaces store up to four glyphs per word.
+    pub fn text(&mut self, x: usize, y: usize, rgb: u32, text: &[u8]) {
+        if self.layout == Layout::Raster {
+            draw_text(self, x, y, 1, rgb, text);
+            return;
+        }
+        let (width, height) = self.layout.extent().size();
+        if y >= height {
+            return;
+        }
+        for (index, part) in text.chunks(TEXT_GLYPHS).enumerate() {
+            let x = x.saturating_add(index * TEXT_GLYPHS * 6);
+            if x >= width {
+                break;
+            }
+            let mut bytes = [b' '; TEXT_GLYPHS];
+            bytes[..part.len()].copy_from_slice(part);
+            self.command(x, y, u32::from_le_bytes(bytes), TEXT_COMMAND | (rgb & RGB));
+        }
+    }
+
+    fn command(&mut self, x: usize, y: usize, data: u32, color: u32) {
+        if self.commands == MAX_COMMANDS {
+            return;
+        }
+        let [origin, word, rgb] = &self.words[1 + self.commands * 3..][..3] else {
+            unreachable!()
+        };
+        origin.store((y as u32) << 16 | x as u32, Ordering::Relaxed);
+        word.store(data, Ordering::Relaxed);
+        rgb.store(color, Ordering::Relaxed);
+        self.commands += 1;
+    }
 }
 
 impl Canvas for SurfaceCanvas<'_> {
@@ -433,19 +489,10 @@ impl Canvas for SurfaceCanvas<'_> {
                     }
                 }
             }
-            Layout::Rectangles(_) if self.rectangles < MAX_RECTANGLES => {
-                let [origin, size, color] = &self.words[1 + self.rectangles * 3..][..3] else {
-                    unreachable!()
-                };
-                origin.store((y as u32) << 16 | x as u32, Ordering::Relaxed);
-                size.store(
-                    ((bottom - y) as u32) << 16 | (right - x) as u32,
-                    Ordering::Relaxed,
-                );
-                color.store(rgb, Ordering::Relaxed);
-                self.rectangles += 1;
+            Layout::Commands(_) => {
+                let size = ((bottom - y) as u32) << 16 | (right - x) as u32;
+                self.command(x, y, size, rgb & RGB);
             }
-            Layout::Rectangles(_) => {}
         }
     }
 }

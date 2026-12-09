@@ -3,15 +3,20 @@
 //! serial reports and the pixels.
 
 use std::{
+    fs::OpenOptions,
     path::{Path, PathBuf},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use nova_abi::desktop::{self, App, Control, Desktop, Rect};
+use nova_abi::{
+    desktop::{self, App, Control, Desktop, Rect},
+    glyphs::glyph,
+    storage::data::{Kind, Volume},
+};
 
-use super::{Guest, SHELL_PROMPT};
-use crate::{Result, release};
+use super::{Guest, SHELL_PROMPT, Scratch};
+use crate::{Result, qemu, release, storage, vfs_disk};
 
 const ACCENT: [u8; 3] = [0x64, 0xe8, 0xbc];
 const MUTED: [u8; 3] = [0xad, 0xbe, 0xd2];
@@ -31,7 +36,13 @@ struct Layout {
 }
 
 pub fn test(disk: &Path) -> Result<()> {
-    let mut guest = Guest::start_with_io(disk, "desktop", None, true)?;
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let backing = disk.with_extension(format!("desktop-terminal-{nonce}.img"));
+    let _scratch = Scratch::new(&backing);
+    terminal_disk(&backing)?;
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = Guest::start_configured(command, disk, "desktop", true)?;
     guest.prompt(1)?;
     // The console discards mouse bytes without losing keys.
     guest.send(b"mouse_move 7 -5\nmouse_button 1\nmouse_button 0\n")?;
@@ -164,6 +175,7 @@ pub fn test(disk: &Path) -> Result<()> {
     capture(&mut guest, &restored)?;
     type_line(&mut guest, "exit")?;
     guest.prompt(2)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(75);
     let (clients, dragged_surface, isolated) = test_clients(&mut guest, disk)?;
     // Three desktop runs follow; give them their own time.
     guest.deadline = std::time::Instant::now() + Duration::from_secs(90);
@@ -174,6 +186,8 @@ pub fn test(disk: &Path) -> Result<()> {
     test_launcher(&mut guest, disk)?;
     guest.deadline = std::time::Instant::now() + Duration::from_secs(65);
     test_responsive_notes(&mut guest, disk)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(85);
+    test_terminal(&mut guest, disk)?;
     type_line(&mut guest, "halt")?;
     guest.exit(59)?;
     check_clients(&clients, &isolated, &layout)?;
@@ -941,6 +955,7 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
     ))
     .ok_or("invalid desktop geometry")?;
     model.enable_notes();
+    model.enable_terminal();
     let center = |rect: Rect| {
         (
             (rect.x + rect.width / 2) as i64,
@@ -1145,6 +1160,7 @@ fn test_responsive_notes(guest: &mut Guest, disk: &Path) -> Result<()> {
     ))
     .ok_or("invalid desktop geometry")?;
     geometry.enable_notes();
+    geometry.enable_terminal();
     let center = |rect: Rect| {
         (
             (rect.x + rect.width / 2) as i64,
@@ -1317,6 +1333,175 @@ fn test_responsive_notes(guest: &mut Guest, disk: &Path) -> Result<()> {
     println!(
         "Desktop Notes resize: viewport reflow, caret, focus and pointer coordinates verified."
     );
+    Ok(())
+}
+
+fn terminal_disk(path: &Path) -> Result<()> {
+    vfs_disk::create(path, vfs_disk::Format::Raw)?;
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut volume = Volume::open(storage::DiskFile(file))
+        .map_err(|error| format!("open terminal fixture: {error:?}"))?;
+    let id = volume
+        .create(0, "readme.txt", Kind::File)
+        .map_err(|error| format!("create terminal fixture: {error:?}"))?;
+    volume
+        .write_at(id, 0, b"mounted file\nsecond row\n")
+        .map_err(|error| format!("write terminal fixture: {error:?}"))?;
+    Ok(())
+}
+
+fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
+    type_line(guest, "run desktop")?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 11)?;
+    let (_, session) = trace
+        .rsplit_once("Starting desktop.")
+        .ok_or("missing desktop run")?;
+    let layout = parse_layout(session)?;
+    let scale = layout.title / 12;
+    let (width, height) = layout.screen;
+    let mut model = Desktop::new(desktop::geometry(
+        width as usize,
+        height as usize,
+        scale as usize,
+    ))
+    .ok_or("invalid desktop geometry")?;
+    model.enable_notes();
+    model.enable_terminal();
+    let center = |rect: Rect| {
+        (
+            (rect.x + rect.width / 2) as i64,
+            (rect.y + rect.height / 2) as i64,
+        )
+    };
+    let mut cursor = layout.cursor;
+    let slot = model.window(2).frame;
+    let origin = (slot.x as i64 + scale, slot.y as i64 + layout.title);
+    wait_for(guest, "Desktop: window 2 frame 1\r\n")?;
+    click_at(guest, &mut cursor, center(model.launcher_button()))?;
+    wait_for(guest, "Desktop: launcher opened\r\n")?;
+    click_at(
+        guest,
+        &mut cursor,
+        center(model.launcher_item(App::Terminal)),
+    )?;
+    wait_for(guest, "Desktop: window 3 opened\r\n")?;
+    wait_for(guest, "Task spawn: id=4 executable=0 ")?;
+    wait_for(guest, "Desktop: window 3 frame 1\r\n")?;
+    guest.keys(&["e", "c", "h", "o", "spc", "a", "b", "d", "left", "c", "ret"])?;
+    settle(guest)?;
+    let edited = disk.with_extension("desktop-terminal-edit.ppm");
+    capture(guest, &edited)?;
+    check_terminal_row(&edited, origin, scale, 1, b"nova> echo abcd")?;
+    check_terminal_row(&edited, origin, scale, 2, b"abcd")?;
+
+    for command in ["clear", "cd /data", "pwd", "ls", "cat readme.txt"] {
+        type_line(guest, command)?;
+    }
+    settle(guest)?;
+    let files = disk.with_extension("desktop-terminal-files.ppm");
+    capture(guest, &files)?;
+    check_terminal_row(&files, origin, scale, 2, b"/data")?;
+    check_terminal_row(&files, origin, scale, 4, b"system")?;
+    check_terminal_row(&files, origin, scale, 5, b"readme.txt")?;
+    check_terminal_row(&files, origin, scale, 7, b"mounted file")?;
+    check_terminal_row(&files, origin, scale, 8, b"second row")?;
+
+    let right = slot.x as i64 + slot.width as i64 - 2;
+    let grip = |height| (right, slot.y as i64 + height - 2);
+    let resize = |guest: &mut Guest, cursor: &mut (i64, i64), from, to| -> Result<()> {
+        move_to(guest, cursor, grip(from))?;
+        guest.send(b"mouse_button 1\n")?;
+        move_to(guest, cursor, grip(to))?;
+        guest.send(b"mouse_button 0\n")?;
+        wait_for(
+            guest,
+            &format!("Desktop: window 3 resized to {}x{to}\r\n", slot.width),
+        )?;
+        wait_for(
+            guest,
+            &format!(
+                "Desktop: window 3 surface {}x{}\r\n",
+                slot.width as i64 / scale - 2,
+                (to - layout.title) / scale - 1,
+            ),
+        )?;
+        Ok(())
+    };
+    let short = 60 * scale;
+    resize(guest, &mut cursor, slot.height as i64, short)?;
+    guest.keys(&["up"])?;
+    move_to(guest, &mut cursor, (20, 20))?;
+    settle(guest)?;
+    let scrolled = disk.with_extension("desktop-terminal-scrollback.ppm");
+    capture(guest, &scrolled)?;
+    check_terminal_row(&scrolled, origin, scale, 0, b"readme.txt")?;
+    resize(guest, &mut cursor, short, slot.height as i64)?;
+
+    click_at(
+        guest,
+        &mut cursor,
+        center(model.control(2, Control::Minimize)),
+    )?;
+    wait_for(guest, "Desktop: window 3 minimized\r\n")?;
+    guest.keys(&["h"])?;
+    click_at(guest, &mut cursor, center(model.task_button(2)))?;
+    wait_for(guest, "Desktop: window 3 restored\r\n")?;
+    settle(guest)?;
+    let restored = disk.with_extension("desktop-terminal-restored.ppm");
+    capture(guest, &restored)?;
+    check_terminal_row(&restored, origin, scale, 7, b"mounted file")?;
+    let note = layout.second;
+    check(
+        &restored,
+        &[(
+            (note.0 + 5 * scale, note.1 + layout.title + 16 * scale),
+            CLIENT_TEXT[1],
+            "the key sent to Notes while Terminal was minimized",
+        )],
+    )?;
+
+    click_at(guest, &mut cursor, center(model.control(2, Control::Close)))?;
+    wait_for(guest, "Desktop: window 3 closed\r\n")?;
+    wait_for(guest, "Desktop client collected: id=4")?;
+    guest.keys(&["esc"])?;
+    guest.prompt(9)?;
+    println!("Desktop Terminal: edited input, mounted VFS output and window lifetime verified.");
+    Ok(())
+}
+
+fn check_terminal_row(
+    path: &Path,
+    (left, top): (i64, i64),
+    scale: i64,
+    row: i64,
+    expected: &[u8],
+) -> Result<()> {
+    let (width, _, pixels) = release::read_screen(path)?;
+    let start = (left + 4 * scale, top + (4 + row * 9) * scale);
+    for (index, &byte) in expected.iter().enumerate() {
+        for (y, mask) in glyph(byte).into_iter().enumerate() {
+            for x in 0..5 {
+                let point = (
+                    start.0 + (index as i64 * 6 + x) * scale,
+                    start.1 + y as i64 * scale,
+                );
+                let lit = mask & (1 << (4 - x)) != 0;
+                let expected_pixel = if lit { BODY } else { CONSOLE };
+                if release::screen_pixel(width, &pixels, point.0 as usize, point.1 as usize)
+                    != expected_pixel
+                {
+                    return Err(format!(
+                        "terminal row {row} does not show {:?} at {},{}. See {}",
+                        String::from_utf8_lossy(expected),
+                        point.0,
+                        point.1,
+                        path.display()
+                    )
+                    .into());
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1585,6 +1770,7 @@ fn type_line(guest: &mut Guest, text: &str) -> Result<()> {
             ' ' => "spc".to_owned(),
             '-' => "minus".to_owned(),
             '.' => "dot".to_owned(),
+            '/' => "slash".to_owned(),
             other => other.to_string(),
         })
         .collect();

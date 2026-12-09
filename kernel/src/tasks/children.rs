@@ -118,6 +118,7 @@ pub(super) enum Access {
     Tcp,
     Repository,
     Display,
+    DesktopTerminal,
 }
 
 impl State {
@@ -198,6 +199,16 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
                     TASK_SPAWN_DISPLAY => Access::Display,
                     _ => Access::Ordinary,
                 },
+            },
+        ),
+        nova_abi::user::TASK_DESKTOP_SPAWN_TERMINAL => spawn(
+            &mut serial,
+            caller_root,
+            0,
+            SpawnPayload::Arguments {
+                address: 0,
+                length: 0,
+                access: Access::DesktopTerminal,
             },
         ),
         TASK_SPAWN_DISK | TASK_SPAWN_PACKAGE => spawn(
@@ -423,6 +434,18 @@ pub(super) fn check_file_access(index: usize, writing: bool) -> Result<(), u64> 
         .then_some(())
         .ok_or(TASK_DENIED)
     })
+}
+
+/// The current Desktop program's explicitly granted terminal task.
+pub(super) fn can_read_desktop_vfs(runtime: &super::Runtime, index: usize) -> bool {
+    runtime.program == Program::Desktop
+        && matches!(
+            child_state(runtime, index),
+            Some(State::Running {
+                access: Access::DesktopTerminal,
+                ..
+            })
+        )
 }
 
 /// Allow a running shell child spawned with the display grant, or the
@@ -752,10 +775,16 @@ fn spawn(
                 ..
             }
         );
+        let terminal = matches!(
+            payload,
+            SpawnPayload::Arguments {
+                access: Access::DesktopTerminal,
+                ..
+            }
+        );
         let allowed = match runtime.program {
-            Program::Shell => true,
-            // The desktop server starts clients from its own image.
-            Program::Desktop => arguments,
+            Program::Shell => !terminal,
+            Program::Desktop => arguments || (terminal && executable == 0),
             // The domain supervisor starts tenants from its own image.
             Program::Domains | Program::Tenants => arguments,
             _ => matches!(payload, SpawnPayload::Legacy(_)),
@@ -894,17 +923,24 @@ fn spawn(
                 programs.hello.as_ref().expect("validated child ELF")
             };
             let initial_stack = if let SpawnPayload::Arguments {
-                address, length, ..
+                address,
+                length,
+                access,
             } = payload
             {
-                let length = usize::try_from(length).map_err(|_| TASK_BAD_ARGUMENT)?;
                 let mut line = [0; MAX_ARGUMENT_BYTES];
-                let bytes = line.get_mut(..length).ok_or(TASK_BAD_ARGUMENT)?;
-                runtime
-                    .tasks
-                    .space_mut(PARENT_SLOT)
-                    .expect("argument caller must be live")
-                    .read_argument_line(&mut programs.window, address, bytes)?;
+                let bytes = if access == Access::DesktopTerminal {
+                    nova_abi::user::DESKTOP_TERMINAL_MODE.as_bytes()
+                } else {
+                    let length = usize::try_from(length).map_err(|_| TASK_BAD_ARGUMENT)?;
+                    let bytes = line.get_mut(..length).ok_or(TASK_BAD_ARGUMENT)?;
+                    runtime
+                        .tasks
+                        .space_mut(PARENT_SLOT)
+                        .expect("argument caller must be live")
+                        .read_argument_line(&mut programs.window, address, bytes)?;
+                    bytes
+                };
                 let (_, name) = file.expect("argument launch requires a catalog name");
                 Some(InitialStack::build(name, bytes).ok_or(TASK_BAD_ARGUMENT)?)
             } else {

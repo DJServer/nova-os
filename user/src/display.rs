@@ -203,6 +203,11 @@ pub fn spawn_client(arguments: &str) -> Result<u64, u64> {
     spawn(0, arguments)
 }
 
+/// Start a built-in Terminal with its read-only VFS access.
+pub fn spawn_terminal() -> Result<u64, u64> {
+    reply(control(user::TASK_DESKTOP_SPAWN_TERMINAL, 0, 0, 0))
+}
+
 /// Return the RAM filesystem catalog index of the executable `name`. Catalog
 /// entries start at index 1.
 pub fn find_executable(name: &str) -> Option<u64> {

@@ -119,6 +119,7 @@ impl Window {
 pub enum App {
     Demo,
     Notes,
+    Terminal,
 }
 
 impl App {
@@ -126,6 +127,7 @@ impl App {
         match self {
             Self::Demo => b"DEMO",
             Self::Notes => b"NOTES",
+            Self::Terminal => b"TERMINAL",
         }
     }
 }
@@ -237,6 +239,7 @@ pub struct Desktop {
     cursor: (usize, usize),
     windows: [Window; WINDOWS],
     notes_available: bool,
+    terminal_available: bool,
     launcher_open: bool,
     /// Window indices from back to front. The front window has focus.
     order: [usize; WINDOWS],
@@ -274,6 +277,7 @@ impl Desktop {
                 window
             }),
             notes_available: false,
+            terminal_available: false,
             launcher_open: false,
             order: core::array::from_fn(|index| index),
             drag: None,
@@ -298,6 +302,10 @@ impl Desktop {
     pub fn enable_notes(&mut self) {
         self.notes_available = true;
         self.windows[1].application = App::Notes;
+    }
+
+    pub fn enable_terminal(&mut self) {
+        self.terminal_available = true;
     }
 
     /// Open window indices from back to front, including minimized windows.
@@ -342,6 +350,7 @@ impl Desktop {
         match app {
             App::Demo => [b"WINDOW 1", b"WINDOW 2", b"WINDOW 3"][index],
             App::Notes => [b"NOTES 1".as_slice(), b"NOTES", b"NOTES 2"][index],
+            App::Terminal => app.label(),
         }
     }
 
@@ -386,10 +395,11 @@ impl Desktop {
     }
 
     fn applications(&self) -> &'static [App] {
-        if self.notes_available {
-            &[App::Demo, App::Notes]
-        } else {
-            &[App::Demo]
+        match (self.notes_available, self.terminal_available) {
+            (true, true) => &[App::Demo, App::Notes, App::Terminal],
+            (true, false) => &[App::Demo, App::Notes],
+            (false, true) => &[App::Demo, App::Terminal],
+            (false, false) => &[App::Demo],
         }
     }
 
@@ -410,6 +420,7 @@ impl Desktop {
         let item = match app {
             App::Demo => 0,
             App::Notes => 1,
+            App::Terminal => 1 + usize::from(self.notes_available),
         };
         let panel = self.launcher_bounds();
         let height = self.geometry.title;
@@ -1027,7 +1038,7 @@ impl SurfaceGrab {
 #[derive(Clone, Copy)]
 pub enum Content<'a> {
     Raster(&'a dyn Image),
-    Rectangles(Frame, &'a [AtomicU32; PAYLOAD_WORDS]),
+    Commands(Frame, &'a [AtomicU32; PAYLOAD_WORDS]),
 }
 
 /// Like [`render`], but show a client surface in the body of each window
@@ -1048,7 +1059,7 @@ pub fn render_with(
     canvas.fill_rect(area.x, area.y, area.width, area.height, colors::DESK);
     for index in desktop.order() {
         if desktop.visible(index) && !desktop.window(index).frame.intersect(area).is_empty() {
-            render_window(&mut canvas, desktop, index, scale, surfaces[index]);
+            render_window(&mut canvas, desktop, index, scale, surfaces[index], area);
         }
     }
     if !desktop.taskbar().intersect(area).is_empty() {
@@ -1076,6 +1087,7 @@ fn render_window(
     index: usize,
     scale: usize,
     surface: Option<Content<'_>>,
+    damage: Rect,
 ) {
     let window = desktop.window(index);
     let Rect {
@@ -1126,11 +1138,11 @@ fn render_window(
         render_control(canvas, desktop, index, control, scale);
     }
     let body = body(window.frame, title, scale);
-    let mut clip = Clip::new(canvas, body);
+    let mut clip = Clip::new(canvas, body.intersect(damage));
     match surface {
         Some(Content::Raster(image)) => render_image(&mut clip, image, body.x, body.y, scale),
-        Some(Content::Rectangles(frame, words)) => {
-            frame.paint_rectangles(words, &mut clip, body.x, body.y, scale);
+        Some(Content::Commands(frame, words)) => {
+            frame.paint_commands(words, &mut clip, body.x, body.y, scale);
         }
         None => {
             let text = window.text();
