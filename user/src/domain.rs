@@ -223,6 +223,12 @@ pub fn receive(handle: u64) -> Result<u64, u64> {
     result(control(user::TASK_MAILBOX_RECEIVE, handle, 0, 0)).map(|(value, _)| value)
 }
 
+/// Take the pending value of the mailbox `handle`, waiting while it is
+/// empty (ADR 0114).
+pub fn wait_receive(handle: u64) -> Result<u64, u64> {
+    result(control(user::TASK_MAILBOX_WAIT, handle, 0, 0)).map(|(value, _)| value)
+}
+
 /// Destroy the mailbox `handle` and revoke its grants.
 pub fn destroy_mailbox(handle: u64) -> Result<(), u64> {
     result(control(user::TASK_MAILBOX_DESTROY, handle, 0, 0)).map(|_| ())

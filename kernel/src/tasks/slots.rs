@@ -19,6 +19,12 @@
 //! records keep each loan, take a lent task back before its address space
 //! changes or it is taken to run, and queue it again when the AP returns
 //! it (ADR 0112).
+//!
+//! A task may wait on a tenant mailbox. A waiting task is neither runnable
+//! nor lent: its record keeps its context parked until a send or the
+//! mailbox's end answers the wait, which queues it again. A task that waits
+//! from a lent slice stays lent until its AP returns it, and an answer that
+//! arrives first waits in the record (ADR 0114).
 
 use nova_abi::{
     objects::MAX_TASKS as MAX_SLOTS,
@@ -41,9 +47,10 @@ use nova_abi::{
 pub(super) struct Task {
     /// The address space while the task is live.
     pub(super) space: Option<TaskAddressSpace>,
-    /// The saved context of a task that waits to be scheduled. Its slot is
-    /// queued exactly while this holds a context.
-    runnable: Option<x86::UserContext>,
+    /// The saved context of a task that no CPU runs: one that waits to be
+    /// scheduled, whose slot is queued exactly while it is not parked, or
+    /// one parked on a mailbox.
+    saved: Option<x86::UserContext>,
     /// The AP that runs the task's user time while it is lent. A lent task
     /// is neither runnable nor current, and its address space does not
     /// change (ADR 0112).
@@ -51,6 +58,15 @@ pub(super) struct Task {
     /// The task came back from an AP with a system call or fault to execute
     /// on the BSP, and is not lent again until the BSP took it (ADR 0113).
     restart: bool,
+    /// The tenant mailbox entry the task waits on, until a send or the
+    /// mailbox's end answers the wait (ADR 0114).
+    waiting: Option<usize>,
+    /// The status and value that answered the wait of a task that was still
+    /// lent, for its AP's return to deliver.
+    answer: Option<(u64, u64)>,
+    /// The saved context belongs to a task that waits on a mailbox, and its
+    /// slot is not queued. A record has room for one saved context only.
+    parked: bool,
     /// The task's state as a child of the program's first task.
     #[cfg(feature = "serial-console")]
     pub(super) child: super::children::State,
@@ -63,9 +79,12 @@ impl Task {
     pub(super) const fn new() -> Self {
         Self {
             space: None,
-            runnable: None,
+            saved: None,
             lent: None,
             restart: false,
+            waiting: None,
+            answer: None,
+            parked: false,
             #[cfg(feature = "serial-console")]
             child: super::children::State::Empty,
             #[cfg(feature = "serial-console")]
@@ -73,12 +92,20 @@ impl Task {
         }
     }
 
+    /// Whether the task waits to be scheduled.
+    fn is_runnable(&self) -> bool {
+        self.saved.is_some() && !self.parked
+    }
+
     /// Whether nothing remains in the record.
     #[cfg(feature = "serial-console")]
     fn is_empty(&self) -> bool {
         self.space.is_none()
-            && self.runnable.is_none()
+            && self.saved.is_none()
             && self.lent.is_none()
+            && self.waiting.is_none()
+            && self.answer.is_none()
+            && !self.parked
             && matches!(self.child, super::children::State::Empty)
             && self.charge.is_empty()
     }
@@ -203,16 +230,16 @@ impl Tasks {
 
     /// Whether slot `slot` holds a saved context waiting to run.
     pub(super) fn is_runnable(&self, slot: usize) -> bool {
-        self.task(slot).runnable.is_some()
+        self.task(slot).is_runnable()
     }
 
     /// Save `context` for slot `slot` and queue the slot at the tail of the
     /// BSP's run queue. The slot must not be runnable already.
     pub(super) fn set_runnable(&mut self, slot: usize, context: x86::UserContext) {
         let record = self.task_mut(slot);
-        assert!(record.runnable.is_none(), "task already runnable");
+        assert!(record.saved.is_none(), "task already runnable or parked");
         assert!(record.lent.is_none(), "a lent task was made runnable");
-        record.runnable = Some(context);
+        record.saved = Some(context);
         READY.push(super::BOOTSTRAP_CPU_SLOT, slot);
     }
 
@@ -225,7 +252,11 @@ impl Tasks {
         }
         let task = self.get_mut(slot)?;
         task.restart = false;
-        let context = task.runnable.take();
+        // A parked task waits and is not queued.
+        if task.parked {
+            return None;
+        }
+        let context = task.saved.take();
         assert_eq!(
             READY.remove(slot).is_some(),
             context.is_some(),
@@ -247,7 +278,7 @@ impl Tasks {
         let slot = READY.pop(super::BOOTSTRAP_CPU_SLOT)?;
         let context = self
             .task_mut(slot)
-            .runnable
+            .saved
             .take()
             .expect("a queued task must be runnable");
         Some((slot, context))
@@ -313,7 +344,8 @@ impl Tasks {
     }
 
     /// Take back the task lent to AP `cpu`, waiting for its slice to end.
-    fn recall_from(&mut self, cpu: usize) -> (usize, x86::UserContext) {
+    /// A waiting task's context stays parked in its record instead.
+    fn recall_from(&mut self, cpu: usize) -> (usize, Option<x86::UserContext>) {
         let expected = self.loans[cpu].take().expect("no task lent to the AP");
         // SAFETY: The caller holds the kernel lock and lent the task.
         let returned = unsafe { loans::recall(cpu) };
@@ -322,23 +354,121 @@ impl Tasks {
         let task = self.task_mut(slot);
         task.lent = None;
         task.restart = returned.restart;
-        (slot, returned.context)
+        (slot, self.returned(slot, returned.context))
     }
 
-    /// Take back slot `slot` if it is lent, with its saved context.
+    /// Take back slot `slot` if it is lent, with its saved context, unless
+    /// it waits on a mailbox.
     fn recall(&mut self, slot: usize) -> Option<x86::UserContext> {
         let cpu = self.get(slot)?.lent?;
-        Some(self.recall_from(usize::from(cpu)).1)
+        self.recall_from(usize::from(cpu)).1
     }
 
-    /// Take back any lent task, for a BSP that has no runnable task but
-    /// still has live ones.
+    /// Take back lent tasks until one that does not wait comes back, for a
+    /// BSP that has no runnable task but still has live ones.
     pub(super) fn recall_any(&mut self) -> Option<(usize, x86::UserContext)> {
-        let cpu = self.loans.iter().position(Option::is_some)?;
-        let (slot, context) = self.recall_from(cpu);
-        // The BSP runs it now.
-        self.task_mut(slot).restart = false;
-        Some((slot, context))
+        loop {
+            let cpu = self.loans.iter().position(Option::is_some)?;
+            if let (slot, Some(context)) = self.recall_from(cpu) {
+                // The BSP runs it now.
+                self.task_mut(slot).restart = false;
+                return Some((slot, context));
+            }
+        }
+    }
+
+    /// The context with which task `slot`, which its AP just returned, goes
+    /// on: with the answer of its wait if one arrived. Return `None` and
+    /// park the context if the task still waits.
+    fn returned(&mut self, slot: usize, mut context: x86::UserContext) -> Option<x86::UserContext> {
+        let task = self.task_mut(slot);
+        if let Some((status, value)) = task.answer.take() {
+            context.set_status(status);
+            context.set_value(value);
+            return Some(context);
+        }
+        if task.waiting.is_some() {
+            task.saved = Some(context);
+            task.parked = true;
+            return None;
+        }
+        Some(context)
+    }
+
+    #[cfg(feature = "serial-console")]
+    /// Record that task `slot`, which a CPU runs, waits on mailbox entry
+    /// `entry` (ADR 0114).
+    pub(super) fn wait_on(&mut self, slot: usize, entry: usize) {
+        let task = self.task_mut(slot);
+        assert!(
+            task.waiting.is_none() && task.answer.is_none() && !task.parked && task.saved.is_none(),
+            "a running task already waits"
+        );
+        task.waiting = Some(entry);
+    }
+
+    #[cfg(feature = "serial-console")]
+    /// Park the context of task `slot`, which waits and which the BSP stops
+    /// running.
+    pub(super) fn park(&mut self, slot: usize, context: x86::UserContext) {
+        let task = self.task_mut(slot);
+        assert!(
+            task.waiting.is_some() && task.lent.is_none() && task.saved.is_none(),
+            "parked a task that does not wait"
+        );
+        task.saved = Some(context);
+        task.parked = true;
+    }
+
+    #[cfg(feature = "serial-console")]
+    /// Answer the wait of task `slot` on mailbox entry `entry` with `status`
+    /// and `value`. A parked task is queued again; a lent one keeps the
+    /// answer until its AP returns it.
+    pub(super) fn answer(&mut self, slot: usize, entry: usize, status: u64, value: u64) {
+        let task = self.task_mut(slot);
+        assert_eq!(
+            task.waiting.take(),
+            Some(entry),
+            "answered a task that does not wait"
+        );
+        if task.parked {
+            task.parked = false;
+            let mut context = task.saved.take().expect("a parked task has a context");
+            context.set_status(status);
+            context.set_value(value);
+            self.set_runnable(slot, context);
+        } else {
+            assert!(
+                task.lent.is_some(),
+                "a waiting task is neither parked nor lent"
+            );
+            task.answer = Some((status, value));
+        }
+    }
+
+    #[cfg(feature = "serial-console")]
+    /// End the wait of task `slot`, which retires and no CPU runs, and
+    /// return the mailbox entry it waited on.
+    pub(super) fn cancel_wait(&mut self, slot: usize) -> Option<usize> {
+        let task = self.task_mut(slot);
+        assert!(task.lent.is_none(), "cancelled the wait of a lent task");
+        if task.parked {
+            task.parked = false;
+            task.saved = None;
+        }
+        task.answer = None;
+        task.waiting.take()
+    }
+
+    #[cfg(feature = "serial-console")]
+    /// The parked task with the lowest slot and the mailbox entry it waits
+    /// on.
+    pub(super) fn first_parked(&self) -> Option<(usize, usize)> {
+        self.slots().find_map(|slot| {
+            let task = self.task(slot);
+            task.parked
+                .then(|| (slot, task.waiting.expect("a parked task waits")))
+        })
     }
 
     /// Queue the task that AP `cpu` returned after its slice, unless the
@@ -356,7 +486,9 @@ impl Tasks {
         let task = self.task_mut(slot);
         task.lent = None;
         task.restart = returned.restart;
-        self.set_runnable(slot, returned.context);
+        if let Some(context) = self.returned(slot, returned.context) {
+            self.set_runnable(slot, context);
+        }
         if again && self.lendable() {
             self.lend_to(cpu);
         }
@@ -386,20 +518,26 @@ impl Tasks {
         for slot in self.slots() {
             let task = self.task(slot);
             if let Some(cpu) = task.lent
-                && (task.runnable.is_some()
+                && (task.saved.is_some()
                     || task.space.is_none()
                     || self.loans[usize::from(cpu)] != Some(slot as u16))
             {
                 return Err("a lent task is runnable, retired or unrecorded");
             }
-            if task.runnable.is_some() != READY.queue_of(slot).is_some() {
+            if task.is_runnable() != READY.queue_of(slot).is_some() {
                 return Err("a slot is runnable but not queued, or the reverse");
             }
-            if task.runnable.is_some() && task.space.is_none() {
-                return Err("a retired slot is runnable");
+            if task.saved.is_some() && task.space.is_none() {
+                return Err("a retired slot is runnable or parked");
+            }
+            if task.parked && (task.waiting.is_none() || task.saved.is_none()) {
+                return Err("a parked task does not wait or has no context");
+            }
+            if task.answer.is_some() && (task.waiting.is_some() || task.lent.is_none()) {
+                return Err("a delivered answer waits for no lent task");
             }
             live += usize::from(task.space.is_some());
-            runnable += usize::from(task.runnable.is_some());
+            runnable += usize::from(task.is_runnable());
         }
         if READY.len(super::BOOTSTRAP_CPU_SLOT) != runnable {
             return Err("the run queue length differs from the runnable slots");

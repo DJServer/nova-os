@@ -44,20 +44,22 @@ pub fn test(disk: &Path) -> Result<()> {
     // The supervisor and its 64 tenants are live at once.
     let snapshots = super::four_cpus(super::verify_runtime_lock(&trace, TENANTS as u64 + 1), &log)?;
     let loans = super::four_cpus(super::verify_loans(&trace), &log)?;
-    // The tenants' receives and yields need only the runtime, so their APs
-    // serve most of them (ADR 0113).
-    if loans.served <= loans.calls {
+    // The tenants' mailbox calls and yields need only the runtime, so their
+    // APs serve most of them (ADR 0113), and the tenants wait on their
+    // mailboxes from their APs (ADR 0114).
+    if loans.served <= loans.calls || loans.waited == 0 {
         return Err(format!(
-            "four CPUs: APs served {} tenant calls and restarted {} on the BSP. See {}",
+            "four CPUs: APs served {} tenant calls, {} of them waits, and restarted {} on the BSP. See {}",
             loans.served,
+            loans.waited,
             loans.calls,
             log.display()
         )
         .into());
     }
     println!(
-        "Tenants: an AP checked {snapshots} runtime snapshots and APs ran {} tenant slices and served {} calls on four CPUs.",
-        loans.slices, loans.served
+        "Tenants: an AP checked {snapshots} runtime snapshots and APs ran {} tenant slices and served {} calls, {} of them mailbox waits, on four CPUs.",
+        loans.slices, loans.served, loans.waited
     );
     guest.send(b"halt\r")?;
     guest.exit(59)?;

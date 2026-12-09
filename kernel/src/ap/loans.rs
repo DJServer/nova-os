@@ -103,6 +103,7 @@ static CANCELLED: AtomicU64 = AtomicU64::new(0);
 static SERVED: AtomicU64 = AtomicU64::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static YIELDED: AtomicU64 = AtomicU64::new(0);
+static WAITED: AtomicU64 = AtomicU64::new(0);
 static CPUS: AtomicCpuMask = AtomicCpuMask::new();
 
 /// Lend tasks to APs from now on. The BSP calls this once, after the AP
@@ -115,6 +116,7 @@ pub(crate) fn enable() {
 pub(crate) fn reset() {
     for counter in [
         &SLICES, &CALLS, &FAULTS, &PREEMPTED, &RECALLED, &CANCELLED, &SERVED, &DEFERRED, &YIELDED,
+        &WAITED,
     ] {
         counter.store(0, Ordering::Relaxed);
     }
@@ -350,8 +352,12 @@ pub(super) unsafe fn suspend(
     let rip = context.instruction_pointer();
     let restart = match vector {
         // The AP completed the call, which ended the slice.
-        _ if call == Call::Ended => {
+        _ if call == Call::Yielded => {
             YIELDED.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        _ if call == Call::Waited => {
+            WAITED.fetch_add(1, Ordering::Relaxed);
             false
         }
         nova_abi::user::EXIT_VECTOR..=nova_abi::user::TASK_CONTROL_VECTOR => {
@@ -396,8 +402,10 @@ pub(super) enum Call {
     Restart,
     /// Served, and the slice goes on.
     Resume,
-    /// Served, and it ends the slice.
-    Ended,
+    /// A served yield, which ends the slice.
+    Yielded,
+    /// A served mailbox wait, which ends the slice (ADR 0114).
+    Waited,
 }
 
 /// Serve the system call that just entered ring zero from the lent slice,
@@ -429,9 +437,13 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
         || unsafe { x86::switch_root(root) },
     );
     match served {
-        Some(ended) => {
+        Some(served) => {
             SERVED.fetch_add(1, Ordering::Relaxed);
-            if ended { Call::Ended } else { Call::Resume }
+            match served {
+                crate::tasks::Served::Resume => Call::Resume,
+                crate::tasks::Served::Yield => Call::Yielded,
+                crate::tasks::Served::Wait => Call::Waited,
+            }
         }
         None => {
             if loan.wanted.load(Ordering::Relaxed) {
@@ -485,6 +497,7 @@ pub(crate) struct Counts {
     pub served: u64,
     pub deferred: u64,
     pub yielded: u64,
+    pub waited: u64,
 }
 
 #[cfg(feature = "serial-console")]
@@ -500,5 +513,6 @@ pub(crate) fn counts() -> Option<Counts> {
         served: SERVED.load(Ordering::Relaxed),
         deferred: DEFERRED.load(Ordering::Relaxed),
         yielded: YIELDED.load(Ordering::Relaxed),
+        waited: WAITED.load(Ordering::Relaxed),
     })
 }

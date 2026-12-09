@@ -56,8 +56,8 @@ pub fn test(disk: &Path) -> Result<()> {
         .into());
     }
     println!(
-        "Domains: APs ran {} slices of ordinary tasks, {} preempted, and served {} calls on four CPUs.",
-        loans.slices, loans.preempted, loans.served
+        "Domains: APs ran {} slices of ordinary tasks, {} preempted, and served {} calls, {} of them mailbox waits, on four CPUs.",
+        loans.slices, loans.preempted, loans.served, loans.waited
     );
     super::four_cpus(super::verify_runtime_lock(&trace, 2), &log)?;
     guest.send(b"halt\r")?;
@@ -303,6 +303,25 @@ fn verify(trace: &str) -> Result<()> {
         .collect();
     let exchanged: Vec<&str> = exchanged.iter().map(String::as_str).collect();
     in_order(relay, &exchanged)?;
+    // The relay's last wait parks it, after which a wait no task can answer
+    // ends empty and destroying the request mailbox ends the relay's wait
+    // (ADR 0114).
+    in_order(
+        relay,
+        &[
+            "Mailbox send: handle=7 value=108\n",
+            "Mailbox wait: handle=6\n",
+            "Mailbox wait: handle=8 empty\n",
+            "Mailbox destroy: handle=6 revoked=1\n",
+            "Mailbox wait: handle=6 ended\n",
+            "Mailbox destroy: handle=8 revoked=0\n",
+        ],
+    )?;
+    if !trace.contains(
+        "\nDomains: a wait no task could answer ended empty, and destroying a mailbox ended the relay's wait.\r\n",
+    ) {
+        return Err("the relay's waits did not end as expected".into());
+    }
     if trace.matches("Task cancel: ").count() != 10 {
         return Err("teardown cancelled the wrong number of tasks".into());
     }

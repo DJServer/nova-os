@@ -489,10 +489,11 @@ pub(crate) fn four_cpus<T>(result: Result<T>, log: &Path) -> Result<T> {
 /// a system call or fault that restarts on the BSP, or at a preemption, and
 /// the APs returned or the BSP took back every lent task. Returns the slices
 /// and the preempted ones.
-/// The AP loan report of ADRs 0112 and 0113.
+/// The AP loan report of ADRs 0112, 0113 and 0114.
 pub(crate) struct Loans {
     pub slices: u64,
     pub served: u64,
+    pub waited: u64,
     pub calls: u64,
     pub preempted: u64,
 }
@@ -506,7 +507,7 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         .collect::<std::result::Result<_, _>>()?;
     let number = |index: usize| numbers.get(index).copied().unwrap_or(0);
     let expected = format!(
-        "{} slices of ordinary tasks ran on {} APs; the APs served {} system calls, and {} slices ended at a served yield; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered.",
+        "{} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered.",
         number(0),
         number(1),
         number(2),
@@ -517,12 +518,14 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         number(7),
         number(8),
         number(9),
+        number(10),
     );
     let [
         slices,
         cpus,
         served,
         yielded,
+        waited,
         calls,
         faults,
         deferred,
@@ -533,20 +536,21 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
     else {
         return Err(format!("unexpected AP loan summary: {summary:?}").into());
     };
-    // Every slice ends once: at a served yield, an unserved call, a fault
-    // or an interrupt.
+    // Every slice ends once: at a served yield or mailbox wait, an unserved
+    // call, a fault or an interrupt.
     if summary != expected
         || slices == 0
         || cpus == 0
-        || yielded > served
+        || yielded + waited > served
         || deferred > calls
-        || yielded + calls + faults + preempted != slices
+        || yielded + waited + calls + faults + preempted != slices
     {
         return Err(format!("unexpected AP loan summary: {summary:?}").into());
     }
     Ok(Loans {
         slices,
         served,
+        waited,
         calls,
         preempted,
     })

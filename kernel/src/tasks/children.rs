@@ -1259,9 +1259,17 @@ fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait
                     detailed,
                     context: *context,
                 });
-                let (root, next) = runtime
-                    .take_runnable(slot)
-                    .expect("child must be runnable while the parent is executing");
+                // The child runs next, unless it waits on a mailbox; then
+                // any task that can run does (ADR 0114).
+                let (root, next) = match runtime.take_runnable(slot) {
+                    Some(next) => next,
+                    None => {
+                        let (_, root, next) = runtime
+                            .take_any()
+                            .expect("a live child runs or its wait is answered");
+                        (root, next)
+                    }
+                };
                 Ok(Wait::Switch(root, next))
             }
             State::Pending { .. } => Err(TASK_BUSY),

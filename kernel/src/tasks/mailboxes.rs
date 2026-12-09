@@ -8,6 +8,11 @@
 //! its creator destroys it or retires, or when its domain is destroyed.
 //! See ADR 0104.
 //!
+//! A task with the receive right may wait on an empty mailbox. A send then
+//! hands its value to the waiter instead of the mailbox, and the mailbox's
+//! end answers the wait with not found. The waiter's record keeps it off
+//! the run queues meanwhile (ADR 0114).
+//!
 //! Each record lives in its own page of kernel object memory. The BSP owns
 //! the records as part of the runtime and changes them only in task gates
 //! with interrupts masked.
@@ -20,14 +25,14 @@ use nova_abi::{
     user::{
         MAILBOX_RECEIVE, MAILBOX_SEND, TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_EMPTY,
         TASK_MAILBOX_CREATE, TASK_MAILBOX_DESTROY, TASK_MAILBOX_GRANT, TASK_MAILBOX_RECEIVE,
-        TASK_MAILBOX_SEND, TASK_NOT_FOUND, TASK_OK,
+        TASK_MAILBOX_SEND, TASK_MAILBOX_WAIT, TASK_NOT_FOUND, TASK_OK,
     },
 };
 use nova_hal::{Serial, x86};
 
 use super::{
-    Programs, Runtime, children, domains, enter_bootstrap_root, switch_tracked_root, with_runtime,
-    with_runtime_mut,
+    Programs, Runtime, children, domains, enter_bootstrap_root, switch_tracked_root,
+    switch_user_frame, with_runtime, with_runtime_mut,
 };
 use crate::paging;
 
@@ -60,6 +65,8 @@ struct Mailbox {
     /// The domain slot charged for the mailbox and its record.
     domain: usize,
     pending: Option<u64>,
+    /// The task slot that waits on the empty mailbox (ADR 0114).
+    waiter: Option<usize>,
     grants: [Option<Grant>; GRANTS],
 }
 
@@ -180,6 +187,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             | TASK_MAILBOX_GRANT
             | TASK_MAILBOX_SEND
             | TASK_MAILBOX_RECEIVE
+            | TASK_MAILBOX_WAIT
             | TASK_MAILBOX_DESTROY
     ) {
         return false;
@@ -195,6 +203,27 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             }
             TASK_MAILBOX_RECEIVE => {
                 with_runtime_mut(|runtime| reported(receive(runtime, index, first)))
+            }
+            TASK_MAILBOX_WAIT => {
+                let waited = with_runtime_mut(|runtime| match wait(runtime, index, first) {
+                    Ok(Some(taken)) => Err(reported(Ok(taken))),
+                    Err(status) => Err((status, 0)),
+                    Ok(None) => {
+                        runtime.tasks.park(index, *context);
+                        // The waiter itself can be answered, so some task
+                        // always runs next.
+                        let next = runtime.take_any().expect("no task can run");
+                        Ok((next, runtime.tasks.lend()))
+                    }
+                });
+                match waited {
+                    Err(reply) => reply,
+                    Ok(((_, root, next), offered)) => {
+                        crate::ap::loans::wake(offered);
+                        switch_user_frame(context, root, next);
+                        return true;
+                    }
+                }
             }
             TASK_MAILBOX_GRANT => {
                 with_runtime_mut(|runtime| reported(grant(runtime, index, first, second, third)))
@@ -220,20 +249,28 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
     true
 }
 
-/// Serve a mailbox send or receive of task `index` from its lent slice on
-/// an AP, which holds the kernel lock (ADR 0113). Neither touches the frame
-/// window or the caller's memory.
-pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index: usize) {
+/// Serve a mailbox send, receive or wait of task `index` from its lent
+/// slice on an AP, which holds the kernel lock (ADR 0113). None touches the
+/// frame window or the caller's memory. Return true if the task now waits:
+/// its slice ends, and the answer sets its status and value (ADR 0114).
+pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index: usize) -> bool {
     let (first, second) = context.arguments();
     let (status, value) = if !runtime.program.supervises_domains() {
         (TASK_DENIED, 0)
-    } else if context.operation() == TASK_MAILBOX_SEND {
-        reported(send(runtime, index, first, second))
     } else {
-        reported(receive(runtime, index, first))
+        match context.operation() {
+            TASK_MAILBOX_SEND => reported(send(runtime, index, first, second)),
+            TASK_MAILBOX_WAIT => match wait(runtime, index, first) {
+                Ok(Some(taken)) => reported(Ok(taken)),
+                Ok(None) => return true,
+                Err(status) => (status, 0),
+            },
+            _ => reported(receive(runtime, index, first)),
+        }
     };
     context.set_status(status);
     context.set_value(value);
+    false
 }
 
 /// Report a successful operation while the caller still holds the kernel
@@ -266,6 +303,8 @@ enum Report {
     Send {
         handle: u64,
         value: u64,
+        /// A waiting task took the value.
+        delivered: bool,
     },
     Receive {
         handle: u64,
@@ -274,6 +313,8 @@ enum Report {
     Destroy {
         handle: u64,
         revoked: usize,
+        /// The destroy ended a task's wait.
+        ended: bool,
     },
 }
 
@@ -297,14 +338,30 @@ impl Report {
                     _ => "sr",
                 }
             ),
-            Self::Send { handle, value } => {
-                writeln!(serial, "Mailbox send: handle={handle} value={value}")
+            Self::Send {
+                handle,
+                value,
+                delivered,
+            } => {
+                writeln!(serial, "Mailbox send: handle={handle} value={value}").unwrap();
+                if delivered {
+                    writeln!(serial, "Mailbox receive: handle={handle} value={value}").unwrap();
+                }
+                Ok(())
             }
             Self::Receive { handle, value } => {
                 writeln!(serial, "Mailbox receive: handle={handle} value={value}")
             }
-            Self::Destroy { handle, revoked } => {
-                writeln!(serial, "Mailbox destroy: handle={handle} revoked={revoked}")
+            Self::Destroy {
+                handle,
+                revoked,
+                ended,
+            } => {
+                writeln!(serial, "Mailbox destroy: handle={handle} revoked={revoked}").unwrap();
+                if ended {
+                    writeln!(serial, "Mailbox wait: handle={handle} ended").unwrap();
+                }
+                Ok(())
             }
         }
         .unwrap();
@@ -324,6 +381,7 @@ fn create(runtime: &mut Runtime, caller: usize, slot: u64) -> Result<(u64, Repor
         creator: caller,
         domain,
         pending: None,
+        waiter: None,
         grants: [None; GRANTS],
     };
     let reused = runtime
@@ -397,8 +455,25 @@ fn send(
     if mailbox.pending.is_some() {
         return Err(TASK_BUSY);
     }
-    mailbox.pending = Some(value);
-    Ok((0, Report::Send { handle, value }))
+    // A waiter takes the value at once; the mailbox stays empty.
+    let delivered = match mailbox.waiter.take() {
+        Some(waiter) => {
+            runtime.tasks.answer(waiter, entry, TASK_OK, value);
+            true
+        }
+        None => {
+            mailbox.pending = Some(value);
+            false
+        }
+    };
+    Ok((
+        0,
+        Report::Send {
+            handle,
+            value,
+            delivered,
+        },
+    ))
 }
 
 fn receive(runtime: &mut Runtime, caller: usize, handle: u64) -> Result<(u64, Report), u64> {
@@ -409,6 +484,74 @@ fn receive(runtime: &mut Runtime, caller: usize, handle: u64) -> Result<(u64, Re
     }
     let value = mailbox.pending.take().ok_or(TASK_EMPTY)?;
     Ok((value, Report::Receive { handle, value }))
+}
+
+/// Take the pending value of mailbox `handle` for `caller`, or make the
+/// caller its waiter while it is empty and return `None`. The caller, which
+/// a CPU runs, then stops (ADR 0114).
+fn wait(runtime: &mut Runtime, caller: usize, handle: u64) -> Result<Option<(u64, Report)>, u64> {
+    let entry = runtime.mailboxes.find(handle)?;
+    let mailbox = runtime.mailboxes.get_mut(entry).expect("a found mailbox");
+    if mailbox.rights(caller) & MAILBOX_RECEIVE == 0 {
+        return Err(TASK_DENIED);
+    }
+    if let Some(value) = mailbox.pending.take() {
+        return Ok(Some((value, Report::Receive { handle, value })));
+    }
+    if mailbox.waiter.is_some() {
+        return Err(TASK_BUSY);
+    }
+    mailbox.waiter = Some(caller);
+    runtime.tasks.wait_on(caller, entry);
+    // SAFETY: The caller is in ring zero with interrupts masked, and
+    // formatted writes hold COM1's transmit lock on any CPU.
+    writeln!(
+        unsafe { Serial::use_initialized() },
+        "Mailbox wait: handle={handle}"
+    )
+    .unwrap();
+    Ok(None)
+}
+
+/// Answer the parked waiter with the lowest slot with empty, for a BSP that
+/// has no other task to run: every live task waits, so no send can come.
+/// Return whether a waiter was answered.
+pub(super) fn break_wait(runtime: &mut Runtime) -> bool {
+    let Some((slot, entry)) = runtime.tasks.first_parked() else {
+        return false;
+    };
+    let mailbox = runtime
+        .mailboxes
+        .get_mut(entry)
+        .expect("a waiter's mailbox");
+    assert_eq!(
+        mailbox.waiter.take(),
+        Some(slot),
+        "a parked task is not its mailbox's waiter"
+    );
+    let handle = mailbox.handle;
+    runtime.tasks.answer(slot, entry, TASK_EMPTY, 0);
+    // SAFETY: As in `wait`.
+    writeln!(
+        unsafe { Serial::use_initialized() },
+        "Mailbox wait: handle={handle} empty"
+    )
+    .unwrap();
+    true
+}
+
+/// Forget task `slot`, which retires, as the waiter of mailbox entry
+/// `entry`.
+pub(super) fn forget_waiter(runtime: &mut Runtime, entry: usize, slot: usize) {
+    let mailbox = runtime
+        .mailboxes
+        .get_mut(entry)
+        .expect("a waiter's mailbox");
+    assert_eq!(
+        mailbox.waiter.take(),
+        Some(slot),
+        "a retired task did not wait here"
+    );
 }
 
 fn destroy(runtime: &mut Runtime, caller: usize, handle: u64) -> Result<(u64, Report), u64> {
@@ -422,15 +565,17 @@ fn destroy(runtime: &mut Runtime, caller: usize, handle: u64) -> Result<(u64, Re
     {
         return Err(TASK_DENIED);
     }
-    let revoked = free(runtime, entry);
-    Ok((0, Report::Destroy { handle, revoked }))
+    Ok((0, free(runtime, entry)))
 }
 
-/// Remove mailbox entry `entry`: revoke its grants, return its charges and
-/// its record page. Return the grants revoked. The caller runs under the
-/// bootstrap root.
-fn free(runtime: &mut Runtime, entry: usize) -> usize {
+/// Remove mailbox entry `entry`: end its wait with not found, revoke its
+/// grants, return its charges and its record page. Return the report of the
+/// destroy. The caller runs under the bootstrap root.
+fn free(runtime: &mut Runtime, entry: usize) -> Report {
     let mailbox = runtime.mailboxes.take(&mut runtime.programs, entry);
+    if let Some(waiter) = mailbox.waiter {
+        runtime.tasks.answer(waiter, entry, TASK_NOT_FOUND, 0);
+    }
     let mut revoked = 0;
     for grant in mailbox.grants.iter().flatten() {
         runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
@@ -442,7 +587,11 @@ fn free(runtime: &mut Runtime, entry: usize) -> usize {
     runtime
         .domains
         .uncharge(Resource::Frames, mailbox.domain, 1);
-    revoked
+    Report::Destroy {
+        handle: mailbox.handle,
+        revoked,
+        ended: mailbox.waiter.is_some(),
+    }
 }
 
 /// Drop the mailboxes and grants of a task that just retired, under the
@@ -454,8 +603,7 @@ pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
         };
         let handle = mailbox.handle;
         if mailbox.creator == slot {
-            let revoked = free(runtime, entry);
-            Report::Destroy { handle, revoked }.write(serial);
+            free(runtime, entry).write(serial);
         } else if let Some(grant) = mailbox.take_grant(slot) {
             runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
             writeln!(serial, "Mailbox release: handle={handle} id={}", grant.id).unwrap();
@@ -472,9 +620,7 @@ pub(super) fn destroy_removed(runtime: &mut Runtime, serial: &mut Serial) -> usi
             continue;
         };
         if runtime.domains.removed(mailbox.domain) {
-            let handle = mailbox.handle;
-            let revoked = free(runtime, entry);
-            Report::Destroy { handle, revoked }.write(serial);
+            free(runtime, entry).write(serial);
             removed += 1;
         }
     }

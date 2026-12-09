@@ -264,13 +264,15 @@ const RELAY_REQUESTS: u64 = 8;
 const RELAY_BASE: u64 = 100;
 
 /// Answer [`RELAY_REQUESTS`] requests on mailbox `request` with the value
-/// plus one on mailbox `reply`, yielding while one is empty or full.
+/// plus one on mailbox `reply`, waiting while the request mailbox is empty
+/// and yielding while the reply mailbox is full. Then wait on the request
+/// mailbox until the supervisor destroys it (ADR 0114).
 fn relay(request: &str, reply: &str) -> Result<(), &'static str> {
     let request = request.parse().map_err(|_| "parse the request handle")?;
     let reply = reply.parse().map_err(|_| "parse the reply handle")?;
     for _ in 0..RELAY_REQUESTS {
         let value = loop {
-            match domain::receive(request) {
+            match domain::wait_receive(request) {
                 Ok(value) => break value,
                 // The supervisor grants the mailboxes after the spawn.
                 Err(TASK_EMPTY | TASK_DENIED) => domain::yield_now(),
@@ -285,12 +287,17 @@ fn relay(request: &str, reply: &str) -> Result<(), &'static str> {
             }
         }
     }
-    Ok(())
+    refused(
+        domain::wait_receive(request),
+        TASK_NOT_FOUND,
+        "the relay's last wait outlived its mailbox",
+    )
 }
 
 /// Exchange [`RELAY_REQUESTS`] requests and replies with a `relay` task in
 /// a tenant. With idle APs, the relay's mailbox calls and yields are served
-/// on the AP that runs it (ADR 0113).
+/// on the AP that runs it (ADR 0113). Both sides wait for values instead of
+/// polling, and the relay's last wait ends when its mailbox goes (ADR 0114).
 fn relayed() -> Result<(), &'static str> {
     let (tenant, _) = expect(domain::create(ROOT), "create the relay tenant")?;
     expect(
@@ -322,17 +329,29 @@ fn relayed() -> Result<(), &'static str> {
                 Err(_) => return Err("send a relay request"),
             }
         }
-        let answer = loop {
-            match domain::receive(reply) {
-                Ok(answer) => break answer,
-                Err(TASK_EMPTY) => domain::yield_now(),
-                Err(_) => return Err("receive a relay reply"),
-            }
-        };
-        if answer != value + 1 {
+        if wait_value(reply)? != value + 1 {
             return Err("the relay answered wrongly");
         }
     }
+    // Once the relay waits on its request mailbox, every other task waits,
+    // so a wait that no task can answer ends empty, and the relay is the
+    // request mailbox's one waiter.
+    let idle = expect(domain::create_mailbox(ROOT), "create the idle mailbox")?;
+    refused(
+        domain::wait_receive(idle),
+        TASK_EMPTY,
+        "a wait no task can answer did not end",
+    )?;
+    refused(
+        domain::wait_receive(request),
+        TASK_BUSY,
+        "a second task waited on a mailbox",
+    )?;
+    expect(
+        domain::destroy_mailbox(request),
+        "destroy the relay's request mailbox",
+    )?;
+    expect(domain::destroy_mailbox(idle), "destroy the idle mailbox")?;
     if expect(domain::wait(relay), "collect the relay task")? != TASK_EXITED {
         return Err("the relay task failed");
     }
@@ -343,6 +362,10 @@ fn relayed() -> Result<(), &'static str> {
     let _ = writeln!(
         Console,
         "Domains: a relay task answered {RELAY_REQUESTS} requests through its tenant's mailboxes."
+    );
+    let _ = writeln!(
+        Console,
+        "Domains: a wait no task could answer ended empty, and destroying a mailbox ended the relay's wait."
     );
     Ok(())
 }
@@ -969,7 +992,7 @@ fn mail() -> Result<(), &'static str> {
     if charged(Resource::Grants, tenant, "count the tenant's grants")? != 2 {
         return Err("the mailbox grants are charged wrongly");
     }
-    let answer = poll(reply)?;
+    let answer = wait_value(reply)?;
     let _ = writeln!(
         Console,
         "Domains: a tenant's mailboxes carried {REQUEST} and {answer}; it holds {TENANT_MAILBOXES} mailboxes and 2 grants."
@@ -1071,7 +1094,7 @@ fn tenants() -> Result<(), &'static str> {
         )?;
     }
     for (tenant, &reply) in replies.iter().enumerate() {
-        if poll(reply)? != BASE + tenant as u64 + 1 {
+        if wait_value(reply)? != BASE + tenant as u64 + 1 {
             return Err("a tenant answered wrongly");
         }
     }
@@ -1325,21 +1348,20 @@ fn mail_guarantee() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Receive from mailbox `handle`, yielding while it is empty.
-fn poll(handle: u64) -> Result<u64, &'static str> {
-    for _ in 0..100_000 {
-        match domain::receive(handle) {
-            Ok(value) => return Ok(value),
-            Err(TASK_EMPTY) => domain::yield_now(),
-            Err(_) => return Err("receive from a mailbox"),
-        }
+/// Receive from mailbox `handle`, waiting while it is empty (ADR 0114).
+fn wait_value(handle: u64) -> Result<u64, &'static str> {
+    match domain::wait_receive(handle) {
+        Ok(value) => Ok(value),
+        // Every task waited, so none could send it.
+        Err(TASK_EMPTY) => Err("no value can arrive"),
+        Err(_) => Err("receive from a mailbox"),
     }
-    Err("no value arrived")
 }
 
 /// Answer one request on the mailbox `request` with its successor on the
 /// mailbox `reply`, check that the receive grant carries no send right,
-/// then wait to be cancelled.
+/// then wait to be cancelled: on the request mailbox while it exists, which
+/// takes no CPU time (ADR 0114).
 fn echo(request: &str, reply: &str) -> Result<(), &'static str> {
     let request = request.parse().map_err(|_| "parse the request handle")?;
     let reply = reply.parse().map_err(|_| "parse the reply handle")?;
@@ -1347,7 +1369,7 @@ fn echo(request: &str, reply: &str) -> Result<(), &'static str> {
     // be denied until then.
     let mut value = None;
     for _ in 0..100_000 {
-        match domain::receive(request) {
+        match domain::wait_receive(request) {
             Ok(received) => {
                 value = Some(received);
                 break;
@@ -1363,6 +1385,7 @@ fn echo(request: &str, reply: &str) -> Result<(), &'static str> {
         "a receive grant allowed a send",
     )?;
     expect(domain::send(reply, value + 1), "send the reply")?;
+    while domain::wait_receive(request) != Err(TASK_NOT_FOUND) {}
     spin()
 }
 

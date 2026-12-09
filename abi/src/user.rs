@@ -152,6 +152,13 @@ pub const TASK_MAILBOX_DESTROY: u64 = 65;
 /// Cancel and collect the desktop server's child with identity RDI.
 /// Also collects a child that has already exited or faulted.
 pub const TASK_DESKTOP_CLOSE_CLIENT: u64 = 66;
+/// Take the pending value of the mailbox with handle RDI like
+/// TASK_MAILBOX_RECEIVE, but wait while it is empty until a send fills it.
+/// One task waits on a mailbox at a time; another returns TASK_BUSY. A
+/// destroyed mailbox ends the wait with TASK_NOT_FOUND, and a wait that no
+/// task could answer, because every live task waits, ends with TASK_EMPTY.
+/// See ADR 0114.
+pub const TASK_MAILBOX_WAIT: u64 = 67;
 /// Mailbox send right (ADR 0104).
 pub const MAILBOX_SEND: u64 = 1;
 /// Mailbox receive right (ADR 0104).

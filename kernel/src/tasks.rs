@@ -309,6 +309,26 @@ impl Runtime {
         let (index, context) = self.tasks.pop_runnable()?;
         Some((index, self.task(index).root(), context))
     }
+
+    /// Take a task for the BSP, whose current task cannot go on: the head of
+    /// its run queue, else a lent task called back. When every live task
+    /// waits, no send can answer them, so the parked waiter with the lowest
+    /// slot is answered with empty and runs (ADR 0114). Return `None` only
+    /// when no task is live besides the current one.
+    fn take_any(&mut self) -> Option<(usize, u64, x86::UserContext)> {
+        if let Some(next) = self.take_next() {
+            return Some(next);
+        }
+        if let Some((index, context)) = self.tasks.recall_any() {
+            return Some((index, self.task(index).root(), context));
+        }
+        // The answered waiter is the only queued task.
+        #[cfg(feature = "serial-console")]
+        if mailboxes::break_wait(self) {
+            return self.take_next();
+        }
+        None
+    }
 }
 
 /// # Safety
@@ -520,10 +540,10 @@ pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
 
 /// Serve on AP `cpu` the system call in `context` of task `slot`, which is
 /// lent to that AP, if the call needs nothing but the runtime: a mailbox
-/// send or receive, or a yield. Poll the kernel lock until it is free, and
-/// give up when `wanted` says that its holder is recalling the task. Run
-/// `enter` once the lock is held. Return whether the call ends the slice,
-/// or `None` to restart the call on the BSP (ADR 0113).
+/// send, receive or wait, or a yield. Poll the kernel lock until it is
+/// free, and give up when `wanted` says that its holder is recalling the
+/// task. Run `enter` once the lock is held. Return how the served call goes
+/// on, or `None` to restart the call on the BSP (ADR 0113, ADR 0114).
 #[cfg(feature = "serial-console")]
 pub(crate) fn serve_lent_call(
     cpu: usize,
@@ -531,12 +551,12 @@ pub(crate) fn serve_lent_call(
     context: &mut x86::UserContext,
     wanted: impl Fn() -> bool,
     enter: impl FnOnce(),
-) -> Option<bool> {
-    use nova_abi::user::{TASK_MAILBOX_RECEIVE, TASK_MAILBOX_SEND, TASK_YIELD};
+) -> Option<Served> {
+    use nova_abi::user::{TASK_MAILBOX_RECEIVE, TASK_MAILBOX_SEND, TASK_MAILBOX_WAIT, TASK_YIELD};
     let operation = context.operation();
     if !matches!(
         operation,
-        TASK_MAILBOX_SEND | TASK_MAILBOX_RECEIVE | TASK_YIELD
+        TASK_MAILBOX_SEND | TASK_MAILBOX_RECEIVE | TASK_MAILBOX_WAIT | TASK_YIELD
     ) {
         return None;
     }
@@ -572,10 +592,13 @@ pub(crate) fn serve_lent_call(
         }
         context.set_status(nova_abi::user::TASK_OK);
         context.set_value(0);
-        return Some(true);
+        return Some(Served::Yield);
     }
-    mailboxes::serve(runtime, context, slot);
-    Some(false)
+    if mailboxes::serve(runtime, context, slot) {
+        Some(Served::Wait)
+    } else {
+        Some(Served::Resume)
+    }
 }
 
 #[cfg(not(feature = "serial-console"))]
@@ -585,8 +608,20 @@ pub(crate) fn serve_lent_call(
     _context: &mut x86::UserContext,
     _wanted: impl Fn() -> bool,
     _enter: impl FnOnce(),
-) -> Option<bool> {
+) -> Option<Served> {
     None
+}
+
+/// How a lent task goes on after its AP served its call.
+#[cfg_attr(not(feature = "serial-console"), expect(dead_code))]
+pub(crate) enum Served {
+    /// The slice goes on.
+    Resume,
+    /// The task yielded, which ends the slice.
+    Yield,
+    /// The task waits on a mailbox, which ends the slice; its AP's return
+    /// parks it (ADR 0114).
+    Wait,
 }
 
 /// The kernel lock's uses since the current program started.
@@ -1346,8 +1381,13 @@ fn retire(runtime: &mut Runtime, serial: &mut Serial, cpu: usize, index: usize, 
         (0..MAX_CPUS).all(|cpu| runtime.current(cpu) != Some(index)),
         "retired a task another CPU runs"
     );
-    // A lent task comes back from its AP before its root retires.
+    // A lent task comes back from its AP before its root retires, and a
+    // waiting one stops waiting.
     runtime.tasks.take_runnable(index);
+    #[cfg(feature = "serial-console")]
+    if let Some(entry) = runtime.tasks.cancel_wait(index) {
+        mailboxes::forget_waiter(runtime, entry, index);
+    }
     assert!(runtime.task(index).retire(), "task root still in use");
     let record = runtime.tasks.task_mut(index);
     let task = record.space.take().expect("task already retired");
@@ -1544,11 +1584,9 @@ pub fn terminal_trap(
         if index == 0 && !exited {
             runtime.parent_faulted = true;
         }
-        // With nothing queued, a task lent to an AP comes back to run here.
-        let next = runtime.take_next().or_else(|| {
-            let (index, context) = runtime.tasks.recall_any()?;
-            Some((index, runtime.task(index).root(), context))
-        });
+        // With nothing queued, a task lent to an AP comes back to run here,
+        // or a waiter that no task can answer any more.
+        let next = runtime.take_any();
         assert!(next.is_some() || runtime.tasks.live().next().is_none());
         (next, runtime.clients_clean)
     });
@@ -1596,11 +1634,12 @@ fn report_loans(serial: &mut Serial) {
     };
     writeln!(
         serial,
-        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, and {} slices ended at a served yield; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered.",
+        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered.",
         loans.slices,
         loans.cpus,
         loans.served,
         loans.yielded,
+        loans.waited,
         loans.calls,
         loans.faults,
         loans.deferred,
