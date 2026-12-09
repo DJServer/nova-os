@@ -603,6 +603,7 @@ pub unsafe fn start(
 /// runtime again: the lock panics on a nested acquisition.
 fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
     RUNTIME.with(this_cpu(), |slot| {
+        let _objects = ObjectView::enter();
         access(slot.0.as_ref().expect("missing task runtime"))
     })
 }
@@ -610,8 +611,50 @@ fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
 /// Change the runtime under the kernel lock, under the same rule.
 fn with_runtime_mut<T>(access: impl FnOnce(&mut Runtime) -> T) -> T {
     RUNTIME.with(this_cpu(), |slot| {
+        let _objects = ObjectView::enter();
         access(slot.0.as_mut().expect("missing task runtime"))
     })
+}
+
+/// The object-page unmap count the BSP's translations reflect, and how
+/// often the BSP flushed stale ones. Only the BSP uses them, under the
+/// kernel lock (ADR 0119).
+#[cfg(feature = "serial-console")]
+static BSP_OBJECT_VIEW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "serial-console")]
+static BSP_OBJECT_FLUSHES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The BSP's view of object pages while it holds the kernel lock. Taking it
+/// flushes translations of pages that an AP unmapped since the BSP last
+/// held the lock. Dropping it records the count, since the BSP's own unmaps
+/// flushed its own translations.
+struct ObjectView;
+
+impl ObjectView {
+    fn enter() -> Self {
+        #[cfg(feature = "serial-console")]
+        {
+            use core::sync::atomic::Ordering;
+            if crate::paging::object_unmaps() != BSP_OBJECT_VIEW.load(Ordering::Relaxed) {
+                // SAFETY: The BSP is in ring zero with interrupts masked and
+                // PCID and global pages off. Reloading the active root keeps
+                // every mapping and drops every cached translation.
+                unsafe { x86::switch_root(x86::active_root()) };
+                BSP_OBJECT_FLUSHES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Self
+    }
+}
+
+impl Drop for ObjectView {
+    fn drop(&mut self) {
+        #[cfg(feature = "serial-console")]
+        BSP_OBJECT_VIEW.store(
+            crate::paging::object_unmaps(),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
 }
 
 /// A consistent view of the runtime that a CPU checked under the kernel lock.
@@ -662,8 +705,9 @@ pub(crate) fn serve_lent_call(
     enter: impl FnOnce(),
 ) -> Option<Served> {
     use nova_abi::user::{
-        TASK_HEAP_GROW, TASK_HEAP_SHRINK, TASK_MAILBOX_RECEIVE, TASK_MAILBOX_SEND,
-        TASK_MAILBOX_WAIT, TASK_YIELD,
+        TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE,
+        TASK_HEAP_GROW, TASK_HEAP_SHRINK, TASK_MAILBOX_CREATE, TASK_MAILBOX_DESTROY,
+        TASK_MAILBOX_GRANT, TASK_MAILBOX_RECEIVE, TASK_MAILBOX_SEND, TASK_MAILBOX_WAIT, TASK_YIELD,
     };
     let operation = context.operation();
     if !matches!(
@@ -674,6 +718,13 @@ pub(crate) fn serve_lent_call(
             | TASK_YIELD
             | TASK_HEAP_GROW
             | TASK_HEAP_SHRINK
+            | TASK_MAILBOX_CREATE
+            | TASK_MAILBOX_GRANT
+            | TASK_MAILBOX_DESTROY
+            | TASK_DOMAIN_QUERY
+            | TASK_DOMAIN_MEMORY
+            | TASK_DOMAIN_QUOTAS
+            | TASK_DOMAIN_RELEASE
     ) {
         return None;
     }
@@ -714,6 +765,31 @@ pub(crate) fn serve_lent_call(
     if matches!(operation, TASK_HEAP_GROW | TASK_HEAP_SHRINK) {
         serve_heap(runtime, context, cpu, slot);
         return Some(Served::Heap);
+    }
+    if domains::serve(runtime, context, slot) {
+        return Some(Served::Object);
+    }
+    if matches!(operation, TASK_MAILBOX_CREATE | TASK_MAILBOX_DESTROY) {
+        let task_root = runtime
+            .tasks
+            .space(slot)
+            .expect("a lent task is live")
+            .root();
+        let unmaps = crate::paging::object_unmaps();
+        // SAFETY: The AP is in ring zero with interrupts masked. The
+        // bootstrap root maps its code, stack and data, and the frame
+        // window that zeroes and scrubs record pages. The task's root stays
+        // pinned on this AP, since its tables do not change.
+        unsafe { x86::switch_root(runtime.programs.kernel_root) };
+        mailboxes::serve_object(runtime, context, slot);
+        crate::ap::loans::note_object_unmaps(crate::paging::object_unmaps() - unmaps);
+        // SAFETY: The task's root is pinned on this AP and maps its stack.
+        unsafe { x86::switch_root(task_root) };
+        return Some(Served::Object);
+    }
+    if operation == TASK_MAILBOX_GRANT {
+        mailboxes::serve_object(runtime, context, slot);
+        return Some(Served::Object);
     }
     if mailboxes::serve(runtime, context, slot) {
         Some(Served::Wait)
@@ -781,6 +857,9 @@ pub(crate) enum Served {
     Resume,
     /// A heap change was served, and the slice goes on (ADR 0117).
     Heap,
+    /// A mailbox or domain object call was served, and the slice goes on
+    /// (ADR 0119).
+    Object,
     /// The task yielded, which ends the slice.
     Yield,
     /// The task waits on a mailbox, which ends the slice; its AP's return
@@ -1833,11 +1912,12 @@ fn report_loans(serial: &mut Serial) {
     };
     writeln!(
         serial,
-        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
+        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes and {} object calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
         loans.slices,
         loans.cpus,
         loans.served,
         loans.heaps,
+        loans.objects,
         loans.yielded,
         loans.waited,
         loans.calls,
@@ -1849,6 +1929,13 @@ fn report_loans(serial: &mut Serial) {
         loans.idled,
         loans.wakes,
         loans.idle_ticks
+    )
+    .unwrap();
+    writeln!(
+        serial,
+        "Object pages: APs unmapped {} object pages, and the BSP flushed stale translations {} times before touching object pages.",
+        loans.object_unmaps,
+        BSP_OBJECT_FLUSHES.swap(0, core::sync::atomic::Ordering::Relaxed)
     )
     .unwrap();
     writeln!(

@@ -502,6 +502,7 @@ pub(crate) struct Loans {
     pub idle_ticks: u64,
     pub heaps: u64,
     pub faults: u64,
+    pub objects: u64,
 }
 
 pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
@@ -513,7 +514,7 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         .collect::<std::result::Result<_, _>>()?;
     let number = |index: usize| numbers.get(index).copied().unwrap_or(0);
     let expected = format!(
-        "{} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
+        "{} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes and {} object calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
         number(0),
         number(1),
         number(2),
@@ -529,12 +530,14 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         number(12),
         number(13),
         number(14),
+        number(15),
     );
     let [
         slices,
         cpus,
         served,
         heaps,
+        objects,
         yielded,
         waited,
         calls,
@@ -555,7 +558,7 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
     if summary != expected
         || slices == 0
         || cpus == 0
-        || yielded + waited + heaps > served
+        || yielded + waited + heaps + objects > served
         || deferred > calls
         || yielded + waited + calls + faults + preempted != slices
     {
@@ -573,7 +576,32 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         idle_ticks,
         heaps,
         faults,
+        objects,
     })
+}
+
+/// The object page report of ADR 0119: the pages APs unmapped and the
+/// BSP's flushes of stale translations. Returns both.
+pub(crate) fn verify_object_pages(trace: &str) -> Result<(u64, u64)> {
+    let summary = serial_value(trace, "Object pages: ")?;
+    let numbers: Vec<u64> = summary
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|word| !word.is_empty())
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()?;
+    let [unmaps, flushes] = numbers[..] else {
+        return Err(format!("unexpected object page summary: {summary:?}").into());
+    };
+    // Each flush follows at least one unmap on an AP.
+    if summary
+        != format!(
+            "APs unmapped {unmaps} object pages, and the BSP flushed stale translations {flushes} times before touching object pages."
+        )
+        || flushes > unmaps
+    {
+        return Err(format!("unexpected object page summary: {summary:?}").into());
+    }
+    Ok((unmaps, flushes))
 }
 
 /// The task placement report of ADR 0118.

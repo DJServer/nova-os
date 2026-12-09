@@ -112,6 +112,9 @@ static OWN: AtomicU64 = AtomicU64::new(0);
 static STOLEN: AtomicU64 = AtomicU64::new(0);
 static BSP_STOLEN: AtomicU64 = AtomicU64::new(0);
 static HANDED: AtomicU64 = AtomicU64::new(0);
+/// Object calls served on APs and the object pages they unmapped (ADR 0119).
+static OBJECTS: AtomicU64 = AtomicU64::new(0);
+static OBJECT_UNMAPS: AtomicU64 = AtomicU64::new(0);
 static CPUS: AtomicCpuMask = AtomicCpuMask::new();
 
 /// Lend tasks to APs from now on. The BSP calls this once, after the AP
@@ -148,6 +151,8 @@ pub(crate) fn reset() {
         &STOLEN,
         &BSP_STOLEN,
         &HANDED,
+        &OBJECTS,
+        &OBJECT_UNMAPS,
         &BSP_WAKES,
     ] {
         counter.store(0, Ordering::Relaxed);
@@ -204,6 +209,12 @@ pub(crate) fn note_bsp_stolen() {
 #[cfg(feature = "serial-console")]
 pub(crate) fn note_handed() {
     HANDED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count object pages that an AP unmapped while it served a call.
+#[cfg(feature = "serial-console")]
+pub(crate) fn note_object_unmaps(pages: u64) {
+    OBJECT_UNMAPS.fetch_add(pages, Ordering::Relaxed);
 }
 
 /// Give back an idle AP that got no task.
@@ -565,6 +576,10 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
                     HEAPS.fetch_add(1, Ordering::Relaxed);
                     Call::Resume
                 }
+                crate::tasks::Served::Object => {
+                    OBJECTS.fetch_add(1, Ordering::Relaxed);
+                    Call::Resume
+                }
                 crate::tasks::Served::Yield => Call::Yielded,
                 crate::tasks::Served::Wait => Call::Waited,
             }
@@ -631,6 +646,8 @@ pub(crate) struct Counts {
     pub stolen: u64,
     pub bsp_stolen: u64,
     pub handed: u64,
+    pub objects: u64,
+    pub object_unmaps: u64,
 }
 
 #[cfg(feature = "serial-console")]
@@ -656,5 +673,7 @@ pub(crate) fn counts() -> Option<Counts> {
         stolen: STOLEN.load(Ordering::Relaxed),
         bsp_stolen: BSP_STOLEN.load(Ordering::Relaxed),
         handed: HANDED.load(Ordering::Relaxed),
+        objects: OBJECTS.load(Ordering::Relaxed),
+        object_unmaps: OBJECT_UNMAPS.load(Ordering::Relaxed),
     })
 }

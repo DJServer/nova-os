@@ -1,8 +1,9 @@
 //! Pages of kernel object memory for the running program's objects: created
 //! domain records, capability tables and shared-buffer records (ADR 0099,
-//! ADR 0100, ADR 0101). Each object owns the frame behind its page. The BSP
-//! maps and unmaps the pages with the rest of the runtime, in task gates
-//! with interrupts masked.
+//! ADR 0100, ADR 0101). Each object owns the frame behind its page. The
+//! holder of the kernel lock maps and unmaps the pages with the rest of the
+//! runtime, with interrupts masked: the BSP in task gates, or an AP that
+//! serves a lent task's call (ADR 0119).
 
 use nova_abi::PhysicalFrame;
 
@@ -17,8 +18,8 @@ pub(super) fn map(programs: &mut Programs, page: usize) -> Result<(PhysicalFrame
     let mut frames = [None];
     paging::allocate_zeroed(&mut programs.allocator, &mut programs.window, &mut frames)?;
     let frame = frames[0].take().expect("an allocated frame");
-    // SAFETY: The BSP owns the unmapped page and the new frame, which the
-    // caller keeps until `unmap` takes it back.
+    // SAFETY: The lock holder owns the unmapped page and the new frame,
+    // which the caller keeps until `unmap` takes it back.
     unsafe { paging::map_object(page, frame.start()) };
     Ok((frame, recycled - programs.allocator.recycled_frames()))
 }

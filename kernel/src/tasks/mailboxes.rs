@@ -273,6 +273,25 @@ pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index
     false
 }
 
+/// Serve a mailbox create, grant or destroy of task `index` from its lent
+/// slice on an AP, which holds the kernel lock (ADR 0119). A create or
+/// destroy runs under the bootstrap root, for the frame window.
+pub(super) fn serve_object(runtime: &mut Runtime, context: &mut x86::UserContext, index: usize) {
+    let (first, second) = context.arguments();
+    let third = context.value();
+    let (status, value) = if !runtime.program.supervises_domains() {
+        (TASK_DENIED, 0)
+    } else {
+        reported(match context.operation() {
+            TASK_MAILBOX_CREATE => create(runtime, index, first),
+            TASK_MAILBOX_GRANT => grant(runtime, index, first, second, third),
+            _ => destroy(runtime, index, first),
+        })
+    };
+    context.set_status(status);
+    context.set_value(value);
+}
+
 /// Report a successful operation while the caller still holds the kernel
 /// lock, so that reports from different CPUs follow the order of the
 /// operations. Return the call's status and value.

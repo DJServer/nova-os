@@ -1285,7 +1285,27 @@ fn grower() -> Result<(), &'static str> {
 
 /// Create mailboxes in the own domain until the kernel refuses, then hold
 /// them until cancelled.
+/// Mailboxes the hoarder creates and destroys before it hoards: each
+/// destroy unmaps a record page from the CPU that runs the hoarder, and the
+/// next create maps a page again (ADR 0119).
+const CHURNED_MAILBOXES: u64 = 64;
+
 fn hoarder() -> Result<(), &'static str> {
+    let mut last = None;
+    for _ in 0..CHURNED_MAILBOXES {
+        let handle = expect(domain::create_mailbox(OWN), "create a churned mailbox")?;
+        if last.is_some_and(|last| handle <= last) {
+            return Err("a churned mailbox reused a handle");
+        }
+        // The fresh record holds no value.
+        refused(
+            domain::receive(handle),
+            TASK_EMPTY,
+            "a churned mailbox held a value",
+        )?;
+        expect(domain::destroy_mailbox(handle), "destroy a churned mailbox")?;
+        last = Some(handle);
+    }
     let mut created = 0;
     let status = loop {
         match domain::create_mailbox(OWN) {
@@ -1295,7 +1315,7 @@ fn hoarder() -> Result<(), &'static str> {
     };
     let _ = writeln!(
         Console,
-        "Tenants: the adversary created {created} mailboxes before the kernel refused."
+        "Tenants: the adversary created and destroyed {CHURNED_MAILBOXES} mailboxes, then created {created} before the kernel refused."
     );
     if status != TASK_BUSY {
         return Err("the hoarder stopped for the wrong reason");

@@ -707,6 +707,44 @@ fn status(error: CapabilityError) -> u64 {
     }
 }
 
+/// Serve a domain query, usage, quota or release call of task `index` from
+/// its lent slice on an AP, which holds the kernel lock (ADR 0119). None
+/// maps or unmaps anything or touches the caller's memory. Return false for
+/// any other operation.
+pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index: usize) -> bool {
+    let operation = context.operation();
+    if !matches!(
+        operation,
+        TASK_DOMAIN_QUERY | TASK_DOMAIN_MEMORY | TASK_DOMAIN_QUOTAS | TASK_DOMAIN_RELEASE
+    ) {
+        return false;
+    }
+    let (slot, _) = context.arguments();
+    let result = if !runtime.program.supervises_domains() {
+        Err(TASK_DENIED)
+    } else {
+        match operation {
+            TASK_DOMAIN_QUERY => query_in(runtime, index, slot),
+            TASK_DOMAIN_RELEASE => release_in(runtime, index, slot),
+            _ => match Resource::decode(slot) {
+                None => Err(TASK_BAD_ARGUMENT),
+                Some((resource, slot)) if operation == TASK_DOMAIN_MEMORY => {
+                    usage_in(runtime, index, resource, slot)
+                }
+                Some((resource, slot)) => quotas_in(runtime, index, resource, slot),
+            },
+        }
+    };
+    let (status, value, detail) = match result {
+        Ok((value, detail)) => (TASK_OK, value, detail),
+        Err(status) => (status, 0, 0),
+    };
+    context.set_status(status);
+    context.set_value(value);
+    context.set_auxiliary_value(detail);
+    true
+}
+
 /// Serve a domain operation for task `index` of the running program. Return
 /// false for any other operation.
 pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root: u64) -> bool {
@@ -834,7 +872,11 @@ fn create(
 }
 
 fn query(index: usize, slot: u64) -> Result<(u64, u64), u64> {
-    with_runtime(|runtime| {
+    with_runtime(|runtime| query_in(runtime, index, slot))
+}
+
+fn query_in(runtime: &Runtime, index: usize, slot: u64) -> Result<(u64, u64), u64> {
+    {
         let state = &runtime.domains;
         let capability = state
             .capabilities(index)
@@ -845,27 +887,38 @@ fn query(index: usize, slot: u64) -> Result<(u64, u64), u64> {
             state.tasks_within(&runtime.tasks, top),
             u64::from(capability.rights) | (state.tree.subtree_len(top) as u64) << 8,
         ))
-    })
+    }
 }
 
 /// Empty the caller's capability slot. The domain stays.
 fn release(index: usize, slot: u64) -> Result<(u64, u64), u64> {
-    with_runtime_mut(|runtime| {
-        let state = &mut runtime.domains;
-        state
-            .capabilities(index)
-            .check(&state.tree, slot, 0)
-            .map_err(status)?;
-        state.capabilities_mut(index).0.remove(slot);
-        Ok((0, 0))
-    })
+    with_runtime_mut(|runtime| release_in(runtime, index, slot))
+}
+
+fn release_in(runtime: &mut Runtime, index: usize, slot: u64) -> Result<(u64, u64), u64> {
+    let state = &mut runtime.domains;
+    state
+        .capabilities(index)
+        .check(&state.tree, slot, 0)
+        .map_err(status)?;
+    state.capabilities_mut(index).0.remove(slot);
+    Ok((0, 0))
 }
 
 /// The units of `resource` charged to the domain in `slot` with its
 /// subtree, and to the domain itself. The tree must match what the subtree
 /// actually holds.
 fn usage(index: usize, resource: Resource, slot: u64) -> Result<(u64, u64), u64> {
-    with_runtime(|runtime| {
+    with_runtime(|runtime| usage_in(runtime, index, resource, slot))
+}
+
+fn usage_in(
+    runtime: &Runtime,
+    index: usize,
+    resource: Resource,
+    slot: u64,
+) -> Result<(u64, u64), u64> {
+    {
         let state = &runtime.domains;
         let capability = state
             .capabilities(index)
@@ -880,7 +933,7 @@ fn usage(index: usize, resource: Resource, slot: u64) -> Result<(u64, u64), u64>
             resource.name()
         );
         Ok((charged, state.tree.own(resource, top)))
-    })
+    }
 }
 
 fn spawn(
@@ -1039,7 +1092,16 @@ fn configure(
 
 /// The guarantee and limit of `resource` for the domain in `slot`.
 fn quotas(index: usize, resource: Resource, slot: u64) -> Result<(u64, u64), u64> {
-    with_runtime(|runtime| {
+    with_runtime(|runtime| quotas_in(runtime, index, resource, slot))
+}
+
+fn quotas_in(
+    runtime: &Runtime,
+    index: usize,
+    resource: Resource,
+    slot: u64,
+) -> Result<(u64, u64), u64> {
+    {
         let state = &runtime.domains;
         let domain = state
             .capabilities(index)
@@ -1051,5 +1113,5 @@ fn quotas(index: usize, resource: Resource, slot: u64) -> Result<(u64, u64), u64
             state.tree.guarantee(resource, domain),
             state.tree.limit(resource, domain),
         ))
-    })
+    }
 }

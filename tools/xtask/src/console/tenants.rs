@@ -49,12 +49,19 @@ pub fn test(disk: &Path) -> Result<()> {
     // mailboxes from their APs (ADR 0114).
     // The grower's heap growth is served on its AP too, and resumes its
     // slice without a fault (ADR 0117).
-    if loans.served <= loans.calls || loans.waited == 0 || loans.heaps == 0 || loans.faults != 0 {
+    // Tenants create their mailboxes from their APs too (ADR 0119).
+    if loans.served <= loans.calls
+        || loans.waited == 0
+        || loans.heaps == 0
+        || loans.objects == 0
+        || loans.faults != 0
+    {
         return Err(format!(
-            "four CPUs: APs served {} tenant calls, {} of them waits and {} heap changes, and restarted {} on the BSP after {} faults. See {}",
+            "four CPUs: APs served {} tenant calls, {} of them waits, {} heap changes and {} object calls, and restarted {} on the BSP after {} faults. See {}",
             loans.served,
             loans.waited,
             loans.heaps,
+            loans.objects,
             loans.calls,
             loans.faults,
             log.display()
@@ -81,6 +88,20 @@ pub fn test(disk: &Path) -> Result<()> {
     println!(
         "Tenants: APs took {} tenant slices from their own run queues and stole {}.",
         placement.own, placement.stolen
+    );
+    // The hoarder destroys its churned mailboxes from its AP, and the BSP
+    // flushes their record pages before it touches mailboxes again
+    // (ADR 0119).
+    let (unmaps, flushes) = super::four_cpus(super::verify_object_pages(&trace), &log)?;
+    if unmaps < 64 || flushes == 0 {
+        return Err(format!(
+            "four CPUs: APs unmapped {unmaps} object pages and the BSP flushed {flushes} times. See {}",
+            log.display()
+        )
+        .into());
+    }
+    println!(
+        "Tenants: APs unmapped {unmaps} object pages, and the BSP flushed stale translations {flushes} times."
     );
     println!(
         "Tenants: an AP checked {snapshots} runtime snapshots and APs ran {} tenant slices and served {} calls, {} of them mailbox waits and {} heap changes, on four CPUs; the BSP idled {} times, woken {} times by APs and {} times by the PIT, and recalled {} running tasks.",
@@ -122,7 +143,9 @@ fn verify(trace: &str) -> Result<()> {
             "Tenants: each tenant holds 14 frames, 1 task, 2 mailboxes and 2 grants; the root holds ",
             "Domain create: id=66 parent=0 task=1",
             "Domain spawn: task=66 domain=66",
-            &format!("Tenants: the adversary created {free} mailboxes before the kernel refused."),
+            &format!(
+                "Tenants: the adversary created and destroyed 64 mailboxes, then created {free} before the kernel refused."
+            ),
             &format!(
                 "Tenants: the adversary holds {free} mailboxes; every tenant still created its guaranteed third."
             ),
@@ -155,8 +178,9 @@ fn verify(trace: &str) -> Result<()> {
         ("Domain spawn: ", TENANTS + 2),
         ("Task cancel: ", TENANTS + 2),
         ("Domain destroy: ", TENANTS + 2),
-        ("Mailbox create: ", 3 * TENANTS + free),
-        ("Mailbox destroy: ", 3 * TENANTS + free),
+        // The hoarder also created and destroyed 64 mailboxes (ADR 0119).
+        ("Mailbox create: ", 3 * TENANTS + free + 64),
+        ("Mailbox destroy: ", 3 * TENANTS + free + 64),
     ];
     for (prefix, expected) in checks {
         let count = trace

@@ -1619,11 +1619,23 @@ fn object_entry(index: usize) -> *mut u64 {
     tables.wrapping_add(index)
 }
 
+/// Object pages unmapped so far. A CPU that takes the kernel lock and saw
+/// an older count flushes its translations before it touches an object page
+/// (ADR 0119).
+#[cfg(feature = "serial-console")]
+static OBJECT_UNMAPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The object pages unmapped so far, read under the kernel lock.
+#[cfg(feature = "serial-console")]
+pub fn object_unmaps() -> u64 {
+    OBJECT_UNMAPS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(feature = "serial-console")]
 /// Whether object page `index` is mapped.
 pub fn object_mapped(index: usize) -> bool {
     // SAFETY: The kernel half maps the object leaf tables in every root, and
-    // only the BSP changes their aligned entries.
+    // only the holder of the kernel lock changes their aligned entries.
     unsafe { object_entry(index).read_volatile() & PRESENT != 0 }
 }
 
@@ -1631,14 +1643,15 @@ pub fn object_mapped(index: usize) -> bool {
 /// Map the frame at `physical` as object page `index`.
 ///
 /// # Safety
-/// Run on the BSP with interrupts masked. The page must be unmapped and the
-/// caller must own the frame, which stays allocated until
-/// [`unmap_object`] returns it. No translation of an unmapped entry is
-/// cached, so no flush is needed.
+/// Run under the kernel lock with interrupts masked, on any CPU. The page
+/// must be unmapped and the caller must own the frame, which stays
+/// allocated until [`unmap_object`] returns it. No translation of an
+/// unmapped entry is cached, and every CPU dropped those of its earlier
+/// mapping when it took the lock, so no flush is needed.
 pub unsafe fn map_object(index: usize, physical: u64) {
     assert!(!object_mapped(index), "object page already mapped");
     assert_eq!(physical & !ADDRESS_MASK, 0, "unaligned object frame");
-    // SAFETY: The BSP owns the object entries; see the function contract.
+    // SAFETY: The lock holder owns the object entries; see the contract.
     unsafe { object_entry(index).write_volatile(physical | PRESENT | WRITE | NO_EXECUTE) };
 }
 
@@ -1646,19 +1659,24 @@ pub unsafe fn map_object(index: usize, physical: u64) {
 /// Unmap object page `index` and return its frame's address.
 ///
 /// # Safety
-/// Run on the BSP with interrupts masked, with no reference into the page
-/// left. Only the BSP has touched object pages until ordinary tasks run on
-/// other CPUs (roadmap item 7), so its own flush removes every translation.
+/// Run under the kernel lock with interrupts masked, on any CPU, with no
+/// reference into the page left. This CPU's flush removes its own
+/// translation. Another CPU may still cache one, but it touches object
+/// pages only under the lock, and it flushes when it takes the lock and
+/// finds that the unmap count moved (ADR 0119).
 pub unsafe fn unmap_object(index: usize) -> u64 {
     assert!(object_mapped(index), "object page not mapped");
     let entry = object_entry(index);
-    // SAFETY: The BSP owns the object entries; see the function contract.
-    unsafe {
+    // SAFETY: The lock holder owns the object entries; see the contract.
+    let physical = unsafe {
         let physical = entry.read_volatile() & ADDRESS_MASK;
         entry.write_volatile(0);
         x86::invalidate_page(object_address(index));
         physical
-    }
+    };
+    // The lock's release publishes the count with the cleared entry.
+    OBJECT_UNMAPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    physical
 }
 
 fn window_entry() -> *mut u64 {
