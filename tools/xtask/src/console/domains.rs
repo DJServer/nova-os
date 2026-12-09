@@ -38,16 +38,26 @@ pub fn test(disk: &Path) -> Result<()> {
     let log = guest.log.clone();
     super::four_cpus(verify(&trace), &log)?;
     // The compute tasks run long enough for APs to preempt their slices.
-    let (slices, preempted) = super::four_cpus(super::verify_loans(&trace), &log)?;
-    if preempted == 0 {
+    let loans = super::four_cpus(super::verify_loans(&trace), &log)?;
+    if loans.preempted == 0 {
         return Err(format!(
             "four CPUs: no AP preempted a lent compute slice. See {}",
             guest.log.display()
         )
         .into());
     }
+    // The relay task's mailbox calls and yields are served on its AP
+    // (ADR 0113).
+    if loans.served == 0 {
+        return Err(format!(
+            "four CPUs: no AP served a lent task's call. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
     println!(
-        "Domains: APs ran {slices} slices of ordinary tasks, {preempted} preempted, on four CPUs."
+        "Domains: APs ran {} slices of ordinary tasks, {} preempted, and served {} calls on four CPUs.",
+        loans.slices, loans.preempted, loans.served
     );
     super::four_cpus(super::verify_runtime_lock(&trace, 2), &log)?;
     guest.send(b"halt\r")?;
@@ -271,6 +281,28 @@ fn verify(trace: &str) -> Result<()> {
     if !trace.contains("\nDomains: two tenant tasks computed matching checksums.\r\n") {
         return Err("the compute tasks did not report matching checksums".into());
     }
+    // The relay's replies follow its requests in order (ADR 0113).
+    let (_, relay) = trace
+        .split_once("\nDomains: two tenant tasks computed matching checksums.\r\n")
+        .ok_or("missing the relay phase")?;
+    let relay = relay
+        .split_once(
+            "\nDomains: a relay task answered 8 requests through its tenant's mailboxes.\r\n",
+        )
+        .ok_or("the relay task did not answer its requests")?
+        .0;
+    let exchanged: Vec<String> = (100..108)
+        .flat_map(|value| {
+            [
+                format!("Mailbox send: handle=6 value={value}\n"),
+                format!("Mailbox receive: handle=6 value={value}\n"),
+                format!("Mailbox send: handle=7 value={}\n", value + 1),
+                format!("Mailbox receive: handle=7 value={}\n", value + 1),
+            ]
+        })
+        .collect();
+    let exchanged: Vec<&str> = exchanged.iter().map(String::as_str).collect();
+    in_order(relay, &exchanged)?;
     if trace.matches("Task cancel: ").count() != 10 {
         return Err("teardown cancelled the wrong number of tasks".into());
     }

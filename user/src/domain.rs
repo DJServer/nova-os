@@ -169,6 +169,11 @@ pub fn grow_heap(pages: u64) -> Result<u64, u64> {
 
 /// Start a child from this task's own image in the domain in `slot`, with
 /// these argument bytes. Return its task ID.
+/// Return `pages` pages at the top of the heap.
+pub fn shrink_heap(pages: u64) -> Result<(), u64> {
+    result(control(user::TASK_HEAP_SHRINK, pages, 0, 0)).map(|_| ())
+}
+
 pub fn spawn(slot: u64, arguments: &str) -> Result<u64, u64> {
     let mut line = [0_u8; nova_abi::args::MAX_ARGUMENT_BYTES];
     let bytes = arguments.as_bytes();

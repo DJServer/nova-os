@@ -48,6 +48,9 @@ pub(super) struct Task {
     /// is neither runnable nor current, and its address space does not
     /// change (ADR 0112).
     lent: Option<u16>,
+    /// The task came back from an AP with a system call or fault to execute
+    /// on the BSP, and is not lent again until the BSP took it (ADR 0113).
+    restart: bool,
     /// The task's state as a child of the program's first task.
     #[cfg(feature = "serial-console")]
     pub(super) child: super::children::State,
@@ -62,6 +65,7 @@ impl Task {
             space: None,
             runnable: None,
             lent: None,
+            restart: false,
             #[cfg(feature = "serial-console")]
             child: super::children::State::Empty,
             #[cfg(feature = "serial-console")]
@@ -216,9 +220,12 @@ impl Tasks {
     /// lent task comes back from its AP first.
     pub(super) fn take_runnable(&mut self, slot: usize) -> Option<x86::UserContext> {
         if let Some(context) = self.recall(slot) {
+            self.task_mut(slot).restart = false;
             return Some(context);
         }
-        let context = self.get_mut(slot)?.runnable.take();
+        let task = self.get_mut(slot)?;
+        task.restart = false;
+        let context = task.runnable.take();
         assert_eq!(
             READY.remove(slot).is_some(),
             context.is_some(),
@@ -227,8 +234,16 @@ impl Tasks {
         context
     }
 
-    /// Take the head of the BSP's run queue and its saved context.
+    /// Take the head of the BSP's run queue and its saved context, for the
+    /// BSP to run.
     pub(super) fn pop_runnable(&mut self) -> Option<(usize, x86::UserContext)> {
+        let (slot, context) = self.pop_queued()?;
+        self.task_mut(slot).restart = false;
+        Some((slot, context))
+    }
+
+    /// Take the head of the BSP's run queue and its saved context.
+    fn pop_queued(&mut self) -> Option<(usize, x86::UserContext)> {
         let slot = READY.pop(super::BOOTSTRAP_CPU_SLOT)?;
         let context = self
             .task_mut(slot)
@@ -245,37 +260,51 @@ impl Tasks {
         let mut offered = CpuMask::EMPTY;
         // Programs without paged slots lend nothing, and keep their queue
         // order untouched.
-        #[cfg(feature = "serial-console")]
-        let lendable = !self.paged.is_empty();
-        #[cfg(not(feature = "serial-console"))]
-        let lendable = false;
-        if !lendable {
+        if !self.lendable() {
             return offered;
         }
         while let Some(cpu) = loans::take_idle() {
-            let Some((slot, context)) = self.pop_lendable() else {
+            if !self.lend_to(cpu) {
                 loans::give_back(cpu);
                 break;
-            };
-            let space = self.space(slot).expect("a runnable task is live");
-            // SAFETY: The caller holds the kernel lock. The task left the run
-            // queue, and its record stays live until `recall` or
-            // `settle_loan` takes it back: retirement and every change of its
-            // space recall it first.
-            unsafe { loans::offer(cpu, slot, space, context) };
-            self.task_mut(slot).lent = Some(cpu as u16);
-            self.loans[cpu] = Some(slot as u16);
+            }
             offered.insert(cpu);
         }
         offered
     }
 
+    /// Whether the program has paged slots, whose tasks may be lent.
+    fn lendable(&self) -> bool {
+        #[cfg(feature = "serial-console")]
+        return !self.paged.is_empty();
+        #[cfg(not(feature = "serial-console"))]
+        false
+    }
+
+    /// Offer AP `cpu`, whose loan record is free, the next lendable task.
+    /// Return false if there is none.
+    fn lend_to(&mut self, cpu: usize) -> bool {
+        let Some((slot, context)) = self.pop_lendable() else {
+            return false;
+        };
+        let space = self.space(slot).expect("a runnable task is live");
+        // SAFETY: The caller holds the kernel lock. The task left the run
+        // queue, and its record stays live until `recall` or `settle_loan`
+        // takes it back: retirement and every change of its space recall it
+        // first.
+        unsafe { loans::offer(cpu, slot, space, context) };
+        self.task_mut(slot).lent = Some(cpu as u16);
+        self.loans[cpu] = Some(slot as u16);
+        true
+    }
+
     /// Take a runnable task of a paged slot from the head of the queue,
-    /// moving at most one fixed task from the head to the tail.
+    /// moving at most one fixed task, or one that must restart on the BSP,
+    /// from the head to the tail.
     fn pop_lendable(&mut self) -> Option<(usize, x86::UserContext)> {
         for _ in 0..2 {
-            let (slot, context) = self.pop_runnable()?;
-            if slot >= TASK_COUNT {
+            let (slot, context) = self.pop_queued()?;
+            if slot >= TASK_COUNT && !self.task(slot).restart {
                 return Some((slot, context));
             }
             self.set_runnable(slot, context);
@@ -287,10 +316,13 @@ impl Tasks {
     fn recall_from(&mut self, cpu: usize) -> (usize, x86::UserContext) {
         let expected = self.loans[cpu].take().expect("no task lent to the AP");
         // SAFETY: The caller holds the kernel lock and lent the task.
-        let (slot, context) = unsafe { loans::recall(cpu) };
+        let returned = unsafe { loans::recall(cpu) };
+        let slot = returned.slot;
         assert_eq!(slot, usize::from(expected), "the AP returned another task");
-        self.task_mut(slot).lent = None;
-        (slot, context)
+        let task = self.task_mut(slot);
+        task.lent = None;
+        task.restart = returned.restart;
+        (slot, returned.context)
     }
 
     /// Take back slot `slot` if it is lent, with its saved context.
@@ -303,20 +335,40 @@ impl Tasks {
     /// still has live ones.
     pub(super) fn recall_any(&mut self) -> Option<(usize, x86::UserContext)> {
         let cpu = self.loans.iter().position(Option::is_some)?;
-        Some(self.recall_from(cpu))
+        let (slot, context) = self.recall_from(cpu);
+        // The BSP runs it now.
+        self.task_mut(slot).restart = false;
+        Some((slot, context))
     }
 
     /// Queue the task that AP `cpu` returned after its slice, unless the
     /// runtime already took it back.
-    pub(super) fn settle_loan(&mut self, cpu: usize) {
+    /// With `again`, offer AP `cpu` the next lendable task at once, so that
+    /// it need not wait for the BSP's next tick or yield (ADR 0113).
+    pub(super) fn settle_loan(&mut self, cpu: usize, again: bool) {
         // SAFETY: The caller holds the kernel lock.
-        let Some((slot, context)) = (unsafe { loans::take_returned(cpu) }) else {
+        let Some(returned) = (unsafe { loans::take_returned(cpu) }) else {
             return;
         };
+        let slot = returned.slot;
         let expected = self.loans[cpu].take().expect("no task lent to the AP");
         assert_eq!(slot, usize::from(expected), "the AP returned another task");
-        self.task_mut(slot).lent = None;
-        self.set_runnable(slot, context);
+        let task = self.task_mut(slot);
+        task.lent = None;
+        task.restart = returned.restart;
+        self.set_runnable(slot, returned.context);
+        if again && self.lendable() {
+            self.lend_to(cpu);
+        }
+    }
+
+    /// Whether slot `slot` is lent to AP `cpu`.
+    #[cfg(feature = "serial-console")]
+    pub(super) fn is_lent_to(&self, slot: usize, cpu: usize) -> bool {
+        self.loans[cpu] == Some(slot as u16)
+            && self
+                .get(slot)
+                .is_some_and(|task| task.lent == Some(cpu as u16))
     }
 
     /// Whether any task is lent, which no program outlives.

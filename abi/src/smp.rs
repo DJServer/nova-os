@@ -944,6 +944,38 @@ impl<T> KernelLock<T> {
         KernelGuard { lock: self }
     }
 
+    /// Take the lock on CPU slot `cpu` only if no CPU holds it or waits for
+    /// it. Unlike [`KernelLock::lock`], this never queues behind a holder, so
+    /// a CPU that a holder may be waiting for can poll it and give up.
+    ///
+    /// # Panics
+    /// As [`KernelLock::with`].
+    pub fn try_lock(&self, cpu: usize) -> Option<KernelGuard<'_, T>> {
+        assert!(cpu < MAX_CPUS, "CPU slot out of range");
+        let me = cpu as u32 + 1;
+        // Only this CPU can store its own slot, so this read is exact.
+        assert_ne!(
+            self.holder.load(Ordering::Relaxed),
+            me,
+            "kernel lock re-entered on its holder"
+        );
+        // The next ticket equals the one being served only while the lock
+        // is free and nobody waits. Taking that ticket takes the lock; the
+        // acquire load pairs with the last holder's release.
+        let serving = self.serving.load(Ordering::Acquire);
+        self.next
+            .compare_exchange(
+                serving,
+                serving.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .ok()?;
+        self.holder.store(me, Ordering::Relaxed);
+        self.acquisitions.fetch_add(1, Ordering::Relaxed);
+        Some(KernelGuard { lock: self })
+    }
+
     /// The CPU slot that holds the lock now, if any.
     pub fn holder(&self) -> Option<usize> {
         self.holder

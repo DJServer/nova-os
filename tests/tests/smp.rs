@@ -940,6 +940,90 @@ mod kernel_lock {
     }
 
     #[test]
+    fn a_try_lock_succeeds_only_on_a_free_lock() {
+        let lock = KernelLock::new(1_u32);
+        {
+            let mut guard = lock.try_lock(1).expect("the lock is free");
+            assert_eq!(lock.holder(), Some(1));
+            *guard += 1;
+            assert!(lock.try_lock(2).is_none(), "a held lock was taken twice");
+        }
+        assert_eq!(lock.holder(), None);
+        assert_eq!(*lock.try_lock(2).expect("the lock was released"), 2);
+        // A failed attempt takes no ticket: an ordinary acquisition after it
+        // does not wait forever.
+        lock.with(3, |value| assert_eq!(*value, 2));
+        assert_eq!(
+            lock.counts(),
+            LockCounts {
+                acquisitions: 3,
+                waits: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_try_lock_never_overtakes_a_waiting_cpu() {
+        let lock = Arc::new(KernelLock::new(Pair::default()));
+        let guard = lock.lock(0);
+        let waiter = {
+            let lock = Arc::clone(&lock);
+            thread::spawn(move || lock.with(1, |pair| pair.first += 1))
+        };
+        // Wait until the waiter holds its ticket.
+        while lock.counts().waits == 0 {
+            std::hint::spin_loop();
+        }
+        drop(guard);
+        // The waiter is served next, whatever this CPU tries.
+        while lock.try_lock(2).is_none() {
+            std::hint::spin_loop();
+        }
+        waiter.join().unwrap();
+        lock.with(0, |pair| assert_eq!(pair.first, 1));
+    }
+
+    #[test]
+    fn polling_cpus_and_queued_cpus_never_overlap() {
+        const CPUS: usize = 4;
+        const ROUNDS: u64 = 20_000;
+        let lock = Arc::new(KernelLock::new(Pair::default()));
+        let start = Arc::new(Barrier::new(CPUS));
+        let workers: Vec<_> = (0..CPUS)
+            .map(|cpu| {
+                let (lock, start) = (Arc::clone(&lock), Arc::clone(&start));
+                thread::spawn(move || {
+                    start.wait();
+                    for _ in 0..ROUNDS {
+                        // Odd CPUs poll as APs do; even ones queue.
+                        let mut guard = if cpu % 2 == 1 {
+                            loop {
+                                if let Some(guard) = lock.try_lock(cpu) {
+                                    break guard;
+                                }
+                                std::hint::spin_loop();
+                            }
+                        } else {
+                            lock.lock(cpu)
+                        };
+                        assert_eq!(guard.first, guard.second);
+                        guard.first += 1;
+                        std::hint::spin_loop();
+                        guard.second += 1;
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let total = CPUS as u64 * ROUNDS;
+        lock.with(0, |pair| {
+            assert_eq!((pair.first, pair.second), (total, total))
+        });
+    }
+
+    #[test]
     #[should_panic(expected = "kernel lock re-entered on its holder")]
     fn a_nested_acquisition_panics_instead_of_deadlocking() {
         let lock = KernelLock::new(());

@@ -541,10 +541,11 @@ unsafe fn serve(slot: *mut Slot) -> ! {
         // SAFETY: This AP owns `slot` and is on the bootstrap root with
         // interrupts masked.
         } else if unsafe { start_loan(slot, &launch, &lapic) } {
-            // The AP could not take the offered task and returned it.
+            // The AP could not take the offered task and returned it. It
+            // takes no other at once.
             // SAFETY: This AP is on the bootstrap root with interrupts
             // masked.
-            unsafe { settle_loan(launch.cpu_slot, launch.root) };
+            unsafe { settle_loan(launch.cpu_slot, false, launch.root) };
         } else if let Some(id) = queue_probe::next(launch.cpu_slot) {
             // SAFETY: The BSP published every queued task and keeps it until
             // the task exits. A started slice does not return.
@@ -569,6 +570,12 @@ unsafe fn serve(slot: *mut Slot) -> ! {
             lapic.arm_one_shot(TIMER_INITIAL_COUNT);
         }
         seen = wakes;
+        // A task this AP offered itself after its last slice is started at
+        // the next pass. Until then the AP is not idle, so the runtime cannot
+        // offer it a second one.
+        if loans::offered(launch.cpu_slot) {
+            continue;
+        }
         // Announce before the final check, so a producer that queues work
         // afterwards finds this CPU and wakes it.
         queue_probe::IDLE.announce(launch.cpu_slot);
@@ -601,13 +608,13 @@ unsafe fn start_loan(slot: *mut Slot, launch: &Launch, lapic: &lapic::LocalApic)
 }
 
 /// Return this AP's ended loan to the runtime as runnable, unless the BSP
-/// already took it back.
+/// already took it back. With `again`, take the next lendable task.
 ///
 /// # Safety
 /// Call on AP `cpu` in ring zero on the bootstrap root `root` with
 /// interrupts masked.
-unsafe fn settle_loan(cpu: usize, root: u64) {
-    crate::tasks::settle_loan(cpu, || {
+unsafe fn settle_loan(cpu: usize, again: bool, root: u64) {
+    crate::tasks::settle_loan(cpu, again, || {
         // SAFETY: The AP stays on the bootstrap root, which maps its code,
         // stack and data. Reloading it drops translations of object pages
         // that the BSP unmapped before this acquisition.
@@ -656,7 +663,7 @@ extern "C" fn nova_ap_user_trap(context: *const x86::UserContext, vector: u64, e
         0
     };
     // SAFETY: The stub just saved the complete context at this address.
-    let saved = unsafe { context.read() };
+    let mut saved = unsafe { context.read() };
     // SAFETY: The launch data is immutable after publication.
     let launch = unsafe { (&raw const (*slot).launch).read() };
     let stop = slices::Stop {
@@ -668,8 +675,14 @@ extern "C" fn nova_ap_user_trap(context: *const x86::UserContext, vector: u64, e
     let (task, generation) = unsafe { (&raw const (*slot).running).read() };
     let suspended = if generation == LOAN_GENERATION {
         // SAFETY: This AP runs the loan it started, whose root is still
-        // active.
-        unsafe { loans::suspend(launch.cpu_slot, saved, vector) }
+        // active, in its ring-three entry with interrupts masked.
+        let call = unsafe { loans::serve_call(launch.cpu_slot, &mut saved, vector) };
+        if call == loans::Call::Resume {
+            // SAFETY: As above. Nothing on this stack is used again.
+            unsafe { loans::resume(&saved) }
+        }
+        // SAFETY: As above.
+        unsafe { loans::suspend(launch.cpu_slot, saved, vector, call) }
     } else {
         // SAFETY: This AP owns the running task, whose root is still active.
         unsafe { slices::suspend(task, launch.cpu_slot, saved, stop) }
@@ -710,7 +723,7 @@ extern "C" fn after_user(_root: u64, slot: *mut ()) -> ! {
             nova_hal::halt();
         }
         // SAFETY: As above.
-        unsafe { settle_loan(launch.cpu_slot, launch.root) };
+        unsafe { settle_loan(launch.cpu_slot, true, launch.root) };
     } else if generation == 0 {
         // SAFETY: As above, and this AP's xAPIC is mapped.
         unsafe { queue_probe::settle(task, launch.cpu_slot) };

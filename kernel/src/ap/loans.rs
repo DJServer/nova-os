@@ -8,6 +8,13 @@
 //! so that the BSP executes it again when it next runs the task and serves
 //! it exactly as before. See ADR 0112.
 //!
+//! The AP serves some system calls itself under the kernel lock (ADR 0113):
+//! a mailbox send or receive continues the slice, and a yield ends it with
+//! the call complete. The AP polls the lock instead of queueing for it,
+//! because the holder may be the BSP waiting in [`recall`] for this very
+//! slice to end. A recall raises the loan's `wanted` flag, and an AP that
+//! sees it stops polling and returns the call to the BSP unserved.
+//!
 //! Each AP slot has one loan record. Its state says who owns the record's
 //! fields:
 //!
@@ -58,6 +65,11 @@ struct Loan {
     context: UnsafeCell<MaybeUninit<UserContext>>,
     /// The vector that ended the slice.
     stop: UnsafeCell<u64>,
+    /// Whether the slice ended at a call or fault left to the BSP.
+    restart: UnsafeCell<bool>,
+    /// Raised by the lock holder that waits in [`recall`] for the slice to
+    /// end, so that the AP does not wait for the lock that holder keeps.
+    wanted: AtomicBool,
 }
 
 // SAFETY: The state field hands the other fields between the kernel lock's
@@ -72,6 +84,8 @@ impl Loan {
             space: UnsafeCell::new(core::ptr::null()),
             context: UnsafeCell::new(MaybeUninit::uninit()),
             stop: UnsafeCell::new(0),
+            restart: UnsafeCell::new(false),
+            wanted: AtomicBool::new(false),
         }
     }
 }
@@ -86,6 +100,9 @@ static FAULTS: AtomicU64 = AtomicU64::new(0);
 static PREEMPTED: AtomicU64 = AtomicU64::new(0);
 static RECALLED: AtomicU64 = AtomicU64::new(0);
 static CANCELLED: AtomicU64 = AtomicU64::new(0);
+static SERVED: AtomicU64 = AtomicU64::new(0);
+static DEFERRED: AtomicU64 = AtomicU64::new(0);
+static YIELDED: AtomicU64 = AtomicU64::new(0);
 static CPUS: AtomicCpuMask = AtomicCpuMask::new();
 
 /// Lend tasks to APs from now on. The BSP calls this once, after the AP
@@ -96,7 +113,9 @@ pub(crate) fn enable() {
 
 /// Reset the counts at a program start, when no task is lent.
 pub(crate) fn reset() {
-    for counter in [&SLICES, &CALLS, &FAULTS, &PREEMPTED, &RECALLED, &CANCELLED] {
+    for counter in [
+        &SLICES, &CALLS, &FAULTS, &PREEMPTED, &RECALLED, &CANCELLED, &SERVED, &DEFERRED, &YIELDED,
+    ] {
         counter.store(0, Ordering::Relaxed);
     }
     let used = CPUS.load(Ordering::Relaxed);
@@ -144,7 +163,9 @@ pub(crate) unsafe fn offer(
         loan.slot.get().write(slot);
         loan.space.get().write(space);
         loan.context.get().write(MaybeUninit::new(context));
+        loan.restart.get().write(false);
     }
+    loan.wanted.store(false, Ordering::Relaxed);
     // Sequentially consistent, like the AP's idle announcement and check.
     loan.state.store(OFFERED, Ordering::SeqCst);
 }
@@ -167,14 +188,42 @@ pub(crate) fn wake(cpus: CpuMask) {
     }
 }
 
+/// A task taken back from an AP.
+pub(crate) struct Returned {
+    pub slot: usize,
+    pub context: UserContext,
+    /// The task must execute a system call or fault on the BSP before it is
+    /// lent again, or an AP could take it back at once, every time.
+    pub restart: bool,
+}
+
+/// Read a loan record that the caller just moved to `FREE`.
+///
+/// # Safety
+/// The caller's exchange to `FREE` made it the record's owner, and the
+/// record held a loan.
+unsafe fn returned(loan: &Loan) -> Returned {
+    // SAFETY: As above. `offer` initialized the context before publishing
+    // the loan, and the AP wrote `restart` before returning it; an
+    // untouched offer keeps the false that `offer` wrote.
+    unsafe {
+        Returned {
+            slot: loan.slot.get().read(),
+            context: loan.context.get().read().assume_init(),
+            restart: loan.restart.get().read(),
+        }
+    }
+}
+
 /// Take back the task lent to AP `cpu`, cancelling the offer if the AP has
-/// not started it and otherwise waiting for the slice to end. Returns the
-/// task's slot and context.
+/// not started it and otherwise waiting for the slice to end.
 ///
 /// # Safety
 /// The caller holds the kernel lock and lent a task to `cpu`.
-pub(crate) unsafe fn recall(cpu: usize) -> (usize, UserContext) {
+pub(crate) unsafe fn recall(cpu: usize) -> Returned {
     let loan = &LOANS[cpu];
+    // An AP that polls the kernel lock for a call gives the call back.
+    loan.wanted.store(true, Ordering::Release);
     loop {
         if loan
             .state
@@ -192,37 +241,26 @@ pub(crate) unsafe fn recall(cpu: usize) -> (usize, UserContext) {
             RECALLED.fetch_add(1, Ordering::Relaxed);
             break;
         }
-        // The slice ends at the AP's timer at the latest.
+        // The slice ends at the AP's timer at the latest, since the AP
+        // polls the lock this CPU holds only until it sees `wanted`.
         core::hint::spin_loop();
     }
-    // SAFETY: The exchange to FREE made the lock holder the owner, and
-    // `offer` initialized the context before publishing the loan.
-    unsafe {
-        (
-            loan.slot.get().read(),
-            loan.context.get().read().assume_init(),
-        )
-    }
+    loan.wanted.store(false, Ordering::Relaxed);
+    // SAFETY: The exchange to FREE made the lock holder the owner.
+    unsafe { returned(loan) }
 }
 
-/// Take back AP `cpu`'s returned loan, if it has one. Returns the task's
-/// slot and context.
+/// Take back AP `cpu`'s returned loan, if it has one.
 ///
 /// # Safety
 /// The caller holds the kernel lock.
-pub(crate) unsafe fn take_returned(cpu: usize) -> Option<(usize, UserContext)> {
+pub(crate) unsafe fn take_returned(cpu: usize) -> Option<Returned> {
     let loan = &LOANS[cpu];
     loan.state
         .compare_exchange(RETURNED, FREE, Ordering::Acquire, Ordering::Relaxed)
         .ok()?;
-    // SAFETY: The exchange to FREE made the lock holder the owner, and
-    // `offer` initialized the context before publishing the loan.
-    Some(unsafe {
-        (
-            loan.slot.get().read(),
-            loan.context.get().read().assume_init(),
-        )
-    })
+    // SAFETY: The exchange to FREE made the lock holder the owner.
+    Some(unsafe { returned(loan) })
 }
 
 /// Whether a task is offered to AP `cpu`. The AP checks this after
@@ -288,12 +326,18 @@ fn give_up(loan: &Loan) {
 }
 
 /// Save the context of the lent slice that just entered ring zero, set up
-/// to execute again a system call or fault that ended it.
+/// to execute again a system call or fault that ended it. A call that
+/// [`serve_call`] completed is not executed again.
 ///
 /// # Safety
 /// Call on AP `cpu` from its ring-three entry for the loan it started, with
 /// the task's root still active and interrupts masked.
-pub(super) unsafe fn suspend(cpu: usize, mut context: UserContext, vector: u64) -> bool {
+pub(super) unsafe fn suspend(
+    cpu: usize,
+    mut context: UserContext,
+    vector: u64,
+    call: Call,
+) -> bool {
     let loan = &LOANS[cpu];
     if loan.state.load(Ordering::Relaxed) != RUNNING || !context.is_user() {
         return false;
@@ -304,10 +348,16 @@ pub(super) unsafe fn suspend(cpu: usize, mut context: UserContext, vector: u64) 
         return false;
     }
     let rip = context.instruction_pointer();
-    match vector {
+    let restart = match vector {
+        // The AP completed the call, which ended the slice.
+        _ if call == Call::Ended => {
+            YIELDED.fetch_add(1, Ordering::Relaxed);
+            false
+        }
         nova_abi::user::EXIT_VECTOR..=nova_abi::user::TASK_CONTROL_VECTOR => {
             CALLS.fetch_add(1, Ordering::Relaxed);
             context.set_instruction_pointer(rip - INT_IMM8_LENGTH);
+            true
         }
         BREAKPOINT => {
             FAULTS.fetch_add(1, Ordering::Relaxed);
@@ -316,23 +366,91 @@ pub(super) unsafe fn suspend(cpu: usize, mut context: UserContext, vector: u64) 
             let last = unsafe { core::ptr::read_volatile((rip - 1) as *const u8) };
             let length = if last == INT3 { 1 } else { INT_IMM8_LENGTH };
             context.set_instruction_pointer(rip - length);
+            true
         }
         // Faults report the faulting instruction, which executes again.
         0..32 => {
             FAULTS.fetch_add(1, Ordering::Relaxed);
+            true
         }
         // An interrupt, usually the slice's timer, ends the slice between
         // instructions.
         _ => {
             PREEMPTED.fetch_add(1, Ordering::Relaxed);
+            false
         }
-    }
+    };
     // SAFETY: This AP owns the running record.
     unsafe {
         loan.context.get().write(MaybeUninit::new(context));
         loan.stop.get().write(vector);
+        loan.restart.get().write(restart);
     }
     true
+}
+
+/// What the AP did with the system call that entered ring zero.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Call {
+    /// Not served here: it ends the slice and executes again on the BSP.
+    Restart,
+    /// Served, and the slice goes on.
+    Resume,
+    /// Served, and it ends the slice.
+    Ended,
+}
+
+/// Serve the system call that just entered ring zero from the lent slice,
+/// if this AP can. The caller resumes the slice for [`Call::Resume`] and
+/// passes the result to [`suspend`] otherwise.
+///
+/// # Safety
+/// Call on AP `cpu` from its ring-three entry for the loan it started, with
+/// the task's root still active and interrupts masked.
+pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u64) -> Call {
+    let loan = &LOANS[cpu];
+    if vector != nova_abi::user::TASK_CONTROL_VECTOR
+        || loan.state.load(Ordering::Relaxed) != RUNNING
+        || !context.is_user()
+    {
+        return Call::Restart;
+    }
+    // SAFETY: This AP owns the running record and the space stays live.
+    let (slot, space) = unsafe { (loan.slot.get().read(), &*loan.space.get().read()) };
+    let root = space.root();
+    let served = crate::tasks::serve_lent_call(
+        cpu,
+        slot,
+        context,
+        || loan.wanted.load(Ordering::Acquire),
+        // SAFETY: The task's root stays active. Reloading it drops
+        // translations of object pages that the lock's previous holders
+        // unmapped.
+        || unsafe { x86::switch_root(root) },
+    );
+    match served {
+        Some(ended) => {
+            SERVED.fetch_add(1, Ordering::Relaxed);
+            if ended { Call::Ended } else { Call::Resume }
+        }
+        None => {
+            if loan.wanted.load(Ordering::Relaxed) {
+                DEFERRED.fetch_add(1, Ordering::Relaxed);
+            }
+            Call::Restart
+        }
+    }
+}
+
+/// Go on with the lent slice after [`serve_call`] served its call. The
+/// slice's timer keeps running.
+///
+/// # Safety
+/// As [`serve_call`], which returned [`Call::Resume`] for `context`.
+pub(super) unsafe fn resume(context: &UserContext) -> ! {
+    // SAFETY: The task's root is still active and pinned on this AP, which
+    // still owns its execution. The ring-three gates save the context again.
+    unsafe { x86::resume_user(context) }
 }
 
 /// End the lent slice after this AP left the task's root, and publish the
@@ -364,6 +482,9 @@ pub(crate) struct Counts {
     pub preempted: u64,
     pub recalled: u64,
     pub cancelled: u64,
+    pub served: u64,
+    pub deferred: u64,
+    pub yielded: u64,
 }
 
 #[cfg(feature = "serial-console")]
@@ -376,5 +497,8 @@ pub(crate) fn counts() -> Option<Counts> {
         preempted: PREEMPTED.load(Ordering::Relaxed),
         recalled: RECALLED.load(Ordering::Relaxed),
         cancelled: CANCELLED.load(Ordering::Relaxed),
+        served: SERVED.load(Ordering::Relaxed),
+        deferred: DEFERRED.load(Ordering::Relaxed),
+        yielded: YIELDED.load(Ordering::Relaxed),
     })
 }

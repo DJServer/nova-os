@@ -508,14 +508,85 @@ pub(crate) fn check_runtime(
 
 /// Queue the task that AP `cpu` returned after a lent slice, under the
 /// kernel lock. `enter` runs first under the lock, as in `check_runtime`.
-pub(crate) fn settle_loan(cpu: usize, enter: impl FnOnce()) {
+pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
     RUNTIME.with(cpu, |slot| {
         enter();
         // The runtime recalls every lent task before its program ends.
         if let Some(runtime) = slot.0.as_mut() {
-            runtime.tasks.settle_loan(cpu);
+            runtime.tasks.settle_loan(cpu, again);
         }
     });
+}
+
+/// Serve on AP `cpu` the system call in `context` of task `slot`, which is
+/// lent to that AP, if the call needs nothing but the runtime: a mailbox
+/// send or receive, or a yield. Poll the kernel lock until it is free, and
+/// give up when `wanted` says that its holder is recalling the task. Run
+/// `enter` once the lock is held. Return whether the call ends the slice,
+/// or `None` to restart the call on the BSP (ADR 0113).
+#[cfg(feature = "serial-console")]
+pub(crate) fn serve_lent_call(
+    cpu: usize,
+    slot: usize,
+    context: &mut x86::UserContext,
+    wanted: impl Fn() -> bool,
+    enter: impl FnOnce(),
+) -> Option<bool> {
+    use nova_abi::user::{TASK_MAILBOX_RECEIVE, TASK_MAILBOX_SEND, TASK_YIELD};
+    let operation = context.operation();
+    if !matches!(
+        operation,
+        TASK_MAILBOX_SEND | TASK_MAILBOX_RECEIVE | TASK_YIELD
+    ) {
+        return None;
+    }
+    let mut guard = loop {
+        if let Some(guard) = RUNTIME.try_lock(cpu) {
+            break guard;
+        }
+        if wanted() {
+            return None;
+        }
+        core::hint::spin_loop();
+    };
+    enter();
+    let runtime = guard.0.as_mut()?;
+    // A lent task stays lent until the lock holder takes it back, and this
+    // AP has not returned it.
+    assert!(
+        runtime.tasks.is_lent_to(slot, cpu),
+        "an AP served a task it does not hold"
+    );
+    if operation == TASK_YIELD {
+        // The programs whose tasks may yield on the BSP; see
+        // `nova_task_control_handler`.
+        if !matches!(
+            runtime.program,
+            Program::Init
+                | Program::Buffers
+                | Program::Desktop
+                | Program::Domains
+                | Program::Tenants
+        ) {
+            return None;
+        }
+        context.set_status(nova_abi::user::TASK_OK);
+        context.set_value(0);
+        return Some(true);
+    }
+    mailboxes::serve(runtime, context, slot);
+    Some(false)
+}
+
+#[cfg(not(feature = "serial-console"))]
+pub(crate) fn serve_lent_call(
+    _cpu: usize,
+    _slot: usize,
+    _context: &mut x86::UserContext,
+    _wanted: impl Fn() -> bool,
+    _enter: impl FnOnce(),
+) -> Option<bool> {
+    None
 }
 
 /// The kernel lock's uses since the current program started.
@@ -583,7 +654,10 @@ fn console_allowed(program: Program, index: usize) -> bool {
 fn emit_console_byte(byte: u8) -> Result<(), core::fmt::Error> {
     // SAFETY: The gate masks interrupts on the BSP, which owns COM1. COM1
     // was configured at boot. Leave its FIFOs intact during byte writes.
-    let mut serial = unsafe { Serial::use_initialized() };
+    emit_console_byte_to(&mut unsafe { Serial::use_initialized() }, byte)
+}
+
+fn emit_console_byte_to(serial: &mut Serial, byte: u8) -> Result<(), core::fmt::Error> {
     let mut encoded = [0; 4];
     let text = if byte == b'\n' {
         "\r\n"
@@ -640,10 +714,17 @@ fn console_write(index: usize, root: u64, address: u64, length: u64) -> Result<u
         return Err(nova_abi::user::TASK_CONSOLE_INVALID_BYTE);
     }
     // The gate keeps interrupts masked until it returns, so no kernel
-    // report or other task's write can enter between these bytes.
-    for &byte in bytes.iter() {
-        emit_console_byte(byte).map_err(|_| nova_abi::user::TASK_CONSOLE_ERROR)?;
-    }
+    // report or other task's write on this CPU can enter between these
+    // bytes, and the transmit lock keeps out other CPUs' reports.
+    // SAFETY: The gate masks interrupts on the BSP. COM1 was configured at
+    // boot.
+    unsafe { Serial::use_initialized() }
+        .transmit(|serial| {
+            bytes
+                .iter()
+                .try_for_each(|&byte| emit_console_byte_to(serial, byte))
+        })
+        .map_err(|_| nova_abi::user::TASK_CONSOLE_ERROR)?;
     Ok(length as u64)
 }
 
@@ -1515,8 +1596,17 @@ fn report_loans(serial: &mut Serial) {
     };
     writeln!(
         serial,
-        "AP loans: {} slices of ordinary tasks ran on {} APs; {} system calls and {} faults restart on the BSP, {} slices were preempted; the BSP recalled {} running and cancelled {} offered.",
-        loans.slices, loans.cpus, loans.calls, loans.faults, loans.preempted, loans.recalled, loans.cancelled
+        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, and {} slices ended at a served yield; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered.",
+        loans.slices,
+        loans.cpus,
+        loans.served,
+        loans.yielded,
+        loans.calls,
+        loans.faults,
+        loans.deferred,
+        loans.preempted,
+        loans.recalled,
+        loans.cancelled
     )
     .unwrap();
 }

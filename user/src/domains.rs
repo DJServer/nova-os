@@ -63,6 +63,7 @@ fn main(args: Args<'_>) -> u64 {
         ["grower"] => grower(),
         ["compute"] => compute(),
         ["busy"] => busy(),
+        ["relay", request, reply] => relay(request, reply),
         [] => supervise(),
         _ => Err("unknown role"),
     };
@@ -237,6 +238,7 @@ fn supervise() -> Result<(), &'static str> {
     mail()?;
     mail_guarantee()?;
     computed()?;
+    relayed()?;
     let end = memory(ROOT, "read the root's frames at the end")?;
     let _ = writeln!(Console, "Domains: root holds {} frames again.", end.total);
     if end != start {
@@ -252,6 +254,96 @@ fn compute() -> Result<(), &'static str> {
     if checksum(core::hint::black_box(COMPUTE_ROUNDS)) != COMPUTED {
         return Err("a computed checksum differs");
     }
+    Ok(())
+}
+
+/// Requests the supervisor sends a `relay` task.
+const RELAY_REQUESTS: u64 = 8;
+
+/// The first value the supervisor sends a relay task.
+const RELAY_BASE: u64 = 100;
+
+/// Answer [`RELAY_REQUESTS`] requests on mailbox `request` with the value
+/// plus one on mailbox `reply`, yielding while one is empty or full.
+fn relay(request: &str, reply: &str) -> Result<(), &'static str> {
+    let request = request.parse().map_err(|_| "parse the request handle")?;
+    let reply = reply.parse().map_err(|_| "parse the reply handle")?;
+    for _ in 0..RELAY_REQUESTS {
+        let value = loop {
+            match domain::receive(request) {
+                Ok(value) => break value,
+                // The supervisor grants the mailboxes after the spawn.
+                Err(TASK_EMPTY | TASK_DENIED) => domain::yield_now(),
+                Err(_) => return Err("receive a relay request"),
+            }
+        };
+        loop {
+            match domain::send(reply, value + 1) {
+                Ok(()) => break,
+                Err(TASK_BUSY | TASK_DENIED) => domain::yield_now(),
+                Err(_) => return Err("send a relay reply"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Exchange [`RELAY_REQUESTS`] requests and replies with a `relay` task in
+/// a tenant. With idle APs, the relay's mailbox calls and yields are served
+/// on the AP that runs it (ADR 0113).
+fn relayed() -> Result<(), &'static str> {
+    let (tenant, _) = expect(domain::create(ROOT), "create the relay tenant")?;
+    expect(
+        domain::configure_resource(Resource::Mailboxes, tenant, 0, TENANT_MAILBOXES),
+        "limit the relay tenant's mailboxes",
+    )?;
+    let request = expect(domain::create_mailbox(tenant), "create the relay request")?;
+    let reply = expect(domain::create_mailbox(tenant), "create the relay reply")?;
+    let mut line = Line {
+        bytes: [0; 64],
+        length: 0,
+    };
+    write!(line, "relay {request} {reply}").map_err(|_| "format the relay line")?;
+    let relay = expect(domain::spawn(tenant, line.as_str()), "spawn the relay task")?;
+    expect(
+        domain::grant_mailbox(reply, relay, MAILBOX_SEND),
+        "grant the relay its reply mailbox",
+    )?;
+    expect(
+        domain::grant_mailbox(request, relay, MAILBOX_RECEIVE),
+        "grant the relay its request mailbox",
+    )?;
+    for round in 0..RELAY_REQUESTS {
+        let value = RELAY_BASE + round;
+        loop {
+            match domain::send(request, value) {
+                Ok(()) => break,
+                Err(TASK_BUSY) => domain::yield_now(),
+                Err(_) => return Err("send a relay request"),
+            }
+        }
+        let answer = loop {
+            match domain::receive(reply) {
+                Ok(answer) => break answer,
+                Err(TASK_EMPTY) => domain::yield_now(),
+                Err(_) => return Err("receive a relay reply"),
+            }
+        };
+        if answer != value + 1 {
+            return Err("the relay answered wrongly");
+        }
+    }
+    if expect(domain::wait(relay), "collect the relay task")? != TASK_EXITED {
+        return Err("the relay task failed");
+    }
+    let (tasks, domains) = expect(domain::destroy(tenant), "destroy the relay tenant")?;
+    if (tasks, domains) != (0, 1) {
+        return Err("the relay tenant was not torn down");
+    }
+    let _ = writeln!(
+        Console,
+        "Domains: a relay task answered {RELAY_REQUESTS} requests through its tenant's mailboxes."
+    );
     Ok(())
 }
 
@@ -1105,8 +1197,22 @@ fn heap_quota(start: Memory) -> Result<(), &'static str> {
     if total + 1 < GROWER_FRAMES || total > GROWER_FRAMES {
         return Err("the grower's heap did not reach its domain's limit");
     }
+    // The grower may still take its last frame, then checks and reports
+    // its heap, which may all happen on an AP. Then it trades a heap page
+    // for a subdomain: growth never changes its domain count.
+    for _ in 0..100_000 {
+        if usage(slot, "query the grower")?.domains == 2 {
+            break;
+        }
+        domain::yield_now();
+    }
+    total = memory(slot, "read the grower's frames")?.total;
+    if usage(slot, "query the grower")?.domains != 2 || total + 1 < GROWER_FRAMES {
+        return Err("the grower did not finish its report");
+    }
     let held = memory(ROOT, "read the root's frames with the grower")?.total;
-    if expect(domain::destroy(slot), "destroy the grower")? != (1, 1)
+    // The grower's task, its domain and its signal domain.
+    if expect(domain::destroy(slot), "destroy the grower")? != (1, 2)
         || expect(domain::wait(id), "collect the grower")? != TASK_CANCELLED
     {
         return Err("the grower was not torn down");
@@ -1147,6 +1253,10 @@ fn grower() -> Result<(), &'static str> {
     if status != TASK_OVER_LIMIT || own != before + pages + tables || own + 1 < limit {
         return Err("the grower's heap did not stop at its domain's limit");
     }
+    // Tell the supervisor that the check and the report are done: return a
+    // page and use its frame for a subdomain, which it waits for.
+    expect(domain::shrink_heap(1), "return the grower's last page")?;
+    expect(domain::create(OWN), "create the grower's signal domain")?;
     spin()
 }
 

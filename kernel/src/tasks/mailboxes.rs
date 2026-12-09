@@ -184,45 +184,71 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
     ) {
         return false;
     }
-    // SAFETY: The BSP is in a user interrupt gate with interrupts masked.
-    let mut serial = unsafe { Serial::use_initialized() };
     let (first, second) = context.arguments();
     let third = context.value();
-    let result = if !with_runtime(|runtime| runtime.program).supervises_domains() {
-        Err(TASK_DENIED)
+    let (status, value) = if !with_runtime(|runtime| runtime.program).supervises_domains() {
+        (TASK_DENIED, 0)
     } else {
         match operation {
-            TASK_MAILBOX_SEND => with_runtime_mut(|runtime| send(runtime, index, first, second)),
-            TASK_MAILBOX_RECEIVE => with_runtime_mut(|runtime| receive(runtime, index, first)),
+            TASK_MAILBOX_SEND => {
+                with_runtime_mut(|runtime| reported(send(runtime, index, first, second)))
+            }
+            TASK_MAILBOX_RECEIVE => {
+                with_runtime_mut(|runtime| reported(receive(runtime, index, first)))
+            }
             TASK_MAILBOX_GRANT => {
-                with_runtime_mut(|runtime| grant(runtime, index, first, second, third))
+                with_runtime_mut(|runtime| reported(grant(runtime, index, first, second, third)))
             }
             _ => {
                 // Record pages are zeroed and scrubbed through the frame
                 // window, which only the bootstrap root maps.
                 enter_bootstrap_root();
                 let result = with_runtime_mut(|runtime| {
-                    if operation == TASK_MAILBOX_CREATE {
+                    reported(if operation == TASK_MAILBOX_CREATE {
                         create(runtime, index, first)
                     } else {
                         destroy(runtime, index, first)
-                    }
+                    })
                 });
                 switch_tracked_root(caller_root);
                 result
             }
         }
     };
-    let (status, value) = match result {
-        Ok((value, report)) => {
-            report.write(&mut serial);
-            (TASK_OK, value)
-        }
-        Err(status) => (status, 0),
-    };
     context.set_status(status);
     context.set_value(value);
     true
+}
+
+/// Serve a mailbox send or receive of task `index` from its lent slice on
+/// an AP, which holds the kernel lock (ADR 0113). Neither touches the frame
+/// window or the caller's memory.
+pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index: usize) {
+    let (first, second) = context.arguments();
+    let (status, value) = if !runtime.program.supervises_domains() {
+        (TASK_DENIED, 0)
+    } else if context.operation() == TASK_MAILBOX_SEND {
+        reported(send(runtime, index, first, second))
+    } else {
+        reported(receive(runtime, index, first))
+    };
+    context.set_status(status);
+    context.set_value(value);
+}
+
+/// Report a successful operation while the caller still holds the kernel
+/// lock, so that reports from different CPUs follow the order of the
+/// operations. Return the call's status and value.
+fn reported(result: Result<(u64, Report), u64>) -> (u64, u64) {
+    match result {
+        Ok((value, report)) => {
+            // SAFETY: The caller is in ring zero with interrupts masked, and
+            // formatted writes hold COM1's transmit lock on any CPU.
+            report.write(&mut unsafe { Serial::use_initialized() });
+            (TASK_OK, value)
+        }
+        Err(status) => (status, 0),
+    }
 }
 
 /// What a successful operation reports on the serial console.

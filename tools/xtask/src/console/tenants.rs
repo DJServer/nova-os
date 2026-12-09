@@ -43,9 +43,21 @@ pub fn test(disk: &Path) -> Result<()> {
     super::four_cpus(verify(&trace), &log)?;
     // The supervisor and its 64 tenants are live at once.
     let snapshots = super::four_cpus(super::verify_runtime_lock(&trace, TENANTS as u64 + 1), &log)?;
-    let (slices, _) = super::four_cpus(super::verify_loans(&trace), &log)?;
+    let loans = super::four_cpus(super::verify_loans(&trace), &log)?;
+    // The tenants' receives and yields need only the runtime, so their APs
+    // serve most of them (ADR 0113).
+    if loans.served <= loans.calls {
+        return Err(format!(
+            "four CPUs: APs served {} tenant calls and restarted {} on the BSP. See {}",
+            loans.served,
+            loans.calls,
+            log.display()
+        )
+        .into());
+    }
     println!(
-        "Tenants: an AP checked {snapshots} runtime snapshots and APs ran {slices} tenant slices on four CPUs."
+        "Tenants: an AP checked {snapshots} runtime snapshots and APs ran {} tenant slices and served {} calls on four CPUs.",
+        loans.slices, loans.served
     );
     guest.send(b"halt\r")?;
     guest.exit(59)?;
@@ -92,11 +104,13 @@ fn verify(trace: &str) -> Result<()> {
             "Tenants: teardown cancelled 65 tasks and returned ",
             // A tenant's heap grows past the former 16-page constant until
             // its domain's limit of 1024 frames: its task's 12 frames, a
-            // directory, two leaves and 1009 pages (ADR 0106).
+            // directory, two leaves and 1009 pages (ADR 0106). It then
+            // trades a page for a subdomain to say that it reported
+            // (ADR 0113).
             "Domain spawn: task=67 domain=2",
             "Tenants: the grower's heap reached 1009 pages and 3 tables in 1024 of 1024 frames.",
             "Task cancel: id=67",
-            "Domain destroy: id=2 domains=1 tasks=1 frames=1024",
+            "Domain destroy: id=2 domains=2 tasks=1 frames=1024",
             "Tenants: the grower's teardown returned 1025 frames; the root holds ",
         ],
     )?;

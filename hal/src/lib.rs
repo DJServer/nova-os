@@ -85,11 +85,11 @@ impl Serial {
         ready.then(|| Ok(input(COM1)))
     }
 }
-impl fmt::Write for Serial {
-    /// Write one formatted message, such as one `writeln!` line, while
-    /// holding the transmit lock, so that another CPU's message cannot land
-    /// inside it.
-    fn write_fmt(&mut self, arguments: fmt::Arguments<'_>) -> fmt::Result {
+impl Serial {
+    /// Run `write` while holding the transmit lock, so that another CPU's
+    /// formatted message cannot land inside what it writes. `write` must not
+    /// use `write_fmt`, which takes the lock again.
+    pub fn transmit<R>(&mut self, write: impl FnOnce(&mut Self) -> R) -> R {
         let mut polls = 0;
         while TRANSMITTING
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -99,10 +99,18 @@ impl fmt::Write for Serial {
             polls += 1;
             core::hint::spin_loop();
         }
-        // `fmt::write` reaches only `write_str`, never this method again.
-        let result = fmt::write(self, arguments);
+        let result = write(self);
         TRANSMITTING.store(false, Ordering::Release);
         result
+    }
+}
+
+impl fmt::Write for Serial {
+    /// Write one formatted message, such as one `writeln!` line, while
+    /// holding the transmit lock.
+    fn write_fmt(&mut self, arguments: fmt::Arguments<'_>) -> fmt::Result {
+        // `fmt::write` reaches only `write_str`, never this method again.
+        self.transmit(|serial| fmt::write(serial, arguments))
     }
 
     fn write_str(&mut self, s: &str) -> fmt::Result {

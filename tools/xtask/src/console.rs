@@ -489,30 +489,67 @@ pub(crate) fn four_cpus<T>(result: Result<T>, log: &Path) -> Result<T> {
 /// a system call or fault that restarts on the BSP, or at a preemption, and
 /// the APs returned or the BSP took back every lent task. Returns the slices
 /// and the preempted ones.
-pub(crate) fn verify_loans(trace: &str) -> Result<(u64, u64)> {
+/// The AP loan report of ADRs 0112 and 0113.
+pub(crate) struct Loans {
+    pub slices: u64,
+    pub served: u64,
+    pub calls: u64,
+    pub preempted: u64,
+}
+
+pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
     let summary = serial_value(trace, "AP loans: ")?;
     let numbers: Vec<u64> = summary
         .split(|character: char| !character.is_ascii_digit())
         .filter(|word| !word.is_empty())
         .map(str::parse)
         .collect::<std::result::Result<_, _>>()?;
+    let number = |index: usize| numbers.get(index).copied().unwrap_or(0);
     let expected = format!(
-        "{} slices of ordinary tasks ran on {} APs; {} system calls and {} faults restart on the BSP, {} slices were preempted; the BSP recalled {} running and cancelled {} offered.",
-        numbers.first().unwrap_or(&0),
-        numbers.get(1).unwrap_or(&0),
-        numbers.get(2).unwrap_or(&0),
-        numbers.get(3).unwrap_or(&0),
-        numbers.get(4).unwrap_or(&0),
-        numbers.get(5).unwrap_or(&0),
-        numbers.get(6).unwrap_or(&0),
+        "{} slices of ordinary tasks ran on {} APs; the APs served {} system calls, and {} slices ended at a served yield; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered.",
+        number(0),
+        number(1),
+        number(2),
+        number(3),
+        number(4),
+        number(5),
+        number(6),
+        number(7),
+        number(8),
+        number(9),
     );
-    let [slices, cpus, calls, faults, preempted, _, _] = numbers[..] else {
+    let [
+        slices,
+        cpus,
+        served,
+        yielded,
+        calls,
+        faults,
+        deferred,
+        preempted,
+        _,
+        _,
+    ] = numbers[..]
+    else {
         return Err(format!("unexpected AP loan summary: {summary:?}").into());
     };
-    if summary != expected || slices == 0 || cpus == 0 || calls + faults + preempted != slices {
+    // Every slice ends once: at a served yield, an unserved call, a fault
+    // or an interrupt.
+    if summary != expected
+        || slices == 0
+        || cpus == 0
+        || yielded > served
+        || deferred > calls
+        || yielded + calls + faults + preempted != slices
+    {
         return Err(format!("unexpected AP loan summary: {summary:?}").into());
     }
-    Ok((slices, preempted))
+    Ok(Loans {
+        slices,
+        served,
+        calls,
+        preempted,
+    })
 }
 
 /// An AP checked the runtime under the kernel lock while the program ran,
