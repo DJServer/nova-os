@@ -463,7 +463,10 @@ fn launcher_dismisses_over_a_window_without_starting_a_client_gesture() {
     click(&mut desktop, button);
     let body = Rect::new(100, 200, 1, 1);
     aim(&mut desktop, body);
-    assert_eq!(desktop.hovered_surface(2), None);
+    assert_eq!(
+        desktop.hovered_surface(2, |_| Some(nova_abi::surface::RASTER_EXTENT)),
+        None
+    );
     let press = desktop.pointer(step(0, 0, LEFT));
     assert!(matches!(
         press.event,

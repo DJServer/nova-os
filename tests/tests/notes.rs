@@ -141,3 +141,40 @@ fn forward_delete_erases_at_the_caret_without_moving_it() {
     assert!(!notes.navigation_key(NavigationKey::Delete));
     assert_eq!(notes.line(1), b"de");
 }
+
+#[test]
+fn a_narrow_view_wraps_text_and_keeps_caret_and_hits_in_the_same_note() {
+    use nova_abi::notes::{Notes, View};
+
+    let mut note = Notes::new();
+    for &key in b"abcdefghi" {
+        note.key(key);
+    }
+    let wide = View::new(&note, 150, 60);
+    assert_eq!(
+        wide.rows().collect::<Vec<_>>(),
+        [(16, b"abcdefghi".as_slice()), (26, b"")]
+    );
+    assert_eq!(wide.caret(), Some((57, 16)));
+
+    let narrow = View::new(&note, 30, 60);
+    assert_eq!(
+        narrow.rows().collect::<Vec<_>>(),
+        [
+            (16, b"abcd".as_slice()),
+            (26, b"efgh"),
+            (36, b"i"),
+            (46, b"")
+        ]
+    );
+    assert_eq!(narrow.caret(), Some((9, 36)));
+    assert_eq!(narrow.hit(10, 26), Some((0, 5, 26)));
+    assert_eq!(narrow.hit(10, 24), None);
+    let (line, column, _) = narrow.hit(10, 26).unwrap();
+    note.place_caret(line, column);
+    note.key(b'X');
+    assert_eq!(note.line(0), b"abcdeXfghi");
+    assert_eq!(View::new(&note, 30, 28).caret(), Some((15, 16)));
+    assert_eq!(View::new(&note, 150, 60).caret(), Some((39, 16)));
+    assert_eq!(View::new(&note, 30, 12).caret(), None);
+}

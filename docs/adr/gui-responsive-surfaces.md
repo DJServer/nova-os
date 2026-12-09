@@ -1,0 +1,9 @@
+# Desktop decision — Resizable application viewports
+
+Surface protocol version 5 supports two presentation formats in the existing four-page buffer. Demo keeps the 96×40 raster. Notes uses a bounded list of solid rectangles at the desktop's text scale. The server sets the initial viewport to the interior of the window. A larger viewport takes the same number of shared pages. Rectangle commands let the client use the full viewport with stable glyph sizes.
+
+The compositor sends a resize event when normal geometry changes, including maximizing and restoring. It tracks the latest request and retries a full event ring. It sends one resize at a time and waits for a frame tagged with the target extent before sending another. Intermediate sizes can be combined during a drag. While the next layout arrives, the compositor clips the previous snapshot to the new frame. It routes pointer input to a resizable client once the current viewport is presented. Keyboard focus and note contents live independently of the viewport.
+
+A rectangle presentation carries a bounded count and an extent alongside the existing frame sequence. The compositor copies the frame before acknowledging it, checks its extent and command count, and clips each command to that frame's extent and the window body. It consumes invalid presentations without replacing the previous snapshot. The protocol accepts dimensions from 1 through 4095 logical pixels per axis. The compositor uses the same body origin and scale when drawing and translating pointer input.
+
+Notes reflows each stored line into visual rows using the available width. When the available height is short, the editor shows the rows around the caret as space allows. Pointer hit testing uses those same visual rows and maps a click to a stored line and column. Resize preserves the two stored lines and the insertion offset. The focus bar follows the new bottom edge.

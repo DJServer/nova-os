@@ -2,16 +2,15 @@
 //! desktop server and one client. See ADR 0086 and ADR 0087.
 //!
 //! The server owns the buffer and grants it read-write to the client. The
-//! buffer starts with a header of 32-bit words, followed by the pixels as
-//! 0xRRGGBB words, row by row. Both sides access every word atomically, so a
+//! buffer starts with a header of 32-bit words, followed by raster pixels
+//! or a bounded list of solid rectangles. Both sides access every word atomically, so a
 //! hostile peer can corrupt a frame but cannot cause undefined behavior.
 //!
 //! - **Version.** Before the grant, the server writes the protocol word and
-//!   the surface size. A client that finds another protocol word or size
-//!   must not use the buffer.
+//!   the format and initial extent. A client validates the header before use.
 //! - **Presentation.** The client draws only while `PRESENTED` equals
 //!   `ACKNOWLEDGED`. It then increments `PRESENTED` with release ordering.
-//!   The server sees the new value with acquire ordering, copies the pixels
+//!   The server sees the new value with acquire ordering, copies the payload
 //!   and stores the value in `ACKNOWLEDGED` with release ordering. A copied
 //!   frame is therefore never torn by a well-behaved client.
 //! - **Events.** The server writes encoded [`Event`]s into a ring and
@@ -28,7 +27,7 @@ pub const WIDTH: usize = 96;
 pub const HEIGHT: usize = 40;
 
 /// The protocol this module implements.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// "NS" in the high half of the protocol word, the version in the low half.
 pub const PROTOCOL: u32 = 0x4e53 << 16 | VERSION;
 
@@ -41,19 +40,77 @@ pub const EVENT_TAIL: usize = 3;
 pub const PROTOCOL_WORD: usize = 4;
 /// Width in bits 15–0 and height in bits 31–16.
 pub const SIZE_WORD: usize = 5;
+/// Extent paired with the current presentation number.
+pub const FRAME_SIZE_WORD: usize = 6;
+pub const FORMAT_WORD: usize = 7;
 /// First word of the event ring, one event per word.
 pub const EVENT_RING: usize = 8;
 pub const EVENTS: usize = 16;
 /// Index of the first pixel word.
 pub const PIXELS: usize = 32;
 /// Words a surface buffer must hold.
-pub const WORDS: usize = PIXELS + WIDTH * HEIGHT;
+pub const PAYLOAD_WORDS: usize = WIDTH * HEIGHT;
+pub const WORDS: usize = PIXELS + PAYLOAD_WORDS;
+/// Each command packs its origin, extent and color in three words.
+pub const MAX_RECTANGLES: usize = (PAYLOAD_WORDS - 1) / 3;
 
 const _: () = assert!(EVENT_RING + EVENTS <= PIXELS);
 const _: () = assert!((WORDS * 4) as u64 <= PAGES * FRAME_SIZE);
 
-/// The size word for this module's surfaces.
-pub const SIZE: u32 = (HEIGHT as u32) << 16 | WIDTH as u32;
+/// A nonempty surface extent that fits the 12-bit pointer event coordinates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Extent {
+    width: u16,
+    height: u16,
+}
+
+pub const RASTER_EXTENT: Extent = Extent {
+    width: WIDTH as u16,
+    height: HEIGHT as u16,
+};
+
+impl Extent {
+    pub const MAX_DIMENSION: usize = COORDINATE as usize;
+
+    pub fn new(width: usize, height: usize) -> Option<Self> {
+        if !(1..=COORDINATE as usize).contains(&width)
+            || !(1..=COORDINATE as usize).contains(&height)
+        {
+            return None;
+        }
+        Some(Self {
+            width: width as u16,
+            height: height as u16,
+        })
+    }
+
+    pub fn size(self) -> (usize, usize) {
+        (usize::from(self.width), usize::from(self.height))
+    }
+
+    fn encode(self) -> u32 {
+        u32::from(self.height) << 16 | u32::from(self.width)
+    }
+
+    fn decode(word: u32) -> Option<Self> {
+        Self::new((word & 0xffff) as usize, (word >> 16) as usize)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Layout {
+    Raster,
+    Rectangles(Extent),
+}
+
+impl Layout {
+    pub fn extent(self) -> Extent {
+        match self {
+            Self::Raster => RASTER_EXTENT,
+            Self::Rectangles(extent) => extent,
+        }
+    }
+}
 
 /// An input event for a client.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,6 +133,8 @@ pub enum Event {
     Hover { x: u16, y: u16 },
     /// The pointer left the surface or the compositor began a grab.
     Leave,
+    /// Apply a compositor resize before painting the next frame.
+    Resize(Extent),
 }
 
 const KEY: u32 = 1;
@@ -86,6 +145,7 @@ const RELEASE: u32 = 5;
 const HOVER: u32 = 6;
 const LEAVE: u32 = 7;
 const NAVIGATION: u32 = 8;
+const RESIZE: u32 = 9;
 const COORDINATE: u32 = 0xfff;
 
 impl Event {
@@ -106,6 +166,7 @@ impl Event {
             Self::Release { x, y } => point(RELEASE, x, y),
             Self::Hover { x, y } => point(HOVER, x, y),
             Self::Leave => LEAVE << 28,
+            Self::Resize(extent) => point(RESIZE, extent.width, extent.height),
         }
     }
 
@@ -119,6 +180,10 @@ impl Event {
             }
             FOCUS if payload <= 1 => Some(Self::Focus(payload == 1)),
             LEAVE if payload == 0 => Some(Self::Leave),
+            RESIZE if payload >> 24 == 0 => {
+                Extent::new((payload >> 12) as usize, (payload & COORDINATE) as usize)
+                    .map(Self::Resize)
+            }
             kind @ (PRESS | MOVE | RELEASE | HOVER) if payload >> 24 == 0 => {
                 let (x, y) = ((payload >> 12) as u16, (payload & COORDINATE) as u16);
                 Some(match kind {
@@ -162,25 +227,64 @@ impl<'a> Surface<'a> {
         (words.len() >= WORDS).then_some(Self { words })
     }
 
-    pub fn pixels(&self) -> &'a [AtomicU32] {
+    fn payload(&self) -> &'a [AtomicU32] {
         &self.words[PIXELS..WORDS]
     }
 
-    /// A canvas over the pixels, for the client.
-    pub fn canvas(&self) -> SurfaceCanvas<'a> {
-        SurfaceCanvas(self.pixels())
+    /// A canvas over this frame's payload, for the client.
+    pub fn canvas(&self, layout: Layout) -> SurfaceCanvas<'a> {
+        SurfaceCanvas {
+            words: self.payload(),
+            layout,
+            rectangles: 0,
+        }
     }
 
-    /// Server: write the protocol word and the size before the grant.
-    pub fn initialize(&self) {
-        self.words[SIZE_WORD].store(SIZE, Ordering::Relaxed);
+    /// Server: write the protocol and initial layout before the grant.
+    pub fn initialize(&self, layout: Layout) {
+        self.words[SIZE_WORD].store(layout.extent().encode(), Ordering::Relaxed);
+        self.words[FORMAT_WORD].store(
+            u32::from(matches!(layout, Layout::Rectangles(_))),
+            Ordering::Relaxed,
+        );
         self.words[PROTOCOL_WORD].store(PROTOCOL, Ordering::Release);
     }
 
-    /// Client: whether the server speaks this protocol at this size.
-    pub fn compatible(&self) -> bool {
-        self.words[PROTOCOL_WORD].load(Ordering::Acquire) == PROTOCOL
-            && self.words[SIZE_WORD].load(Ordering::Relaxed) == SIZE
+    /// Client: validate the version, format and initial extent.
+    pub fn initial_layout(&self) -> Option<Layout> {
+        if self.words[PROTOCOL_WORD].load(Ordering::Acquire) != PROTOCOL {
+            return None;
+        }
+        let extent = Extent::decode(self.words[SIZE_WORD].load(Ordering::Relaxed))?;
+        match self.words[FORMAT_WORD].load(Ordering::Relaxed) {
+            0 if extent == RASTER_EXTENT => Some(Layout::Raster),
+            1 => Some(Layout::Rectangles(extent)),
+            _ => None,
+        }
+    }
+
+    /// Copy an acquired frame to server-owned storage before releasing it.
+    /// Counts and dimensions from the client are untrusted.
+    pub fn copy_frame(&self, layout: Layout, target: &[AtomicU32; PAYLOAD_WORDS]) -> Option<Frame> {
+        let extent = Extent::decode(self.words[FRAME_SIZE_WORD].load(Ordering::Relaxed))?;
+        let count = match layout {
+            Layout::Raster if extent == RASTER_EXTENT => PAYLOAD_WORDS,
+            Layout::Raster => return None,
+            Layout::Rectangles(expected) => {
+                let count = self.payload()[0].load(Ordering::Relaxed) as usize;
+                if extent != expected || count > MAX_RECTANGLES {
+                    return None;
+                }
+                1 + count * 3
+            }
+        };
+        for (copy, source) in target[..count].iter().zip(self.payload()) {
+            copy.store(source.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        Some(Frame {
+            layout,
+            words: count,
+        })
     }
 
     /// Client: whether the server has taken the last frame.
@@ -191,7 +295,11 @@ impl<'a> Surface<'a> {
 
     /// Client: publish the pixels drawn since the last frame and return the
     /// new frame number.
-    pub fn present(&self) -> u32 {
+    pub fn present(&self, canvas: SurfaceCanvas<'_>) -> u32 {
+        if matches!(canvas.layout, Layout::Rectangles(_)) {
+            self.payload()[0].store(canvas.rectangles as u32, Ordering::Relaxed);
+        }
+        self.words[FRAME_SIZE_WORD].store(canvas.layout.extent().encode(), Ordering::Relaxed);
         self.words[PRESENTED]
             .fetch_add(1, Ordering::Release)
             .wrapping_add(1)
@@ -257,17 +365,87 @@ pub fn event_word(sequence: u32) -> usize {
     EVENT_RING + sequence as usize % EVENTS
 }
 
-/// The surface's pixels as a canvas clipped to the surface.
-pub struct SurfaceCanvas<'a>(&'a [AtomicU32]);
+/// The compositor's validated snapshot metadata.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    layout: Layout,
+    words: usize,
+}
+
+impl Frame {
+    pub fn extent(self) -> Extent {
+        self.layout.extent()
+    }
+
+    /// Paint a rectangle snapshot in logical pixels at the given scale.
+    pub fn paint_rectangles(
+        self,
+        words: &[AtomicU32; PAYLOAD_WORDS],
+        canvas: &mut impl Canvas,
+        left: usize,
+        top: usize,
+        scale: usize,
+    ) {
+        let Layout::Rectangles(extent) = self.layout else {
+            return;
+        };
+        let (width, height) = extent.size();
+        let (commands, tail) = words[1..self.words].as_chunks::<3>();
+        debug_assert!(tail.is_empty());
+        for command in commands {
+            let origin = command[0].load(Ordering::Relaxed);
+            let size = command[1].load(Ordering::Relaxed);
+            let (x, y) = ((origin & 0xffff) as usize, (origin >> 16) as usize);
+            let (w, h) = ((size & 0xffff) as usize, (size >> 16) as usize);
+            if x < width && y < height {
+                canvas.fill_rect(
+                    left + x * scale,
+                    top + y * scale,
+                    w.min(width - x) * scale,
+                    h.min(height - y) * scale,
+                    command[2].load(Ordering::Relaxed),
+                );
+            }
+        }
+    }
+}
+
+/// The surface payload as a canvas clipped to its logical extent.
+pub struct SurfaceCanvas<'a> {
+    words: &'a [AtomicU32],
+    layout: Layout,
+    rectangles: usize,
+}
 
 impl Canvas for SurfaceCanvas<'_> {
     fn fill_rect(&mut self, x: usize, y: usize, width: usize, height: usize, rgb: u32) {
-        let right = x.saturating_add(width).min(WIDTH);
-        let bottom = y.saturating_add(height).min(HEIGHT);
-        for row in y..bottom {
-            for column in x..right {
-                self.0[row * WIDTH + column].store(rgb, Ordering::Relaxed);
+        let (columns, rows) = self.layout.extent().size();
+        let right = x.saturating_add(width).min(columns);
+        let bottom = y.saturating_add(height).min(rows);
+        if x >= right || y >= bottom {
+            return;
+        }
+        match self.layout {
+            Layout::Raster => {
+                for row in y..bottom {
+                    for column in x..right {
+                        self.words[row * columns + column].store(rgb, Ordering::Relaxed);
+                    }
+                }
             }
+            Layout::Rectangles(_) if self.rectangles < MAX_RECTANGLES => {
+                let [origin, size, color] = &self.words[1 + self.rectangles * 3..][..3] else {
+                    unreachable!()
+                };
+                origin.store((y as u32) << 16 | x as u32, Ordering::Relaxed);
+                size.store(
+                    ((bottom - y) as u32) << 16 | (right - x) as u32,
+                    Ordering::Relaxed,
+                );
+                color.store(rgb, Ordering::Relaxed);
+                self.rectangles += 1;
+            }
+            Layout::Rectangles(_) => {}
         }
     }
 }

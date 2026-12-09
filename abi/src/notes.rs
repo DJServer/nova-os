@@ -5,8 +5,7 @@ use crate::keyboard::NavigationKey;
 
 /// Lines a note holds.
 pub const LINES: usize = 2;
-/// Characters per line: the width of a surface in 6-pixel cells, less the
-/// margins.
+/// Characters per stored line, independent of its viewport.
 pub const COLUMNS: usize = 15;
 
 const ENTER: u8 = b'\n';
@@ -132,3 +131,108 @@ impl PartialEq for Notes {
 }
 
 impl Eq for Notes {}
+
+pub const TEXT_LEFT: usize = 4;
+pub const CELL_WIDTH: usize = 6;
+pub const ROW_HEIGHT: usize = 8;
+pub const FOCUS_BAR: usize = 2;
+const FIRST_ROW: usize = 16;
+const ROW_PITCH: usize = 10;
+
+/// A note's wrapped rows and caret for one viewport. Reflow leaves the
+/// stored lines and insertion offset intact.
+pub struct View<'a> {
+    note: &'a Notes,
+    width: usize,
+    columns: usize,
+    top: usize,
+    count: usize,
+}
+
+impl<'a> View<'a> {
+    pub fn new(note: &'a Notes, width: usize, height: usize) -> Self {
+        let columns = (width.saturating_sub(TEXT_LEFT + 2) / CELL_WIDTH).max(1);
+        let capacity = height
+            .checked_sub(FIRST_ROW + ROW_HEIGHT + FOCUS_BAR)
+            .map_or(0, |space| 1 + space / ROW_PITCH);
+        let mut view = Self {
+            note,
+            width,
+            columns,
+            top: 0,
+            count: 0,
+        };
+        let total = (0..LINES).map(|line| view.row_count(line)).sum::<usize>();
+        let (caret, _) = view.caret_row();
+        view.top = if capacity == 0 {
+            total
+        } else {
+            (caret + 1).saturating_sub(capacity)
+        };
+        view.count = (total - view.top).min(capacity);
+        view
+    }
+
+    fn row_count(&self, line: usize) -> usize {
+        self.note.line(line).len().div_ceil(self.columns).max(1)
+    }
+
+    fn caret_row(&self) -> (usize, usize) {
+        let (line, column) = self.note.caret();
+        let row = (column / self.columns).min(self.row_count(line) - 1);
+        let previous = (0..line).map(|index| self.row_count(index)).sum::<usize>();
+        (previous + row, column - row * self.columns)
+    }
+
+    fn fragment(&self, visual: usize) -> Option<(usize, usize, &'a [u8])> {
+        let mut row = self.top + visual;
+        for line in 0..LINES {
+            let rows = self.row_count(line);
+            if row < rows {
+                let text = self.note.line(line);
+                let start = row * self.columns;
+                return Some((
+                    line,
+                    start,
+                    &text[start..(start + self.columns).min(text.len())],
+                ));
+            }
+            row -= rows;
+        }
+        None
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = (usize, &'a [u8])> + '_ {
+        (0..self.count).filter_map(|row| {
+            self.fragment(row)
+                .map(|(_, _, text)| (FIRST_ROW + row * ROW_PITCH, text))
+        })
+    }
+
+    pub fn hit(&self, x: usize, y: usize) -> Option<(usize, usize, usize)> {
+        if !(2..self.width.saturating_sub(2)).contains(&x) {
+            return None;
+        }
+        let y = y.checked_sub(FIRST_ROW)?;
+        let row = y / ROW_PITCH;
+        if row >= self.count || y % ROW_PITCH >= ROW_HEIGHT {
+            return None;
+        }
+        let (line, start, text) = self.fragment(row)?;
+        let column = (x.saturating_sub(TEXT_LEFT) + CELL_WIDTH / 2) / CELL_WIDTH;
+        Some((
+            line,
+            start + column.min(text.len()),
+            FIRST_ROW + row * ROW_PITCH,
+        ))
+    }
+
+    pub fn caret(&self) -> Option<(usize, usize)> {
+        let (row, column) = self.caret_row();
+        let visible = row.checked_sub(self.top)?;
+        (visible < self.count).then_some((
+            TEXT_LEFT - 1 + column * CELL_WIDTH,
+            FIRST_ROW + visible * ROW_PITCH,
+        ))
+    }
+}

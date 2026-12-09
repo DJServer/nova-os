@@ -27,19 +27,17 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::{
-    fmt::Write,
-    sync::atomic::{AtomicU32, Ordering},
-};
+use core::{fmt::Write, sync::atomic::AtomicU32};
 use nova_abi::{
     desktop::{
-        self, App, Desktop, Event, Rect, SurfaceGrab, Target, Visibility, WINDOWS, WindowAction,
+        self, App, Content, Desktop, Event, Rect, SurfaceGrab, Target, Visibility, WINDOWS,
+        WindowAction,
     },
     display::{ESCAPE, InputEvent},
     keyboard::NavigationKey,
     paint::{self, Canvas, draw_text},
     surface::Event as ClientEvent,
-    surface::{self, Image, Surface, SurfaceCanvas},
+    surface::{self, Extent, Frame, Layout, Surface, SurfaceCanvas},
     trail::Trail,
     user::{TASK_BUSY, TASK_DENIED, TASK_NOT_FOUND},
 };
@@ -58,15 +56,13 @@ static HEAP: HeapAllocator = HeapAllocator;
 
 nova_user::entry!(main);
 
-const PIXELS: usize = surface::WIDTH * surface::HEIGHT;
-
 /// Pixels in the server's off-screen band: 7 rows of a 2048-pixel screen,
 /// 56 KiB of the 64 KiB task heap.
 const BAND_PIXELS: usize = 2048 * 7;
 
 /// The server's copies of the last frame each client presented.
-static FRAMES: [[AtomicU32; PIXELS]; WINDOWS] =
-    [const { [const { AtomicU32::new(0) }; PIXELS] }; WINDOWS];
+static FRAMES: [[AtomicU32; surface::PAYLOAD_WORDS]; WINDOWS] =
+    [const { [const { AtomicU32::new(0) }; surface::PAYLOAD_WORDS] }; WINDOWS];
 
 fn main(args: Args<'_>) -> u64 {
     match args.arguments() {
@@ -79,8 +75,12 @@ fn main(args: Args<'_>) -> u64 {
 struct Client {
     id: u64,
     address: u64,
-    /// The last frame copied, or zero before the first.
-    frame: u32,
+    /// The last presentation number consumed, even when it was malformed.
+    sequence: u32,
+    frame: Option<Frame>,
+    /// Latest window geometry, and the configuration in the client's ring.
+    requested: Layout,
+    sent: Layout,
     /// Whether the last event was dropped, so a full ring is reported once.
     dropping: bool,
     /// The latest move not yet queued: a newer move replaces it.
@@ -104,6 +104,38 @@ impl Client {
         display::close_client(self.id)?;
         display::destroy_buffer(self.address)?;
         Ok(())
+    }
+
+    fn resize(&mut self, extent: Extent) {
+        if matches!(self.requested, Layout::Rectangles(_)) {
+            self.requested = Layout::Rectangles(extent);
+        }
+    }
+
+    /// Keep at most one resize in flight. Retrying a full ring retains the
+    /// latest request without racing older pointer events.
+    fn flush_resize(&mut self) {
+        if let Layout::Rectangles(extent) = self.requested
+            && self.requested != self.sent
+            && self
+                .frame
+                .is_some_and(|frame| frame.extent() == self.sent.extent())
+            && self.surface().send_event(ClientEvent::Resize(extent))
+        {
+            self.sent = self.requested;
+        }
+    }
+
+    fn pointer_extent(&self) -> Option<Extent> {
+        let current = self.requested.extent();
+        match self.requested {
+            Layout::Raster => Some(current),
+            Layout::Rectangles(_) if self.requested == self.sent => self
+                .frame
+                .filter(|frame| frame.extent() == current)
+                .map(Frame::extent),
+            Layout::Rectangles(_) => None,
+        }
     }
 
     /// Queue an event after any pending move and report the first event
@@ -198,7 +230,7 @@ fn initialize(session: &mut Vec<Session>) -> Option<&mut Session> {
     }
     band.resize(BAND_PIXELS, 0);
     let notes = display::find_executable("notes.elf");
-    let clients = match start_clients(&mut model, notes) {
+    let clients = match start_clients(&mut model, notes, scale) {
         Ok(clients) => clients,
         Err(reason) => {
             let _ = writeln!(Console, "Desktop clients unavailable: {reason}.");
@@ -256,7 +288,7 @@ fn run_server(session: &mut Session) -> u64 {
     let mut grab = None;
     let mut hover = None;
     if let Some(clients) = clients.as_mut() {
-        update_hover(clients, &mut hover, model.hovered_surface(scale));
+        update_hover(clients, &mut hover, model, scale);
     }
     loop {
         let (update, key) = match display::read_input() {
@@ -309,11 +341,17 @@ fn run_server(session: &mut Session) -> u64 {
                 // Input is idle: queue held moves, take new frames, then
                 // paint what changed.
                 for client in clients.iter_mut().flatten().flatten() {
+                    client.flush_resize();
                     if client.flush() {
                         client.flush_hover();
                     }
                 }
                 let presented = clients.as_mut().map_or([None; WINDOWS], collect_frames);
+                if presented.iter().any(Option::is_some)
+                    && let Some(clients) = clients.as_mut()
+                {
+                    update_hover(clients, &mut hover, model, scale);
+                }
                 for &(window, _) in presented.iter().flatten() {
                     if model.window(window).visibility() == Visibility::Visible {
                         damage = damage.union(model.window(window).frame);
@@ -348,20 +386,18 @@ fn run_server(session: &mut Session) -> u64 {
                         return 1;
                     }
                 }
-                WindowAction::Opened => {
-                    match open_client(window, model.window(window).application(), true, notes) {
-                        Ok(client) => clients[window] = Some(client),
-                        Err(reason) => {
-                            damage = damage.union(model.close_window(window));
-                            let _ = writeln!(
-                                Console,
-                                "Desktop: window {} launch failed: {reason}",
-                                window + 1
-                            );
-                            event = None;
-                        }
+                WindowAction::Opened => match open_client(model, window, true, notes, scale) {
+                    Ok(client) => clients[window] = Some(client),
+                    Err(reason) => {
+                        damage = damage.union(model.close_window(window));
+                        let _ = writeln!(
+                            Console,
+                            "Desktop: window {} launch failed: {reason}",
+                            window + 1
+                        );
+                        event = None;
                     }
-                }
+                },
                 _ => {}
             }
         }
@@ -380,7 +416,15 @@ fn run_server(session: &mut Session) -> u64 {
         if let Some(clients) = clients.as_mut()
             && !key
         {
-            update_hover(clients, &mut hover, model.hovered_surface(scale));
+            for (window, client) in clients.iter_mut().enumerate() {
+                if let Some(client) = client
+                    && matches!(client.requested, Layout::Rectangles(_))
+                    && let Some(extent) = desktop::body_extent(model, window, scale)
+                {
+                    client.resize(extent);
+                }
+            }
+            update_hover(clients, &mut hover, model, scale);
             route(clients, &mut grab, model, previous, event, scale);
         }
     }
@@ -396,7 +440,11 @@ fn run_server(session: &mut Session) -> u64 {
 }
 
 /// Return `None` in the standalone desktop, where buffers cannot be shared.
-fn start_clients(model: &mut Desktop, notes: Option<u64>) -> Result<Option<Clients>, &'static str> {
+fn start_clients(
+    model: &mut Desktop,
+    notes: Option<u64>,
+    scale: usize,
+) -> Result<Option<Clients>, &'static str> {
     let first = match display::create_buffer(surface::PAGES) {
         Ok(address) => address,
         Err(TASK_DENIED) => return Ok(None),
@@ -407,29 +455,40 @@ fn start_clients(model: &mut Desktop, notes: Option<u64>) -> Result<Option<Clien
     }
     let focus = model.focus();
     let mut clients: Clients = [const { None }; WINDOWS];
-    clients[0] = Some(start_client(0, App::Demo, focus == Some(0), notes, first)?);
-    clients[1] = Some(open_client(
-        1,
-        model.window(1).application(),
-        focus == Some(1),
+    clients[0] = Some(start_client(
+        0,
+        App::Demo,
+        Layout::Raster,
+        focus == Some(0),
         notes,
+        first,
     )?);
+    clients[1] = Some(open_client(model, 1, focus == Some(1), notes, scale)?);
     Ok(Some(clients))
 }
 
 fn open_client(
+    model: &Desktop,
     index: usize,
-    app: App,
     focused: bool,
     notes: Option<u64>,
+    scale: usize,
 ) -> Result<Client, &'static str> {
+    let app = model.window(index).application();
+    let layout = match app {
+        App::Demo => Layout::Raster,
+        App::Notes => {
+            Layout::Rectangles(desktop::body_extent(model, index, scale).ok_or("invalid viewport")?)
+        }
+    };
     let address = display::create_buffer(surface::PAGES).map_err(|_| "no surface buffer")?;
-    start_client(index, app, focused, notes, address)
+    start_client(index, app, layout, focused, notes, address)
 }
 
 fn start_client(
     index: usize,
     app: App,
+    layout: Layout,
     focused: bool,
     notes: Option<u64>,
     address: u64,
@@ -438,7 +497,7 @@ fn start_client(
         // SAFETY: The buffer is mapped and owned by this server. This
         // borrowed view ends before any error path can destroy the buffer.
         let surface = unsafe { window::surface_at(address) };
-        surface.initialize();
+        surface.initialize(layout);
         surface.send_event(ClientEvent::Focus(focused));
     }
     let spawn = match app {
@@ -457,7 +516,10 @@ fn start_client(
     let client = Client {
         id,
         address,
-        frame: 0,
+        sequence: 0,
+        frame: None,
+        requested: layout,
+        sent: layout,
         dropping: false,
         pending: None,
         hover: None,
@@ -475,8 +537,10 @@ fn start_client(
 fn update_hover(
     clients: &mut Clients,
     current: &mut Option<(usize, (usize, usize))>,
-    next: Option<(usize, (usize, usize))>,
+    model: &Desktop,
+    scale: usize,
 ) {
+    let next = model.hovered_surface(scale, |window| clients[window].as_ref()?.pointer_extent());
     if *current == next {
         return;
     }
@@ -539,8 +603,10 @@ fn route(
             }),
             _,
         ) => {
-            if let Some((held, (column, row))) = SurfaceGrab::press(model, window, x, y, scale)
-                && let Some(client) = &mut clients[window]
+            if let Some(client) = &mut clients[window]
+                && let Some(extent) = client.pointer_extent()
+                && let Some((held, (column, row))) =
+                    SurfaceGrab::press(model, window, x, y, scale, extent)
             {
                 let (x, y) = (column as u16, row as u16);
                 client.moves = 0;
@@ -589,16 +655,28 @@ fn collect_frames(clients: &mut Clients) -> [Option<(usize, u32)>; WINDOWS] {
     for (index, client) in clients.iter_mut().enumerate() {
         let Some(client) = client else { continue };
         let surface = client.surface();
-        let frame = surface.presented();
-        if frame == client.frame {
+        let sequence = surface.presented();
+        if sequence == client.sequence {
             continue;
         }
-        for (copy, pixel) in FRAMES[index].iter().zip(surface.pixels()) {
-            copy.store(pixel.load(Ordering::Relaxed), Ordering::Relaxed);
+        let copy = surface.copy_frame(client.sent, &FRAMES[index]);
+        surface.acknowledge(sequence);
+        client.sequence = sequence;
+        if let Some(frame) = copy {
+            if client
+                .frame
+                .is_some_and(|old| old.extent() != frame.extent())
+            {
+                let (width, height) = frame.extent().size();
+                let _ = writeln!(
+                    Console,
+                    "Desktop: window {} surface {width}x{height}",
+                    index + 1
+                );
+            }
+            client.frame = Some(frame);
+            presented[index] = Some((index, sequence));
         }
-        surface.acknowledge(frame);
-        client.frame = frame;
-        presented[index] = Some((index, frame));
     }
     presented
 }
@@ -620,11 +698,16 @@ impl Painter<'_> {
         if area.is_empty() {
             return;
         }
-        let mut surfaces: [Option<&dyn Image>; WINDOWS] = [None; WINDOWS];
+        let mut surfaces: [Option<Content<'_>>; WINDOWS] = [None; WINDOWS];
         if let Some(clients) = clients {
             for (index, client) in clients.iter().enumerate() {
-                if client.as_ref().is_some_and(|client| client.frame != 0) {
-                    surfaces[index] = Some(&FRAMES[index]);
+                if let Some(client) = client
+                    && let Some(frame) = client.frame
+                {
+                    surfaces[index] = Some(match client.sent {
+                        Layout::Raster => Content::Raster(&FRAMES[index]),
+                        Layout::Rectangles(_) => Content::Rectangles(frame, &FRAMES[index]),
+                    });
                 }
             }
         }

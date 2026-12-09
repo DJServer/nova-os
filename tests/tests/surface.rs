@@ -1,12 +1,12 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use nova_abi::{
-    desktop::{self, Desktop, Rect, colors},
+    desktop::{self, Content, Desktop, Rect, colors},
     keyboard::NavigationKey,
     paint::{Canvas, draw_text},
     surface::{
-        self, ACKNOWLEDGED, EVENT_HEAD, EVENT_TAIL, EVENTS, Event, HEIGHT, Image, PRESENTED,
-        PROTOCOL_WORD, SIZE_WORD, Surface, WIDTH, WORDS,
+        self, ACKNOWLEDGED, EVENT_HEAD, EVENT_TAIL, EVENTS, Event, Extent, HEIGHT, Image, Layout,
+        PRESENTED, PROTOCOL_WORD, RASTER_EXTENT, SIZE_WORD, Surface, WIDTH, WORDS,
     },
 };
 
@@ -19,8 +19,8 @@ fn surfaces_need_every_word() {
     let short: Vec<_> = (0..WORDS - 1).map(|_| AtomicU32::new(0)).collect();
     assert!(Surface::new(&short).is_none());
     let words = words();
-    let surface = Surface::new(&words).unwrap();
-    assert_eq!(surface.pixels().len(), WIDTH * HEIGHT);
+    assert!(Surface::new(&words).is_some());
+    assert_eq!(WORDS - surface::PIXELS, WIDTH * HEIGHT);
     assert!(WORDS * 4 <= surface::PAGES as usize * 4096);
 }
 
@@ -31,17 +31,17 @@ fn presentation_waits_for_the_acknowledgement() {
     let server = Surface::new(&words).unwrap();
     assert!(client.may_draw());
     assert_eq!(server.presented(), 0);
-    assert_eq!(client.present(), 1);
+    assert_eq!(client.present(client.canvas(Layout::Raster)), 1);
     assert!(!client.may_draw());
     assert_eq!(server.presented(), 1);
     server.acknowledge(1);
     assert!(client.may_draw());
-    assert_eq!(client.present(), 2);
+    assert_eq!(client.present(client.canvas(Layout::Raster)), 2);
     assert_eq!(words[PRESENTED].load(Ordering::Relaxed), 2);
     assert_eq!(words[ACKNOWLEDGED].load(Ordering::Relaxed), 1);
     // Frame numbers wrap.
     words[PRESENTED].store(u32::MAX, Ordering::Relaxed);
-    assert_eq!(client.present(), 0);
+    assert_eq!(client.present(client.canvas(Layout::Raster)), 0);
 }
 
 fn key(byte: u8) -> Option<Option<Event>> {
@@ -102,6 +102,7 @@ fn events_round_trip_through_one_word() {
         Event::Press { x: 0, y: 0 },
         Event::Press { x: 95, y: 39 },
         Event::Press { x: 4095, y: 4095 },
+        Event::Resize(Extent::new(641, 384).unwrap()),
     ] {
         assert_eq!(Event::decode(event.encode()), Some(event));
     }
@@ -114,6 +115,9 @@ fn events_round_trip_through_one_word() {
         0x2000_0002,
         0x3100_0000,
         0x6100_0000,
+        0x9000_0020,
+        0x9001_0000,
+        0x9100_1001,
         u32::MAX,
     ] {
         assert_eq!(Event::decode(word), None, "{word:#x}");
@@ -124,31 +128,30 @@ fn events_round_trip_through_one_word() {
 fn clients_check_the_protocol_and_size() {
     let words = words();
     let surface = Surface::new(&words).unwrap();
-    assert!(!surface.compatible());
-    surface.initialize();
-    assert!(surface.compatible());
-    assert_eq!(words[PROTOCOL_WORD].load(Ordering::Relaxed), 0x4e53_0004);
+    assert_eq!(surface.initial_layout(), None);
+    surface.initialize(Layout::Raster);
+    assert_eq!(surface.initial_layout(), Some(Layout::Raster));
+    assert_eq!(words[PROTOCOL_WORD].load(Ordering::Relaxed), 0x4e53_0005);
     assert_eq!(words[SIZE_WORD].load(Ordering::Relaxed), 40 << 16 | 96);
-    for old in [0x4e53_0001, 0x4e53_0002, 0x4e53_0003] {
+    for old in [0x4e53_0001, 0x4e53_0002, 0x4e53_0003, 0x4e53_0004] {
         words[PROTOCOL_WORD].store(old, Ordering::Relaxed);
-        assert!(!surface.compatible());
+        assert_eq!(surface.initial_layout(), None);
     }
-    surface.initialize();
+    surface.initialize(Layout::Raster);
     words[SIZE_WORD].store(40 << 16 | 95, Ordering::Relaxed);
-    assert!(!surface.compatible());
+    assert_eq!(surface.initial_layout(), None);
 }
 
 #[test]
 fn the_surface_canvas_clips_to_the_surface() {
     let words = words();
     let surface = Surface::new(&words).unwrap();
-    let mut canvas = surface.canvas();
+    let mut canvas = surface.canvas(Layout::Raster);
     canvas.fill_rect(WIDTH - 2, HEIGHT - 1, 10, 10, 7);
     canvas.fill_rect(WIDTH, 0, 4, 4, 9);
     canvas.fill_rect(usize::MAX, usize::MAX, 4, 4, 9);
     draw_text(&mut canvas, WIDTH - 3, 0, 1, 5, b"W");
-    let pixels: Vec<u32> = surface
-        .pixels()
+    let pixels: Vec<u32> = words[surface::PIXELS..]
         .iter()
         .map(|pixel| pixel.load(Ordering::Relaxed))
         .collect();
@@ -217,7 +220,7 @@ fn render(
         &desktop,
         Rect::new(0, 0, width, height),
         scale,
-        surfaces,
+        surfaces.map(|image| image.map(Content::Raster)),
     );
     (pixels, desktop)
 }
@@ -297,7 +300,7 @@ fn surface_points_follow_the_rendered_surface() {
     let title = desktop.geometry().title;
     let frame = desktop.window(1).frame;
     let (left, top) = (frame.x + 2, frame.y + title);
-    let point = |x, y| desktop::surface_point(&desktop, 1, x, y, 2);
+    let point = |x, y| desktop::surface_point(&desktop, 1, x, y, 2, RASTER_EXTENT);
     assert_eq!(point(left, top), Some((0, 0)));
     assert_eq!(point(left + 1, top + 1), Some((0, 0)));
     assert_eq!(point(left + 121, top + 61), Some((60, 30)));
@@ -307,7 +310,10 @@ fn surface_points_follow_the_rendered_surface() {
     assert_eq!(point(left, top + 80), None);
     assert_eq!(point(left - 1, top), None);
     assert_eq!(point(left, top - 1), None);
-    assert_eq!(desktop::surface_point(&desktop, 1, left, top, 0), None);
+    assert_eq!(
+        desktop::surface_point(&desktop, 1, left, top, 0, RASTER_EXTENT),
+        None
+    );
 
     // The point names the pixel that render_with draws there.
     let mut image = [0; WIDTH * HEIGHT];
@@ -323,12 +329,15 @@ fn surface_points_clamp_to_the_shown_surface() {
     let title = desktop.geometry().title;
     let frame = desktop.window(0).frame;
     let (left, top) = (frame.x + 2, frame.y + title);
-    let clamp = |x, y| desktop::surface_clamp(&desktop, 0, x, y, 2);
+    let clamp = |x, y| desktop::surface_clamp(&desktop, 0, x, y, 2, RASTER_EXTENT);
     assert_eq!(clamp(left + 121, top + 61), Some((60, 30)));
     assert_eq!(clamp(left + 240, top + 21), Some((95, 10)));
     assert_eq!(clamp(0, 0), Some((0, 0)));
     assert_eq!(clamp(usize::MAX, usize::MAX), Some((95, 39)));
-    assert_eq!(desktop::surface_clamp(&desktop, 0, left, top, 0), None);
+    assert_eq!(
+        desktop::surface_clamp(&desktop, 0, left, top, 0, RASTER_EXTENT),
+        None
+    );
 }
 
 #[test]
@@ -339,11 +348,11 @@ fn a_surface_grab_reports_each_new_pixel_until_release() {
     let (left, top) = (frame.x + 2, frame.y + title);
     // A press off the surface grabs nothing.
     assert_eq!(
-        desktop::SurfaceGrab::press(&desktop, 0, left + 300, top + 1, 2),
+        desktop::SurfaceGrab::press(&desktop, 0, left + 300, top + 1, 2, RASTER_EXTENT),
         None
     );
     let (mut grab, pressed) =
-        desktop::SurfaceGrab::press(&desktop, 0, left + 21, top + 61, 2).unwrap();
+        desktop::SurfaceGrab::press(&desktop, 0, left + 21, top + 61, 2, RASTER_EXTENT).unwrap();
     assert_eq!((grab.window(), pressed), (0, (10, 30)));
     // Moving within the same pixel reports nothing.
     assert_eq!(grab.motion(&desktop, left + 20, top + 60, 2), None);
@@ -432,14 +441,14 @@ fn hover_follows_visible_surfaces_without_raising_the_window() {
             dy: y as i16 - old_y as i16,
             buttons,
         });
-        desktop.hovered_surface(1)
+        desktop.hovered_surface(1, |_| Some(RASTER_EXTENT))
     };
     // The unraised first window may hover without taking key focus.
     assert_eq!(move_to(&mut desktop, 100, 65, 0), Some((0, (67, 20))));
     assert_eq!(desktop.focus(), Some(1));
     // The second title occludes a pixel of the first client's surface.
     assert_eq!(
-        desktop::surface_point(&desktop, 0, 128, 65, 1),
+        desktop::surface_point(&desktop, 0, 128, 65, 1, RASTER_EXTENT),
         Some((95, 20))
     );
     assert_eq!(move_to(&mut desktop, 128, 65, 0), None);
@@ -482,4 +491,55 @@ fn a_trail_joins_each_move_with_a_line() {
     // After a release, a move without a press marks only its pixel.
     diagonal.extend(50, 20);
     assert!(diagonal.contains(50, 20) && !diagonal.contains(30, 12));
+}
+
+#[test]
+fn a_rectangle_frame_fills_and_hits_beyond_the_old_raster() {
+    let words = words();
+    let surface = Surface::new(&words).unwrap();
+    let extent = Extent::new(200, 60).unwrap();
+    let layout = Layout::Rectangles(extent);
+    surface.initialize(layout);
+    assert_eq!(surface.initial_layout(), Some(layout));
+    let mut canvas = surface.canvas(layout);
+    canvas.fill_rect(198, 58, 100, usize::MAX, 0x123456);
+    surface.present(canvas);
+    let copy = [const { AtomicU32::new(0) }; surface::PAYLOAD_WORDS];
+    assert!(
+        surface
+            .copy_frame(Layout::Rectangles(Extent::new(201, 60).unwrap()), &copy)
+            .is_none()
+    );
+    let frame = surface.copy_frame(layout, &copy).unwrap();
+    let desktop = Desktop::new(desktop::geometry(1280, 800, 2)).unwrap();
+    let body = desktop::body(desktop.window(1).frame, desktop.geometry().title, 2);
+    let mut pixels = Pixels {
+        width: 1280,
+        height: 800,
+        data: vec![0; 1280 * 800],
+        calls: 0,
+    };
+    desktop::render_with(
+        &mut pixels,
+        &desktop,
+        Rect::new(0, 0, 1280, 800),
+        2,
+        [None, Some(Content::Rectangles(frame, &copy)), None],
+    );
+    let point = (body.x + 399, body.y + 119);
+    assert_eq!(pixels.at(point.0, point.1), 0x123456);
+    assert_eq!(pixels.at(point.0 + 1, point.1), colors::BODY);
+    assert_eq!(
+        desktop::surface_point(&desktop, 1, point.0, point.1, 2, extent),
+        Some((199, 59))
+    );
+    assert_eq!(
+        desktop::surface_point(&desktop, 1, point.0, point.1, 2, RASTER_EXTENT),
+        None
+    );
+
+    words[surface::PIXELS].store((surface::MAX_RECTANGLES + 1) as u32, Ordering::Relaxed);
+    assert!(surface.copy_frame(layout, &copy).is_none());
+    words[surface::SIZE_WORD].store(4096 << 16 | 40, Ordering::Relaxed);
+    assert_eq!(surface.initial_layout(), None);
 }

@@ -172,6 +172,8 @@ pub fn test(disk: &Path) -> Result<()> {
     test_window_controls(&mut guest, disk)?;
     guest.deadline = std::time::Instant::now() + Duration::from_secs(60);
     test_launcher(&mut guest, disk)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(65);
+    test_responsive_notes(&mut guest, disk)?;
     type_line(&mut guest, "halt")?;
     guest.exit(59)?;
     check_clients(&clients, &isolated, &layout)?;
@@ -800,6 +802,15 @@ fn test_window_controls(guest: &mut Guest, disk: &Path) -> Result<()> {
 
     click_at(guest, &mut cursor, maximize)?;
     wait_for(guest, "Desktop: window 2 maximized\r\n")?;
+    wait_for(
+        guest,
+        &format!(
+            "Desktop: window 2 surface {}x{}\r\n",
+            width / scale - 2,
+            (height - 2 * layout.title) / scale - 1,
+        ),
+    )?;
+    settle(guest)?;
     let maximized = disk.with_extension("desktop-window-maximized.ppm");
     capture(guest, &maximized)?;
     check(
@@ -811,9 +822,9 @@ fn test_window_controls(guest: &mut Guest, disk: &Path) -> Result<()> {
                 "the title at the top edge",
             ),
             (
-                (width - 2 * scale, height - layout.title - 2 * scale),
-                BODY,
-                "the body above the taskbar",
+                (width - 2 * scale, height - layout.title - 8 * scale),
+                CLIENT_BACKGROUNDS[1],
+                "the app fills the body above the taskbar",
             ),
             (
                 (width - 2 * scale, height - 2 * scale),
@@ -1117,6 +1128,198 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
     Ok(())
 }
 
+fn test_responsive_notes(guest: &mut Guest, disk: &Path) -> Result<()> {
+    type_line(guest, "run desktop")?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 10)?;
+    let (_, session) = trace
+        .rsplit_once("Starting desktop.")
+        .ok_or("missing desktop run")?;
+    let layout = parse_layout(session)?;
+    let scale = layout.title / 12;
+    let (width, height) = layout.screen;
+    let (left, top) = layout.second;
+    let mut geometry = Desktop::new(desktop::geometry(
+        width as usize,
+        height as usize,
+        scale as usize,
+    ))
+    .ok_or("invalid desktop geometry")?;
+    geometry.enable_notes();
+    let center = |rect: Rect| {
+        (
+            (rect.x + rect.width / 2) as i64,
+            (rect.y + rect.height / 2) as i64,
+        )
+    };
+    let pixel = |(left, top): (i64, i64), (x, y): (i64, i64)| {
+        (left + (1 + x) * scale, top + layout.title + y * scale)
+    };
+    let origin = (left, top);
+    let mut cursor = layout.cursor;
+    let (mut frame_width, mut frame_height) = layout.size;
+    let mut resize =
+        |guest: &mut Guest, cursor: &mut (i64, i64), (w, h): (i64, i64)| -> Result<()> {
+            move_to(
+                guest,
+                cursor,
+                (left + frame_width - 2, top + frame_height - 2),
+            )?;
+            guest.send(b"mouse_button 1\n")?;
+            move_to(guest, cursor, (left + w - 2, top + h - 2))?;
+            guest.send(b"mouse_button 0\n")?;
+            wait_for(guest, &format!("Desktop: window 2 resized to {w}x{h}\r\n"))?;
+            wait_for(
+                guest,
+                &format!(
+                    "Desktop: window 2 surface {}x{}\r\n",
+                    w / scale - 2,
+                    (h - layout.title) / scale - 1,
+                ),
+            )?;
+            (frame_width, frame_height) = (w, h);
+            Ok(())
+        };
+
+    wait_for(guest, "Desktop: window 2 frame 1\r\n")?;
+    guest.keys(&["a", "b", "c", "d", "e", "f", "g", "h", "i"])?;
+    settle(guest)?;
+    click_at(guest, &mut cursor, center(geometry.launcher_button()))?;
+    wait_for(guest, "Desktop: launcher opened\r\n")?;
+    click_at(
+        guest,
+        &mut cursor,
+        center(geometry.launcher_item(App::Notes)),
+    )?;
+    wait_for(guest, "Desktop: window 3 frame 1\r\n")?;
+    guest.keys(&["h"])?;
+    wait_for(guest, "Desktop: window 3 frame 2\r\n")?;
+    let third = geometry.window(2).frame;
+    let other = pixel((third.x as i64, third.y as i64), (4, 16));
+    click_at(guest, &mut cursor, center(geometry.task_button(1)))?;
+    wait_for(guest, "Desktop: window 2 activated\r\n")?;
+
+    resize(guest, &mut cursor, (32 * scale, 79 * scale))?;
+    move_to(guest, &mut cursor, (20, 20))?;
+    settle(guest)?;
+    let narrow = disk.with_extension("desktop-notes-reflow-narrow.ppm");
+    capture(guest, &narrow)?;
+    check(
+        &narrow,
+        &[
+            (
+                pixel(origin, (9, 37)),
+                CLIENT_TEXT[1],
+                "the caret on the third visual row",
+            ),
+            (
+                pixel(origin, (4, 30)),
+                CLIENT_TEXT[1],
+                "wrapped text on the second visual row",
+            ),
+            (
+                other,
+                CLIENT_TEXT[1],
+                "the second instance in its original frame",
+            ),
+        ],
+    )?;
+
+    click_at(guest, &mut cursor, pixel(origin, (10, 27)))?;
+    wait_for(
+        guest,
+        "Desktop: window 2 surface release at 10,27 after 0 moves\r\n",
+    )?;
+    guest.keys(&["x"])?;
+    move_to(guest, &mut cursor, (20, 20))?;
+    settle(guest)?;
+    let edited = disk.with_extension("desktop-notes-reflow-edited.ppm");
+    capture(guest, &edited)?;
+    check(
+        &edited,
+        &[
+            (
+                pixel(origin, (10, 28)),
+                CLIENT_TEXT[1],
+                "the insertion on a wrapped row",
+            ),
+            (
+                pixel(origin, (15, 27)),
+                CLIENT_TEXT[1],
+                "the caret after the insertion",
+            ),
+        ],
+    )?;
+
+    resize(guest, &mut cursor, layout.size)?;
+    let maximize = center(geometry.control(1, Control::Maximize));
+    click_at(guest, &mut cursor, maximize)?;
+    wait_for(guest, "Desktop: window 2 maximized\r\n")?;
+    wait_for(
+        guest,
+        &format!(
+            "Desktop: window 2 surface {}x{}\r\n",
+            width / scale - 2,
+            (height - 2 * layout.title) / scale - 1,
+        ),
+    )?;
+    settle(guest)?;
+    let large = disk.with_extension("desktop-notes-reflow-maximized.ppm");
+    capture(guest, &large)?;
+    check(
+        &large,
+        &[
+            (
+                pixel((0, 0), (39, 17)),
+                CLIENT_TEXT[1],
+                "the caret at its original text offset",
+            ),
+            (
+                pixel((0, 0), (500, 220)),
+                CLIENT_BACKGROUNDS[1],
+                "Notes at the far end of its new surface",
+            ),
+        ],
+    )?;
+    click_at(guest, &mut cursor, pixel((0, 0), (160, 27)))?;
+    wait_for(
+        guest,
+        "Desktop: window 2 surface release at 160,27 after 0 moves\r\n",
+    )?;
+    guest.keys(&["h"])?;
+    let restore = (width - left - layout.size.0 + maximize.0, maximize.1 - top);
+    click_at(guest, &mut cursor, restore)?;
+    wait_for(guest, "Desktop: window 2 restored\r\n")?;
+    settle(guest)?;
+    let restored = disk.with_extension("desktop-notes-reflow-restored.ppm");
+    capture(guest, &restored)?;
+    check(
+        &restored,
+        &[
+            (
+                pixel(origin, (34, 18)),
+                CLIENT_TEXT[1],
+                "the insertion preserved in the wider first line",
+            ),
+            (
+                pixel(origin, (4, 26)),
+                CLIENT_TEXT[1],
+                "text entered after clicking beyond the old surface",
+            ),
+            (
+                other,
+                CLIENT_TEXT[1],
+                "the independent second instance after restoring",
+            ),
+        ],
+    )?;
+    guest.keys(&["esc"])?;
+    guest.prompt(8)?;
+    println!(
+        "Desktop Notes resize: viewport reflow, caret, focus and pointer coordinates verified."
+    );
+    Ok(())
+}
+
 fn click_at(guest: &mut Guest, cursor: &mut (i64, i64), target: (i64, i64)) -> Result<()> {
     move_to(guest, cursor, target)?;
     guest.send(b"mouse_button 1\nmouse_button 0\n")?;
@@ -1156,6 +1359,7 @@ fn check_clients(clients: &Path, isolated: &Path, layout: &Layout) -> Result<()>
         (x + scale + sx * scale, y + layout.title + sy * scale)
     };
     let (first, second) = (layout.first, layout.second);
+    let notes_bottom = (layout.size.1 - layout.title) / scale - 2;
     // C lights its second column in its first row; h its first.
     let common = [
         (
@@ -1198,7 +1402,7 @@ fn check_clients(clients: &Path, isolated: &Path, layout: &Layout) -> Result<()>
         clients,
         &[
             (
-                body(second, (50, 39)),
+                body(second, (50, notes_bottom)),
                 CLIENT_TEXT[1],
                 "the second client's focus bar",
             ),
@@ -1242,7 +1446,7 @@ fn check_clients(clients: &Path, isolated: &Path, layout: &Layout) -> Result<()>
                 "k on the second notes line",
             ),
             (
-                body(second, (50, 39)),
+                body(second, (50, notes_bottom)),
                 CLIENT_TEXT[1],
                 "the second client's focus bar after the press",
             ),

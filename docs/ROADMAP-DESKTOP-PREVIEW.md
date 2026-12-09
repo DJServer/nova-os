@@ -6,6 +6,7 @@ Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53
 
 ## Parallel desktop development
 
+- [Responsive Notes](milestones/gui-responsive-notes.md) draws into the current window body and reflows text on resize. The caret and clicks use that layout, and each instance keeps its own note.
 - [Application launcher](milestones/gui-application-launcher.md) opens a second Notes or Demo instance and supports up to three independent windows. A closed window frees its slot for either app.
 - [Window controls and taskbar](milestones/gui-window-controls.md) add minimization, maximization, restoration, closing and relaunching to the two preview windows. The taskbar switches between applications and restores minimized windows. Closing releases the selected client and its buffer.
 - [Resizable windows](milestones/gui-window-resize.md) extends the user-space desktop from Milestone 092. Drag a window's lower-right grip to resize it while its live client keeps its surface and state.

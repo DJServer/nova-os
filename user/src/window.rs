@@ -11,7 +11,7 @@ use crate::display;
 use core::sync::atomic::AtomicU32;
 use nova_abi::{
     buffers,
-    surface::{self, Event, Surface, SurfaceCanvas},
+    surface::{self, Event, Extent, Layout, Surface, SurfaceCanvas},
     user::TASK_NOT_FOUND,
 };
 
@@ -38,12 +38,14 @@ impl OpenError {
 pub trait Application {
     /// Apply one event. Return whether the picture changed.
     fn event(&mut self, event: Event) -> bool;
+    /// Apply the initial or updated drawable extent.
+    fn resize(&mut self, _extent: Extent) {}
     /// Draw the whole picture.
     fn paint(&self, canvas: &mut SurfaceCanvas<'_>);
 }
 
 /// Wait for the server's grant of the surface and check it.
-pub fn open() -> Result<Surface<'static>, OpenError> {
+pub fn open() -> Result<(Surface<'static>, Layout), OpenError> {
     // The server grants the surface right after spawning its client.
     let (address, detail) = loop {
         match display::query_grant(0) {
@@ -58,11 +60,10 @@ pub fn open() -> Result<Surface<'static>, OpenError> {
     // SAFETY: The grant maps the surface read-write until this task exits;
     // the server retires this task before destroying the surface.
     let surface = unsafe { surface_at(address) };
-    if surface.compatible() {
-        Ok(surface)
-    } else {
-        Err(OpenError::Protocol)
-    }
+    surface
+        .initial_layout()
+        .map(|layout| (surface, layout))
+        .ok_or(OpenError::Protocol)
 }
 
 /// View a mapped surface buffer.
@@ -82,39 +83,48 @@ pub unsafe fn surface_at<'a>(address: u64) -> Surface<'a> {
     Surface::new(words).expect("surface buffers hold every word")
 }
 
-/// Open the surface and run `application` until the server retires this task. Return an [`OpenError`] code when the surface cannot be
-/// opened.
+/// Run an application until the server retires its task.
+/// Return an [`OpenError`] code when the surface cannot be opened.
 pub fn run(application: &mut impl Application) -> u64 {
-    let surface = match open() {
+    let (surface, mut layout) = match open() {
         Ok(surface) => surface,
         Err(error) => return error.code(),
     };
-    // Take the events queued before the grant, so the first frame shows the
-    // initial focus.
-    take_events(&surface, application);
-    present(&surface, application);
+    application.resize(layout.extent());
+    // Take the already queued events so the first frame shows initial focus.
+    take_events(&surface, application, &mut layout);
+    present(&surface, application, layout);
     loop {
-        if surface.may_draw() && take_events(&surface, application) {
-            present(&surface, application);
+        if surface.may_draw() && take_events(&surface, application, &mut layout) {
+            present(&surface, application, layout);
         } else {
             display::yield_now();
         }
     }
 }
 
-/// Apply every pending event the protocol knows. Return whether the picture
-/// changed.
-fn take_events(surface: &Surface<'_>, application: &mut impl Application) -> bool {
+fn take_events(
+    surface: &Surface<'_>,
+    application: &mut impl Application,
+    layout: &mut Layout,
+) -> bool {
     let mut changed = false;
     while let Some(event) = surface.next_event() {
-        if let Some(event) = event {
-            changed |= application.event(event);
+        match event {
+            Some(Event::Resize(extent)) if matches!(layout, Layout::Rectangles(_)) => {
+                *layout = Layout::Rectangles(extent);
+                application.resize(extent);
+                changed = true;
+            }
+            Some(Event::Resize(_)) | None => {}
+            Some(event) => changed |= application.event(event),
         }
     }
     changed
 }
 
-fn present(surface: &Surface<'_>, application: &impl Application) {
-    application.paint(&mut surface.canvas());
-    surface.present();
+fn present(surface: &Surface<'_>, application: &impl Application, layout: Layout) {
+    let mut canvas = surface.canvas(layout);
+    application.paint(&mut canvas);
+    surface.present(canvas);
 }

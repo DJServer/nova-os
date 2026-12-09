@@ -7,10 +7,12 @@
 //! update returns the screen rectangle that must be redrawn, and [`render`]
 //! repaints such a rectangle on any [`Canvas`]. See ADR 0084 and ADR 0085.
 
+use core::sync::atomic::AtomicU32;
+
 use crate::{
     paint::{Canvas, Clip, draw_text},
     pointer::{LEFT, Packet},
-    surface::{self, Image},
+    surface::{self, Extent, Frame, Image, PAYLOAD_WORDS},
 };
 
 /// Maximum simultaneous windows, including minimized windows.
@@ -534,7 +536,11 @@ impl Desktop {
     }
 
     /// Return the visible surface under the ungrabbed pointer and its pixel.
-    pub fn hovered_surface(&self, scale: usize) -> Option<(usize, (usize, usize))> {
+    pub fn hovered_surface(
+        &self,
+        scale: usize,
+        extent: impl FnOnce(usize) -> Option<Extent>,
+    ) -> Option<(usize, (usize, usize))> {
         if self.buttons & LEFT != 0 {
             return None;
         }
@@ -542,7 +548,7 @@ impl Desktop {
         let Target::Body(window) = self.hit(x, y) else {
             return None;
         };
-        surface_point(self, window, x, y, scale).map(|point| (window, point))
+        surface_point(self, window, x, y, scale, extent(window)?).map(|point| (window, point))
     }
 
     /// Apply one pointer packet: move the cursor, then act on a change of the
@@ -874,6 +880,30 @@ pub fn render(canvas: &mut (impl Canvas + ?Sized), desktop: &Desktop, damage: Re
     render_with(canvas, desktop, damage, scale, [None; WINDOWS]);
 }
 
+/// The application area of a window inside the frame and title.
+pub fn body(frame: Rect, title: usize, scale: usize) -> Rect {
+    Rect::new(
+        frame.x + scale,
+        frame.y + title,
+        frame.width.saturating_sub(2 * scale),
+        frame.height.saturating_sub(title + scale),
+    )
+}
+
+/// The drawable logical viewport of a window before it is clipped by the
+/// work area. Moving the window keeps its viewport.
+pub fn body_extent(desktop: &Desktop, window: usize, scale: usize) -> Option<Extent> {
+    let bounds = body(
+        desktop.window(window).frame,
+        desktop.geometry().title,
+        scale,
+    );
+    Extent::new(
+        bounds.width.checked_div(scale)?.min(Extent::MAX_DIMENSION),
+        bounds.height.checked_div(scale)?.min(Extent::MAX_DIMENSION),
+    )
+}
+
 /// The surface pixel under screen point `x`, `y` in `window`'s body, where
 /// [`render_with`] draws its surface. Return `None` outside the part of the
 /// body the surface covers.
@@ -883,8 +913,9 @@ pub fn surface_point(
     x: usize,
     y: usize,
     scale: usize,
+    extent: Extent,
 ) -> Option<(usize, usize)> {
-    let (left, top, columns, rows) = surface_area(desktop, window, scale)?;
+    let (left, top, columns, rows) = surface_area(desktop, window, scale, extent)?;
     let (column, row) = (x.checked_sub(left)? / scale, y.checked_sub(top)? / scale);
     (column < columns && row < rows).then_some((column, row))
 }
@@ -898,8 +929,9 @@ pub fn surface_clamp(
     x: usize,
     y: usize,
     scale: usize,
+    extent: Extent,
 ) -> Option<(usize, usize)> {
-    let (left, top, columns, rows) = surface_area(desktop, window, scale)?;
+    let (left, top, columns, rows) = surface_area(desktop, window, scale, extent)?;
     Some((
         (x.saturating_sub(left) / scale).min(columns - 1),
         (y.saturating_sub(top) / scale).min(rows - 1),
@@ -912,20 +944,25 @@ fn surface_area(
     desktop: &Desktop,
     window: usize,
     scale: usize,
+    extent: Extent,
 ) -> Option<(usize, usize, usize, usize)> {
     if !desktop.visible(window) {
         return None;
     }
-    let frame = desktop.window(window).frame;
-    let title = desktop.geometry().title;
-    let width = frame.width.checked_sub(2 * scale)?;
-    let bottom = (frame.y + frame.height)
-        .saturating_sub(scale)
-        .min(desktop.taskbar().y);
-    let height = bottom.checked_sub(frame.y + title)?;
-    let columns = width.checked_div(scale)?.min(surface::WIDTH);
-    let rows = (height / scale).min(surface::HEIGHT);
-    (columns != 0 && rows != 0).then_some((frame.x + scale, frame.y + title, columns, rows))
+    let bounds = body(
+        desktop.window(window).frame,
+        desktop.geometry().title,
+        scale,
+    );
+    let visible = desktop
+        .taskbar()
+        .y
+        .saturating_sub(bounds.y)
+        .min(bounds.height);
+    let (width, height) = extent.size();
+    let columns = bounds.width.checked_div(scale)?.min(width);
+    let rows = (visible / scale).min(height);
+    (columns != 0 && rows != 0).then_some((bounds.x, bounds.y, columns, rows))
 }
 
 /// A press on a client surface, which holds the pointer for that surface
@@ -934,6 +971,7 @@ fn surface_area(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SurfaceGrab {
     window: usize,
+    extent: Extent,
     last: (usize, usize),
 }
 
@@ -946,9 +984,17 @@ impl SurfaceGrab {
         x: usize,
         y: usize,
         scale: usize,
+        extent: Extent,
     ) -> Option<(Self, (usize, usize))> {
-        let last = surface_point(desktop, window, x, y, scale)?;
-        Some((Self { window, last }, last))
+        let last = surface_point(desktop, window, x, y, scale, extent)?;
+        Some((
+            Self {
+                window,
+                extent,
+                last,
+            },
+            last,
+        ))
     }
 
     pub fn window(&self) -> usize {
@@ -964,7 +1010,7 @@ impl SurfaceGrab {
         y: usize,
         scale: usize,
     ) -> Option<(usize, usize)> {
-        let point = surface_clamp(desktop, self.window, x, y, scale)?;
+        let point = surface_clamp(desktop, self.window, x, y, scale, self.extent)?;
         (point != self.last).then(|| {
             self.last = point;
             point
@@ -973,8 +1019,15 @@ impl SurfaceGrab {
 
     /// End the grab at screen point `x`, `y` and return the release pixel.
     pub fn release(self, desktop: &Desktop, x: usize, y: usize, scale: usize) -> (usize, usize) {
-        surface_clamp(desktop, self.window, x, y, scale).unwrap_or(self.last)
+        surface_clamp(desktop, self.window, x, y, scale, self.extent).unwrap_or(self.last)
     }
+}
+
+/// A compositor-owned presentation ready to paint.
+#[derive(Clone, Copy)]
+pub enum Content<'a> {
+    Raster(&'a dyn Image),
+    Rectangles(Frame, &'a [AtomicU32; PAYLOAD_WORDS]),
 }
 
 /// Like [`render`], but show a client surface in the body of each window
@@ -984,7 +1037,7 @@ pub fn render_with(
     desktop: &Desktop,
     damage: Rect,
     scale: usize,
-    surfaces: [Option<&dyn Image>; WINDOWS],
+    surfaces: [Option<Content<'_>>; WINDOWS],
 ) {
     let Geometry { width, height, .. } = desktop.geometry();
     let area = damage.intersect(Rect::new(0, 0, width, height));
@@ -1022,7 +1075,7 @@ fn render_window(
     desktop: &Desktop,
     index: usize,
     scale: usize,
-    surface: Option<&dyn Image>,
+    surface: Option<Content<'_>>,
 ) {
     let window = desktop.window(index);
     let Rect {
@@ -1072,24 +1125,24 @@ fn render_window(
     for control in CONTROLS {
         render_control(canvas, desktop, index, control, scale);
     }
-    let body = Rect::new(
-        x + border,
-        y + title,
-        width - 2 * border,
-        height - title - border,
-    );
-    if let Some(image) = surface {
-        render_image(&mut Clip::new(canvas, body), image, body.x, body.y, scale);
-    } else {
-        let text = window.text();
-        draw_text(
-            &mut Clip::new(canvas, body),
-            x + inset,
-            y + title + inset,
-            scale,
-            colors::LABEL,
-            &text[..text.len().min(columns)],
-        );
+    let body = body(window.frame, title, scale);
+    let mut clip = Clip::new(canvas, body);
+    match surface {
+        Some(Content::Raster(image)) => render_image(&mut clip, image, body.x, body.y, scale),
+        Some(Content::Rectangles(frame, words)) => {
+            frame.paint_rectangles(words, &mut clip, body.x, body.y, scale);
+        }
+        None => {
+            let text = window.text();
+            draw_text(
+                &mut clip,
+                x + inset,
+                y + title + inset,
+                scale,
+                colors::LABEL,
+                &text[..text.len().min(columns)],
+            );
+        }
     }
     if window.maximized() {
         return;
