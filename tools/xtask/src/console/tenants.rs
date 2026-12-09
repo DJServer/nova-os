@@ -61,6 +61,27 @@ pub fn test(disk: &Path) -> Result<()> {
         )
         .into());
     }
+    // Tenants join their APs' run queues, and each AP mostly takes its own
+    // (ADR 0118).
+    let placement = super::four_cpus(super::verify_placement(&trace), &log)?;
+    // The BSP halts beside tasks queued on APs, which wake it when they
+    // change the runtime, so it is woken at least once per idle.
+    if placement.own == 0 || placement.own < placement.stolen || loans.wakes < loans.idled {
+        return Err(format!(
+            "four CPUs: {} tenants were queued on APs, which took {} from their own queues and stole {}; the BSP idled {} times and was woken {} times by APs. See {}",
+            placement.placed,
+            placement.own,
+            placement.stolen,
+            loans.idled,
+            loans.wakes,
+            log.display()
+        )
+        .into());
+    }
+    println!(
+        "Tenants: APs took {} tenant slices from their own run queues and stole {}.",
+        placement.own, placement.stolen
+    );
     println!(
         "Tenants: an AP checked {snapshots} runtime snapshots and APs ran {} tenant slices and served {} calls, {} of them mailbox waits and {} heap changes, on four CPUs; the BSP idled {} times, woken {} times by APs and {} times by the PIT, and recalled {} running tasks.",
         loans.slices,

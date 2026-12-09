@@ -1,5 +1,5 @@
 use core::{fmt::Write, mem};
-use nova_abi::smp::{KernelLock, MAX_CPUS};
+use nova_abi::smp::{CpuMask, KernelLock, MAX_CPUS};
 use nova_abi::{
     FrameAllocator,
     ipc::{CLOSED, DENIED, OK, Reply},
@@ -312,18 +312,24 @@ impl Runtime {
     }
 
     /// Take a task for the BSP, whose current task cannot go on: the head of
-    /// its run queue. While tasks are lent, the BSP idles until an AP
-    /// returns one or a lent task answers a waiter (ADR 0115). When every
-    /// live task waits, no send can answer them, so the parked waiter with
-    /// the lowest slot is answered with empty and runs (ADR 0114).
+    /// its run queue. Otherwise idle APs are offered the tasks placed on
+    /// them, and while tasks are lent, the BSP idles until an AP returns one
+    /// or a lent task answers a waiter (ADR 0115, ADR 0118). With no AP to
+    /// take them, the BSP runs tasks placed on APs itself. When every live
+    /// task waits, no send can answer them, so the parked waiter with the
+    /// lowest slot is answered with empty and runs (ADR 0114).
     fn take_or_idle(&mut self) -> Next {
         if let Some(next) = self.take_next() {
             return Next::Run(next);
         }
         #[cfg(feature = "serial-console")]
         {
+            let offered = self.tasks.lend();
             if self.tasks.any_lent() {
-                return Next::Idle;
+                return Next::Idle(offered);
+            }
+            if let Some((index, context)) = self.tasks.steal_for_bsp() {
+                return Next::Run((index, self.task(index).root(), context));
             }
             // The answered waiter is the only queued task.
             if mailboxes::break_wait(self) {
@@ -334,6 +340,42 @@ impl Runtime {
     }
 }
 
+impl Runtime {
+    /// Queue the BSP's current task `current`, which a tick or yield stops
+    /// with `context`, on an AP when it is an ordinary task that an AP may
+    /// take, and offer idle APs their tasks. Return the APs to wake, or
+    /// `None` if the task stays on the BSP (ADR 0118).
+    #[cfg(feature = "serial-console")]
+    fn hand_off(&mut self, current: usize, context: x86::UserContext) -> Option<CpuMask> {
+        if !self.tasks.placed_on_ap(current) {
+            return None;
+        }
+        self.tasks.set_runnable(current, context);
+        crate::ap::loans::note_handed();
+        Some(self.tasks.lend())
+    }
+}
+
+/// Hand the BSP's current ordinary task to an AP at a tick or yield that
+/// found nothing else for the BSP, and switch to the BSP's next task, idling
+/// first if none is left (ADR 0118). Return false if the task stays.
+#[cfg(feature = "serial-console")]
+fn hand_off_current(context: &mut x86::UserContext, current: usize) -> bool {
+    let Some(offered) = with_runtime_mut(|runtime| runtime.hand_off(current, *context)) else {
+        return false;
+    };
+    crate::ap::loans::wake(offered);
+    let (_, root, next) = next_for_bsp().expect("the handed task is live");
+    switch_user_frame(context, root, next);
+    true
+}
+
+/// Whether AP run queues hold tasks that an AP may take. An AP checks this
+/// before it idles, without the kernel lock (ADR 0118).
+pub(crate) fn placed_work() -> bool {
+    slots::Tasks::placed_work()
+}
+
 /// What the BSP does when its current task cannot go on.
 #[expect(
     clippy::large_enum_variant,
@@ -342,9 +384,10 @@ impl Runtime {
 enum Next {
     /// Run this task: its slot, root and context.
     Run((usize, u64, x86::UserContext)),
-    /// Wait for a lent task to come back or to answer a waiter.
+    /// Wake these APs, offered tasks, and wait for a lent task to come
+    /// back or to answer a waiter.
     #[cfg_attr(not(feature = "serial-console"), expect(dead_code))]
-    Idle,
+    Idle(CpuMask),
     /// No other task is live.
     Done,
 }
@@ -362,18 +405,20 @@ fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
         match with_runtime_mut(Runtime::take_or_idle) {
             Next::Run(next) => return Some(next),
             Next::Done => return None,
-            Next::Idle => {
+            Next::Idle(offered) => {
+                crate::ap::loans::wake(offered);
                 if !idled {
                     idled = true;
                     leave_current();
                     crate::ap::loans::note_idle();
                 }
-                // Mark the BSP idle before the last look at the queue, so
+                // Mark the BSP idle before the last look at its queue, so
                 // that an AP that queues a task afterwards wakes it. Every
                 // wake leads to a check under the lock, which also notices
-                // that the last lent task parked instead of queuing.
+                // that the last lent task parked instead of queuing. Tasks
+                // placed on APs wait for those APs.
                 crate::ap::loans::set_bsp_idle(true);
-                if slots::Tasks::queue_is_empty() {
+                if slots::Tasks::bsp_queue_is_empty() {
                     // SAFETY: The BSP is in ring zero with interrupts masked.
                     // Only IRQ0 and the AP wake are unmasked, and both gates
                     // return to ring zero.
@@ -1353,6 +1398,9 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     });
     crate::ap::loans::wake(offered);
     let Some((next_task, next_root, next)) = next else {
+        // A tick hands an ordinary task the BSP ran to an AP.
+        #[cfg(feature = "serial-console")]
+        hand_off_current(context, current);
         return;
     };
     if cfg!(feature = "scheduler-probe") {
@@ -1801,6 +1849,12 @@ fn report_loans(serial: &mut Serial) {
         loans.idled,
         loans.wakes,
         loans.idle_ticks
+    )
+    .unwrap();
+    writeln!(
+        serial,
+        "Task placement: {} times an ordinary task was queued on an AP; APs took {} slices from their own queues and stole {}; the BSP handed {} running tasks to APs and took {} from APs' queues.",
+        loans.placed, loans.own, loans.stolen, loans.handed, loans.bsp_stolen
     )
     .unwrap();
 }

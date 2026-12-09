@@ -729,11 +729,23 @@ impl<const SLOTS: usize> CpuQueues<SLOTS> {
     /// Take the head of the lowest-numbered other CPU's non-empty queue.
     /// Returns the slot and the CPU it was taken from.
     pub fn steal(&self, thief: usize) -> Option<(usize, usize)> {
+        self.steal_among(thief, &self.queued.load(Ordering::SeqCst))
+    }
+
+    /// Take the head of the lowest-numbered non-empty queue of a CPU in
+    /// `victims` other than `thief`. Queues outside `victims`, such as one
+    /// that holds slots bound to its CPU, are left alone.
+    pub fn steal_among(&self, thief: usize, victims: &CpuMask) -> Option<(usize, usize)> {
         let candidates = self.queued.load(Ordering::SeqCst);
         candidates
             .iter()
-            .filter(|&cpu| cpu != thief)
+            .filter(|&cpu| cpu != thief && victims.contains(cpu))
             .find_map(|victim| self.pop(victim).map(|slot| (slot, victim)))
+    }
+
+    /// The CPUs whose queues hold a slot.
+    pub fn queued_cpus(&self) -> CpuMask {
+        self.queued.load(Ordering::SeqCst)
     }
 
     /// Take the head of `cpu`'s own queue, or steal one.

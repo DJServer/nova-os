@@ -515,6 +515,25 @@ fn an_empty_cpu_steals_from_another_queue_first_in_first_out() {
     assert!(!queues.has_work());
 }
 
+/// A thief steals only from the queues it may: the BSP's bound slots stay.
+#[test]
+fn stealing_among_chosen_queues_leaves_the_others() {
+    let queues = CpuQueues::<16>::new();
+    queues.push(0, 1);
+    queues.push(5, 2);
+    queues.push(9, 3);
+    let mut victims = CpuMask::EMPTY;
+    victims.insert(5);
+    victims.insert(9);
+    victims.insert(2);
+    assert_eq!(queues.queued_cpus().iter().collect::<Vec<_>>(), [0, 5, 9]);
+    assert_eq!(queues.steal_among(2, &victims), Some((2, 5)));
+    assert_eq!(queues.steal_among(9, &victims), None);
+    assert_eq!(queues.steal_among(2, &victims), Some((3, 9)));
+    assert_eq!(queues.steal_among(2, &victims), None);
+    assert_eq!(queues.queue_of(1), Some(0));
+}
+
 /// Eight CPUs run 512 tasks that each need several slices. A CPU takes from
 /// its own queue or steals, and requeues an unfinished task on its own
 /// queue. No task is lost, duplicated or run after it finished.

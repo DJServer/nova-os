@@ -87,6 +87,17 @@ pub fn test(disk: &Path) -> Result<()> {
         loans.idle_ticks,
         loans.recalled
     );
+    // Ordinary tasks join their APs' run queues (ADR 0118).
+    let placement = super::four_cpus(super::verify_placement(&trace), &log)?;
+    if placement.own == 0 {
+        return Err(format!(
+            "four CPUs: {} tasks were queued on APs, which took {} from their own queues. See {}",
+            placement.placed,
+            placement.own,
+            log.display()
+        )
+        .into());
+    }
     super::four_cpus(super::verify_runtime_lock(&trace, 2), &log)?;
     guest.send(b"halt\r")?;
     guest.exit(59)?;

@@ -1418,5 +1418,8 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
             writeln!(serial, "Task yield: init scheduled id={task_id}").unwrap();
         }
         switch_user_frame(context, root, next);
+    } else {
+        // A yield hands an ordinary task the BSP ran to an AP (ADR 0118).
+        super::hand_off_current(context, current);
     }
 }

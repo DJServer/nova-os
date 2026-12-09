@@ -106,6 +106,12 @@ static YIELDED: AtomicU64 = AtomicU64::new(0);
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static IDLED: AtomicU64 = AtomicU64::new(0);
 static HEAPS: AtomicU64 = AtomicU64::new(0);
+/// Placement counts (ADR 0118).
+static PLACED: AtomicU64 = AtomicU64::new(0);
+static OWN: AtomicU64 = AtomicU64::new(0);
+static STOLEN: AtomicU64 = AtomicU64::new(0);
+static BSP_STOLEN: AtomicU64 = AtomicU64::new(0);
+static HANDED: AtomicU64 = AtomicU64::new(0);
 static CPUS: AtomicCpuMask = AtomicCpuMask::new();
 
 /// Lend tasks to APs from now on. The BSP calls this once, after the AP
@@ -137,6 +143,11 @@ pub(crate) fn reset() {
         &IDLED,
         &IDLE_TICKS,
         &HEAPS,
+        &PLACED,
+        &OWN,
+        &STOLEN,
+        &BSP_STOLEN,
+        &HANDED,
         &BSP_WAKES,
     ] {
         counter.store(0, Ordering::Relaxed);
@@ -160,6 +171,39 @@ pub(crate) fn take_idle() -> Option<usize> {
         return None;
     }
     super::queue_probe::IDLE.take_any()
+}
+
+/// The APs announced idle now.
+pub(crate) fn idle_cpus() -> CpuMask {
+    super::queue_probe::IDLE.cpus()
+}
+
+/// Count a task queued on an AP's run queue.
+pub(crate) fn note_placed() {
+    PLACED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count a task an AP took from its own run queue.
+pub(crate) fn note_own() {
+    OWN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count a task an AP stole from another AP's run queue.
+pub(crate) fn note_stolen() {
+    STOLEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count a task the BSP took from an AP's run queue.
+#[cfg(feature = "serial-console")]
+pub(crate) fn note_bsp_stolen() {
+    BSP_STOLEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count an ordinary task the BSP stopped running at a tick or yield and
+/// placed on an AP.
+#[cfg(feature = "serial-console")]
+pub(crate) fn note_handed() {
+    HANDED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Give back an idle AP that got no task.
@@ -582,6 +626,11 @@ pub(crate) struct Counts {
     pub idle_ticks: u64,
     pub wakes: u64,
     pub heaps: u64,
+    pub placed: u64,
+    pub own: u64,
+    pub stolen: u64,
+    pub bsp_stolen: u64,
+    pub handed: u64,
 }
 
 #[cfg(feature = "serial-console")]
@@ -602,5 +651,10 @@ pub(crate) fn counts() -> Option<Counts> {
         idle_ticks: IDLE_TICKS.load(Ordering::Relaxed),
         wakes: BSP_WAKES.load(Ordering::Relaxed),
         heaps: HEAPS.load(Ordering::Relaxed),
+        placed: PLACED.load(Ordering::Relaxed),
+        own: OWN.load(Ordering::Relaxed),
+        stolen: STOLEN.load(Ordering::Relaxed),
+        bsp_stolen: BSP_STOLEN.load(Ordering::Relaxed),
+        handed: HANDED.load(Ordering::Relaxed),
     })
 }

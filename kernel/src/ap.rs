@@ -570,6 +570,13 @@ unsafe fn serve(slot: *mut Slot) -> ! {
             lapic.arm_one_shot(TIMER_INITIAL_COUNT);
         }
         seen = wakes;
+        // Take a task placed on this AP, or steal one placed on another, at
+        // the next pass (ADR 0118).
+        if !loans::offered(launch.cpu_slot) && crate::tasks::placed_work() {
+            // SAFETY: This AP is on the bootstrap root with interrupts
+            // masked.
+            unsafe { settle_loan(launch.cpu_slot, true, launch.root) };
+        }
         // A task this AP offered itself after its last slice is started at
         // the next pass. Until then the AP is not idle, so the runtime cannot
         // offer it a second one.

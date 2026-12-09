@@ -55,6 +55,9 @@ pub(super) struct Task {
     /// is neither runnable nor current, and its address space does not
     /// change (ADR 0112).
     lent: Option<u16>,
+    /// The AP whose run queue the task joins when it becomes runnable: the
+    /// last AP that took it (ADR 0118).
+    home: Option<u16>,
     /// The task came back from an AP with a system call or fault to execute
     /// on the BSP, and is not lent again until the BSP took it (ADR 0113).
     restart: bool,
@@ -81,6 +84,7 @@ impl Task {
             space: None,
             saved: None,
             lent: None,
+            home: None,
             restart: false,
             waiting: None,
             answer: None,
@@ -139,8 +143,11 @@ fn paging_address(slot: usize) -> u64 {
     crate::paging::object_address(object_page(slot))
 }
 
-/// Run queues of the program's task slots. The BSP runtime owns the slots
-/// and queues ordinary tasks only on its own CPU.
+/// Run queues of the program's task slots, changed under the kernel lock.
+/// The BSP's queue holds the tasks bound to it: fixed slots, tasks that
+/// must restart a call there, and every task of a program that lends
+/// nothing. Each AP's queue holds the ordinary tasks placed on it, which
+/// that AP takes and any other AP may steal (ADR 0118).
 static READY: CpuQueues<MAX_SLOTS> = CpuQueues::new();
 
 const _: () = assert!(super::TASK_COUNT <= MAX_SLOTS);
@@ -250,13 +257,97 @@ impl Tasks {
     }
 
     /// Save `context` for slot `slot` and queue the slot at the tail of the
-    /// BSP's run queue. The slot must not be runnable already.
+    /// run queue it is placed on. The slot must not be runnable already.
     pub(super) fn set_runnable(&mut self, slot: usize, context: x86::UserContext) {
+        self.place(slot, context, None);
+    }
+
+    /// Save `context` for slot `slot` and queue it on the CPU that
+    /// [`Self::placement`] chooses, preferring AP `preferred`.
+    fn place(&mut self, slot: usize, context: x86::UserContext, preferred: Option<usize>) {
+        let cpu = self.placement(slot, preferred);
         let record = self.task_mut(slot);
         assert!(record.saved.is_none(), "task already runnable or parked");
         assert!(record.lent.is_none(), "a lent task was made runnable");
         record.saved = Some(context);
-        READY.push(super::BOOTSTRAP_CPU_SLOT, slot);
+        READY.push(cpu, slot);
+        if cpu != super::BOOTSTRAP_CPU_SLOT {
+            loans::note_placed();
+        }
+    }
+
+    /// The CPU whose run queue task `slot` joins (ADR 0118). A task bound to
+    /// the BSP joins the BSP's. An ordinary task joins the queue of an AP
+    /// that serves loans: `preferred`, then its home, then the AP with the
+    /// shortest queue. Without such an AP it joins the BSP's queue, from
+    /// which the runtime still lends it.
+    fn placement(&self, slot: usize, preferred: Option<usize>) -> usize {
+        if !self.lendable() || slot < TASK_COUNT || self.task(slot).restart {
+            return super::BOOTSTRAP_CPU_SLOT;
+        }
+        // The AP that just returned the task serves loans, though it is
+        // neither idle nor lent while it settles.
+        if let Some(cpu) = preferred {
+            return cpu;
+        }
+        let serving = self.serving();
+        if let Some(cpu) = self
+            .task(slot)
+            .home
+            .map(usize::from)
+            .filter(|&cpu| serving.contains(cpu))
+        {
+            return cpu;
+        }
+        serving
+            .iter()
+            .min_by_key(|&cpu| READY.len(cpu))
+            .unwrap_or(super::BOOTSTRAP_CPU_SLOT)
+    }
+
+    /// Whether task `slot`, if it became runnable now, would join an AP's
+    /// run queue.
+    #[cfg(feature = "serial-console")]
+    pub(super) fn placed_on_ap(&self, slot: usize) -> bool {
+        self.placement(slot, None) != super::BOOTSTRAP_CPU_SLOT
+    }
+
+    /// Whether any AP's run queue holds a task.
+    pub(super) fn placed_work() -> bool {
+        let mut cpus = READY.queued_cpus();
+        cpus.remove(super::BOOTSTRAP_CPU_SLOT);
+        !cpus.is_empty()
+    }
+
+    /// The APs that serve loans now: idle ones and those that run a lent
+    /// task.
+    fn serving(&self) -> CpuMask {
+        let mut cpus = loans::idle_cpus();
+        for (cpu, loan) in self.loans.iter().enumerate() {
+            if loan.is_some() {
+                cpus.insert(cpu);
+            }
+        }
+        cpus.remove(super::BOOTSTRAP_CPU_SLOT);
+        cpus
+    }
+
+    /// Whether the BSP's run queue is empty. Tasks placed on APs wait for
+    /// their APs, which wake the idle BSP when they change the runtime.
+    pub(super) fn bsp_queue_is_empty() -> bool {
+        !READY.queued_cpus().contains(super::BOOTSTRAP_CPU_SLOT)
+    }
+
+    /// Take, for the BSP, a task placed on an AP that no AP took: the BSP
+    /// runs it when no AP is idle and none runs a lent task.
+    #[cfg(feature = "serial-console")]
+    pub(super) fn steal_for_bsp(&mut self) -> Option<(usize, x86::UserContext)> {
+        let (slot, _) = READY.steal(super::BOOTSTRAP_CPU_SLOT)?;
+        let task = self.task_mut(slot);
+        task.restart = false;
+        let context = task.saved.take().expect("a queued task must be runnable");
+        loans::note_bsp_stolen();
+        Some((slot, context))
     }
 
     /// Take slot `slot`'s saved context and remove it from its run queue. A
@@ -331,7 +422,7 @@ impl Tasks {
     /// Offer AP `cpu`, whose loan record is free, the next lendable task.
     /// Return false if there is none.
     fn lend_to(&mut self, cpu: usize) -> bool {
-        let Some((slot, context)) = self.pop_lendable() else {
+        let Some((slot, context)) = self.pop_placed(cpu).or_else(|| self.pop_lendable()) else {
             return false;
         };
         let space = self.space(slot).expect("a runnable task is live");
@@ -340,9 +431,37 @@ impl Tasks {
         // takes it back: retirement and every change of its space recall it
         // first.
         unsafe { loans::offer(cpu, slot, space, context) };
-        self.task_mut(slot).lent = Some(cpu as u16);
+        let task = self.task_mut(slot);
+        task.lent = Some(cpu as u16);
+        task.home = Some(cpu as u16);
         self.loans[cpu] = Some(slot as u16);
         true
+    }
+
+    /// Take the head of AP `cpu`'s own run queue, or steal the head of
+    /// another AP's. The BSP's queue holds only tasks bound to it, apart
+    /// from those placed while no AP served loans, which
+    /// [`Self::pop_lendable`] takes.
+    fn pop_placed(&mut self, cpu: usize) -> Option<(usize, x86::UserContext)> {
+        let slot = match READY.pop(cpu) {
+            Some(slot) => {
+                loans::note_own();
+                slot
+            }
+            None => {
+                let mut victims = READY.queued_cpus();
+                victims.remove(super::BOOTSTRAP_CPU_SLOT);
+                let (slot, _) = READY.steal_among(cpu, &victims)?;
+                loans::note_stolen();
+                slot
+            }
+        };
+        let context = self
+            .task_mut(slot)
+            .saved
+            .take()
+            .expect("a queued task must be runnable");
+        Some((slot, context))
     }
 
     /// Take a runnable task of a paged slot from the head of the queue,
@@ -475,24 +594,24 @@ impl Tasks {
     }
 
     /// Queue the task that AP `cpu` returned after its slice, unless the
-    /// runtime already took it back.
+    /// runtime already took it back. It stays on that AP's queue.
     /// With `again`, offer AP `cpu` the next lendable task at once, so that
-    /// it need not wait for the BSP's next tick or yield (ADR 0113).
+    /// it need not wait for the BSP's next tick or yield (ADR 0113): its own
+    /// queue's head first (ADR 0118).
     pub(super) fn settle_loan(&mut self, cpu: usize, again: bool) {
         // SAFETY: The caller holds the kernel lock.
-        let Some(returned) = (unsafe { loans::take_returned(cpu) }) else {
-            return;
-        };
-        let slot = returned.slot;
-        let expected = self.loans[cpu].take().expect("no task lent to the AP");
-        assert_eq!(slot, usize::from(expected), "the AP returned another task");
-        let task = self.task_mut(slot);
-        task.lent = None;
-        task.restart = returned.restart;
-        if let Some(context) = self.returned(slot, returned.context) {
-            self.set_runnable(slot, context);
+        if let Some(returned) = unsafe { loans::take_returned(cpu) } {
+            let slot = returned.slot;
+            let expected = self.loans[cpu].take().expect("no task lent to the AP");
+            assert_eq!(slot, usize::from(expected), "the AP returned another task");
+            let task = self.task_mut(slot);
+            task.lent = None;
+            task.restart = returned.restart;
+            if let Some(context) = self.returned(slot, returned.context) {
+                self.place(slot, context, Some(cpu));
+            }
         }
-        if again && self.lendable() {
+        if again && self.loans[cpu].is_none() && self.lendable() {
             self.lend_to(cpu);
         }
     }
@@ -530,6 +649,13 @@ impl Tasks {
             if task.is_runnable() != READY.queue_of(slot).is_some() {
                 return Err("a slot is runnable but not queued, or the reverse");
             }
+            if READY
+                .queue_of(slot)
+                .is_some_and(|cpu| cpu != super::BOOTSTRAP_CPU_SLOT)
+                && (slot < TASK_COUNT || task.restart)
+            {
+                return Err("a task bound to the BSP is queued on an AP");
+            }
             if task.saved.is_some() && task.space.is_none() {
                 return Err("a retired slot is runnable or parked");
             }
@@ -542,8 +668,8 @@ impl Tasks {
             live += usize::from(task.space.is_some());
             runnable += usize::from(task.is_runnable());
         }
-        if READY.len(super::BOOTSTRAP_CPU_SLOT) != runnable {
-            return Err("the run queue length differs from the runnable slots");
+        if (0..MAX_CPUS).map(|cpu| READY.len(cpu)).sum::<usize>() != runnable {
+            return Err("the run queues' lengths differ from the runnable slots");
         }
         Ok((live, runnable))
     }

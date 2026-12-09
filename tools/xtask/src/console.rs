@@ -576,6 +576,38 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
     })
 }
 
+/// The task placement report of ADR 0118.
+pub(crate) struct Placement {
+    pub placed: u64,
+    pub own: u64,
+    pub stolen: u64,
+}
+
+/// The placement line is whole, and APs and the BSP took from AP run queues
+/// no more tasks than were queued there.
+pub(crate) fn verify_placement(trace: &str) -> Result<Placement> {
+    let summary = serial_value(trace, "Task placement: ")?;
+    let numbers: Vec<u64> = summary
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|word| !word.is_empty())
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()?;
+    let [placed, own, stolen, handed, bsp_stolen] = numbers[..] else {
+        return Err(format!("unexpected task placement summary: {summary:?}").into());
+    };
+    let expected = format!(
+        "{placed} times an ordinary task was queued on an AP; APs took {own} slices from their own queues and stole {stolen}; the BSP handed {handed} running tasks to APs and took {bsp_stolen} from APs' queues."
+    );
+    if summary != expected || own + stolen + bsp_stolen > placed || handed > placed {
+        return Err(format!("unexpected task placement summary: {summary:?}").into());
+    }
+    Ok(Placement {
+        placed,
+        own,
+        stolen,
+    })
+}
+
 /// An AP checked the runtime under the kernel lock while the program ran,
 /// found every invariant held and saw at least `live` live tasks at once.
 /// Returns the snapshots it checked.
