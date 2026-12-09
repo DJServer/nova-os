@@ -196,8 +196,25 @@ nova_ap_spurious_stub:
 
 .global nova_timer_stub
 nova_timer_stub:
+    // A tick from ring zero finds the BSP idle between tasks (ADR 0116).
+    test byte ptr [rsp + 8], 3
+    jz .Lidle_timer
     CALL_WITH_CONTEXT nova_timer_handler, 1
     jmp .Lrestore_user_context
+.Lidle_timer:
+    CALL_WITH_CONTEXT nova_idle_timer_handler
+    jmp .Lrestore_registers
+
+// An AP wakes the idle BSP. The wake may also arrive in ring three after the
+// BSP woke otherwise; it only acknowledges, so either ring returns as it came.
+.global nova_bsp_wake_stub
+nova_bsp_wake_stub:
+    CALL_WITH_CONTEXT nova_bsp_wake_handler
+    jmp .Lrestore_registers
+
+.global nova_bsp_spurious_stub
+nova_bsp_spurious_stub:
+    iretq
 
 .global nova_spurious_pic_stub
 nova_spurious_pic_stub:

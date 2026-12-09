@@ -32,6 +32,8 @@ const LVT_ERROR: usize = 0x370;
 const TIMER_INITIAL: usize = 0x380;
 const TIMER_DIVIDE: usize = 0x3e0;
 const MASKED: u32 = 1 << 16;
+/// LVT delivery mode ExtINT: the legacy PIC supplies the vector.
+const EXTINT: u32 = 0b111 << 8;
 const SOFTWARE_ENABLE: u32 = 1 << 8;
 const DELIVERY_PENDING: u32 = 1 << 12;
 const DIVIDE_BY_16: u32 = 3;
@@ -157,6 +159,24 @@ impl LocalApic {
 
     pub fn stop_timer(&self) {
         self.write(TIMER_INITIAL, 0);
+    }
+
+    /// Let the BSP's local APIC deliver fixed IPIs while the legacy PIC keeps
+    /// reaching the BSP through LINT0 in virtual-wire mode (ADR 0116).
+    ///
+    /// # Safety
+    /// Call on the BSP at ring zero with interrupts masked, with gates for
+    /// [`WAKE_VECTOR`] and the spurious vector installed.
+    pub unsafe fn enable_bsp_receiver(&self) {
+        self.write(LVT_TIMER, MASKED | u32::from(TIMER_VECTOR));
+        self.write(LVT_LINT0, EXTINT);
+        self.write(TPR, 0);
+        self.write(SVR, SOFTWARE_ENABLE | u32::from(SPURIOUS_VECTOR));
+    }
+
+    /// Acknowledge the interrupt this CPU's local APIC delivered last.
+    pub fn end_of_interrupt(&self) {
+        self.write(EOI, 0);
     }
 
     fn read(&self, offset: usize) -> u32 {

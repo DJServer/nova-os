@@ -348,15 +348,12 @@ enum Next {
     Done,
 }
 
-/// Polls of an idle BSP between two checks under the kernel lock, unless
-/// its run queue fills first.
-const IDLE_POLLS: u32 = 256;
-
 /// Take the BSP's next task when its current one cannot go on: it waits on
 /// a mailbox or for a child, or it retired. While only lent tasks can make
 /// progress, the BSP leaves the current task's root and execution, so that
-/// an AP may run it once it is answered, and polls with interrupts masked
-/// instead of calling a lent task back (ADR 0115). Return `None` when no
+/// an AP may run it once it is answered, and halts instead of calling a
+/// lent task back (ADR 0115). An AP that returns a task or serves a call
+/// wakes it, and so does each PIT tick (ADR 0116). Return `None` when no
 /// other task is live.
 fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
     let mut idled = false;
@@ -370,15 +367,18 @@ fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
                     leave_current();
                     crate::ap::loans::note_idle();
                 }
-                // Look at the run queue without the lock, which the APs
-                // need, and check under it now and then: the last lent
-                // task may have parked instead of queuing.
-                for _ in 0..IDLE_POLLS {
-                    if !slots::Tasks::queue_is_empty() {
-                        break;
-                    }
-                    core::hint::spin_loop();
+                // Mark the BSP idle before the last look at the queue, so
+                // that an AP that queues a task afterwards wakes it. Every
+                // wake leads to a check under the lock, which also notices
+                // that the last lent task parked instead of queuing.
+                crate::ap::loans::set_bsp_idle(true);
+                if slots::Tasks::queue_is_empty() {
+                    // SAFETY: The BSP is in ring zero with interrupts masked.
+                    // Only IRQ0 and the AP wake are unmasked, and both gates
+                    // return to ring zero.
+                    unsafe { x86::wait_for_interrupt() };
                 }
+                crate::ap::loans::set_bsp_idle(false);
             }
         }
     }
@@ -1246,6 +1246,15 @@ pub fn wake_ipc(task: usize, mailbox: usize, receive: impl FnOnce() -> Reply) ->
     })
 }
 
+/// A PIT tick that found the BSP idle between tasks, in ring zero. The
+/// idle loop checks the runtime again when it returns (ADR 0116).
+#[unsafe(no_mangle)]
+extern "C" fn nova_idle_timer_handler() {
+    // SAFETY: This ring-zero interrupt gate masks interrupts and handles IRQ0.
+    unsafe { x86::acknowledge_timer() };
+    crate::ap::loans::note_idle_tick();
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
@@ -1697,7 +1706,7 @@ fn report_loans(serial: &mut Serial) {
     };
     writeln!(
         serial,
-        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks.",
+        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
         loans.slices,
         loans.cpus,
         loans.served,
@@ -1709,7 +1718,9 @@ fn report_loans(serial: &mut Serial) {
         loans.preempted,
         loans.recalled,
         loans.cancelled,
-        loans.idled
+        loans.idled,
+        loans.wakes,
+        loans.idle_ticks
     )
     .unwrap();
 }

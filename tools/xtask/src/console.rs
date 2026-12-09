@@ -498,6 +498,8 @@ pub(crate) struct Loans {
     pub preempted: u64,
     pub recalled: u64,
     pub idled: u64,
+    pub wakes: u64,
+    pub idle_ticks: u64,
 }
 
 pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
@@ -509,7 +511,7 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         .collect::<std::result::Result<_, _>>()?;
     let number = |index: usize| numbers.get(index).copied().unwrap_or(0);
     let expected = format!(
-        "{} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks.",
+        "{} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} slices ended at a served yield and {} at a served mailbox wait; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
         number(0),
         number(1),
         number(2),
@@ -522,6 +524,8 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         number(9),
         number(10),
         number(11),
+        number(12),
+        number(13),
     );
     let [
         slices,
@@ -536,6 +540,8 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         recalled,
         _,
         idled,
+        wakes,
+        idle_ticks,
     ] = numbers[..]
     else {
         return Err(format!("unexpected AP loan summary: {summary:?}").into());
@@ -559,6 +565,8 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         preempted,
         recalled,
         idled,
+        wakes,
+        idle_ticks,
     })
 }
 
