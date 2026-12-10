@@ -38,9 +38,9 @@ use nova_abi::{
     domains::{DEFAULT_CPU_WEIGHT, MAX_CPU_WEIGHT, Resource, rights},
     user::{COMPUTE_ROUNDS, COMPUTED, checksum},
     user::{
-        DISK_BLOCKS, DISK_RECORDS, MAILBOX_RECEIVE, MAILBOX_SEND, TASK_BAD_ARGUMENT, TASK_BUSY,
-        TASK_CANCELLED, TASK_DENIED, TASK_EMPTY, TASK_EXITED, TASK_NO_MEMORY, TASK_NOT_FOUND,
-        TASK_OVER_LIMIT, TASK_OVERCOMMIT,
+        DISK_BLOCKS, DISK_RECORDS, IO_REQUESTS, IO_SECTORS, MAILBOX_RECEIVE, MAILBOX_SEND,
+        TASK_BAD_ARGUMENT, TASK_BUSY, TASK_CANCELLED, TASK_DENIED, TASK_EMPTY, TASK_EXITED,
+        TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
     },
 };
 use nova_user::{
@@ -87,6 +87,8 @@ fn main(args: Args<'_>) -> u64 {
         ["capped"] => capped(),
         ["filler"] => filler(),
         ["claimer"] => claimer(),
+        ["io"] => io(),
+        ["writer", path, start, end] => writer(path, start, end),
         ["remover"] => remover(),
         [] => supervise(),
         _ => Err("unknown role"),
@@ -2647,4 +2649,280 @@ fn claimer() -> Result<(), &'static str> {
         "Disk victim: wrote {VICTIM_BLOCKS} guaranteed blocks."
     )
     .map_err(|_| "console")
+}
+
+/// The disk I/O scenario's tenants (ADR 0130).
+const OWNER_IO_VICTIM: u64 = 401;
+const OWNER_IO_ADVERSARY: u64 = 402;
+const OWNER_IO_CAPPED: u64 = 403;
+/// How long each phase's writers run together, in milliseconds, and how
+/// long the supervisor allows for starting them first.
+const IO_PHASE_MS: u64 = 800;
+const IO_START_MS: u64 = 200;
+/// The adversary's writers.
+const IO_ADVERSARIES: usize = 4;
+/// Milliseconds per I/O period.
+const IO_PERIOD_MS: u64 = 100;
+/// The adversary's CPU guarantee, of a period of 100 ms on one CPU.
+const IO_ADVERSARY_CPU_US: u64 = 70_000;
+
+/// What one tenant did in a phase: requests and sectors per period.
+#[derive(Clone, Copy, Default)]
+struct Rate {
+    requests: u64,
+    sectors: u64,
+}
+
+fn io_totals(slot: u64) -> Result<(u64, u64), &'static str> {
+    let (requests, _) = expect(
+        domain::io_usage(slot, IO_REQUESTS),
+        "read disk I/O requests",
+    )?;
+    let (sectors, _) = expect(domain::io_usage(slot, IO_SECTORS), "read disk I/O sectors")?;
+    Ok((requests, sectors))
+}
+
+/// Run `writers` writers in each tenant for a phase and return each
+/// tenant's rate. Every writer waits for one start time and writes until
+/// one end time, `IO_PHASE_MS` later, so that the rates share a window.
+// Kept out of `main`, whose frame every role shares on a small stack.
+#[inline(never)]
+fn io_phase<const N: usize>(tenants: [(u64, usize, &str); N]) -> Result<[Rate; N], &'static str> {
+    let mut before = [(0, 0); N];
+    for (index, &(slot, _, _)) in tenants.iter().enumerate() {
+        before[index] = io_totals(slot)?;
+    }
+    let start = expect(domain::clock(), "read the clock")? + IO_START_MS * 1_000_000;
+    let end = start + IO_PHASE_MS * 1_000_000;
+    let mut tasks = [0_u64; 8];
+    let mut count = 0;
+    for &(slot, writers, prefix) in &tenants {
+        for writer in 0..writers {
+            let mut line = [0_u8; 64];
+            let mut cursor = Cursor {
+                bytes: &mut line,
+                length: 0,
+            };
+            write!(cursor, "writer /data/{prefix}{writer} {start} {end}").map_err(|_| "format")?;
+            let length = cursor.length;
+            let arguments = core::str::from_utf8(&line[..length]).map_err(|_| "utf8")?;
+            tasks[count] = expect(domain::spawn(slot, arguments), "spawn a writer")?;
+            count += 1;
+        }
+    }
+    if expect(domain::clock(), "read the clock")? >= start {
+        return Err("the writers were not spawned before their start");
+    }
+    for &task in &tasks[..count] {
+        if expect(domain::wait(task), "wait for a writer")? != TASK_EXITED {
+            return Err("a writer failed");
+        }
+    }
+    let mut rates = [Rate::default(); N];
+    for (index, &(slot, _, _)) in tenants.iter().enumerate() {
+        let (requests, sectors) = io_totals(slot)?;
+        rates[index] = Rate {
+            requests: (requests - before[index].0) * IO_PERIOD_MS / IO_PHASE_MS,
+            sectors: (sectors - before[index].1) * IO_PERIOD_MS / IO_PHASE_MS,
+        };
+    }
+    Ok(rates)
+}
+
+struct Cursor<'a> {
+    bytes: &'a mut [u8],
+    length: usize,
+}
+
+impl Write for Cursor<'_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let end = self.length + text.len();
+        self.bytes
+            .get_mut(self.length..end)
+            .ok_or(core::fmt::Error)?
+            .copy_from_slice(text.as_bytes());
+        self.length = end;
+        Ok(())
+    }
+}
+
+// Kept out of `main`, whose frame every role shares on a small stack.
+#[inline(never)]
+fn io() -> Result<(), &'static str> {
+    let (victim, _) = expect(domain::create(ROOT), "create the I/O victim")?;
+    let (adversary, _) = expect(domain::create(ROOT), "create the I/O adversary")?;
+    let (capped, _) = expect(domain::create(ROOT), "create the capped I/O tenant")?;
+    for (slot, path, owner) in [
+        (victim, "/data/tenants/victim", OWNER_IO_VICTIM),
+        (adversary, "/data/tenants/adversary", OWNER_IO_ADVERSARY),
+        (capped, "/data/tenants/capped", OWNER_IO_CAPPED),
+    ] {
+        expect(domain::namespace(slot, path, owner), "bind an I/O tenant")?;
+    }
+    let [alone] = io_phase([(victim, 1, "v")])?;
+    let [flood] = io_phase([(adversary, IO_ADVERSARIES, "a")])?;
+    // The adversary holds most of the CPU, which its synchronous disk
+    // calls spend: without disk I/O settings it takes the device.
+    expect(
+        domain::configure_cpu(adversary, IO_ADVERSARY_CPU_US, CPU_PERIOD_US),
+        "guarantee the adversary CPU time",
+    )?;
+    let [starved, flooding] = io_phase([(victim, 1, "v"), (adversary, IO_ADVERSARIES, "a")])?;
+    writeln!(
+        Console,
+        "Disk I/O: alone the victim made {} requests and {} sectors per period, the adversary {} and {}; together {} and {} against {} and {}.",
+        alone.requests,
+        alone.sectors,
+        flood.requests,
+        flood.sectors,
+        starved.requests,
+        starved.sectors,
+        flooding.requests,
+        flooding.sectors
+    )
+    .map_err(|_| "console")?;
+    // The capacity is three quarters of what the adversary's writers
+    // reached, as an operator would state it with a margin; the victim is
+    // guaranteed half of the capacity.
+    let capacity = Rate {
+        requests: flood.requests * 3 / 4,
+        sectors: flood.sectors * 3 / 4,
+    };
+    let guarantee = Rate {
+        requests: capacity.requests / 2,
+        sectors: capacity.sectors / 2,
+    };
+    let refusals = [
+        (
+            ROOT,
+            IO_REQUESTS,
+            capacity.requests,
+            5,
+            TASK_BAD_ARGUMENT,
+            "the root got a limit",
+        ),
+        (
+            victim,
+            IO_REQUESTS,
+            1,
+            0,
+            TASK_OVERCOMMIT,
+            "a guarantee without a capacity",
+        ),
+        (victim, 2, 0, 10, TASK_BAD_ARGUMENT, "an unknown I/O unit"),
+        (
+            adversary,
+            IO_SECTORS,
+            20,
+            10,
+            TASK_BAD_ARGUMENT,
+            "an I/O guarantee above its limit",
+        ),
+    ];
+    for (slot, unit, guarantee, limit, status, what) in refusals {
+        refused(domain::io(slot, unit, guarantee, limit), status, what)?;
+    }
+    expect(
+        domain::io(ROOT, IO_REQUESTS, capacity.requests, 0),
+        "set the request capacity",
+    )?;
+    expect(
+        domain::io(ROOT, IO_SECTORS, capacity.sectors, 0),
+        "set the sector capacity",
+    )?;
+    refused(
+        domain::io(victim, IO_REQUESTS, capacity.requests + 1, 0),
+        TASK_OVERCOMMIT,
+        "a guarantee beyond the capacity",
+    )?;
+    expect(
+        domain::io(victim, IO_REQUESTS, guarantee.requests, 0),
+        "guarantee the victim requests",
+    )?;
+    expect(
+        domain::io(victim, IO_SECTORS, guarantee.sectors, 0),
+        "guarantee the victim sectors",
+    )?;
+    let [kept, held] = io_phase([(victim, 1, "v"), (adversary, IO_ADVERSARIES, "a")])?;
+    writeln!(
+        Console,
+        "Disk I/O: with a guarantee of {} requests and {} sectors, the victim made {} and {} against {} and {}.",
+        guarantee.requests,
+        guarantee.sectors,
+        kept.requests,
+        kept.sectors,
+        held.requests,
+        held.sectors
+    )
+    .map_err(|_| "console")?;
+    // The capped tenant is limited to an eighth of the capacity.
+    let limit = Rate {
+        requests: capacity.requests / 8,
+        sectors: capacity.sectors / 8,
+    };
+    expect(
+        domain::io(capped, IO_REQUESTS, 0, limit.requests),
+        "limit the capped requests",
+    )?;
+    expect(
+        domain::io(capped, IO_SECTORS, 0, limit.sectors),
+        "limit the capped sectors",
+    )?;
+    let [limited] = io_phase([(capped, 2, "c")])?;
+    let (_, peak_requests) = expect(
+        domain::io_usage(capped, IO_REQUESTS),
+        "read the capped peak",
+    )?;
+    let (_, peak_sectors) = expect(domain::io_usage(capped, IO_SECTORS), "read the capped peak")?;
+    writeln!(
+        Console,
+        "Disk I/O: limited to {} requests and {} sectors, the capped tenant made {} and {}, at most {} and {} in a period.",
+        limit.requests, limit.sectors, limited.requests, limited.sectors, peak_requests, peak_sectors
+    )
+    .map_err(|_| "console")?;
+    // One line for the host to check, each pair requests then sectors per
+    // period.
+    writeln!(
+        Console,
+        "Disk I/O result: capacity {} {}; starved {} {}; guarantee {} {}; kept {} {}; held {} {}; limit {} {}; peak {} {}; refused 5.",
+        capacity.requests,
+        capacity.sectors,
+        starved.requests,
+        starved.sectors,
+        guarantee.requests,
+        guarantee.sectors,
+        kept.requests,
+        kept.sectors,
+        held.requests,
+        held.sectors,
+        limit.requests,
+        limit.sectors,
+        peak_requests,
+        peak_sectors
+    )
+    .map_err(|_| "console")
+}
+
+/// Overwrite the first 512 bytes of `path` from clock time `start` until
+/// `end`, in nanoseconds. Creating and opening the file come before the
+/// start.
+// Kept out of `main`, whose frame every role shares on a small stack.
+#[inline(never)]
+fn writer(path: &str, start: &str, end: &str) -> Result<(), &'static str> {
+    let start: u64 = start.parse().map_err(|_| "a writer's start")?;
+    let end: u64 = end.parse().map_err(|_| "a writer's end")?;
+    match vfs::create_file(path) {
+        Ok(()) | Err(vfs::Error::Exists) => {}
+        Err(_) => return Err("create a writer's file"),
+    }
+    let mut file = vfs_expect(Handle::open(path, vfs::WRITE), "open a writer's file")?;
+    let block = [9_u8; vfs::MAX_WRITE];
+    while expect(domain::clock(), "read the clock")? < start {
+        domain::yield_now();
+    }
+    while expect(domain::clock(), "read the clock")? < end {
+        vfs_expect(file.seek(0), "seek a writer's file")?;
+        vfs_expect(file.write(&block), "write a writer's file")?;
+    }
+    Ok(())
 }

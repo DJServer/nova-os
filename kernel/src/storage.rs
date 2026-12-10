@@ -156,6 +156,20 @@ fn report_media_error(serial: &mut Serial, error: media::Error) -> u64 {
 
 pub type VolumeDisk<'a> = Cached<'a, Slice<WritableDisk<'a>>, CACHE_SECTORS>;
 
+/// Sectors read from or written to the writable volume's device since boot,
+/// for the disk I/O accounting of ADR 0130. Only the BSP adds to it, while
+/// it owns the controller; atomics keep the read side simple.
+static DEVICE_SECTORS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Sectors transferred by the writable volume's device since boot.
+pub fn device_sectors() -> u64 {
+    DEVICE_SECTORS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+fn count_sector() {
+    DEVICE_SECTORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 pub enum WritableDisk<'a> {
     Ata(&'a mut DataDisk),
     Virtio(&'a mut virtio_blk::Disk),
@@ -163,6 +177,7 @@ pub enum WritableDisk<'a> {
 
 impl BlockDevice for WritableDisk<'_> {
     fn read(&mut self, sector: u64) -> Result<Sector, BlockError> {
+        count_sector();
         match self {
             Self::Ata(disk) => disk.read(sector),
             Self::Virtio(disk) => disk.read(sector),
@@ -170,6 +185,7 @@ impl BlockDevice for WritableDisk<'_> {
     }
 
     fn write(&mut self, sector: u64, bytes: &Sector) -> Result<(), BlockError> {
+        count_sector();
         match self {
             Self::Ata(disk) => disk.write(sector, bytes),
             Self::Virtio(disk) => disk.write(sector, bytes),

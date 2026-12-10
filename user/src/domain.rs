@@ -326,3 +326,22 @@ pub fn disk_usage(slot: u64, resource: u64) -> Result<(u64, u64), u64> {
         0,
     ))
 }
+
+/// Set the disk I/O guarantee and limit per period of the domain in `slot`
+/// in `unit` (`user::IO_REQUESTS` or `user::IO_SECTORS`), a zero limit for
+/// none; on the root, the device's capacity with a zero limit (ADR 0130).
+pub fn io(slot: u64, unit: u64, guarantee: u64, limit: u64) -> Result<(), u64> {
+    result(control(
+        user::TASK_DOMAIN_IO,
+        slot | unit << 8,
+        guarantee,
+        limit,
+    ))
+    .map(|_| ())
+}
+
+/// What the subtree of the domain in `slot` used of `unit` in all, and in
+/// its busiest period (ADR 0130).
+pub fn io_usage(slot: u64, unit: u64) -> Result<(u64, u64), u64> {
+    result(control(user::TASK_DOMAIN_IO_USAGE, slot | unit << 8, 0, 0))
+}

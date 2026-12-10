@@ -297,6 +297,8 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         (Program::Namespaces, false) => "Namespaces finished with errors.",
         (Program::Disk, true) => "Disk quotas completed.",
         (Program::Disk, false) => "Disk quotas finished with errors.",
+        (Program::Io, true) => "Disk I/O completed.",
+        (Program::Io, false) => "Disk I/O finished with errors.",
     };
     write!(Terminal(&mut serial), "\r\n{status}\r\n").expect("serial console output failed");
     read_and_start(&mut serial, programs)
@@ -333,7 +335,8 @@ fn start(serial: &mut Serial, programs: Programs, program: Program) -> ! {
         | Program::Tenants
         | Program::Cpu
         | Program::Namespaces
-        | Program::Disk => 1,
+        | Program::Disk
+        | Program::Io => 1,
         Program::Increment(_) => 2,
     };
     // SAFETY: The console only runs under the bootstrap root, with the TSS
@@ -519,6 +522,11 @@ fn read_commands(
                 return Ok(Program::Disk);
             }
             "run disk" => terminal.write_str("Domain programs are unavailable.\r\n")?,
+            "run io" if has_domains => {
+                terminal.write_str("Starting disk I/O.\r\n")?;
+                return Ok(Program::Io);
+            }
+            "run io" => terminal.write_str("Domain programs are unavailable.\r\n")?,
             command if command == "increment" || command.starts_with("increment ") => {
                 let argument = command["increment".len()..].trim_matches(' ');
                 if let Ok(value) = argument.parse::<u64>() {

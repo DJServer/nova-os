@@ -768,6 +768,18 @@ impl Tasks {
         true
     }
 
+    /// Keep `context`, rewound to repeat its call, for slot `slot`, which
+    /// the BSP runs, until the next period: its domain may not start a disk
+    /// request in this one (ADR 0130).
+    #[cfg(feature = "serial-console")]
+    pub(super) fn throttle_io(&mut self, slot: usize, context: x86::UserContext) {
+        let record = self.task_mut(slot);
+        assert!(record.saved.is_none(), "task already runnable or parked");
+        assert!(record.lent.is_none(), "a lent task made a call on the BSP");
+        record.saved = Some(context);
+        record.throttled = true;
+    }
+
     /// Queue every throttled task again, at the start of a period. A task
     /// whose domain is still over its limit stays throttled.
     pub(super) fn unthrottle_all(&mut self) {

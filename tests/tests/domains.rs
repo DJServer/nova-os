@@ -1,7 +1,8 @@
 use nova_abi::domains::{
-    Capabilities, Capability, CapabilityError, DEFAULT_CPU_WEIGHT, Domains, Error, Id,
-    MAX_CPU_WEIGHT, MAX_DEPTH, MAX_DOMAINS, Namespace, NamespaceError, QuotaError, RESOURCES, ROOT,
-    Record, Resource, SLOTS, SYSTEM, Store, rights,
+    Capabilities, Capability, CapabilityError, DEFAULT_CPU_WEIGHT, Domains, Error,
+    IO_ACTIVE_PERIODS, IO_REQUESTS, IO_SECTORS, Id, IoAdmission, MAX_CPU_WEIGHT, MAX_DEPTH,
+    MAX_DOMAINS, Namespace, NamespaceError, QuotaError, RESOURCES, ROOT, Record, Resource, SLOTS,
+    SYSTEM, Store, rights,
 };
 
 /// Records in a vector, as the kernel keeps them in pages.
@@ -832,4 +833,126 @@ fn namespaces_narrow_below_their_domain_and_keep_owners_apart() {
     assert_eq!(domains.namespace(a1.index()), None);
     let c = create(&mut domains, ROOT);
     domains.bind(c.index(), bound(5, 101)).unwrap();
+}
+
+#[test]
+fn disk_io_guarantees_and_limits_follow_the_tree() {
+    let mut domains = tree();
+    let victim = create(&mut domains, ROOT).index();
+    let adversary = create(&mut domains, ROOT).index();
+    let capped = create(&mut domains, ROOT).index();
+    let inner = create(&mut domains, victim).index();
+    // Without a capacity no guarantee fits.
+    assert_eq!(
+        domains.configure_io(victim, IO_REQUESTS, 10, u64::MAX),
+        Err(QuotaError::Overcommit)
+    );
+    domains.set_io_capacity(IO_REQUESTS, 100).unwrap();
+    domains.set_io_capacity(IO_SECTORS, 1000).unwrap();
+    domains
+        .configure_io(victim, IO_REQUESTS, 40, u64::MAX)
+        .unwrap();
+    assert_eq!(
+        domains.configure_io(adversary, IO_REQUESTS, 61, u64::MAX),
+        Err(QuotaError::Overcommit)
+    );
+    assert_eq!(
+        domains.configure_io(capped, IO_SECTORS, 20, 10),
+        Err(QuotaError::Invalid)
+    );
+    domains.configure_io(capped, IO_SECTORS, 0, 100).unwrap();
+    // A child's guarantee comes from its parent's, and a child's limit
+    // stays within its parent's.
+    assert_eq!(
+        domains.configure_io(inner, IO_REQUESTS, 41, u64::MAX),
+        Err(QuotaError::Overcommit)
+    );
+    domains
+        .configure_io(inner, IO_REQUESTS, 40, u64::MAX)
+        .unwrap();
+    assert_eq!(
+        domains.configure_io(victim, IO_REQUESTS, 39, u64::MAX),
+        Err(QuotaError::Overcommit)
+    );
+    assert_eq!(
+        domains.set_io_capacity(IO_REQUESTS, 39),
+        Err(QuotaError::Overcommit)
+    );
+
+    // An idle victim holds nothing back: the adversary passes what the
+    // victim's guarantee would leave it.
+    for _ in 0..70 {
+        assert_eq!(domains.admit_io(adversary), IoAdmission::Shared);
+        domains.charge_io(adversary, 8);
+    }
+    domains.roll_io();
+    domains.roll_io();
+    // Once the victim reaches the device, the adversary takes what its
+    // unused guarantee leaves.
+    assert_eq!(domains.admit_io(inner), IoAdmission::Entitled);
+    domains.charge_io(inner, 8);
+    let mut served = 0;
+    while domains.admit_io(adversary) == IoAdmission::Shared {
+        domains.charge_io(adversary, 8);
+        served += 1;
+    }
+    assert_eq!(served, 60);
+    assert_eq!(domains.admit_io(adversary), IoAdmission::Reserved);
+    // The victim's subdomain is entitled for the whole guarantee.
+    for _ in 0..39 {
+        assert_eq!(domains.admit_io(inner), IoAdmission::Entitled);
+        domains.charge_io(inner, 8);
+    }
+    // With the guarantee spent, nothing is at stake: both share the rest.
+    assert_eq!(domains.admit_io(inner), IoAdmission::Shared);
+    assert_eq!(domains.admit_io(adversary), IoAdmission::Shared);
+    assert_eq!(domains.io_quota(ROOT).used, [100, 800]);
+
+    // The capped domain stops at its sector limit; one request may pass it.
+    let mut sectors = 0;
+    while domains.admit_io(capped) != IoAdmission::Limited {
+        domains.charge_io(capped, 30);
+        sectors += 30;
+    }
+    assert_eq!(sectors, 120);
+
+    // A new period clears the use and keeps the busiest one.
+    domains.roll_io();
+    let quota = domains.io_quota(adversary);
+    assert_eq!(
+        (quota.used, quota.peak, quota.total),
+        ([0; 2], [70, 560], [130, 1040])
+    );
+    assert_eq!(domains.admit_io(capped), IoAdmission::Shared);
+    assert_eq!(domains.admit_io(adversary), IoAdmission::Shared);
+
+    // The victim holds its guarantee for ten periods after its last
+    // request, then lets the adversary use it.
+    let served = |domains: &mut Tree| {
+        let mut served = 0;
+        while served < 200 && domains.admit_io(adversary) == IoAdmission::Shared {
+            domains.charge_io(adversary, 1);
+            served += 1;
+        }
+        served
+    };
+    for _ in 0..IO_ACTIVE_PERIODS - 1 {
+        domains.roll_io();
+        assert_eq!(served(&mut domains), 60);
+    }
+    domains.roll_io();
+    assert_eq!(served(&mut domains), 200);
+    domains.roll_io();
+
+    // Destroying the victim returns its guarantee: the adversary is no
+    // longer held back at 60 requests.
+    let id = domains.id(victim).unwrap();
+    remove(&mut domains, id);
+    for _ in 0..90 {
+        assert_eq!(domains.admit_io(adversary), IoAdmission::Shared);
+        domains.charge_io(adversary, 1);
+    }
+    domains
+        .configure_io(adversary, IO_REQUESTS, 100, u64::MAX)
+        .unwrap();
 }

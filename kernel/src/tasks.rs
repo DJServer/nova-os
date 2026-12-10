@@ -22,6 +22,8 @@ mod buffers;
 #[cfg(feature = "serial-console")]
 mod children;
 #[cfg(feature = "serial-console")]
+mod diskio;
+#[cfg(feature = "serial-console")]
 mod display;
 #[cfg(feature = "serial-console")]
 mod domains;
@@ -98,6 +100,10 @@ pub enum Program {
     /// `disk` (ADR 0129).
     #[cfg(feature = "serial-console")]
     Disk,
+    /// The same supervisor in its disk I/O scenario, with the argument `io`
+    /// (ADR 0130).
+    #[cfg(feature = "serial-console")]
+    Io,
 }
 
 impl Program {
@@ -117,7 +123,8 @@ impl Program {
             | Self::Tenants
             | Self::Cpu
             | Self::Namespaces
-            | Self::Disk => false,
+            | Self::Disk
+            | Self::Io => false,
         }
     }
 
@@ -137,6 +144,7 @@ impl Program {
             Self::Cpu => "CPU",
             Self::Namespaces => "Namespaces",
             Self::Disk => "Disk",
+            Self::Io => "Io",
         }
     }
 
@@ -145,7 +153,7 @@ impl Program {
     pub(crate) fn supervises_domains(self) -> bool {
         matches!(
             self,
-            Self::Domains | Self::Tenants | Self::Cpu | Self::Namespaces | Self::Disk
+            Self::Domains | Self::Tenants | Self::Cpu | Self::Namespaces | Self::Disk | Self::Io
         )
     }
 
@@ -328,6 +336,9 @@ impl Runtime {
     /// again to the guaranteed band (ADR 0123).
     fn roll_cpu_period(&mut self) {
         if crate::cputime::roll_period() {
+            // Disk I/O shares the CPU's period (ADR 0130).
+            #[cfg(feature = "serial-console")]
+            self.domains.roll_io();
             self.tasks.unthrottle_all();
             self.tasks.promote_entitled();
         }
@@ -544,7 +555,8 @@ pub unsafe fn start(
         | Program::Tenants
         | Program::Cpu
         | Program::Namespaces
-        | Program::Disk => {
+        | Program::Disk
+        | Program::Io => {
             assert_eq!(count, 1);
             programs
                 .ramfs
@@ -646,6 +658,8 @@ pub unsafe fn start(
         x86::start_timer();
     }
     crate::cputime::begin_program();
+    #[cfg(feature = "serial-console")]
+    diskio::begin_program();
     writeln!(serial, "Scheduler: PIT IRQ0 at {} Hz", x86::TIMER_HZ).unwrap();
     if multi {
         for index in 1..TASK_COUNT {
@@ -815,6 +829,7 @@ pub(crate) fn serve_lent_call(
                 | Program::Cpu
                 | Program::Namespaces
                 | Program::Disk
+                | Program::Io
         ) {
             return None;
         }
@@ -1063,7 +1078,8 @@ fn console_allowed(program: Program, index: usize) -> bool {
         | Program::Tenants
         | Program::Cpu
         | Program::Namespaces
-        | Program::Disk => true,
+        | Program::Disk
+        | Program::Io => true,
     }
 }
 
@@ -1152,6 +1168,17 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
     let (index, root) = current_task((context as *mut x86::UserContext).addr() as u64);
     let operation = context.operation();
+    // A call that may reach the data volume's device is admitted for the
+    // period first, and charged after it is served (ADR 0130).
+    #[cfg(feature = "serial-console")]
+    let io = if diskio::gated(operation) {
+        match diskio::admit(context, index) {
+            Ok(domain) => Some((domain, crate::storage::device_sectors())),
+            Err(()) => return,
+        }
+    } else {
+        None
+    };
     let result = match operation {
         nova_abi::user::TASK_HEAP_GROW | nova_abi::user::TASK_HEAP_SHRINK => Some(
             change_user_heap(index, root, operation, context.first_argument()),
@@ -1265,6 +1292,10 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
         }
         _ => None,
     };
+    #[cfg(feature = "serial-console")]
+    if let Some((domain, before)) = io {
+        diskio::charge(domain, before);
+    }
     if let Some(result) = result {
         match result {
             Ok(value) => {
@@ -1295,6 +1326,7 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
                 | Program::Cpu
                 | Program::Namespaces
                 | Program::Disk
+                | Program::Io
         ) && operation == nova_abi::user::TASK_YIELD
         {
             children::yield_task(context, index);
@@ -1442,6 +1474,7 @@ fn startup_stack(program: Program) -> Option<nova_abi::args::InitialStack> {
         Program::Cpu => nova_abi::args::InitialStack::build("domains", b"cpu"),
         Program::Namespaces => nova_abi::args::InitialStack::build("domains", b"namespaces"),
         Program::Disk => nova_abi::args::InitialStack::build("domains", b"disk"),
+        Program::Io => nova_abi::args::InitialStack::build("domains", b"io"),
         _ => None,
     }
 }
@@ -1487,7 +1520,14 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
         (0, Program::Desktop | Program::Domains) => context.with_startup_argument(0, 0),
         // The scale and CPU scenarios' supervisor starts with its argument
         // vector on its stack (ADR 0105).
-        (0, program @ (Program::Tenants | Program::Cpu | Program::Namespaces | Program::Disk)) => {
+        (
+            0,
+            program @ (Program::Tenants
+            | Program::Cpu
+            | Program::Namespaces
+            | Program::Disk
+            | Program::Io),
+        ) => {
             let stack = startup_stack(program).expect("the scenario has arguments");
             x86::UserContext::initial(entry, stack.pointer(), 1, 0)
                 .with_startup_argument(0, stack.argv())
@@ -1958,6 +1998,7 @@ pub fn terminal_trap(
             | Program::Cpu
             | Program::Namespaces
             | Program::Disk
+            | Program::Io
     );
     #[cfg(not(feature = "serial-console"))]
     let shell = false;
@@ -2071,6 +2112,7 @@ pub fn terminal_trap(
         // SAFETY: The BSP is in ring zero with IF clear, no task is live and
         // nothing else uses PIT channel 2.
         unsafe { crate::cputime::report(serial, Some(runtime.domains.time())) };
+        diskio::report(serial);
         report_observer(serial);
         // SAFETY: The active root is the bootstrap root and no user task remains.
         unsafe { x86::mask_timer() };

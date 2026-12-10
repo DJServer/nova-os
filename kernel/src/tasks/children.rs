@@ -813,7 +813,8 @@ fn spawn(
             | Program::Tenants
             | Program::Cpu
             | Program::Namespaces
-            | Program::Disk => arguments,
+            | Program::Disk
+            | Program::Io => arguments,
             _ => matches!(payload, SpawnPayload::Legacy(_)),
         };
         if !allowed {
@@ -856,7 +857,8 @@ fn spawn(
                 | Program::Tenants
                 | Program::Cpu
                 | Program::Namespaces
-                | Program::Disk,
+                | Program::Disk
+                | Program::Io,
                 0,
             ) => {
                 // The domain supervisor's children use paged slots.
@@ -1492,6 +1494,7 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
                 | Program::Cpu
                 | Program::Namespaces
                 | Program::Disk
+                | Program::Io
         );
         // A yield also offers runnable tasks to idle APs (ADR 0112).
         Some((task_id, root, next, quiet, runtime.tasks.lend()))

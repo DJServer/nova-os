@@ -1320,6 +1320,7 @@ fn main() -> Result<()> {
             "test-cpu-isolation" => console::test_cpu_isolation(&image(Some("serial-console-domains-probe"))?),
             "test-namespaces" => console::test_namespaces(&image(Some("serial-console-domains-probe"))?),
             "test-disk-quotas" => console::test_disk_quotas(&image(Some("serial-console-domains-probe"))?),
+            "test-disk-io" => console::test_disk_io(&image(Some("serial-console-domains-probe"))?),
             "test-cpu-topology" => console::test_cpu_topology(
                 &image(Some("serial-console-probe"))?,
                 &image(Some("serial-console-no-rsdp-probe"))?,
@@ -1450,6 +1451,7 @@ fn main() -> Result<()> {
                 test_volume_v2()?;
                 console::test_namespaces(&image(Some("serial-console-domains-probe"))?)?;
                 console::test_disk_quotas(&image(Some("serial-console-domains-probe"))?)?;
+                console::test_disk_io(&image(Some("serial-console-domains-probe"))?)?;
                 test_gpt()?;
                 test_block_cache()?;
                 test_package_reclamation()?;
@@ -1495,7 +1497,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-cpu-isolation, test-namespaces, test-disk-quotas, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
         },
         [task, path] if task == "sdk-init" => {
             let destination = invoked_from.join(path);

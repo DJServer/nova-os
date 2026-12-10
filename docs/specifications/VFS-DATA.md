@@ -31,6 +31,8 @@ A tenant namespace ([ADR 0128](../adr/0128-tenant-namespaces.md)) is a directory
 
 Disk quotas ([ADR 0129](../adr/0129-disk-quotas.md)) belong to volume owners. A supervisor sets a tenant's with `TASK_DOMAIN_DISK` on the domain that holds the top namespace of the owner: a guarantee and a limit of 4 KiB data blocks, and a limit of records. A write past the block limit or a create past the record limit fails with `TASK_OVER_LIMIT`. An allocation for one owner leaves the 64-block removal reserve and every other owner's reservation free: the unused part of its guarantee plus 32 blocks for tree nodes. A guarantee that the free blocks cannot cover fails with `TASK_OVERCOMMIT`. Volumes of revision 0, from Milestones 126 to 128, are read-only until `cargo xtask vfs-migrate OLD.img NEW.img` copies them, with owners and quotas, into the current revision.
 
+Disk I/O ([ADR 0130](../adr/0130-disk-io.md)) is counted below the sector cache: a storage call of a tenant's task that moved sectors is one request of those sectors, charged to its domain and those above. `TASK_DOMAIN_IO` sets the device's capacity on the root and a domain's guarantee and limit per 100 ms period in requests or sectors; calls over a limit, or that would take other active tenants' unused guarantees, wait for the next period.
+
 | Block | Layout |
 | --- | --- |
 | 0 | Header sealed with CRC-32C at bytes 4092–4095. Bytes 0–7 are `NOVA-V02`, then the version 2, the volume's blocks, the blocks R per bitmap region and the block size 4096, as 64-bit integers. |

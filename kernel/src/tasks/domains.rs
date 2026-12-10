@@ -30,10 +30,10 @@ use nova_abi::{
     user::{
         TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CPU,
         TASK_DOMAIN_CPU_QUOTAS, TASK_DOMAIN_CPU_SET, TASK_DOMAIN_CPU_WEIGHT, TASK_DOMAIN_CREATE,
-        TASK_DOMAIN_DESTROY, TASK_DOMAIN_DISK, TASK_DOMAIN_DISK_USAGE, TASK_DOMAIN_MEMORY,
-        TASK_DOMAIN_NAMESPACE, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE,
-        TASK_DOMAIN_SPAWN, TASK_DOMAIN_TIME, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK,
-        TASK_OVER_LIMIT, TASK_OVERCOMMIT,
+        TASK_DOMAIN_DESTROY, TASK_DOMAIN_DISK, TASK_DOMAIN_DISK_USAGE, TASK_DOMAIN_IO,
+        TASK_DOMAIN_IO_USAGE, TASK_DOMAIN_MEMORY, TASK_DOMAIN_NAMESPACE, TASK_DOMAIN_QUERY,
+        TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN, TASK_DOMAIN_TIME,
+        TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
     },
 };
 use nova_hal::{Serial, x86};
@@ -214,6 +214,23 @@ impl Charge {
 }
 
 /// The domain slot that live task `slot` belongs to.
+impl State {
+    /// Whether the next disk request of domain `index` may start (ADR 0130).
+    pub(super) fn admit_io(&self, index: usize) -> nova_abi::domains::IoAdmission {
+        self.tree.admit_io(index)
+    }
+
+    /// Charge one request of `sectors` to domain `index` and those above.
+    pub(super) fn charge_io(&mut self, index: usize, sectors: u64) {
+        self.tree.charge_io(index, sectors);
+    }
+
+    /// End the disk I/O period.
+    pub(super) fn roll_io(&mut self) {
+        self.tree.roll_io();
+    }
+}
+
 pub(super) fn domain_of(tasks: &Tasks, slot: usize) -> usize {
     tasks
         .task(slot)
@@ -871,6 +888,8 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             | TASK_DOMAIN_NAMESPACE
             | TASK_DOMAIN_DISK
             | TASK_DOMAIN_DISK_USAGE
+            | TASK_DOMAIN_IO
+            | TASK_DOMAIN_IO_USAGE
     ) {
         return false;
     }
@@ -899,6 +918,8 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
                 super::vfs::disk(&mut serial, index, caller_root, slot, argument, length)
             }
             TASK_DOMAIN_DISK_USAGE => super::vfs::disk_usage(index, caller_root, slot),
+            TASK_DOMAIN_IO => configure_io(&mut serial, index, slot, argument, length),
+            TASK_DOMAIN_IO_USAGE => io_usage(index, slot),
             _ => match Resource::decode(slot) {
                 None => Err(TASK_BAD_ARGUMENT),
                 Some((resource, slot)) => match operation {
@@ -1324,6 +1345,96 @@ fn configure(
         .unwrap();
     }
     Err(refused)
+}
+
+/// Split RDI of the disk I/O calls into the capability slot and the unit.
+fn io_selector(selector: u64) -> Result<(u64, usize), u64> {
+    match selector >> 8 {
+        unit @ (nova_abi::user::IO_REQUESTS | nova_abi::user::IO_SECTORS) => {
+            Ok((selector & 0xff, unit as usize))
+        }
+        _ => Err(TASK_BAD_ARGUMENT),
+    }
+}
+
+/// Set the disk I/O guarantee and limit per period of the domain in the
+/// capability slot, or on the root the device's capacity (ADR 0130).
+fn configure_io(
+    serial: &mut Serial,
+    index: usize,
+    selector: u64,
+    guarantee: u64,
+    limit: u64,
+) -> Result<(u64, u64), u64> {
+    let (slot, unit) = io_selector(selector)?;
+    let unit_name = ["requests", "sectors"][unit];
+    let result = with_runtime_mut(|runtime| {
+        let state = &mut runtime.domains;
+        let domain = state
+            .capabilities(index)
+            .check(&state.tree, slot, rights::CONFIGURE)
+            .map_err(status)?
+            .domain
+            .index();
+        if domain == ROOT {
+            // The capacity is the operator's statement of what the device
+            // sustains; only a holder of the root's configure right makes it.
+            if limit != 0 {
+                return Err(TASK_BAD_ARGUMENT);
+            }
+            state
+                .tree
+                .set_io_capacity(unit, guarantee)
+                .map_err(|error| quota_status(Resource::Tasks, error))?;
+            return Ok(domain);
+        }
+        let caller = domain_of(&runtime.tasks, index);
+        if domain == SYSTEM || state.tree.within(caller, domain) {
+            return Err(TASK_DENIED);
+        }
+        let limit = if limit == 0 { u64::MAX } else { limit };
+        state
+            .tree
+            .configure_io(domain, unit, guarantee, limit)
+            .map_err(|error| quota_status(Resource::Tasks, error))?;
+        Ok(domain)
+    });
+    match result {
+        Ok(ROOT) => {
+            writeln!(
+                serial,
+                "Domain disk I/O: capacity {guarantee} {unit_name} per period"
+            )
+            .unwrap();
+            Ok((0, 0))
+        }
+        Ok(domain) => {
+            writeln!(
+                serial,
+                "Domain disk I/O: id={domain} {unit_name} guarantee={guarantee} limit={limit}"
+            )
+            .unwrap();
+            Ok((0, 0))
+        }
+        Err(status) => Err(status),
+    }
+}
+
+/// The requests or sectors that the subtree of the domain in the capability
+/// slot used, in all and in its busiest period (ADR 0130).
+fn io_usage(index: usize, selector: u64) -> Result<(u64, u64), u64> {
+    let (slot, unit) = io_selector(selector)?;
+    with_runtime(|runtime| {
+        let state = &runtime.domains;
+        let domain = state
+            .capabilities(index)
+            .check(&state.tree, slot, rights::READ)
+            .map_err(status)?
+            .domain
+            .index();
+        let io = state.tree.io_quota(domain);
+        Ok((io.total[unit], io.peak[unit].max(io.used[unit])))
+    })
 }
 
 /// Set the CPU guarantee and limit, in microseconds per period, of the

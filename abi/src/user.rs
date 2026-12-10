@@ -217,6 +217,21 @@ pub const TASK_DOMAIN_DISK: u64 = 78;
 /// bits 7–0 uses of the resource in RDI bits 15–8, with its limit in the
 /// auxiliary value. Needs the read right. See ADR 0129.
 pub const TASK_DOMAIN_DISK_USAGE: u64 = 79;
+/// Set the disk I/O guarantee (RSI) and limit (RDX, zero for none) per
+/// period of the domain in capability slot RDI bits 7–0, in the unit of RDI
+/// bits 15–8: `IO_REQUESTS` or `IO_SECTORS`. Needs the configure right and
+/// a caller outside the domain. On the root, RSI is the device's capacity
+/// per period, of which guarantees are carved, and RDX must be zero. See
+/// ADR 0130.
+pub const TASK_DOMAIN_IO: u64 = 80;
+/// Return the requests or sectors, by RDI bits 15–8, that the subtree of the
+/// domain in capability slot RDI bits 7–0 used in all, with its busiest
+/// period in the auxiliary value. Needs the read right. See ADR 0130.
+pub const TASK_DOMAIN_IO_USAGE: u64 = 81;
+/// Device requests, for TASK_DOMAIN_IO: calls that reached the device.
+pub const IO_REQUESTS: u64 = 0;
+/// Sectors of 512 bytes moved by the device, for TASK_DOMAIN_IO.
+pub const IO_SECTORS: u64 = 1;
 /// Data blocks of the volume, for TASK_DOMAIN_DISK.
 pub const DISK_BLOCKS: u64 = 0;
 /// Records (files and directories) of the volume, for TASK_DOMAIN_DISK.

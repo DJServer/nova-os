@@ -217,6 +217,89 @@ pub struct Record {
     cpu: CpuQuota,
     /// The domain's own namespace, if it was given one (ADR 0128).
     namespace: Option<Namespace>,
+    /// Disk I/O quotas and this period's use (ADR 0130).
+    io: IoQuota,
+}
+
+/// A domain holds its unused disk I/O guarantee while it reached the device
+/// in this period or one of the previous ones up to this many (ADR 0130).
+pub const IO_ACTIVE_PERIODS: u32 = 10;
+
+/// Disk I/O units, each counted per period (ADR 0130).
+pub const IO_UNITS: usize = 2;
+/// Requests: calls that reached the data volume's device.
+pub const IO_REQUESTS: usize = 0;
+/// Sectors of 512 bytes read from or written to the device.
+pub const IO_SECTORS: usize = 1;
+
+/// A domain's disk I/O guarantees and limits per period in each unit, the
+/// guarantees carved from them for its children, and what its subtree used
+/// this period, in all and at most in one period (ADR 0130). The root's
+/// guarantee is the device's capacity, zero until it is set; a limit of
+/// `u64::MAX` is none.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IoQuota {
+    pub guarantee: [u64; IO_UNITS],
+    pub limit: [u64; IO_UNITS],
+    carved: [u64; IO_UNITS],
+    pub used: [u64; IO_UNITS],
+    /// Periods since the subtree last reached the device, up to
+    /// [`IO_ACTIVE_PERIODS`].
+    idle: u32,
+    pub total: [u64; IO_UNITS],
+    pub peak: [u64; IO_UNITS],
+}
+
+impl Default for IoQuota {
+    fn default() -> Self {
+        Self {
+            guarantee: [0; IO_UNITS],
+            limit: [u64::MAX; IO_UNITS],
+            carved: [0; IO_UNITS],
+            used: [0; IO_UNITS],
+            idle: IO_ACTIVE_PERIODS,
+            total: [0; IO_UNITS],
+            peak: [0; IO_UNITS],
+        }
+    }
+}
+
+impl IoQuota {
+    /// Whether the domain is within a guarantee: it has one, and its
+    /// subtree used less than it this period in every guaranteed unit.
+    fn within_guarantee(&self) -> bool {
+        self.guarantee.iter().any(|&guarantee| guarantee != 0)
+            && (0..IO_UNITS)
+                .all(|unit| self.guarantee[unit] == 0 || self.used[unit] < self.guarantee[unit])
+    }
+
+    /// What the subtree may still claim of its guarantee this period: none
+    /// unless it reached the device in this period or one of the previous
+    /// [`IO_ACTIVE_PERIODS`], so that an idle tenant's guarantee does not
+    /// hold capacity back. The window outlasts a period in which a tenant
+    /// got no CPU time to make a request.
+    fn unused(&self, unit: usize) -> u64 {
+        let active = self.idle < IO_ACTIVE_PERIODS || self.used.iter().any(|&used| used != 0);
+        if active {
+            self.guarantee[unit].saturating_sub(self.used[unit])
+        } else {
+            0
+        }
+    }
+}
+
+/// Whether a domain's next disk request may start this period (ADR 0130).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IoAdmission {
+    /// The domain or one above it, below the root, is within its guarantee.
+    Entitled,
+    /// No unused guarantee of another tenant is at stake, or the capacity
+    /// has room beside them.
+    Shared,
+    /// The domain or one above it reached its limit.
+    Limited,
+    /// Serving it would leave less than other tenants' unused guarantees.
+    Reserved,
 }
 
 /// The CPU weight of a domain that was never given one (ADR 0124).
@@ -390,6 +473,7 @@ impl<S: Store> Domains<S> {
             account.limit = parent.limit;
         }
         record.cpu.limit = above.cpu.limit;
+        record.io.limit = above.io.limit;
         let first = above.first_child;
         record.next = first;
         if first != NONE {
@@ -629,6 +713,150 @@ impl<S: Store> Domains<S> {
         Ok(())
     }
 
+    /// The disk I/O quotas and use of slot `index` (ADR 0130).
+    pub fn io_quota(&self, index: usize) -> IoQuota {
+        self.record(index).io
+    }
+
+    /// Set the device's capacity in `unit` per period: the root's
+    /// guarantee. It may not fall below the guarantees carved from it.
+    pub fn set_io_capacity(&mut self, unit: usize, capacity: u64) -> Result<(), QuotaError> {
+        let io = &mut self.record_mut(ROOT).io;
+        if capacity < io.carved[unit] {
+            return Err(QuotaError::Overcommit);
+        }
+        io.guarantee[unit] = capacity;
+        Ok(())
+    }
+
+    /// Set the disk I/O guarantee and limit of slot `index` in `unit` per
+    /// period, `u64::MAX` for no limit, under the rules of the CPU: a
+    /// guarantee within the limit, a limit within the parent's, the
+    /// guarantees of siblings within the parent's guarantee, and no less
+    /// than the domain's children hold (ADR 0130).
+    pub fn configure_io(
+        &mut self,
+        index: usize,
+        unit: usize,
+        guarantee: u64,
+        limit: u64,
+    ) -> Result<(), QuotaError> {
+        assert!(index != ROOT, "the root's guarantee is the capacity");
+        if guarantee > limit {
+            return Err(QuotaError::Invalid);
+        }
+        let parent = usize::from(self.record(index).parent);
+        let above = self.record(parent).io;
+        let own = self.record(index).io;
+        if limit > above.limit[unit]
+            || above.carved[unit] - own.guarantee[unit] + guarantee > above.guarantee[unit]
+            || own.carved[unit] > guarantee
+            || self
+                .children(index)
+                .any(|child| self.record(child).io.limit[unit] > limit)
+        {
+            return Err(QuotaError::Overcommit);
+        }
+        let carved = &mut self.record_mut(parent).io.carved[unit];
+        *carved = *carved - own.guarantee[unit] + guarantee;
+        let io = &mut self.record_mut(index).io;
+        io.guarantee[unit] = guarantee;
+        io.limit[unit] = limit;
+        Ok(())
+    }
+
+    /// The live domains from `index` up to the root, `index` first.
+    fn path_up(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut next = Some(index);
+        core::iter::from_fn(move || {
+            let current = next?;
+            next = (current != ROOT).then(|| usize::from(self.record(current).parent));
+            Some(current)
+        })
+    }
+
+    /// Whether the next disk request of a task of slot `index` may start
+    /// this period (ADR 0130).
+    ///
+    /// - A domain on its path below the root that reached a limit in any
+    ///   unit stops it.
+    /// - A domain on that path within its guarantee lets it start.
+    /// - Otherwise it starts only if, in every unit, the root's use and the
+    ///   unused guarantees of the other children of the root stay below the
+    ///   capacity, or no such guarantee is unused. Only a child that reached
+    ///   the device in this period or the previous [`IO_ACTIVE_PERIODS`]
+    ///   holds its unused guarantee.
+    ///
+    /// A request is charged after it is served, so one request may pass a
+    /// bound by its own size.
+    pub fn admit_io(&self, index: usize) -> IoAdmission {
+        let mut entitled = false;
+        let mut top = index;
+        for current in self.path_up(index) {
+            if current == ROOT {
+                break;
+            }
+            top = current;
+            let io = self.record(current).io;
+            if (0..IO_UNITS).any(|unit| io.used[unit] >= io.limit[unit]) {
+                return IoAdmission::Limited;
+            }
+            entitled |= io.within_guarantee();
+        }
+        if entitled {
+            return IoAdmission::Entitled;
+        }
+        let root = self.record(ROOT).io;
+        for unit in 0..IO_UNITS {
+            let reserved: u64 = self
+                .children(ROOT)
+                .filter(|&child| child != top)
+                .map(|child| self.record(child).io.unused(unit))
+                .sum();
+            if reserved != 0 && root.used[unit].saturating_add(reserved) >= root.guarantee[unit] {
+                return IoAdmission::Reserved;
+            }
+        }
+        IoAdmission::Shared
+    }
+
+    /// Charge one request of `sectors` to slot `index` and every domain
+    /// above it.
+    pub fn charge_io(&mut self, index: usize, sectors: u64) {
+        let charge = [1, sectors];
+        let mut current = index;
+        loop {
+            let io = &mut self.record_mut(current).io;
+            for unit in 0..IO_UNITS {
+                io.used[unit] = io.used[unit].saturating_add(charge[unit]);
+                io.total[unit] = io.total[unit].saturating_add(charge[unit]);
+            }
+            if current == ROOT {
+                break;
+            }
+            current = usize::from(self.record(current).parent);
+        }
+    }
+
+    /// End the I/O period: keep each live domain's busiest period and clear
+    /// its use.
+    pub fn roll_io(&mut self) {
+        for index in 0..MAX_DOMAINS {
+            if let Some(record) = self.store.get_mut(index) {
+                let io = &mut record.io;
+                io.idle = if io.used.iter().any(|&used| used != 0) {
+                    0
+                } else {
+                    io.idle.saturating_add(1).min(IO_ACTIVE_PERIODS)
+                };
+                for unit in 0..IO_UNITS {
+                    io.peak[unit] = io.peak[unit].max(io.used[unit]);
+                    io.used[unit] = 0;
+                }
+            }
+        }
+    }
+
     /// The CPU time charged to slot `index` itself, freed descendants
     /// included.
     pub fn own_time(&self, index: usize) -> u64 {
@@ -684,6 +912,11 @@ impl<S: Store> Domains<S> {
         detached.previous = NONE;
         // The destroyed subtree's CPU guarantee returns to the parent.
         self.record_mut(parent).cpu.carved -= record.cpu.guarantee;
+        // So does its disk I/O guarantee (ADR 0130).
+        let above = &mut self.record_mut(parent).io;
+        for (carved, guarantee) in above.carved.iter_mut().zip(record.io.guarantee) {
+            *carved -= guarantee;
+        }
         for resource in Resource::ALL {
             let account = record.accounts[resource.index()];
             let unused = account.unused + account.reserved_below;
@@ -967,6 +1200,7 @@ impl Record {
             time: 0,
             cpu: CpuQuota::default(),
             namespace: None,
+            io: IoQuota::default(),
         }
     }
 }
