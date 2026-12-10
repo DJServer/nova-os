@@ -208,10 +208,13 @@ struct Session {
 
 #[inline(never)]
 fn server() -> u64 {
+    let Some(screen) = attach_screen() else {
+        return 1;
+    };
     // Keep the session off the one-page user stack. Fallible allocation
     // gives the same failure path as allocating the paint band.
     let mut session = Vec::new();
-    match initialize(&mut session) {
+    match initialize(&mut session, screen) {
         Ok(session) => {
             // The package listing needs a caller-stack packet. Read it after
             // initialization returns its frame on the one-page user stack.
@@ -224,11 +227,11 @@ fn server() -> u64 {
     }
 }
 
-/// Return the initialization stack to the task before entering the paint loop.
+/// Keep display-denial reporting separate from allocating the desktop model.
 #[inline(never)]
-fn initialize(session: &mut Vec<Session>) -> Result<&mut Session, u64> {
-    let screen = match display::attach() {
-        Ok(screen) => screen,
+fn attach_screen() -> Option<display::Display> {
+    match display::attach() {
+        Ok(screen) => Some(screen),
         Err(status) => {
             let reason = match status {
                 TASK_DENIED => "access denied",
@@ -236,9 +239,14 @@ fn initialize(session: &mut Vec<Session>) -> Result<&mut Session, u64> {
                 _ => "unavailable",
             };
             let _ = writeln!(Console, "Display {reason}.");
-            return Err(1);
+            None
         }
-    };
+    }
+}
+
+/// Return the initialization stack to the task before entering the paint loop.
+#[inline(never)]
+fn initialize(session: &mut Vec<Session>, screen: display::Display) -> Result<&mut Session, u64> {
     let (width, height) = screen.dimensions();
     let scale = desktop::text_scale(width, height);
     let Some(mut model) = Desktop::new(desktop::geometry(width, height, scale)) else {
@@ -287,6 +295,7 @@ fn load_installed_apps(model: &mut Desktop) {
     }
 }
 
+#[inline(never)]
 fn run_server(session: &mut Session) -> u64 {
     let Session {
         model,

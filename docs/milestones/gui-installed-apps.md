@@ -21,6 +21,11 @@ Install a native package with `pkg install FILE.npkg`. Return to the boot consol
 | Check | Result |
 | --- | --- |
 | Focused host tests | Exit 0. All 35 desktop-app, pointer and surface tests passed. |
-| `cargo xtask test-desktop-apps` | Exit 0. QEMU exited 59 after `halt`. The shell installed two packages. The launcher showed just the registered names. It started two disk children, displayed and edited the graphical client, collected the console-only child and passed the denied-operation probes. |
+| `cargo xtask test-desktop-apps` | Exit 0. QEMU exited 59 after `halt`. The shell installed two packages. The launcher showed just the registered names. It started two disk children, displayed and edited the graphical client, collected the console-only child and passed the denied-operation probes. The scenario also passed with Milestone 124 (`0fa6b55`). |
+| `cargo xtask test-desktop` | Exit 0 after the display startup fix on Milestone 124. All eight guests halted with exit 59. The guest running the shell reported the expected display denial and then started the standalone desktop using the display grant. |
+| `cargo xtask check` | Exit 0. Formatting, Clippy and the freestanding check matrix passed on Milestone 124. |
+| `cargo xtask image` | Exit 0. Built `target/genesis/novaos.img`. |
 
 Early QEMU runs faulted at the guard below the desktop's one-page user stack. Loading the registry after initialization and separating the window, taskbar and menu paint frames corrected the failure.
+
+The first complete desktop run also found a stack fault when a shell child had to report that it lacked the display grant. Display attachment and the main loop now have separate frames, and the denial again returns the normal shell diagnostic.
