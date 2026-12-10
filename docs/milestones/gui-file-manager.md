@@ -30,4 +30,13 @@ Open **Apps → Files** while running the desktop from the boot console. [Files 
 
 Early runs exposed a guest startup stack overflow in the probe image and cursor overlap in one screenshot assertion. Separate mode stack frames and pointer placement corrected those failures. Two intermediate guests received SIGTERM before completing their scenarios. The focused files test now uses its own short-lived guests.
 
-On 2026-12-10, `cargo xtask check` and the focused Files scenario passed after integrating Milestone 122 at `aff68dc` and assigning Desktop Files operation 73. Both QEMU guests exited 59, and the denied operations and persisted data matched the original acceptance criteria.
+### Milestone 122 integration
+
+2026-12-10, Files commit `72397f1` on Milestone 122 (`aff68dc`), with Desktop Files operation 73.
+
+| Check | Result |
+| --- | --- |
+| `cargo xtask check` | Exit 0. Formatting, Clippy and the freestanding check matrix passed. |
+| `cargo xtask test-files` | Exit 0. Both QEMU guests exited 59. The denial checks and the persisted file names and bytes satisfied the criteria above. |
+| `cargo xtask test` | Exit 0. All 254 host tests and 91 QEMU scenarios passed, including Files after reboot and the ordinary no-VGA boot. The boot retired four tasks, returned replies 42 and 118, and reached `CPL=0 HLT=1 IF=0`. |
+| `cargo xtask image` | Exit 0. Built the 16 MiB `target/genesis/novaos.img`. |
