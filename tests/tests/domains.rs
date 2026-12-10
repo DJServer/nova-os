@@ -1,6 +1,7 @@
 use nova_abi::domains::{
-    Capabilities, Capability, CapabilityError, Domains, Error, Id, MAX_DEPTH, MAX_DOMAINS,
-    QuotaError, RESOURCES, ROOT, Record, Resource, SLOTS, SYSTEM, Store, rights,
+    Capabilities, Capability, CapabilityError, DEFAULT_CPU_WEIGHT, Domains, Error, Id,
+    MAX_CPU_WEIGHT, MAX_DEPTH, MAX_DOMAINS, QuotaError, RESOURCES, ROOT, Record, Resource, SLOTS,
+    SYSTEM, Store, rights,
 };
 
 /// Records in a vector, as the kernel keeps them in pages.
@@ -703,4 +704,29 @@ fn cpu_quotas_follow_the_tree() {
     domains
         .configure_cpu(other.index(), 390_000, 400_000)
         .unwrap();
+}
+
+#[test]
+fn cpu_weights_are_bounded_and_kept() {
+    let mut domains = tree();
+    domains.set_cpu_capacity(100_000, 10_000);
+    let tenant = create(&mut domains, ROOT);
+    assert_eq!(domains.cpu_quota(tenant.index()).weight, DEFAULT_CPU_WEIGHT);
+    assert_eq!(domains.cpu_quota(SYSTEM).weight, DEFAULT_CPU_WEIGHT);
+    for weight in [0, MAX_CPU_WEIGHT + 1] {
+        assert_eq!(
+            domains.set_cpu_weight(tenant.index(), weight),
+            Err(QuotaError::Invalid)
+        );
+    }
+    domains.set_cpu_weight(tenant.index(), 300).unwrap();
+    domains
+        .set_cpu_weight(tenant.index(), MAX_CPU_WEIGHT)
+        .unwrap();
+    // Guarantees and limits keep the weight, and children start at the
+    // default whatever their parent's weight.
+    domains.configure_cpu(tenant.index(), 0, 50_000).unwrap();
+    assert_eq!(domains.cpu_quota(tenant.index()).weight, MAX_CPU_WEIGHT);
+    let child = create(&mut domains, tenant.index());
+    assert_eq!(domains.cpu_quota(child.index()).weight, DEFAULT_CPU_WEIGHT);
 }

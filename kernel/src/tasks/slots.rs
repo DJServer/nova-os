@@ -35,6 +35,13 @@
 //! period, joins the guaranteed band, which every CPU takes before the
 //! other (ADR 0123). The start of a period moves queued tasks that became
 //! entitled again to the guaranteed band.
+//!
+//! A CPU takes from its ordinary queue the best of the first
+//! [`WEIGHT_WINDOW`] tasks: the earliest whose domain used the least spare
+//! time for its weight, so that spare time is shared by weight
+//! (ADR 0124). Before it takes its own best, a CPU compares the best of
+//! up to [`BALANCE_PROBES`] other APs' ordinary queues and steals one that
+//! runs before it, so that tasks of one domain gathered on one AP spread.
 
 use nova_abi::{
     objects::MAX_TASKS as MAX_SLOTS,
@@ -184,6 +191,19 @@ static READY: CpuQueues<MAX_SLOTS> = CpuQueues::new();
 /// takes before those in [`READY`] (ADR 0123). The same rules hold for it,
 /// and a slot is queued in at most one of the two.
 static GUARANTEED: CpuQueues<MAX_SLOTS> = CpuQueues::new();
+
+/// How many tasks near the head of an ordinary queue a CPU compares by
+/// weight (ADR 0124).
+const WEIGHT_WINDOW: usize = 16;
+
+/// How many other APs' ordinary queues a CPU compares before it takes its
+/// own best (ADR 0124).
+const BALANCE_PROBES: usize = 4;
+
+/// Where the next comparison of other queues starts, so that successive
+/// takes probe different APs. Any CPU advances it under the kernel lock;
+/// its value only spreads the probes.
+static PROBE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// The bands in the order CPUs take them.
 fn bands() -> [&'static CpuQueues<MAX_SLOTS>; 2] {
@@ -413,9 +433,13 @@ impl Tasks {
     #[cfg(feature = "serial-console")]
     pub(super) fn steal_for_bsp(&mut self) -> Option<(usize, x86::UserContext)> {
         let slot = loop {
-            let (slot, _) = bands()
-                .iter()
-                .find_map(|band| band.steal(super::BOOTSTRAP_CPU_SLOT))?;
+            let slot = GUARANTEED
+                .steal(super::BOOTSTRAP_CPU_SLOT)
+                .map(|(slot, _)| slot)
+                .or_else(|| {
+                    self.take_ordinary(super::BOOTSTRAP_CPU_SLOT)
+                        .map(|(slot, _)| slot)
+                })?;
             if !self.throttle_queued(slot) {
                 break slot;
             }
@@ -455,12 +479,15 @@ impl Tasks {
     }
 
     /// Take the head of the BSP's run queue and its saved context, for the
-    /// BSP to run: of the guaranteed band only, if `entitled_only`.
+    /// BSP to run: of the guaranteed band only, if `entitled_only`, and of
+    /// the ordinary band only a task that task `against` does not run
+    /// before (ADR 0124).
     pub(super) fn pop_runnable(
         &mut self,
         entitled_only: bool,
+        against: Option<usize>,
     ) -> Option<(usize, x86::UserContext)> {
-        let (slot, context) = self.pop_queued(entitled_only)?;
+        let (slot, context) = self.pop_queued(entitled_only, against)?;
         self.task_mut(slot).restart = false;
         Some((slot, context))
     }
@@ -471,13 +498,82 @@ impl Tasks {
         self.task(slot).entitled()
     }
 
+    /// The domain slot of task `slot` for the period counters.
+    fn cpu_domain(&self, slot: usize) -> u16 {
+        self.get(slot)
+            .and_then(|task| task.space.as_ref())
+            .map_or(crate::cputime::NO_DOMAIN, TaskAddressSpace::cpu_domain)
+    }
+
+    /// Take from CPU `cpu`'s ordinary queue the best of its first
+    /// [`WEIGHT_WINDOW`] tasks by weight, unless task `against` runs before
+    /// it (ADR 0124).
+    fn pop_ordinary(&self, cpu: usize, against: Option<usize>) -> Option<usize> {
+        let before = |a: usize, b: usize| {
+            crate::cputime::runs_before(self.cpu_domain(a), self.cpu_domain(b))
+        };
+        READY.pop_best(cpu, WEIGHT_WINDOW, before, |best| {
+            against.is_some_and(|current| before(current, best))
+        })
+    }
+
+    /// Take an ordinary task for CPU `cpu`: the best of its own queue by
+    /// weight, unless the best of one of up to [`BALANCE_PROBES`] other
+    /// APs' queues runs before it, which it steals instead. With nothing of
+    /// its own and nothing among the probes, it steals the head of another
+    /// AP's queue (ADR 0124). Return the slot and whether it was stolen.
+    fn take_ordinary(&self, cpu: usize) -> Option<(usize, bool)> {
+        let before = |a: usize, b: usize| {
+            crate::cputime::runs_before(self.cpu_domain(a), self.cpu_domain(b))
+        };
+        let own = READY.best(cpu, WEIGHT_WINDOW, before);
+        let mut victims = READY.queued_cpus();
+        victims.remove(super::BOOTSTRAP_CPU_SLOT);
+        victims.remove(cpu);
+        let count = victims.count();
+        let mut stolen: Option<usize> = None;
+        if count != 0 {
+            let skip = PROBE.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % count;
+            let probes = victims
+                .iter()
+                .skip(skip)
+                .chain(victims.iter().take(skip))
+                .take(BALANCE_PROBES);
+            for victim in probes {
+                let Some(candidate) = READY.best(victim, WEIGHT_WINDOW, before) else {
+                    continue;
+                };
+                let beats = stolen.or(own).is_none_or(|best| before(candidate, best));
+                if beats {
+                    stolen = Some(candidate);
+                }
+            }
+        }
+        if let Some(slot) = stolen {
+            READY.remove(slot);
+            return Some((slot, true));
+        }
+        if let Some(slot) = READY.pop_best(cpu, WEIGHT_WINDOW, before, |_| false) {
+            return Some((slot, false));
+        }
+        READY
+            .steal_among(cpu, &victims)
+            .map(|(slot, _)| (slot, true))
+    }
+
     /// Take the head of the BSP's run queue, the guaranteed band first, and
-    /// its saved context: of the guaranteed band only, if `entitled_only`.
-    fn pop_queued(&mut self, entitled_only: bool) -> Option<(usize, x86::UserContext)> {
+    /// its saved context: of the guaranteed band only, if `entitled_only`,
+    /// and of the ordinary band only a task that task `against` does not
+    /// run before.
+    fn pop_queued(
+        &mut self,
+        entitled_only: bool,
+        against: Option<usize>,
+    ) -> Option<(usize, x86::UserContext)> {
         let slot = loop {
             let slot = GUARANTEED.pop(super::BOOTSTRAP_CPU_SLOT).or_else(|| {
                 (!entitled_only)
-                    .then(|| READY.pop(super::BOOTSTRAP_CPU_SLOT))
+                    .then(|| self.pop_ordinary(super::BOOTSTRAP_CPU_SLOT, against))
                     .flatten()
             })?;
             if !self.throttle_queued(slot) {
@@ -545,18 +641,28 @@ impl Tasks {
     /// while no AP served loans, which [`Self::pop_lendable`] takes.
     fn pop_placed(&mut self, cpu: usize) -> Option<(usize, x86::UserContext)> {
         let slot = loop {
-            let slot = bands().iter().find_map(|band| match band.pop(cpu) {
+            let guaranteed = match GUARANTEED.pop(cpu) {
                 Some(slot) => {
                     loans::note_own();
                     Some(slot)
                 }
                 None => {
-                    let mut victims = band.queued_cpus();
+                    let mut victims = GUARANTEED.queued_cpus();
                     victims.remove(super::BOOTSTRAP_CPU_SLOT);
-                    let (slot, _) = band.steal_among(cpu, &victims)?;
-                    loans::note_stolen();
-                    Some(slot)
+                    GUARANTEED.steal_among(cpu, &victims).map(|(slot, _)| {
+                        loans::note_stolen();
+                        slot
+                    })
                 }
+            };
+            let slot = guaranteed.or_else(|| {
+                let (slot, stolen) = self.take_ordinary(cpu)?;
+                if stolen {
+                    loans::note_stolen();
+                } else {
+                    loans::note_own();
+                }
+                Some(slot)
             })?;
             if !self.throttle_queued(slot) {
                 break slot;
@@ -624,7 +730,7 @@ impl Tasks {
     /// from the head to the tail.
     fn pop_lendable(&mut self) -> Option<(usize, x86::UserContext)> {
         for _ in 0..2 {
-            let (slot, context) = self.pop_queued(false)?;
+            let (slot, context) = self.pop_queued(false, None)?;
             if slot >= TASK_COUNT && !self.task(slot).restart {
                 return Some((slot, context));
             }

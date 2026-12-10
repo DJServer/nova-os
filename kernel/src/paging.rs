@@ -248,6 +248,12 @@ impl TaskAddressSpace {
         crate::cputime::over_limit(self.domain.load(Ordering::Relaxed), running)
     }
 
+    /// The task's domain slot for the period counters, or
+    /// `cputime::NO_DOMAIN` before it was first queued.
+    pub(crate) fn cpu_domain(&self) -> u16 {
+        self.domain.load(Ordering::Relaxed)
+    }
+
     /// Whether the task's domain or one above it has guaranteed CPU time
     /// left this period (ADR 0123).
     pub(crate) fn cpu_entitled(&self) -> bool {

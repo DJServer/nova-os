@@ -13,6 +13,12 @@
 //! root has used less than its guarantee this period, and the scheduler
 //! takes entitled tasks before the others.
 //!
+//! Time beyond the guarantees is shared by weight (ADR 0124). A domain's
+//! spare time is what its subtree used this period beyond its guarantee.
+//! Of two ordinary tasks, the scheduler prefers the one whose domain, or
+//! whose ancestor where the two paths part, has used the least spare time
+//! for its weight.
+//!
 //! Ownership: the frequency and the startup flags are written once by the
 //! BSP before any task runs. Each CPU adds only to its own slot of
 //! [`CHARGED`]. The program counters are reset by the BSP at a program's
@@ -54,6 +60,9 @@ static LIMIT: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(u64::MAX) }; MA
 /// Each domain's guarantee in cycles per period, zero for none. Written
 /// under the kernel lock.
 static GUARANTEE: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(0) }; MAX_DOMAINS];
+/// Each domain's CPU weight. Written under the kernel lock.
+static WEIGHT: [AtomicU64; MAX_DOMAINS] =
+    [const { AtomicU64::new(nova_abi::domains::DEFAULT_CPU_WEIGHT) }; MAX_DOMAINS];
 /// Periods rolled, tasks throttled and entitled tasks queued again at a
 /// period's start in the running program.
 static PERIODS: AtomicU64 = AtomicU64::new(0);
@@ -171,7 +180,60 @@ pub fn add_domain(index: usize, parent: Option<usize>) {
     );
     LIMIT[index].store(u64::MAX, Ordering::Relaxed);
     GUARANTEE[index].store(0, Ordering::Relaxed);
+    WEIGHT[index].store(nova_abi::domains::DEFAULT_CPU_WEIGHT, Ordering::Relaxed);
     USED[index].store(0, Ordering::Relaxed);
+}
+
+#[cfg(feature = "serial-console")]
+/// Set domain `index`'s CPU weight. Call under the kernel lock.
+pub fn set_weight(index: usize, weight: u64) {
+    WEIGHT[index].store(weight, Ordering::Relaxed);
+}
+
+/// The domains from the root's child down to `domain`, in that order, and
+/// how many there are. Empty for the root and for no domain.
+fn path(domain: u16) -> ([u16; nova_abi::domains::MAX_DEPTH as usize + 1], usize) {
+    let mut path = [NO_DOMAIN; nova_abi::domains::MAX_DEPTH as usize + 1];
+    let mut length = 0;
+    let mut current = domain;
+    while current != NO_DOMAIN {
+        let parent = PARENT[usize::from(current)].load(Ordering::Relaxed);
+        if parent == NO_DOMAIN || length == path.len() {
+            break;
+        }
+        path[length] = current;
+        length += 1;
+        current = parent;
+    }
+    path[..length].reverse();
+    (path, length)
+}
+
+/// The cycles domain `index`'s subtree used this period beyond its
+/// guarantee.
+fn spare(index: usize) -> u64 {
+    USED[index]
+        .load(Ordering::Relaxed)
+        .saturating_sub(GUARANTEE[index].load(Ordering::Relaxed))
+}
+
+/// Whether an ordinary task of domain `a` should run before one of domain
+/// `b` (ADR 0124). Where the two paths from the root part, the sibling
+/// that used less spare time for its weight comes first. Tasks of one
+/// domain, of a domain and its ancestor, or without a domain, tie.
+pub fn runs_before(a: u16, b: u16) -> bool {
+    if a == b {
+        return false;
+    }
+    let ((left, left_length), (right, right_length)) = (path(a), path(b));
+    let Some(level) = (0..left_length.min(right_length)).find(|&level| left[level] != right[level])
+    else {
+        return false;
+    };
+    let (a, b) = (usize::from(left[level]), usize::from(right[level]));
+    // a's spare per weight below b's: spare(a) * weight(b) < spare(b) * weight(a).
+    u128::from(spare(a)) * u128::from(WEIGHT[b].load(Ordering::Relaxed))
+        < u128::from(spare(b)) * u128::from(WEIGHT[a].load(Ordering::Relaxed))
 }
 
 /// Set domain `index`'s CPU guarantee to `us` microseconds per period.

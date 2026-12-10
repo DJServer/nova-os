@@ -192,14 +192,32 @@ pub struct Record {
     cpu: CpuQuota,
 }
 
+/// The CPU weight of a domain that was never given one (ADR 0124).
+pub const DEFAULT_CPU_WEIGHT: u64 = 100;
+/// The largest CPU weight.
+pub const MAX_CPU_WEIGHT: u64 = 10_000;
+
 /// A domain's CPU guarantee and limit, in microseconds of CPU time per
 /// period across the machine, and the guarantees carved from it for its
-/// children (ADR 0122).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// children (ADR 0122). Its weight sets its share of the time that
+/// siblings use beyond their guarantees (ADR 0124).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CpuQuota {
     pub guarantee: u64,
     pub limit: u64,
+    pub weight: u64,
     carved: u64,
+}
+
+impl Default for CpuQuota {
+    fn default() -> Self {
+        Self {
+            guarantee: 0,
+            limit: 0,
+            weight: DEFAULT_CPU_WEIGHT,
+            carved: 0,
+        }
+    }
 }
 
 /// Where the records live: slots `0..MAX_DOMAINS`, each empty or holding
@@ -428,11 +446,13 @@ impl<S: Store> Domains<S> {
             guarantee: capacity,
             limit: capacity,
             carved: system,
+            ..CpuQuota::default()
         };
         self.record_mut(SYSTEM).cpu = CpuQuota {
             guarantee: system,
             limit: capacity,
             carved: 0,
+            ..CpuQuota::default()
         };
     }
 
@@ -473,6 +493,17 @@ impl<S: Store> Domains<S> {
         let cpu = &mut self.record_mut(index).cpu;
         cpu.guarantee = guarantee;
         cpu.limit = limit;
+        Ok(())
+    }
+
+    /// Set the CPU weight of slot `index`: from 1 to [`MAX_CPU_WEIGHT`]
+    /// (ADR 0124). Weights only compare siblings, so no admission applies.
+    pub fn set_cpu_weight(&mut self, index: usize, weight: u64) -> Result<(), QuotaError> {
+        assert!(index != ROOT, "the root has no siblings");
+        if weight == 0 || weight > MAX_CPU_WEIGHT {
+            return Err(QuotaError::Invalid);
+        }
+        self.record_mut(index).cpu.weight = weight;
         Ok(())
     }
 

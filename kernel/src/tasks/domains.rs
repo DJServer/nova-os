@@ -28,10 +28,10 @@ use nova_abi::{
     objects::{self, Filled, MAX_BUFFERS, MAX_MAILBOXES, MAX_TASKS},
     user::{
         TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CPU,
-        TASK_DOMAIN_CPU_QUOTAS, TASK_DOMAIN_CREATE, TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY,
-        TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN,
-        TASK_DOMAIN_TIME, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_OVER_LIMIT,
-        TASK_OVERCOMMIT,
+        TASK_DOMAIN_CPU_QUOTAS, TASK_DOMAIN_CPU_WEIGHT, TASK_DOMAIN_CREATE, TASK_DOMAIN_DESTROY,
+        TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE,
+        TASK_DOMAIN_SPAWN, TASK_DOMAIN_TIME, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK,
+        TASK_OVER_LIMIT, TASK_OVERCOMMIT,
     },
 };
 use nova_hal::{Serial, x86};
@@ -782,6 +782,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             | TASK_DOMAIN_TIME
             | TASK_DOMAIN_CPU
             | TASK_DOMAIN_CPU_QUOTAS
+            | TASK_DOMAIN_CPU_WEIGHT
     ) {
         return false;
     }
@@ -801,6 +802,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             TASK_DOMAIN_TIME => with_runtime(|runtime| time_in(runtime, index, slot)),
             TASK_DOMAIN_CPU => configure_cpu(&mut serial, index, slot, argument, length),
             TASK_DOMAIN_CPU_QUOTAS => with_runtime(|runtime| cpu_quotas_in(runtime, index, slot)),
+            TASK_DOMAIN_CPU_WEIGHT => cpu_weight(&mut serial, index, slot, argument),
             _ => match Resource::decode(slot) {
                 None => Err(TASK_BAD_ARGUMENT),
                 Some((resource, slot)) => match operation {
@@ -1207,6 +1209,51 @@ fn configure_cpu(
 
 /// The CPU guarantee and limit, in microseconds per period, of the domain
 /// in `slot`.
+/// Set the CPU weight of the domain in `slot` to `weight`, or only read it
+/// if `weight` is zero, and return the weight in effect (ADR 0124).
+fn cpu_weight(
+    serial: &mut Serial,
+    index: usize,
+    slot: u64,
+    weight: u64,
+) -> Result<(u64, u64), u64> {
+    let result = with_runtime_mut(|runtime| {
+        let state = &mut runtime.domains;
+        let right = if weight == 0 {
+            rights::READ
+        } else {
+            rights::CONFIGURE
+        };
+        let domain = state
+            .capabilities(index)
+            .check(&state.tree, slot, right)
+            .map_err(status)?
+            .domain
+            .index();
+        if weight == 0 {
+            return Ok((domain, state.tree.cpu_quota(domain).weight, false));
+        }
+        let caller = domain_of(&runtime.tasks, index);
+        if matches!(domain, ROOT | SYSTEM) || state.tree.within(caller, domain) {
+            return Err(TASK_DENIED);
+        }
+        state
+            .tree
+            .set_cpu_weight(domain, weight)
+            .map_err(|error| quota_status(Resource::Tasks, error))?;
+        crate::cputime::set_weight(domain, weight);
+        Ok((domain, weight, true))
+    });
+    match result {
+        Ok((domain, weight, true)) => {
+            writeln!(serial, "Domain configure: id={domain} cpu weight={weight}").unwrap();
+            Ok((weight, 0))
+        }
+        Ok((_, weight, false)) => Ok((weight, 0)),
+        Err(status) => Err(status),
+    }
+}
+
 fn cpu_quotas_in(runtime: &Runtime, index: usize, slot: u64) -> Result<(u64, u64), u64> {
     let state = &runtime.domains;
     let domain = state

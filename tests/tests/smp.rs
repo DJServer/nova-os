@@ -515,6 +515,34 @@ fn an_empty_cpu_steals_from_another_queue_first_in_first_out() {
     assert!(!queues.has_work());
 }
 
+/// The ordinary band takes the best slot near its head (ADR 0124).
+#[test]
+fn the_best_slot_in_a_window_leaves_the_queue_first() {
+    let queues = CpuQueues::<16>::new();
+    for slot in [5, 3, 7, 3 + 8, 1] {
+        queues.push(0, slot);
+    }
+    // Lower residues modulo 8 come first; slot 1 lies outside a window of
+    // four.
+    let before = |a: usize, b: usize| a % 8 < b % 8;
+    // Slots 3 and 11 tie, and the earlier one wins.
+    assert_eq!(queues.best(0, 4, before), Some(3));
+    assert_eq!(queues.len(0), 5);
+    assert_eq!(queues.pop_best(0, 4, before, |_| false), Some(3));
+    // Slot 1 is now inside the window.
+    assert_eq!(queues.pop_best(0, 4, before, |_| false), Some(1));
+    // A kept best stays queued, in place.
+    assert_eq!(queues.pop_best(0, 4, before, |slot| slot == 11), None);
+    assert_eq!(queues.len(0), 3);
+    assert_eq!(queues.pop_best(0, 4, before, |_| false), Some(11));
+    // Ties keep FIFO order.
+    assert_eq!(queues.pop_best(0, 4, |_, _| false, |_| false), Some(5));
+    assert_eq!(queues.pop_best(0, 1, before, |_| false), Some(7));
+    assert_eq!(queues.pop_best(0, 4, before, |_| false), None);
+    assert_eq!(queues.best(0, 4, before), None);
+    assert!(!queues.has_work());
+}
+
 /// A thief steals only from the queues it may: the BSP's bound slots stay.
 #[test]
 fn stealing_among_chosen_queues_leaves_the_others() {

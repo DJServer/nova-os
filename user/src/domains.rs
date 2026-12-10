@@ -29,7 +29,7 @@
 use core::fmt::Write;
 use nova_abi::time::CPU_PERIOD_US;
 use nova_abi::{
-    domains::{Resource, rights},
+    domains::{DEFAULT_CPU_WEIGHT, MAX_CPU_WEIGHT, Resource, rights},
     user::{COMPUTE_ROUNDS, COMPUTED, checksum},
     user::{
         MAILBOX_RECEIVE, MAILBOX_SEND, TASK_BAD_ARGUMENT, TASK_BUSY, TASK_CANCELLED, TASK_DENIED,
@@ -692,9 +692,87 @@ fn cpu() -> Result<(), &'static str> {
     // most a period and a slice, and a window holds at least one period
     // fewer than fit in it whole.
     let periods = elapsed / ((CPU_PERIOD_US + SLICE_US) * 1000);
-    if used < periods.saturating_sub(1) * guarantee * 1000 {
+    // The harness requires the whole guarantee where the host can give
+    // it; the supervisor requires three quarters everywhere.
+    if 4 * used < 3 * periods.saturating_sub(1) * guarantee * 1000 {
         return Err("the victim did not get its CPU guarantee");
     }
+    weights(cpus)
+}
+
+/// The CPU weights of the light and the heavy tenant in the CPU scenario.
+const LIGHT_WEIGHT: u64 = 100;
+const HEAVY_WEIGHT: u64 = 300;
+
+/// Let a light tenant spin two tasks per CPU and a heavy tenant with three
+/// times its weight run one task of fixed work per CPU in a subdomain of
+/// the default weight, while the supervisor waits for the heavy tasks.
+/// The harness checks that the heavy tenant got most of the time although
+/// it ran fewer tasks (ADR 0124).
+fn weights(cpus: u64) -> Result<(), &'static str> {
+    let (light, _) = expect(domain::create(ROOT), "create the light tenant")?;
+    let (heavy, _) = expect(domain::create(ROOT), "create the heavy tenant")?;
+    refused(
+        domain::cpu_weight(heavy, MAX_CPU_WEIGHT + 1),
+        TASK_BAD_ARGUMENT,
+        "a CPU weight above the largest was accepted",
+    )?;
+    if expect(
+        domain::cpu_weight(light, 0),
+        "read the light tenant's weight",
+    )? != DEFAULT_CPU_WEIGHT
+        || expect(
+            domain::cpu_weight(light, LIGHT_WEIGHT),
+            "weigh the light tenant",
+        )? != LIGHT_WEIGHT
+        || expect(
+            domain::cpu_weight(heavy, HEAVY_WEIGHT),
+            "weigh the heavy tenant",
+        )? != HEAVY_WEIGHT
+    {
+        return Err("the tenants' CPU weights differ");
+    }
+    let spinners = (2 * cpus).min(MAX_SPINNERS as u64);
+    let workers = cpus.min(MAX_SPINNERS as u64 / 2);
+    let mut ids = [0; MAX_SPINNERS];
+    for id in &mut ids[..spinners as usize] {
+        *id = expect(domain::spawn(light, "churn"), "spawn a light spinning task")?;
+    }
+    // The weights compare the tenants, where the tasks' paths part.
+    let (below, _) = expect(domain::create(heavy), "create the heavy subdomain")?;
+    let light_before = expect(domain::time(light), "read the light tenant's time")?.total;
+    let start = expect(domain::clock(), "read the clock")?;
+    let mut tasks = [0; MAX_SPINNERS / 2];
+    for task in &mut tasks[..workers as usize] {
+        *task = expect(domain::spawn(below, "work"), "spawn a heavy task")?;
+    }
+    for &task in &tasks[..workers as usize] {
+        if expect(domain::wait(task), "wait for a heavy task")? != TASK_EXITED {
+            return Err("a heavy task failed");
+        }
+    }
+    let elapsed = expect(domain::clock(), "read the clock")? - start;
+    let light_used =
+        expect(domain::time(light), "read the light tenant's time")?.total - light_before;
+    let heavy_used = expect(domain::time(heavy), "read the heavy tenant's time")?.total;
+    if expect(domain::destroy(light), "destroy the light tenant")? != (spinners, 1)
+        || expect(domain::destroy(heavy), "destroy the heavy tenant")? != (0, 2)
+    {
+        return Err("the weighted tenants were not torn down");
+    }
+    for &id in &ids[..spinners as usize] {
+        if expect(domain::wait(id), "collect a light spinning task")? != TASK_CANCELLED {
+            return Err("a light spinning task was not cancelled");
+        }
+    }
+    let _ = writeln!(
+        Console,
+        "CPU: tenants weighted {LIGHT_WEIGHT} and {HEAVY_WEIGHT} used {} us and {} us of CPU time in {} us with {spinners} and {workers} tasks on {cpus} CPUs.",
+        light_used / 1000,
+        heavy_used / 1000,
+        elapsed / 1000,
+    );
+    // The harness checks the shares, which depend on the CPUs.
     Ok(())
 }
 

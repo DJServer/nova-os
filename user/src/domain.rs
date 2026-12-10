@@ -267,3 +267,9 @@ pub fn wait_receive(handle: u64) -> Result<u64, u64> {
 pub fn destroy_mailbox(handle: u64) -> Result<(), u64> {
     result(control(user::TASK_MAILBOX_DESTROY, handle, 0, 0)).map(|_| ())
 }
+
+/// Set the CPU weight of the domain in `slot`, or only read it with zero,
+/// and return the weight in effect (ADR 0124).
+pub fn cpu_weight(slot: u64, weight: u64) -> Result<u64, u64> {
+    result(control(user::TASK_DOMAIN_CPU_WEIGHT, slot, weight, 0)).map(|(value, _)| value)
+}

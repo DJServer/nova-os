@@ -322,13 +322,16 @@ impl Runtime {
     /// band first. The current task, if it stays runnable, is queued at the
     /// tail afterwards.
     fn take_next(&mut self) -> Option<(usize, u64, x86::UserContext)> {
-        self.take_next_of(false)
+        self.take_next_for(None)
     }
 
-    /// As [`Self::take_next`], of the guaranteed band only if
-    /// `entitled_only`.
-    fn take_next_of(&mut self, entitled_only: bool) -> Option<(usize, u64, x86::UserContext)> {
-        let (index, context) = self.tasks.pop_runnable(entitled_only)?;
+    /// As [`Self::take_next`], for a tick that would stop task `current`:
+    /// only another entitled task replaces an entitled one (ADR 0123), and
+    /// only an ordinary task that `current` does not run before by weight
+    /// replaces an ordinary one (ADR 0124).
+    fn take_next_for(&mut self, current: Option<usize>) -> Option<(usize, u64, x86::UserContext)> {
+        let entitled_only = current.is_some_and(|current| self.tasks.is_entitled(current));
+        let (index, context) = self.tasks.pop_runnable(entitled_only, current)?;
         Some((index, self.task(index).root(), context))
     }
 
@@ -1597,8 +1600,9 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         runtime.task(current).charge_running(BOOTSTRAP_CPU_SLOT);
         runtime.roll_cpu_period();
         // An entitled task yields the BSP at a tick only to another
-        // entitled task (ADR 0123).
-        let next = runtime.take_next_of(runtime.tasks.is_entitled(current));
+        // entitled task (ADR 0123), and an ordinary one only to a task
+        // that it does not run before by weight (ADR 0124).
+        let next = runtime.take_next_for(Some(current));
         // A task whose domain reached its CPU limit stops at the tick even
         // when nothing else waits (ADR 0122).
         let throttled = next.is_none() && runtime.task(current).over_cpu_limit();

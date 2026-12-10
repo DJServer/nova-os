@@ -185,6 +185,11 @@ pub const DESKTOP_FILES_MODE: &str = "files";
 /// Load (RDI = 0) or save (RDI = 1, theme in RSI) the display owner's theme.
 pub const TASK_DESKTOP_THEME: u64 = 74;
 pub const DESKTOP_THEME_LOAD: u64 = 0;
+/// Set the CPU weight (RSI) of the domain in capability slot RDI, from 1 to
+/// `domains::MAX_CPU_WEIGHT`, or with RSI zero only read it, and return the
+/// weight in effect. Setting follows the rules of TASK_DOMAIN_CPU; reading
+/// needs the read right. See ADR 0124.
+pub const TASK_DOMAIN_CPU_WEIGHT: u64 = 75;
 pub const DESKTOP_THEME_SAVE: u64 = 1;
 /// Exit status requesting a fresh session from the boot-console desktop supervisor.
 pub const DESKTOP_EXIT_RETRY: u64 = 2;

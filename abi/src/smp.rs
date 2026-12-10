@@ -705,6 +705,63 @@ impl<const SLOTS: usize> CpuQueues<SLOTS> {
         })
     }
 
+    /// Remove and return the best of the first `window` slots of `cpu`'s
+    /// queue: the earliest one that no later slot in the window comes
+    /// `before`, so that ties keep FIFO order. Leave the queue as it is and
+    /// return `None` if it is empty or `keep(best)` holds. `before` and
+    /// `keep` run under the queue's lock and must not take it.
+    pub fn pop_best(
+        &self,
+        cpu: usize,
+        window: usize,
+        before: impl Fn(usize, usize) -> bool,
+        keep: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        self.with(cpu, |ends| {
+            let best = self.best_locked(ends, window, &before)?;
+            if keep(usize::from(best)) {
+                return None;
+            }
+            self.unlink(cpu, ends, best);
+            Some(usize::from(best))
+        })
+    }
+
+    /// The slot that [`Self::pop_best`] would take from `cpu`'s queue,
+    /// left in place.
+    pub fn best(
+        &self,
+        cpu: usize,
+        window: usize,
+        before: impl Fn(usize, usize) -> bool,
+    ) -> Option<usize> {
+        self.with(cpu, |ends| self.best_locked(ends, window, &before))
+            .map(usize::from)
+    }
+
+    fn best_locked(
+        &self,
+        ends: &Ends,
+        window: usize,
+        before: &impl Fn(usize, usize) -> bool,
+    ) -> Option<u16> {
+        let mut best = ends.head;
+        if best == NO_SLOT {
+            return None;
+        }
+        let mut next = self.links[usize::from(best)].next.load(Ordering::Relaxed);
+        for _ in 1..window {
+            if next == NO_SLOT {
+                break;
+            }
+            if before(usize::from(next), usize::from(best)) {
+                best = next;
+            }
+            next = self.links[usize::from(next)].next.load(Ordering::Relaxed);
+        }
+        Some(best)
+    }
+
     /// Remove `slot` from whichever queue holds it. Returns the CPU whose
     /// queue held it, or `None` if it was not queued.
     pub fn remove(&self, slot: usize) -> Option<usize> {
