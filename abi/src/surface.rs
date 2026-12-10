@@ -249,7 +249,7 @@ impl Event {
         match word >> 28 {
             KEY if payload <= 0xff => Some(Self::Key(payload as u8)),
             NAVIGATION if payload <= 0xff => NavigationKey::decode(payload as u8)
-                .filter(|&key| key != NavigationKey::Menu)
+                .filter(|key| !key.compositor_only())
                 .map(Self::Navigation),
             FOCUS if payload <= 1 => Some(Self::Focus(payload == 1)),
             LEAVE if payload == 0 => Some(Self::Leave),

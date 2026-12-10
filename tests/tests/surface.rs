@@ -552,7 +552,14 @@ fn surface_navigation_codes_are_distinct_and_bounded() {
     let event = Event::Navigation(NavigationKey::Delete);
     assert_eq!(event.encode(), 0x8000_0007);
     assert_eq!(Event::decode(event.encode()), Some(event));
-    for word in [0x8000_0000, 0x8000_0008, 0x8000_0101] {
+    for word in [
+        0x8000_0000,
+        0x8000_0008,
+        0x8000_0009,
+        0x8000_000a,
+        0x8000_000b,
+        0x8000_0101,
+    ] {
         assert_eq!(Event::decode(word), None);
     }
 }

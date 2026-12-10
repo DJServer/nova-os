@@ -378,6 +378,10 @@ fn run_server(session: &mut Session) -> u64 {
                 )
             }
             Some(InputEvent::Navigation(_)) if model.settings_open() => continue,
+            Some(InputEvent::Navigation(key)) if key.compositor_only() => {
+                previous = model.focus();
+                (model.window_shortcut(key), false)
+            }
             // Test images fault the server on a grave accent (ADR 0090).
             #[cfg(feature = "desktop-fault-probe")]
             Some(InputEvent::Key(b'`')) => {

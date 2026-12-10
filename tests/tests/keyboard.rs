@@ -96,3 +96,30 @@ fn f10_reports_one_menu_key_per_press() {
         ]
     );
 }
+
+#[test]
+fn alt_window_shortcuts_track_both_modifiers_and_ignore_key_repeat() {
+    use NavigationKey::{CloseWindow, NextWindow, PreviousWindow};
+    let mut keyboard = Keyboard::default();
+    let keys: Vec<_> = [
+        0x0f, 0x8f, 0x3e, 0xbe, // Plain Tab and F4.
+        0x38, 0x0f, 0x0f, 0x8f, // Left Alt, Tab, repeat, release.
+        0x2a, 0x0f, 0x8f, 0xaa, // Shift reverses Tab.
+        0x3e, 0x3e, 0xbe, // F4 and repeat.
+        0xe0, 0x38, 0xb8, 0x0f, 0x8f, // Right Alt remains held after left Alt releases.
+        0xe0, 0xb8, 0x0f, 0x8f, 0x1e, // Releasing both restores ordinary input.
+    ]
+    .into_iter()
+    .filter_map(|scan| keyboard.decode(scan))
+    .collect();
+    assert_eq!(
+        keys,
+        [
+            Key::Navigation(NextWindow),
+            Key::Navigation(PreviousWindow),
+            Key::Navigation(CloseWindow),
+            Key::Navigation(NextWindow),
+            Key::Byte(b'a'),
+        ]
+    );
+}

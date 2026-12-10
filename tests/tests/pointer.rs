@@ -4,6 +4,7 @@ use nova_abi::{
         WindowAction,
     },
     desktop_settings::Theme,
+    keyboard::{Key, NavigationKey},
     pointer::{LEFT, Packet, PacketDecoder, RIGHT},
     surface::{Extent, WindowOptions},
 };
@@ -339,6 +340,77 @@ fn window_buttons_preserve_state_on_minimize_and_reset_it_on_reopen() {
     assert_action(&mut desktop, task, WindowAction::Opened);
     assert_eq!(desktop.window(1).text(), b"");
     assert_eq!(desktop.window(1).frame, frame);
+}
+
+#[test]
+fn keyboard_cycles_live_slots_in_both_directions_and_restores_minimized_windows() {
+    use NavigationKey::{CloseWindow, NextWindow, PreviousWindow};
+    let mut desktop = desktop();
+    let action = |desktop: &mut Desktop, key, window, action| {
+        assert_eq!(
+            desktop.window_shortcut(key).event,
+            Some(Event::Window { window, action })
+        );
+    };
+    desktop.key(b'n');
+    let minimize = desktop.control(1, Control::Minimize);
+    assert_action(&mut desktop, minimize, WindowAction::Minimized);
+    action(&mut desktop, NextWindow, 1, WindowAction::Restored);
+    assert_eq!(desktop.window(1).text(), b"n");
+
+    let launcher = desktop.launcher_button();
+    click(&mut desktop, launcher);
+    let demo = desktop.launcher_item(App::Demo);
+    click(&mut desktop, demo);
+    assert_eq!(desktop.focus(), Some(2));
+    action(&mut desktop, NextWindow, 0, WindowAction::Activated);
+    action(&mut desktop, PreviousWindow, 2, WindowAction::Activated);
+    action(&mut desktop, NextWindow, 0, WindowAction::Activated);
+    action(&mut desktop, CloseWindow, 0, WindowAction::Closed);
+    assert_eq!(desktop.focus(), Some(2));
+    action(&mut desktop, NextWindow, 1, WindowAction::Activated);
+    action(&mut desktop, PreviousWindow, 2, WindowAction::Activated);
+    assert_eq!(desktop.window(0).visibility(), Visibility::Closed);
+
+    action(&mut desktop, CloseWindow, 2, WindowAction::Closed);
+    assert_eq!(desktop.window_shortcut(NextWindow).event, None);
+    assert_action(&mut desktop, minimize, WindowAction::Minimized);
+    assert_eq!(desktop.focus(), None);
+    action(&mut desktop, PreviousWindow, 1, WindowAction::Restored);
+}
+
+#[test]
+fn window_shortcuts_share_close_requests_and_wait_for_modal_input_to_finish() {
+    use NavigationKey::{CloseWindow, Menu, NextWindow};
+    let mut desktop = desktop();
+    desktop.enable_graceful_close(1);
+    desktop.launcher_key(Key::Navigation(Menu));
+    assert_eq!(desktop.window_shortcut(CloseWindow).event, None);
+    assert_eq!(desktop.window_shortcut(NextWindow).event, None);
+    assert!(desktop.launcher_open());
+    desktop.dismiss_launcher();
+
+    let frame = desktop.window(1).frame;
+    aim(&mut desktop, Rect::new(frame.x + 20, frame.y + 2, 1, 1));
+    desktop.pointer(step(0, 0, LEFT));
+    assert_eq!(desktop.window_shortcut(CloseWindow).event, None);
+    desktop.pointer(step(0, 0, 0));
+    assert_eq!(
+        desktop.window_shortcut(CloseWindow).event,
+        Some(Event::Window {
+            window: 1,
+            action: WindowAction::Closing
+        })
+    );
+    assert!(desktop.closing(1));
+    assert_eq!(
+        desktop.window_shortcut(CloseWindow).event,
+        Some(Event::Window {
+            window: 1,
+            action: WindowAction::Closed
+        })
+    );
+    assert_eq!(desktop.focus(), Some(0));
 }
 
 #[test]

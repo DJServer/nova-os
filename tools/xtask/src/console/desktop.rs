@@ -405,7 +405,7 @@ fn test_force_close(guest: &mut Guest, disk: &Path) -> Result<()> {
     {
         return Err("the first close click collected the unresponsive client".into());
     }
-    click_at(guest, &mut cursor, close)?;
+    guest.keys(&["alt-f4"])?;
     wait_for(guest, "Desktop client collected: id=2")?;
     wait_for(guest, "Desktop: window 1 closed\r\n")?;
     click_at(guest, &mut cursor, center(model.task_button(0)))?;
@@ -2722,7 +2722,7 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     model.set_installed_apps(
         InstalledApps::decode(registry.as_bytes()).expect("SDK fixture registry"),
     );
-    guest.keys(&["f10", "z", "down", "esc"])?;
+    guest.keys(&["f10", "z", "down", "alt-tab", "alt-f4", "esc"])?;
     wait_for(&mut guest, "Desktop: launcher dismissed\r\n")?;
     guest.keys(&["t"])?;
     wait_for(&mut guest, "Desktop: window 2 frame 2\r\n")?;
@@ -2869,8 +2869,8 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
         )?;
     }
 
-    let close = model.control(2, Control::Close);
-    click_apps(&mut guest, &mut model, &mut cursor, close)?;
+    test_sdk_window_shortcuts(&mut guest, disk, &layout, &mut model, &mut cursor)?;
+    guest.keys(&["alt-f4"])?;
     wait_for(&mut guest, "Desktop: window 3 closed\r\n")?;
     let trace = guest.trace()?;
     let graceful = trace.contains("Desktop: window 3 closing\r\n");
@@ -2899,7 +2899,7 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     guest.send(b"quit\n")?;
     guest.exit(0)?;
     println!(
-        "Window SDK: Apps keyboard launch and cancellation, package ABI refusal, client keyboard and pointer verified."
+        "Window SDK: Apps keyboard launch, window shortcuts, package ABI refusal, client keyboard and pointer verified."
     );
     println!(
         "Window SDK: verified {}.",
@@ -2913,6 +2913,67 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
         println!(
             "Window SDK: initial title and extent, package identity and user maximize verified."
         );
+    }
+    Ok(())
+}
+
+fn test_sdk_window_shortcuts(
+    guest: &mut Guest,
+    disk: &Path,
+    layout: &Layout,
+    model: &mut Desktop,
+    cursor: &mut (i64, i64),
+) -> Result<()> {
+    let minimize = model.control(2, Control::Minimize);
+    let frame = model.window(2).frame;
+    click_apps(guest, model, cursor, minimize)?;
+    wait_for(guest, "Desktop: window 3 minimized\r\n")?;
+    guest.keys(&["alt-tab"])?;
+    wait_for(guest, "Desktop: window 3 restored\r\n")?;
+    guest.keys(&["alt-tab", "d", "spc"])?;
+    wait_after(
+        guest,
+        "Desktop: window 1 activated\r\n",
+        1,
+        "Desktop: window 1 frame ",
+    )?;
+    settle(guest)?;
+    let scale = layout.title / 12;
+    let switched = disk.with_extension("desktop-sdk-switch-demo.ppm");
+    capture(guest, &switched)?;
+    check_gui_text(
+        &switched,
+        (
+            layout.first.0 + 5 * scale,
+            layout.first.1 + layout.title + 16 * scale,
+        ),
+        scale,
+        b"d ",
+        CLIENT_TEXT[0],
+        CLIENT_BACKGROUNDS[0],
+    )?;
+
+    guest.keys(&["alt-shift-tab"])?;
+    wait_for(guest, "Desktop: window 3 activated\r\n")?;
+    settle(guest)?;
+    let restored = disk.with_extension("desktop-sdk-switch-restored.ppm");
+    capture(guest, &restored)?;
+    check_sdk_text(
+        &restored,
+        (
+            frame.x as i64 + 9 * scale,
+            frame.y as i64 + layout.title + 24 * scale,
+        ),
+        scale,
+        b"COUNT 02",
+    )?;
+    let trace = guest.trace()?;
+    let session = trace
+        .rsplit_once("Starting desktop.")
+        .ok_or("missing SDK desktop run")?
+        .1;
+    if session.matches("Task spawn: ").count() != 3 {
+        return Err("window switching must reuse all three client tasks".into());
     }
     Ok(())
 }

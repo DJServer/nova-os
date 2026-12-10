@@ -20,6 +20,9 @@ pub enum NavigationKey {
     Delete = 7,
     /// F10 opens or closes the desktop's Apps menu.
     Menu = 8,
+    NextWindow = 9,
+    PreviousWindow = 10,
+    CloseWindow = 11,
 }
 
 impl NavigationKey {
@@ -33,8 +36,19 @@ impl NavigationKey {
             6 => Some(Self::End),
             7 => Some(Self::Delete),
             8 => Some(Self::Menu),
+            9 => Some(Self::NextWindow),
+            10 => Some(Self::PreviousWindow),
+            11 => Some(Self::CloseWindow),
             _ => None,
         }
+    }
+
+    /// Desktop commands have no encoding in the client surface protocol.
+    pub const fn compositor_only(self) -> bool {
+        matches!(
+            self,
+            Self::Menu | Self::NextWindow | Self::PreviousWindow | Self::CloseWindow
+        )
     }
 }
 
@@ -43,9 +57,13 @@ impl NavigationKey {
 pub struct Keyboard {
     left_shift: bool,
     right_shift: bool,
+    left_alt: bool,
+    right_alt: bool,
     caps_lock: bool,
     caps_down: bool,
     menu_down: bool,
+    tab_down: bool,
+    f4_down: bool,
     extended: bool,
     pause_remaining: u8,
 }
@@ -68,6 +86,10 @@ impl Keyboard {
         if core::mem::take(&mut self.extended) {
             return match scan {
                 0x1c => Some(Key::Byte(b'\r')),
+                0x38 | 0xb8 => {
+                    self.right_alt = scan == 0x38;
+                    None
+                }
                 0x47 => Some(Key::Navigation(NavigationKey::Home)),
                 0x48 => Some(Key::Navigation(NavigationKey::Up)),
                 0x49 => Some(Key::PageUp),
@@ -86,6 +108,7 @@ impl Keyboard {
         match code {
             0x2a => self.left_shift = down,
             0x36 => self.right_shift = down,
+            0x38 => self.left_alt = down,
             0x3a => {
                 if down && !self.caps_down {
                     self.caps_lock = !self.caps_lock;
@@ -95,6 +118,21 @@ impl Keyboard {
             0x44 => {
                 if !core::mem::replace(&mut self.menu_down, down) && down {
                     return Some(Key::Navigation(NavigationKey::Menu));
+                }
+            }
+            0x0f | 0x3e => {
+                let held = if code == 0x0f {
+                    &mut self.tab_down
+                } else {
+                    &mut self.f4_down
+                };
+                if !core::mem::replace(held, down) && down && (self.left_alt || self.right_alt) {
+                    let key = match code {
+                        0x3e => NavigationKey::CloseWindow,
+                        _ if self.left_shift || self.right_shift => NavigationKey::PreviousWindow,
+                        _ => NavigationKey::NextWindow,
+                    };
+                    return Some(Key::Navigation(key));
                 }
             }
             0x01 if down => return Some(Key::Escape),

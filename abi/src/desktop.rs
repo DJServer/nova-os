@@ -478,6 +478,40 @@ impl Desktop {
             .find(|&index| self.visible(index))
     }
 
+    /// Apply a window shortcut through the same actions as the title bar and taskbar.
+    #[inline(never)]
+    pub fn window_shortcut(&mut self, key: NavigationKey) -> Update {
+        if self.launcher_open || self.settings_open || self.buttons & LEFT != 0 {
+            return Update::default();
+        }
+        let target = match key {
+            NavigationKey::NextWindow | NavigationKey::PreviousWindow => self
+                .adjacent_window(key == NavigationKey::PreviousWindow)
+                .map(Target::Taskbar),
+            NavigationKey::CloseWindow => self
+                .focus()
+                .map(|index| Target::Control(index, Control::Close)),
+            _ => None,
+        };
+        target
+            .and_then(|target| self.click(target))
+            .unwrap_or_default()
+    }
+
+    fn adjacent_window(&self, reverse: bool) -> Option<usize> {
+        let focus = self.focus();
+        let start = focus.unwrap_or(if reverse { 0 } else { WINDOWS - 1 });
+        (1..=WINDOWS)
+            .map(|step| {
+                if reverse {
+                    (start + WINDOWS - step) % WINDOWS
+                } else {
+                    (start + step) % WINDOWS
+                }
+            })
+            .find(|&index| Some(index) != focus && !self.closed(index))
+    }
+
     fn visible(&self, index: usize) -> bool {
         self.windows[index].visibility == Visibility::Visible
     }

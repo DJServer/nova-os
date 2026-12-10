@@ -37,6 +37,8 @@ cargo xtask console --display --volume "$sdk_work/data.img"
 
 To launch from the keyboard, press **F10**, **End** and **Enter**, then select `sdk-window` with the arrow keys and press **Enter**. [Keyboard Apps launcher](adr/gui-keyboard-apps.md)
 
+**Alt+Tab** and **Alt+Shift+Tab** switch among open windows in taskbar order and restore minimized windows. **Alt+F4** closes the focused window. [Keyboard window shortcuts](adr/gui-window-shortcuts.md)
+
 Use `cargo xtask test-desktop-sdk "$sdk_work/sdk-window.npkg"` to verify that exact package with QEMU. Omit the package path to generate and build a fresh external copy. The example is staged locally. Use the signed repository workflow to publish packages with authenticated provenance. [Native packages](specifications/PACKAGES.md)
 
 ## Build your own window
