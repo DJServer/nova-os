@@ -21,5 +21,9 @@ Start the desktop with `run desktop`. The console supervises the desktop until i
 | Check | Result |
 | --- | --- |
 | `cargo xtask test-desktop-recovery` | Exit 0. QEMU exited 59 after `halt`. The exception used restart 1, the server exit with status 2 used restart 2, and the next exit with status 2 restored the console. The test checked each retirement and captured the mounted Files folder, restored theme and console response to `version`. A manual relaunch used a fresh restart 1 and closed normally. |
+| `cargo xtask check` | Exit 0. Formatting, Clippy and the freestanding check matrix passed. |
+| `cargo xtask test-desktop` | Exit 0. The original exception-only restart scenario, window and client regressions, Files, Settings and the new recovery scenario passed. |
+| `cargo xtask image` | Exit 0. Built the 16 MiB `target/genesis/novaos.img`. |
+| `RUST_TEST_THREADS=1 cargo xtask test` | Exit 0 on `c5bf86b`. All 257 host tests and 95 QEMU scenarios passed. The ordinary headless boot retired four tasks, returned replies 42 and 118, and reached `CPL=0 HLT=1 IF=0`. Local network fixtures listened on `127.0.0.1`. |
 
 The first test run reached the recovered session but selected the wrong directory row in the alphabetically sorted Files fixture. The corrected scenario selects the saved folder and verifies its path on the framebuffer.
