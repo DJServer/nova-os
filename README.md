@@ -13,6 +13,7 @@ From the workspace root, use a rustup-managed Cargo installation. The repository
 | `cargo xtask run` | Build and boot the ordinary image, with COM1 on the terminal. Press Ctrl-A then X to quit QEMU. |
 | `cargo xtask run --display` | Open the QEMU display on supported hosts and show the NovaOS start screen. Keep COM1 in the terminal. |
 | `cargo xtask console [--display] [--net or --net-host] [--disk PATH] [--volume PATH or --volume-ata PATH] [APP ...]` | Boot to `nova>`. Enter `run shell` to run programs. Mount the same writable volume over Virtio-blk or ATA. |
+| `cargo xtask desktop [--net or --net-host] [--disk PATH] [--volume PATH or --volume-ata PATH] [APP ...]` | Boot the console image in a QEMU window straight into the desktop. Apps > Exit to Console returns to `nova>`. [Desktop boot](docs/adr/gui-desktop-boot.md) |
 | `cargo xtask console-image [APP ...]` | Package the console image at `target/genesis/serial-console.img` without booting it. |
 | `cargo xtask check` | Formatting and host/target Clippy checks |
 | `cargo xtask test` | Host unit and integration tests plus 73 headless UEFI scenarios |

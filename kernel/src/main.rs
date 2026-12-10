@@ -99,6 +99,8 @@ struct PrivateState {
     hello: Option<&'static [u8]>,
     #[cfg(feature = "serial-console")]
     ramfs: Option<&'static [u8]>,
+    #[cfg(feature = "serial-console")]
+    boot_options: nova_abi::boot_options::BootOptions,
 }
 
 // _start initializes this on the BSP. private_entry moves it out after the switch.
@@ -127,6 +129,14 @@ pub unsafe extern "C" fn _start() -> ! {
     let boot = unsafe { nova_boot::boot_info(&mut *storage) }.expect("invalid boot information");
     // SAFETY: The optional loader response is still mapped at this point.
     let rsdp = unsafe { nova_boot::rsdp_physical() };
+    #[cfg(feature = "serial-console")]
+    let boot_options = {
+        let mut line = [0; nova_boot::COMMAND_LINE_BYTES];
+        // SAFETY: The optional loader response and its string are still
+        // mapped through the loader root; the copy ends before the switch.
+        let length = unsafe { nova_boot::command_line(&mut line) };
+        nova_abi::boot_options::BootOptions::parse(&line[..length])
+    };
     // SAFETY: The loader root still maps the bootloader's reserved descriptors.
     let multiprocessor = unsafe { nova_boot::mp::capture(boot.regions, boot.direct_map_offset) };
     let secondary_count = multiprocessor
@@ -235,6 +245,8 @@ pub unsafe extern "C" fn _start() -> ! {
             hello,
             #[cfg(feature = "serial-console")]
             ramfs,
+            #[cfg(feature = "serial-console")]
+            boot_options,
         })
     };
     let stack_top = kernel_stack_bottom() + STACK_SIZE;
@@ -279,6 +291,8 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         hello,
         #[cfg(feature = "serial-console")]
         ramfs,
+        #[cfg(feature = "serial-console")]
+        boot_options,
     } = unsafe { state.cast::<PrivateState>().read() };
     let loader_alias = tables.loader_alias;
     let table_frames = tables.used_frames;
@@ -516,7 +530,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
                 storage::initialize(&mut serial, storage_dma);
                 console::initialize(screen, network_dma, topology);
             }
-            console::enter(&mut serial, programs);
+            console::enter(&mut serial, programs, boot_options);
         }
         #[cfg(not(feature = "serial-console"))]
         {

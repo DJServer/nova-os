@@ -38,6 +38,11 @@ nova_rsdp_response: .quad 0
 nova_mp_response: .quad 0
 # Flags: bit 0 asks the loader to enable x2APIC mode where the CPU has it.
 .quad 1
+# Executable file: its string field carries the boot entry's cmdline.
+.quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b, 0xad97e90e83f1ed67, 0x31eb5d1c5ff23b69
+.quad 0
+.global nova_executable_file_response
+nova_executable_file_response: .quad 0
 .section .requests.end,"aw"
 .balign 8
 .quad 0xadc0e0531bb10d03, 0x9572709f31764c62

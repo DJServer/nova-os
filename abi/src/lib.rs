@@ -4,6 +4,7 @@ use core::{ops::Range, slice};
 
 pub mod acpi;
 pub mod args;
+pub mod boot_options;
 pub mod buffers;
 pub mod desktop;
 pub mod desktop_apps;

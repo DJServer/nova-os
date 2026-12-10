@@ -26,6 +26,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TARGET: &str = "x86_64-unknown-none";
 const OUTPUT: &str = "target/genesis";
 const EFI: &str = "boot/vendor/limine/BOOTX64.EFI";
+/// Image name for the console image that boots straight into the desktop.
+const DESKTOP_BOOT: &str = "serial-console-desktop-boot";
 const MIB: u64 = 1024 * 1024;
 
 fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -165,6 +167,8 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
             (Some("serial-console-probe"), Some("launch-fault-probe"))
         }
         Some("invalid-user-elf-probe") => (Some("smoke"), None),
+        // The regular console image whose loader entry asks for the desktop.
+        Some(DESKTOP_BOOT) => (Some("serial-console"), None),
         _ => (feature, None),
     };
     freestanding("build", "nova-kernel", kernel_feature)?;
@@ -181,12 +185,15 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         kernel_feature,
         Some(
             "serial-console"
+                | DESKTOP_BOOT
                 | "serial-console-probe"
                 | "serial-console-no-rsdp-probe"
                 | "serial-console-tlb-timeout-probe"
         )
     );
-    let boot_config = if console {
+    let boot_config = if feature == Some(DESKTOP_BOOT) {
+        "boot/limine-desktop.conf"
+    } else if console {
         "boot/limine-console.conf"
     } else {
         "boot/limine.conf"
@@ -1287,6 +1294,7 @@ fn test_desktop_sdk(package: Option<&Path>) -> Result<()> {
 
 fn test_desktop() -> Result<()> {
     console::test_desktop(&image(Some("serial-console-desktop-probe"))?)?;
+    console::test_desktop_boot(&image(Some(DESKTOP_BOOT))?)?;
     test_desktop_sdk(None)
 }
 
@@ -1305,6 +1313,8 @@ fn main() -> Result<()> {
             "image" => image(None).map(|_| ()),
             "run" => run_image("none"),
             "console" => run_console(&[], None, None, "none", None),
+            "desktop" => run_desktop(&[], None, None, None),
+            "test-desktop-boot" => console::test_desktop_boot(&image(Some(DESKTOP_BOOT))?),
             "console-image" => image(Some("serial-console")).map(|_| ()),
             "test-vfs" => test_vfs(),
             "test-fpu-context" => test_fpu_context(),
@@ -1497,7 +1507,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
+            _ => Err("expected build, image, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
         },
         [task, path] if task == "sdk-init" => {
             let destination = invoked_from.join(path);
@@ -1572,13 +1582,16 @@ fn main() -> Result<()> {
         ),
         [task, path] if task == "package-info" => package::inspect(&invoked_from.join(path)),
         [task, flag] if task == "run" && flag == "--display" => run_image("default"),
-        [task, apps @ ..] if matches!(task.as_str(), "console" | "console-image") => {
-            let (display, apps) = if task == "console" && apps.first().is_some_and(|arg| arg == "--display") {
+        [task, apps @ ..] if matches!(task.as_str(), "console" | "console-image" | "desktop") => {
+            let launch = task != "console-image";
+            let (display, apps) = if task == "desktop" {
+                ("default", apps)
+            } else if task == "console" && apps.first().is_some_and(|arg| arg == "--display") {
                 ("default", &apps[1..])
             } else {
                 ("none", apps)
             };
-            let network = if task == "console" {
+            let network = if launch {
                 match apps.first().map(String::as_str) {
                     Some("--net") => Some(DEFAULT_NETWORK),
                     Some("--net-host") => Some(HOST_NETWORK),
@@ -1589,7 +1602,7 @@ fn main() -> Result<()> {
             };
             let apps = if network.is_some() { &apps[1..] } else { apps };
             let (mut data_disk, mut volume, mut ata_volume, mut apps) = (None, None, false, apps);
-            if task == "console" {
+            if launch {
                 loop {
                     let destination = match apps.first().map(String::as_str) {
                         Some("--disk") => &mut data_disk,
@@ -1607,16 +1620,16 @@ fn main() -> Result<()> {
                 }
             }
             let apps: Vec<_> = apps.iter().map(|path| invoked_from.join(path)).collect();
-            if task == "console" {
-                run_console(
-                    &apps, data_disk.as_deref(),
-                    volume.as_deref().map(|path| (path, ata_volume)), display, network,
-                )
+            let volume = volume.as_deref().map(|path| (path, ata_volume));
+            if task == "desktop" {
+                run_desktop(&apps, data_disk.as_deref(), volume, network)
+            } else if task == "console" {
+                run_console(&apps, data_disk.as_deref(), volume, display, network)
             } else {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net|--net-host] [--disk PATH] [--volume PATH|--volume-ata PATH] [APP ...]|console-image [APP ...]|sdk-init DIR|test-desktop-sdk [PACKAGE]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|https-client ROOT.der OUTPUT.elf|repo-client ROOT.der PUBLIC.pem OUTPUT.elf|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|binary-remove VOLUME NAME|vfs-create PATH [--gpt] [--v2] [--size BYTES]|vfs-migrate V1.img V2.img [--gpt] [--size BYTES]|vfs-import SOURCE TARGET [--gpt]|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net|--net-host] [--disk PATH] [--volume PATH|--volume-ata PATH] [APP ...]|console-image [APP ...]|desktop [--net|--net-host] [--disk PATH] [--volume PATH|--volume-ata PATH] [APP ...]|sdk-init DIR|test-desktop-sdk [PACKAGE]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|https-client ROOT.der OUTPUT.elf|repo-client ROOT.der PUBLIC.pem OUTPUT.elf|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|binary-remove VOLUME NAME|vfs-create PATH [--gpt] [--v2] [--size BYTES]|vfs-migrate V1.img V2.img [--gpt] [--size BYTES]|vfs-import SOURCE TARGET [--gpt]|check|test|release>".into()),
     }
 }
 
@@ -1624,7 +1637,29 @@ fn run_image(display: &str) -> Result<()> {
     checked(qemu_with_display(&image(None)?, 128, display)?.args(["-serial", "mon:stdio"]))
 }
 
+/// Boot the console image in a QEMU window with its loader entry asking
+/// the kernel to start the desktop. Leaving the desktop returns to `nova>`.
+fn run_desktop(
+    apps: &[PathBuf],
+    data_disk: Option<&Path>,
+    volume: Option<(&Path, bool)>,
+    network: Option<&str>,
+) -> Result<()> {
+    boot_console(DESKTOP_BOOT, apps, data_disk, volume, "default", network)
+}
+
 fn run_console(
+    apps: &[PathBuf],
+    data_disk: Option<&Path>,
+    volume: Option<(&Path, bool)>,
+    display: &str,
+    network: Option<&str>,
+) -> Result<()> {
+    boot_console("serial-console", apps, data_disk, volume, display, network)
+}
+
+fn boot_console(
+    image: &str,
     apps: &[PathBuf],
     data_disk: Option<&Path>,
     volume: Option<(&Path, bool)>,
@@ -1639,11 +1674,7 @@ fn run_console(
     if let Some(volume) = &volume {
         vfs_disk::open(volume)?;
     }
-    let mut command = qemu_with_display(
-        &image_with_apps(Some("serial-console"), apps)?,
-        128,
-        display,
-    )?;
+    let mut command = qemu_with_display(&image_with_apps(Some(image), apps)?, 128, display)?;
     if let Some(backing) = backing {
         storage::attach(&mut command, &backing)?;
     }

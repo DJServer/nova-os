@@ -47,6 +47,25 @@ struct ModuleResponse {
 }
 
 #[repr(C)]
+struct ExecutableFileResponse {
+    _revision: u64,
+    file: *const ExecutableFile,
+}
+
+/// The revision-zero prefix of `struct limine_file` up to its string.
+#[repr(C)]
+struct ExecutableFile {
+    _revision: u64,
+    _address: *const u8,
+    _size: u64,
+    _path: *const u8,
+    string: *const u8,
+}
+
+/// The longest command line the kernel reads.
+pub const COMMAND_LINE_BYTES: usize = 128;
+
+#[repr(C)]
 struct ModuleFile {
     _revision: u64,
     address: *const u8,
@@ -60,6 +79,7 @@ unsafe extern "C" {
     static nova_hhdm_response: *const HhdmResponse;
     static nova_rsdp_response: *const RsdpResponse;
     static nova_module_response: *const ModuleResponse;
+    static nova_executable_file_response: *const ExecutableFileResponse;
     static __nova_kernel_start: u8;
     static __nova_kernel_end: u8;
 }
@@ -75,6 +95,41 @@ pub unsafe fn rsdp_physical() -> Option<u64> {
     // SAFETY: The loader supplies an initialized revision-zero prefix.
     let address = unsafe { (*response).address };
     (address != 0).then_some(address)
+}
+
+/// Copy the boot entry's command line into `buffer` and return its length.
+/// A missing response or line yields zero; a longer line is cut at the
+/// buffer's end.
+///
+/// # Safety
+/// The trusted Limine response and its NUL-terminated string must still be
+/// mapped through the loader root.
+pub unsafe fn command_line(buffer: &mut [u8; COMMAND_LINE_BYTES]) -> usize {
+    // SAFETY: The loader finished initializing this retained slot before entry.
+    let response = unsafe { (&raw const nova_executable_file_response).read_volatile() };
+    if !valid(response, 1) {
+        return 0;
+    }
+    // SAFETY: The loader supplies an initialized revision-zero prefix.
+    let file = unsafe { (*response).file };
+    if !valid(file, 1) {
+        return 0;
+    }
+    // SAFETY: As above, for the file descriptor the response names.
+    let string = unsafe { (*file).string };
+    if string.is_null() {
+        return 0;
+    }
+    for (index, slot) in buffer.iter_mut().enumerate() {
+        // SAFETY: The string is NUL-terminated, and reading stops at the
+        // terminator or the buffer's end, whichever comes first.
+        let byte = unsafe { string.add(index).read() };
+        if byte == 0 {
+            return index;
+        }
+        *slot = byte;
+    }
+    COMMAND_LINE_BYTES
 }
 
 /// Return the end of the reserved RAM extent supplying ACPI bytes.

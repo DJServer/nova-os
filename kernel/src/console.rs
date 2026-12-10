@@ -5,6 +5,7 @@ use core::{
 
 use nova_abi::{
     Summary,
+    boot_options::BootOptions,
     keyboard::{Key, NavigationKey},
 };
 use nova_hal::{Serial, SerialReceiveError, framebuffer::Framebuffer, keyboard::Ps2Keyboard, x86};
@@ -205,10 +206,25 @@ const DESKTOP_RESTART_LIMIT: u32 = 2;
 // Only the BSP uses this handoff. The trampoline abandons the old trap stack.
 static mut RETURNED_PROGRAM: MaybeUninit<ReturnedProgram> = MaybeUninit::uninit();
 
-pub fn enter(serial: &mut Serial, programs: Programs) -> ! {
-    Terminal(serial)
+pub fn enter(serial: &mut Serial, programs: Programs, options: BootOptions) -> ! {
+    let mut terminal = Terminal(serial);
+    terminal
         .write_str("\r\nNovaOS boot console. Type help for commands.\r\n")
         .expect("serial console output failed");
+    if options.desktop {
+        if programs.has_desktop() {
+            terminal
+                .write_str("Boot option desktop. Starting desktop.\r\n")
+                .expect("serial console output failed");
+            // SAFETY: Only the BSP console touches the counter, with
+            // interrupts masked and no live task.
+            unsafe { (&raw mut DESKTOP_RESTARTS).write(0) };
+            start(serial, programs, Program::Desktop);
+        }
+        terminal
+            .write_str("Boot option desktop: desktop program is unavailable.\r\n")
+            .expect("serial console output failed");
+    }
     read_and_start(serial, programs)
 }
 

@@ -2789,6 +2789,36 @@ pub fn test_apps(disk: &Path) -> Result<()> {
 }
 
 /// Verify the externally built SDK package on a regular console image.
+/// Boot the image whose loader entry carries `cmdline: desktop`. The
+/// session must start without console input, and leaving it must return to
+/// the boot prompt.
+pub fn test_boot(disk: &Path) -> Result<()> {
+    let mut guest = Guest::start_configured(qemu(disk, 128)?, disk, "desktop-boot", true)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(60);
+    wait_for(&mut guest, "Desktop: clock ")?;
+    let trace = guest.trace()?;
+    if !trace.contains("Boot option desktop. Starting desktop.\r\n")
+        || trace.contains("nova> ")
+        || trace.contains("Desktop: window 1 opened")
+    {
+        return Err(format!(
+            "the desktop boot did not start an empty session before the prompt. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    guest.keys(&["f10", "end", "ret"])?;
+    wait_for(&mut guest, "Desktop: exit to console\r\n")?;
+    guest.prompt(1)?;
+    type_line(&mut guest, "halt")?;
+    guest.prompt_text("Halting NovaOS.\r\n", 1)?;
+    // The regular console halts the processor. Stop QEMU from its monitor.
+    guest.send(b"quit\n")?;
+    guest.exit(0)?;
+    println!("Desktop boot: loader option started the session and Exit returned to nova>.");
+    Ok(())
+}
+
 pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Result<()> {
     use crate::window_sdk::EXAMPLE_NAME;
 
