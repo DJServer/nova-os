@@ -21,6 +21,7 @@
 
 - All 73 focused host tests passed. Clippy passed for the affected host crates and the freestanding Desktop and Notes binaries.
 - The regular console guest ignored F10 at the boot prompt. In Desktop it dismissed Apps and rendered only `t` in the original Notes row. It then showed the keyboard highlight on Installed Apps and launched the SDK package without a pointer action. The guest accepted inputs inside the new window, closed it cleanly and returned QEMU status 0.
-- The Desktop probe verified mouse launch, window capacity, focus and the other window actions, then returned its expected QEMU debug-exit status 59.
+- `cargo xtask test-desktop` passed all nine guests, including keyboard and mouse launches, window capacity and focus. Eight probe guests returned their expected QEMU status 59, and the regular console guest returned 0.
+- `cargo xtask test-shell` passed on a separate console guest (QEMU status 59). `cargo xtask image` rebuilt the 16 MiB `target/genesis/novaos.img`.
 
 The first SDK run reached the Desktop and faulted at the guard below its one-page user stack during F10. Keyboard selection now enumerates actions independently of pointer hit testing and repaints only the launcher panel when the highlighted action changes.
