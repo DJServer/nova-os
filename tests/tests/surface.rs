@@ -558,6 +558,7 @@ fn surface_navigation_codes_are_distinct_and_bounded() {
         0x8000_0009,
         0x8000_000a,
         0x8000_000b,
+        0x8000_000c,
         0x8000_0101,
     ] {
         assert_eq!(Event::decode(word), None);

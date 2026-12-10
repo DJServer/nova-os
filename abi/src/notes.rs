@@ -96,7 +96,7 @@ impl Notes {
                 self.remove_at(column);
                 return true;
             }
-            Delete | Menu | NextWindow | PreviousWindow | CloseWindow => return false,
+            Delete | Menu | NextWindow | PreviousWindow | CloseWindow | WindowMenu => return false,
         };
         self.place_caret(line, column)
     }

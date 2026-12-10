@@ -1,7 +1,7 @@
 use nova_abi::{
     desktop::{
         self, App, Control, Desktop, Event, Geometry, Rect, TEXT, Target, ThemeStatus, Visibility,
-        WindowAction,
+        WindowAction, WindowMenuItem,
     },
     desktop_settings::Theme,
     keyboard::{Key, NavigationKey},
@@ -411,6 +411,87 @@ fn window_shortcuts_share_close_requests_and_wait_for_modal_input_to_finish() {
         })
     );
     assert_eq!(desktop.focus(), Some(0));
+}
+
+fn right_click(desktop: &mut Desktop, bounds: Rect) -> Option<Event> {
+    aim(desktop, bounds);
+    let event = desktop.pointer(step(0, 0, RIGHT)).event;
+    desktop.pointer(step(0, 0, 0));
+    event
+}
+
+#[test]
+fn a_minimized_window_can_close_from_the_taskbar_menu() {
+    let mut desktop = desktop();
+    desktop.enable_graceful_close(1);
+    let task = desktop.task_button(1);
+    let minimize = desktop.control(1, Control::Minimize);
+    assert_action(&mut desktop, minimize, WindowAction::Minimized);
+    assert_eq!(
+        right_click(&mut desktop, task),
+        Some(Event::WindowMenu {
+            window: 1,
+            open: true
+        })
+    );
+    assert_eq!(desktop.focus(), Some(0));
+    assert!(
+        desktop
+            .window_menu_item(WindowMenuItem::Minimize)
+            .is_empty()
+    );
+    assert!(!desktop.window_menu_item(WindowMenuItem::Restore).is_empty());
+    let close = desktop.window_menu_item(WindowMenuItem::Close);
+    assert_action(&mut desktop, close, WindowAction::Closing);
+    assert_eq!(desktop.window(1).visibility(), Visibility::Minimized);
+
+    right_click(&mut desktop, task);
+    let close = desktop.window_menu_item(WindowMenuItem::Close);
+    assert_action(&mut desktop, close, WindowAction::Closed);
+    assert_eq!(desktop.focus(), Some(0));
+    assert_eq!(right_click(&mut desktop, task), None);
+}
+
+#[test]
+fn keyboard_window_menu_reuses_geometry_actions_and_dismisses_on_client_exit() {
+    let mut desktop = desktop();
+    let frame = desktop.window(1).frame;
+    let menu = Key::Navigation(NavigationKey::WindowMenu);
+    let down = Key::Navigation(NavigationKey::Down);
+    let enter = Key::Byte(b'\r');
+    assert_eq!(
+        desktop.window_menu_key(menu).event,
+        Some(Event::WindowMenu {
+            window: 1,
+            open: true
+        })
+    );
+    assert_eq!(
+        desktop.window_shortcut(NavigationKey::CloseWindow).event,
+        None
+    );
+    desktop.window_menu_key(down);
+    assert_eq!(
+        desktop.window_menu_key(enter).event,
+        Some(Event::Window {
+            window: 1,
+            action: WindowAction::Maximized
+        })
+    );
+    desktop.window_menu_key(menu);
+    desktop.window_menu_key(down);
+    assert_eq!(
+        desktop.window_menu_key(enter).event,
+        Some(Event::Window {
+            window: 1,
+            action: WindowAction::Restored
+        })
+    );
+    assert_eq!(desktop.window(1).frame, frame);
+    desktop.window_menu_key(menu);
+    let item = desktop.window_menu_item(WindowMenuItem::Close);
+    assert_eq!(desktop.close_window(1).intersect(item), item);
+    assert!(!desktop.window_menu_open());
 }
 
 #[test]

@@ -10,14 +10,14 @@ use std::{
 };
 
 use nova_abi::{
-    desktop::{self, App, Control, Desktop, Rect, Target},
+    desktop::{self, App, Control, Desktop, Rect, Target, WindowMenuItem},
     desktop_apps::InstalledApps,
     desktop_settings::{self, Theme},
     file_browser::{self, Action, PADDING, ROW_HEIGHT},
     glyphs::glyph,
     keyboard::{Key, NavigationKey},
     package::Version,
-    pointer::{LEFT, Packet},
+    pointer::{LEFT, Packet, RIGHT},
     storage::data::{Kind, Volume},
     surface::{Extent, WindowOptions, WindowTitle},
     widgets::CELL_WIDTH,
@@ -2870,7 +2870,7 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     }
 
     test_sdk_window_shortcuts(&mut guest, disk, &layout, &mut model, &mut cursor)?;
-    guest.keys(&["alt-f4"])?;
+    test_sdk_window_menu(&mut guest, disk, &layout, &mut model, &mut cursor)?;
     wait_for(&mut guest, "Desktop: window 3 closed\r\n")?;
     let trace = guest.trace()?;
     let graceful = trace.contains("Desktop: window 3 closing\r\n");
@@ -2901,6 +2901,7 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     println!(
         "Window SDK: Apps keyboard launch, window shortcuts, package ABI refusal, client keyboard and pointer verified."
     );
+    println!("Window SDK: verified keyboard and taskbar menus and closure while minimized.");
     println!(
         "Window SDK: verified {}.",
         if graceful {
@@ -2930,7 +2931,9 @@ fn test_sdk_window_shortcuts(
     wait_for(guest, "Desktop: window 3 minimized\r\n")?;
     guest.keys(&["alt-tab"])?;
     wait_for(guest, "Desktop: window 3 restored\r\n")?;
+    model.window_shortcut(NavigationKey::NextWindow);
     guest.keys(&["alt-tab", "d", "spc"])?;
+    model.window_shortcut(NavigationKey::NextWindow);
     wait_after(
         guest,
         "Desktop: window 1 activated\r\n",
@@ -2955,6 +2958,7 @@ fn test_sdk_window_shortcuts(
 
     guest.keys(&["alt-shift-tab"])?;
     wait_for(guest, "Desktop: window 3 activated\r\n")?;
+    model.window_shortcut(NavigationKey::PreviousWindow);
     settle(guest)?;
     let restored = disk.with_extension("desktop-sdk-switch-restored.ppm");
     capture(guest, &restored)?;
@@ -2974,6 +2978,84 @@ fn test_sdk_window_shortcuts(
         .1;
     if session.matches("Task spawn: ").count() != 3 {
         return Err("window switching must reuse all three client tasks".into());
+    }
+    Ok(())
+}
+
+fn test_sdk_window_menu(
+    guest: &mut Guest,
+    disk: &Path,
+    layout: &Layout,
+    model: &mut Desktop,
+    cursor: &mut (i64, i64),
+) -> Result<()> {
+    const OPEN: &str = "Desktop: window 3 menu opened\r\n";
+    let menu = Key::Navigation(NavigationKey::WindowMenu);
+    let enter = Key::Byte(b'\r');
+    guest.keys(&["alt-spc"])?;
+    wait_for(guest, OPEN)?;
+    model.window_menu_key(menu);
+    let minimize = model.window_menu_item(WindowMenuItem::Minimize);
+    let scale = layout.title / 12;
+    let keyboard = disk.with_extension("desktop-sdk-window-menu-keyboard.ppm");
+    capture(guest, &keyboard)?;
+    check(
+        &keyboard,
+        &[(
+            (minimize.x as i64, minimize.y as i64 + 3),
+            ACCENT,
+            "the keyboard selection stripe",
+        )],
+    )?;
+    guest.keys(&["end", "home", "ret"])?;
+    model.window_menu_key(enter);
+    wait_after(guest, OPEN, 1, "Desktop: window 3 minimized\r\n")?;
+
+    let (x, y) = center(model.task_button(2));
+    move_to(guest, cursor, (x, y))?;
+    guest.send(b"mouse_button 2\nmouse_button 0\n")?;
+    let (from_x, from_y) = model.cursor();
+    model.pointer(Packet {
+        dx: (x - from_x as i64) as i16,
+        dy: (y - from_y as i64) as i16,
+        buttons: RIGHT,
+    });
+    model.pointer(Packet {
+        dx: 0,
+        dy: 0,
+        buttons: 0,
+    });
+    guest.prompt_text(OPEN, 2)?;
+    let taskbar = disk.with_extension("desktop-sdk-window-menu-taskbar.ppm");
+    capture(guest, &taskbar)?;
+    for (item, label) in [
+        (WindowMenuItem::Restore, b"RESTORE".as_slice()),
+        (WindowMenuItem::Close, b"CLOSE"),
+    ] {
+        let row = model.window_menu_item(item);
+        check_gui_text(
+            &taskbar,
+            (
+                row.x as i64 + 3 * scale,
+                row.y as i64 + (row.height as i64 - 7 * scale) / 2,
+            ),
+            scale,
+            label,
+            [0xff; 3],
+            [0x32, 0x44, 0x58],
+        )?;
+    }
+    let close = model.window_menu_item(WindowMenuItem::Close);
+    click_apps(guest, model, cursor, close)?;
+    wait_for(guest, "Desktop: window 3 closed\r\n")?;
+    let trace = guest.trace()?;
+    if trace
+        .rsplit_once(OPEN)
+        .ok_or("missing taskbar menu")?
+        .1
+        .contains("Desktop: window 3 restored")
+    {
+        return Err("the taskbar menu restored the window before closing it".into());
     }
     Ok(())
 }

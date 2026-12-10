@@ -14,7 +14,7 @@ use crate::{
     desktop_settings::Theme,
     keyboard::{Key, NavigationKey},
     paint::{Canvas, Clip, draw_text},
-    pointer::{LEFT, Packet},
+    pointer::{LEFT, Packet, RIGHT},
     surface::{self, Extent, Frame, Image, PAYLOAD_WORDS, WindowOptions, WindowTitle},
 };
 
@@ -244,6 +244,22 @@ pub enum Target {
     SettingsPanel,
     ChooseTheme(Theme),
     DismissSettings,
+    WindowMenuItem(WindowMenuItem),
+    DismissWindowMenu,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowMenuItem {
+    Restore,
+    Minimize,
+    ToggleSize,
+    Close,
+}
+
+#[derive(Clone, Copy)]
+struct WindowMenu {
+    window: usize,
+    selected: Option<usize>,
 }
 
 /// What a pointer packet did, for diagnostics.
@@ -272,6 +288,10 @@ pub enum Event {
         page: Option<usize>,
     },
     Settings {
+        open: bool,
+    },
+    WindowMenu {
+        window: usize,
         open: bool,
     },
     ChooseTheme(Theme),
@@ -308,6 +328,7 @@ pub struct Desktop {
     launcher_open: bool,
     launcher_selection: Option<Target>,
     settings_open: bool,
+    window_menu: Option<WindowMenu>,
     theme: Theme,
     theme_status: ThemeStatus,
     /// Window indices from back to front. The front window has focus.
@@ -353,6 +374,7 @@ impl Desktop {
             launcher_open: false,
             launcher_selection: None,
             settings_open: false,
+            window_menu: None,
             theme: Theme::default(),
             theme_status: ThemeStatus::default(),
             order: core::array::from_fn(|index| index),
@@ -481,7 +503,11 @@ impl Desktop {
     /// Apply a window shortcut through the same actions as the title bar and taskbar.
     #[inline(never)]
     pub fn window_shortcut(&mut self, key: NavigationKey) -> Update {
-        if self.launcher_open || self.settings_open || self.buttons & LEFT != 0 {
+        if self.launcher_open
+            || self.settings_open
+            || self.window_menu_open()
+            || self.buttons & LEFT != 0
+        {
             return Update::default();
         }
         let target = match key {
@@ -919,6 +945,188 @@ impl Desktop {
         )
     }
 
+    fn task_button_at(&self, x: usize, y: usize) -> Option<usize> {
+        (0..WINDOWS)
+            .find(|&index| self.has_task_button(index) && self.task_button(index).contains(x, y))
+    }
+
+    pub fn window_menu_open(&self) -> bool {
+        self.window_menu.is_some()
+    }
+
+    fn window_menu_items(&self, window: usize) -> &'static [WindowMenuItem] {
+        use WindowMenuItem::*;
+        match self.windows[window].visibility {
+            Visibility::Visible => &[Minimize, ToggleSize, Close],
+            Visibility::Minimized => &[Restore, Close],
+            Visibility::Closed => &[],
+        }
+    }
+
+    fn window_menu_bounds(&self, window: usize) -> Rect {
+        let bar = self.taskbar();
+        let gap = bar.height / 6;
+        let width = (8 * bar.height).min(bar.width - 2 * gap);
+        let height = self.window_menu_items(window).len() * bar.height + 2 * gap;
+        let x = self
+            .task_button(window)
+            .x
+            .clamp(gap, bar.width - width - gap);
+        Rect::new(x, bar.y - height, width, height)
+    }
+
+    fn window_menu_row(&self, window: usize, row: usize) -> Rect {
+        let panel = self.window_menu_bounds(window);
+        let height = self.geometry.title;
+        let gap = height / 6;
+        Rect::new(
+            panel.x + gap,
+            panel.y + gap + row * height,
+            panel.width - 2 * gap,
+            height,
+        )
+    }
+
+    pub fn window_menu_item(&self, item: WindowMenuItem) -> Rect {
+        self.window_menu
+            .and_then(|menu| {
+                self.window_menu_items(menu.window)
+                    .iter()
+                    .position(|&current| current == item)
+                    .map(|row| self.window_menu_row(menu.window, row))
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn dismiss_window_menu(&mut self) -> Update {
+        self.set_window_menu(None)
+    }
+
+    #[inline(never)]
+    fn set_window_menu(&mut self, next: Option<WindowMenu>) -> Update {
+        let previous = core::mem::replace(&mut self.window_menu, next);
+        self.armed = None;
+        let mut damage = self.taskbar();
+        for menu in [previous, next].into_iter().flatten() {
+            damage = damage.union(self.window_menu_bounds(menu.window));
+        }
+        if next.is_some() {
+            if self.launcher_open {
+                damage = damage.union(self.dismiss_launcher().damage);
+            }
+            if self.settings_open {
+                damage = damage.union(self.dismiss_settings().damage);
+            }
+        }
+        Update {
+            damage,
+            event: next.or(previous).map(|menu| Event::WindowMenu {
+                window: menu.window,
+                open: next.is_some(),
+            }),
+        }
+    }
+
+    #[inline(never)]
+    fn right_window_menu(&mut self) -> Option<Update> {
+        let target = self
+            .task_button_at(self.cursor.0, self.cursor.1)
+            .filter(|&index| !self.closed(index));
+        if target.is_none() && self.window_menu.is_none() {
+            return None;
+        }
+        let next =
+            target.filter(|&window| self.window_menu.is_none_or(|menu| menu.window != window));
+        Some(self.set_window_menu(next.map(|window| WindowMenu {
+            window,
+            selected: None,
+        })))
+    }
+
+    /// Handle Alt+Space and the navigation keys owned by the open window menu.
+    #[inline(never)]
+    pub fn window_menu_key(&mut self, key: Key) -> Update {
+        if self.buttons & LEFT != 0 {
+            return Update::default();
+        }
+        if key == Key::Navigation(NavigationKey::WindowMenu) {
+            if self.window_menu_open() {
+                return self.dismiss_window_menu();
+            }
+            if !self.launcher_open
+                && !self.settings_open
+                && let Some(window) = self.focus()
+            {
+                return self.set_window_menu(Some(WindowMenu {
+                    window,
+                    selected: Some(0),
+                }));
+            }
+            return Update::default();
+        }
+        let Some(menu) = self.window_menu else {
+            return Update::default();
+        };
+        let items = self.window_menu_items(menu.window);
+        let count = items.len();
+        let selected = match key {
+            Key::Navigation(NavigationKey::Up) => menu
+                .selected
+                .map_or(count - 1, |row| (row + count - 1) % count),
+            Key::Navigation(NavigationKey::Down) => {
+                menu.selected.map_or(0, |row| (row + 1) % count)
+            }
+            Key::Navigation(NavigationKey::Home) => 0,
+            Key::Navigation(NavigationKey::End) => count - 1,
+            Key::Byte(b'\r') => {
+                return menu
+                    .selected
+                    .and_then(|row| items.get(row))
+                    .map_or_else(Update::default, |&item| {
+                        self.activate_window_menu_item(item)
+                    });
+            }
+            _ => return Update::default(),
+        };
+        self.window_menu = Some(WindowMenu {
+            selected: Some(selected),
+            ..menu
+        });
+        Update {
+            damage: self.window_menu_bounds(menu.window),
+            event: None,
+        }
+    }
+
+    #[inline(never)]
+    fn activate_window_menu_item(&mut self, item: WindowMenuItem) -> Update {
+        use WindowMenuItem::*;
+        let Some(menu) = self.window_menu else {
+            return Update::default();
+        };
+        let menu_damage = self.dismiss_window_menu().damage;
+        let target = match item {
+            Restore => Target::Taskbar(menu.window),
+            Minimize => Target::Control(menu.window, Control::Minimize),
+            ToggleSize => Target::Control(menu.window, Control::Maximize),
+            Close => Target::Control(menu.window, Control::Close),
+        };
+        let mut update = self.click_window(target).unwrap_or_default();
+        update.damage = update.damage.union(menu_damage);
+        update
+    }
+
+    #[inline(never)]
+    fn hit_window_menu(&self, menu: WindowMenu, x: usize, y: usize) -> Target {
+        self.window_menu_items(menu.window)
+            .iter()
+            .enumerate()
+            .find(|&(row, _)| self.window_menu_row(menu.window, row).contains(x, y))
+            .map_or(Target::DismissWindowMenu, |(_, &item)| {
+                Target::WindowMenuItem(item)
+            })
+    }
+
     pub fn cursor_box(&self) -> Rect {
         let (width, height) = self.geometry.cursor;
         Rect::new(self.cursor.0, self.cursor.1, width, height)
@@ -944,6 +1152,9 @@ impl Desktop {
 
     /// The front-most window under a point.
     pub fn hit(&self, x: usize, y: usize) -> Target {
+        if let Some(menu) = self.window_menu {
+            return self.hit_window_menu(menu, x, y);
+        }
         if self.launcher_button().contains(x, y) {
             return Target::Launcher;
         }
@@ -972,10 +1183,8 @@ impl Desktop {
                 .map_or(Target::SettingsPanel, Target::ChooseTheme);
         }
         if self.taskbar().contains(x, y) {
-            return (0..WINDOWS)
-                .find(|&index| {
-                    self.has_task_button(index) && self.task_button(index).contains(x, y)
-                })
+            return self
+                .task_button_at(x, y)
                 .map_or(Target::Desktop, Target::Taskbar);
         }
         for index in self.order().rev() {
@@ -1031,7 +1240,21 @@ impl Desktop {
         let (x, y) = self.cursor;
         let pressed = packet.buttons & LEFT != 0 && self.buttons & LEFT == 0;
         let released = packet.buttons & LEFT == 0 && self.buttons & LEFT != 0;
+        let right_pressed = packet.buttons & RIGHT != 0
+            && self.buttons & RIGHT == 0
+            && (packet.buttons | self.buttons) & LEFT == 0;
         self.buttons = packet.buttons;
+        if right_pressed && let Some(mut update) = self.right_window_menu() {
+            update.damage = update.damage.union(damage);
+            return update;
+        }
+        if let Some(menu) = &mut self.window_menu
+            && (pressed || (before.x, before.y) != self.cursor)
+            && menu.selected.take().is_some()
+        {
+            let window = menu.window;
+            damage = damage.union(self.window_menu_bounds(window));
+        }
         if self.launcher_selection.is_some() && (pressed || (before.x, before.y) != self.cursor) {
             damage = damage.union(self.select_launcher(None));
         }
@@ -1058,6 +1281,9 @@ impl Desktop {
                     }
                     Target::Settings => damage = damage.union(self.settings_button()),
                     Target::ChooseTheme(theme) => damage = damage.union(self.theme_choice(theme)),
+                    Target::WindowMenuItem(item) => {
+                        damage = damage.union(self.window_menu_item(item))
+                    }
                     _ => {}
                 }
             }
@@ -1076,6 +1302,8 @@ impl Desktop {
                     | Target::Settings
                     | Target::ChooseTheme(_)
                     | Target::DismissSettings
+                    | Target::WindowMenuItem(_)
+                    | Target::DismissWindowMenu
             ) {
                 self.armed = Some(target);
             }
@@ -1290,6 +1518,9 @@ impl Desktop {
     /// Remove a window after its client exits or when forcing it to close.
     pub fn close_window(&mut self, index: usize) -> Rect {
         let mut damage = self.windows[index].frame;
+        if self.window_menu.is_some_and(|menu| menu.window == index) {
+            damage = damage.union(self.dismiss_window_menu().damage);
+        }
         if self.drag.is_some_and(|drag| drag.window == index) {
             damage = damage.union(self.snap_preview().unwrap_or_default());
             self.drag = None;
@@ -1354,6 +1585,8 @@ impl Desktop {
                 return Some(update);
             }
             Target::DismissSettings => return Some(self.dismiss_settings()),
+            Target::WindowMenuItem(item) => return Some(self.activate_window_menu_item(item)),
+            Target::DismissWindowMenu => return Some(self.dismiss_window_menu()),
             Target::ChooseTheme(theme) => {
                 return Some(Update {
                     damage: self.theme_choice(theme),
@@ -1362,6 +1595,10 @@ impl Desktop {
             }
             _ => {}
         }
+        self.click_window(target)
+    }
+
+    fn click_window(&mut self, target: Target) -> Option<Update> {
         let (index, action, damage) = match target {
             Target::Control(index, Control::Minimize) => {
                 let window = &mut self.windows[index];
@@ -1732,6 +1969,14 @@ pub fn render_with(
     if desktop.settings_open() && !desktop.settings_bounds().intersect(area).is_empty() {
         render_settings(&mut canvas, desktop, scale);
     }
+    if let Some(menu) = desktop.window_menu
+        && !desktop
+            .window_menu_bounds(menu.window)
+            .intersect(area)
+            .is_empty()
+    {
+        render_window_menu(&mut canvas, desktop, menu, scale);
+    }
     let (x, y) = desktop.cursor();
     for (row, cells) in CURSOR.iter().enumerate() {
         for (column, cell) in cells.iter().enumerate() {
@@ -1990,6 +2235,43 @@ fn draw_button_label(
         color,
         &label[..label.len().min(columns)],
     );
+}
+
+#[inline(never)]
+fn render_window_menu(canvas: &mut impl Canvas, desktop: &Desktop, menu: WindowMenu, scale: usize) {
+    use WindowMenuItem::*;
+    let panel = desktop.window_menu_bounds(menu.window);
+    canvas.fill_rect(panel.x, panel.y, panel.width, panel.height, colors::BORDER);
+    let hover = desktop.hit_window_menu(menu, desktop.cursor.0, desktop.cursor.1);
+    for (index, &item) in desktop.window_menu_items(menu.window).iter().enumerate() {
+        let bounds = desktop.window_menu_row(menu.window, index);
+        let selected = menu.selected == Some(index);
+        let target = Target::WindowMenuItem(item);
+        let fill = if selected {
+            0x2b_53_59
+        } else if menu.selected.is_none() && hover == target {
+            if desktop.armed == Some(target) {
+                0x22_5b_58
+            } else {
+                0x50_69_7f
+            }
+        } else {
+            0x32_44_58
+        };
+        let label: &[u8] = match item {
+            Restore => b"RESTORE",
+            Minimize => b"MINIMIZE",
+            ToggleSize if desktop.windows[menu.window].restore.is_some() => b"RESTORE SIZE",
+            ToggleSize => b"MAXIMIZE",
+            Close if desktop.closing(menu.window) => b"FORCE CLOSE",
+            Close => b"CLOSE",
+        };
+        canvas.fill_rect(bounds.x, bounds.y, bounds.width, bounds.height, fill);
+        if selected {
+            canvas.fill_rect(bounds.x, bounds.y, scale, bounds.height, colors::FOCUSED);
+        }
+        draw_button_label(canvas, bounds, scale, colors::CURSOR, label);
+    }
 }
 
 #[inline(never)]

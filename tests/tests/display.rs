@@ -54,12 +54,13 @@ fn navigation_has_a_separate_register_kind_from_text() {
         NextWindow,
         PreviousWindow,
         CloseWindow,
+        WindowMenu,
     ] {
         let event = InputEvent::Navigation(key);
         assert_eq!(event.encode(), 3 << 56 | u64::from(key as u8));
         assert_eq!(InputEvent::decode(event.encode()), Some(event));
     }
-    for word in [3 << 56, 3 << 56 | 12, 3 << 56 | 0x101] {
+    for word in [3 << 56, 3 << 56 | 13, 3 << 56 | 0x101] {
         assert_eq!(InputEvent::decode(word), None);
     }
 }

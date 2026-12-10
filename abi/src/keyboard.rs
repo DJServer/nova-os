@@ -23,6 +23,7 @@ pub enum NavigationKey {
     NextWindow = 9,
     PreviousWindow = 10,
     CloseWindow = 11,
+    WindowMenu = 12,
 }
 
 impl NavigationKey {
@@ -39,6 +40,7 @@ impl NavigationKey {
             9 => Some(Self::NextWindow),
             10 => Some(Self::PreviousWindow),
             11 => Some(Self::CloseWindow),
+            12 => Some(Self::WindowMenu),
             _ => None,
         }
     }
@@ -47,7 +49,11 @@ impl NavigationKey {
     pub const fn compositor_only(self) -> bool {
         matches!(
             self,
-            Self::Menu | Self::NextWindow | Self::PreviousWindow | Self::CloseWindow
+            Self::Menu
+                | Self::NextWindow
+                | Self::PreviousWindow
+                | Self::CloseWindow
+                | Self::WindowMenu
         )
     }
 }
@@ -64,6 +70,7 @@ pub struct Keyboard {
     menu_down: bool,
     tab_down: bool,
     f4_down: bool,
+    space_down: bool,
     extended: bool,
     pause_remaining: u8,
 }
@@ -136,6 +143,14 @@ impl Keyboard {
                 }
             }
             0x01 if down => return Some(Key::Escape),
+            0x39 => {
+                let first = !core::mem::replace(&mut self.space_down, down) && down;
+                return if self.left_alt || self.right_alt {
+                    first.then_some(Key::Navigation(NavigationKey::WindowMenu))
+                } else {
+                    down.then_some(Key::Byte(b' '))
+                };
+            }
             _ if down => {
                 let shifted = self.left_shift || self.right_shift;
                 let (plain, upper) = keys(code)?;
@@ -164,7 +179,6 @@ fn keys(code: u8) -> Option<(u8, u8)> {
         0x2b..=0x35 => (usize::from(code - 0x2b), b"\\zxcvbnm,./", b"|ZXCVBNM<>?"),
         0x0e => return Some((8, 8)),
         0x1c => return Some((b'\r', b'\r')),
-        0x39 => return Some((b' ', b' ')),
         _ => return None,
     };
     Some((plain[index], shifted[index]))

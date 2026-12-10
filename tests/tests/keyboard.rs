@@ -123,3 +123,20 @@ fn alt_window_shortcuts_track_both_modifiers_and_ignore_key_repeat() {
         ]
     );
 }
+
+#[test]
+fn alt_space_opens_the_window_menu_and_plain_space_still_repeats() {
+    let mut keyboard = Keyboard::default();
+    let keys: Vec<_> = [0x38, 0x39, 0x39, 0xb9, 0xb8, 0x39, 0x39, 0xb9]
+        .into_iter()
+        .filter_map(|scan| keyboard.decode(scan))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            Key::Navigation(NavigationKey::WindowMenu),
+            Key::Byte(b' '),
+            Key::Byte(b' ')
+        ]
+    );
+}

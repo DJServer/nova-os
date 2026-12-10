@@ -345,6 +345,10 @@ fn run_server(session: &mut Session) -> u64 {
     }
     loop {
         let (update, key) = match display::read_input() {
+            Some(InputEvent::Key(ESCAPE)) if model.window_menu_open() => {
+                previous = model.focus();
+                (model.dismiss_window_menu(), false)
+            }
             Some(InputEvent::Key(ESCAPE)) if model.launcher_open() => {
                 previous = model.focus();
                 (model.dismiss_launcher(), false)
@@ -354,6 +358,19 @@ fn run_server(session: &mut Session) -> u64 {
                 (model.dismiss_settings(), false)
             }
             Some(InputEvent::Key(ESCAPE)) => break,
+            Some(InputEvent::Navigation(key))
+                if model.window_menu_open()
+                    || (key == NavigationKey::WindowMenu
+                        && !model.launcher_open()
+                        && !model.settings_open()) =>
+            {
+                previous = model.focus();
+                (model.window_menu_key(Key::Navigation(key)), false)
+            }
+            Some(InputEvent::Key(byte)) if model.window_menu_open() => {
+                previous = model.focus();
+                (model.window_menu_key(Key::Byte(byte)), false)
+            }
             Some(InputEvent::Navigation(key))
                 if key == NavigationKey::Menu || model.launcher_open() =>
             {
@@ -1012,6 +1029,10 @@ fn report(model: &Desktop, event: Event) {
         Event::Settings { open } => {
             let state = if open { "opened" } else { "dismissed" };
             writeln!(Console, "Desktop: settings {state}")
+        }
+        Event::WindowMenu { window, open } => {
+            let state = if open { "opened" } else { "dismissed" };
+            writeln!(Console, "Desktop: window {} menu {state}", window + 1)
         }
         Event::ChooseTheme(_) => return report_theme(model),
         Event::Window { window, action } => {
