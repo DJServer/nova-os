@@ -23,6 +23,19 @@ A sector map starts with `NOVA-VMP` and its 64-bit inode identity. Byte 16 is th
 
 The running kernel caches up to 128 logical sectors of the selected extent. Each successful write updates the corresponding cache line after the device acknowledges its flush. A block error invalidates all entries, allowing the next open to read the latest durable generation from the device. Discovery reads the media directly, and the independent legacy disk bypasses this cache. [ADR 0071](../adr/0071-block-cache.md) defines ownership and error ordering.
 
+## Version 2
+
+Volume format version 2 ([ADR 0126](../adr/0126-volume-format-v2.md)) is a library, `nova_abi::storage::v2`, that the kernel and tools do not mount yet. It uses 4 KiB blocks with 64-bit addresses, up to 64 TiB per volume and files of up to 2^62 bytes.
+
+| Block | Layout |
+| --- | --- |
+| 0 | Header sealed with CRC-32C at bytes 4092–4095. Bytes 0–7 are `NOVA-V02`, then the version 2, the volume's blocks, the blocks R per bitmap region and the block size 4096, as 64-bit integers. |
+| 1 and 2 | Superblocks: `NOVA-VS2`, generation, root, height (byte 24), next identity, used blocks, inodes, allocation hint, the volume's blocks, the count of changed bitmap blocks (bytes 72–73) and their indexes from byte 80. |
+| 3 to 3 + 2R − 1 | Two bitmap regions, one per superblock slot. Each block has 4080 bytes of bits for 32,640 data blocks, its index at bytes 4080–4087 and its seal. |
+| 3 + 2R onward | Tree nodes and file data. |
+
+A tree node starts with `N2`, its level, its item count and the generation that wrote it, and is sealed. A leaf's items are 17-byte keys (identity, kind, offset) with the offset and length of a value of up to 256 bytes packed from the block's end. An internal node holds up to 163 keys with 64-bit child addresses. Items are inodes (kind 1), directory entries (2) keyed by a 56-bit name hash, file chunks (3) of up to 16 blocks as extents with a CRC-32C per block, owners' quota records (4) and orphans (5). A transaction writes only free blocks, then its changed bitmap blocks to the alternate region, then the alternate superblock, which it zeroed when it began. `v2::migrate` copies a version-1 volume into a new version-2 volume, owned by the system.
+
 ## Package state
 
 `/data/system/sources` holds immutable packages and raw executables. New staging accepts an existing name only for identical bytes, or to resume an empty file left by a failed stage. `/data/system/registry` holds two independent 2048-byte records. Each begins with `NOVA-VPK`, a 64-bit generation and a one-byte entry count. From byte 24, each entry uses the 60-byte legacy registration followed by its 55-byte dependency record. The final four bytes seal the preceding bytes. One update publishes a single record with up to 16 registered packages. It makes all changed entries visible together. A corrupted or incomplete record falls back to the other complete generation. The registry reads as empty only while both records are blank. If no recorded generation survives validation, the service reports the volume invalid instead of treating every package as uninstalled. Every referenced binary must match the registry length and checksum. An ordinary application can read system paths. Only the package service and offline tools have write access to those paths.

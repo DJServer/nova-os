@@ -11,6 +11,14 @@ license = "Apache-2.0"
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
 
+# Host tests drive volume formats over many thousands of blocks; the ABI
+# crate is optimized in test builds, with overflow checks kept.
+[profile.dev.package.nova-abi]
+opt-level = 2
+
+[profile.dev.package.nova-tests]
+opt-level = 2
+
 [profile.release]
 panic = "abort"
 codegen-units = 1

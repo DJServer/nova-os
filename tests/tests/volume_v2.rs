@@ -1,0 +1,748 @@
+//! Volume format version 2 (ADR 0126).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use nova_abi::storage::{
+    SECTOR_BYTES, Sector,
+    block::{BlockDevice, Error as BlockError},
+    data,
+    v2::{
+        BLOCK_BYTES, Block, CHUNK_BYTES, Error, Kind, MAX_WRITE, MigrateError, Quota, SYSTEM_OWNER,
+        Sectors, Store, Use, Volume, migrate,
+    },
+};
+
+/// Run `body` on a thread with room for volumes, which keep their buffers
+/// inline.
+fn big_stack(body: fn()) {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(body)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A store in memory that can fail at a chosen write, tearing it: only the
+/// first `torn` sectors of the failing block reach the medium.
+#[derive(Clone)]
+struct Memory {
+    blocks: Vec<Block>,
+    writes: u64,
+    fail_at: Option<u64>,
+    torn: usize,
+}
+
+impl Memory {
+    fn new(blocks: usize) -> Self {
+        Self {
+            blocks: vec![[0; BLOCK_BYTES]; blocks],
+            writes: 0,
+            fail_at: None,
+            torn: 0,
+        }
+    }
+}
+
+impl Store for &mut Memory {
+    fn blocks(&self) -> u64 {
+        self.blocks.len() as u64
+    }
+
+    fn read(&mut self, block: u64, output: &mut Block) -> Result<(), BlockError> {
+        *output = *self.blocks.get(block as usize).ok_or(BlockError::Device)?;
+        Ok(())
+    }
+
+    fn write(&mut self, block: u64, input: &Block) -> Result<(), BlockError> {
+        let target = self
+            .blocks
+            .get_mut(block as usize)
+            .ok_or(BlockError::Device)?;
+        if self.fail_at.is_some_and(|fail| self.writes >= fail) {
+            if self.fail_at == Some(self.writes) {
+                let torn = self.torn * SECTOR_BYTES;
+                target[..torn].copy_from_slice(&input[..torn]);
+            }
+            self.writes += 1;
+            return Err(BlockError::Device);
+        }
+        *target = *input;
+        self.writes += 1;
+        Ok(())
+    }
+}
+
+/// A sparse store: blocks never written read as zeros.
+struct Sparse {
+    blocks: u64,
+    written: HashMap<u64, Box<Block>>,
+}
+
+impl Store for &mut Sparse {
+    fn blocks(&self) -> u64 {
+        self.blocks
+    }
+
+    fn read(&mut self, block: u64, output: &mut Block) -> Result<(), BlockError> {
+        if block >= self.blocks {
+            return Err(BlockError::Device);
+        }
+        *output = self
+            .written
+            .get(&block)
+            .map_or([0; BLOCK_BYTES], |block| **block);
+        Ok(())
+    }
+
+    fn write(&mut self, block: u64, input: &Block) -> Result<(), BlockError> {
+        if block >= self.blocks {
+            return Err(BlockError::Device);
+        }
+        if *input == [0; BLOCK_BYTES] {
+            self.written.remove(&block);
+        } else {
+            self.written.insert(block, Box::new(*input));
+        }
+        Ok(())
+    }
+}
+
+/// Check the volume and that no block is referenced twice and every
+/// referenced block is marked used.
+fn check<S: Store>(volume: &mut Volume<S>) -> nova_abi::storage::v2::Stats {
+    let mut seen = HashSet::new();
+    let mut duplicate = None;
+    let stats = volume
+        .check(|block, _| {
+            if !seen.insert(block) {
+                duplicate = Some(block);
+            }
+        })
+        .expect("the volume checks");
+    assert_eq!(duplicate, None, "a block is referenced twice");
+    for &block in &seen {
+        assert!(
+            volume.is_used(block).unwrap(),
+            "block {block} is not marked"
+        );
+    }
+    stats
+}
+
+/// Every path below the root with its kind and contents.
+fn tree<S: Store>(volume: &mut Volume<S>) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![(0_u64, String::new())];
+    while let Some((directory, prefix)) = pending.pop() {
+        let mut cursor = None;
+        let mut name = [0; 64];
+        while let Some((next, child, length)) = volume.next(directory, cursor, &mut name).unwrap() {
+            cursor = Some(next);
+            let path = format!("{prefix}/{}", std::str::from_utf8(&name[..length]).unwrap());
+            let node = volume.node(child).unwrap();
+            match node.kind {
+                Kind::Directory => {
+                    found.insert(path.clone(), None);
+                    pending.push((child, path));
+                }
+                Kind::File => {
+                    let mut bytes = vec![0; node.len as usize];
+                    assert_eq!(volume.read_at(child, 0, &mut bytes).unwrap(), bytes.len());
+                    found.insert(path, Some(bytes));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn pattern(seed: u64, length: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+#[test]
+fn files_and_directories_round_trip() {
+    big_stack(files_and_directories_round_trip_body);
+}
+
+fn files_and_directories_round_trip_body() {
+    let mut memory = Memory::new(2048);
+    let mut volume = Volume::format(&mut memory).unwrap();
+    assert_eq!(volume.generation(), 1);
+    let docs = volume
+        .create(0, "docs", Kind::Directory, SYSTEM_OWNER)
+        .unwrap();
+    let file = volume.create(docs, "a.txt", Kind::File, 7).unwrap();
+    assert_eq!(
+        volume.create(docs, "a.txt", Kind::File, 7),
+        Err(Error::Exists)
+    );
+    assert_eq!(
+        volume.create(0, "bad/name", Kind::File, 7),
+        Err(Error::InvalidName)
+    );
+    assert_eq!(
+        volume.create(file, "x", Kind::File, 7),
+        Err(Error::NotDirectory)
+    );
+    // Writes extend without gaps, across chunk boundaries, and overwrite.
+    let first = pattern(1, 100_000);
+    let mut written = 0;
+    while written < first.len() {
+        let piece = (first.len() - written).min(MAX_WRITE);
+        assert_eq!(
+            volume.write_at(file, written as u64, &first[written..written + piece]),
+            Ok(piece)
+        );
+        written += piece;
+    }
+    assert_eq!(
+        volume.write_at(file, 100_001, b"x"),
+        Err(Error::InvalidOffset)
+    );
+    assert_eq!(
+        volume.write_at(file, 0, &vec![0; MAX_WRITE + 1]),
+        Err(Error::TooLong)
+    );
+    let patch = pattern(2, 9000);
+    volume.write_at(file, 60_000, &patch).unwrap();
+    let mut expected = first.clone();
+    expected[60_000..69_000].copy_from_slice(&patch);
+    let mut read = vec![0; 120_000];
+    assert_eq!(volume.read_at(file, 0, &mut read), Ok(100_000));
+    assert_eq!(&read[..100_000], &expected[..]);
+    let mut middle = [0; 10];
+    assert_eq!(volume.read_at(file, 65_530, &mut middle), Ok(10));
+    assert_eq!(&middle, &expected[65_530..65_540]);
+    let node = volume.lookup(["docs", "a.txt"]).unwrap();
+    assert_eq!(
+        (node.id, node.kind, node.len, node.owner),
+        (file, Kind::File, 100_000, 7)
+    );
+    assert_eq!(node.charged, 25);
+    assert_eq!(volume.quota(7).unwrap().used, 25);
+    // Rename within and across directories, never below itself.
+    let other = volume
+        .create(0, "other", Kind::Directory, SYSTEM_OWNER)
+        .unwrap();
+    volume.rename(file, other, "b.txt").unwrap();
+    assert_eq!(volume.lookup(["docs", "a.txt"]), Err(Error::NotFound));
+    assert_eq!(volume.lookup(["other", "b.txt"]).unwrap().id, file);
+    let inner = volume
+        .create(docs, "inner", Kind::Directory, SYSTEM_OWNER)
+        .unwrap();
+    assert_eq!(volume.rename(docs, inner, "loop"), Err(Error::InvalidName));
+    assert_eq!(volume.remove(other), Err(Error::NotEmpty));
+    check(&mut volume);
+    // Reopen and find the same tree.
+    let before = tree(&mut volume);
+    volume.into_store();
+    let mut volume = Volume::open(&mut memory).unwrap();
+    assert_eq!(tree(&mut volume), before);
+    let free = volume.free_blocks();
+    volume.remove(file).unwrap();
+    assert_eq!(volume.quota(7).unwrap(), Quota::default());
+    assert!(volume.free_blocks() >= free + 25);
+    volume.remove(other).unwrap();
+    volume.set_quota(9, 100, 200).unwrap();
+    assert_eq!(
+        volume.quota(9).unwrap(),
+        Quota {
+            guarantee: 100,
+            limit: 200,
+            used: 0
+        }
+    );
+    let stats = check(&mut volume);
+    assert_eq!((stats.files, stats.directories, stats.orphans), (0, 3, 0));
+}
+
+/// A tiny deterministic generator for the model test.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % bound
+    }
+}
+
+#[test]
+fn random_operations_match_a_model() {
+    big_stack(random_operations_match_a_model_body);
+}
+
+fn random_operations_match_a_model_body() {
+    let mut memory = Memory::new(4096);
+    let mut volume = Volume::format(&mut memory).unwrap();
+    let mut random = Random(0x1234_5678_9abc_def1);
+    // The model: file name to contents, in one directory and a subdirectory.
+    let sub = volume
+        .create(0, "sub", Kind::Directory, SYSTEM_OWNER)
+        .unwrap();
+    let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut ids: HashMap<String, u64> = HashMap::new();
+    for step in 0..1500 {
+        let name = format!("f{}", random.next(40));
+        let parent = if name.len() % 2 == 0 { 0 } else { sub };
+        let path = if parent == 0 {
+            format!("/{name}")
+        } else {
+            format!("/sub/{name}")
+        };
+        match random.next(4) {
+            0 if !model.contains_key(&path) => {
+                let id = volume.create(parent, &name, Kind::File, step % 3).unwrap();
+                model.insert(path.clone(), Vec::new());
+                ids.insert(path, id);
+            }
+            1 | 2 if model.contains_key(&path) => {
+                let contents = model.get_mut(&path).unwrap();
+                let offset = random.next(contents.len() as u64 + 1) as usize;
+                let length = random.next(20_000) as usize + 1;
+                let bytes = pattern(step, length);
+                volume.write_at(ids[&path], offset as u64, &bytes).unwrap();
+                if contents.len() < offset + length {
+                    contents.resize(offset + length, 0);
+                }
+                contents[offset..offset + length].copy_from_slice(&bytes);
+            }
+            3 if model.contains_key(&path) => {
+                volume.remove(ids[&path]).unwrap();
+                model.remove(&path);
+                ids.remove(&path);
+            }
+            _ => {}
+        }
+        if step % 250 == 0 {
+            check(&mut volume);
+        }
+    }
+    let mut expected: BTreeMap<String, Option<Vec<u8>>> = model
+        .into_iter()
+        .map(|(path, bytes)| (path, Some(bytes)))
+        .collect();
+    expected.insert("/sub".into(), None);
+    assert_eq!(tree(&mut volume), expected);
+    check(&mut volume);
+    volume.into_store();
+    let mut volume = Volume::open(&mut memory).unwrap();
+    assert_eq!(tree(&mut volume), expected);
+}
+
+/// The operations of the crash test, each one transaction or a removal.
+/// Identities start at one after the root.
+fn crash_workload<S: Store>(volume: &mut Volume<S>, step: usize) -> Result<(), Error> {
+    match step {
+        0 => volume.create(0, "dir", Kind::Directory, 1).map(drop),
+        1 => volume.create(1, "a", Kind::File, 1).map(drop),
+        2 => volume.write_at(2, 0, &pattern(1, MAX_WRITE)).map(drop),
+        3 => volume
+            .write_at(2, MAX_WRITE as u64, &pattern(2, 5000))
+            .map(drop),
+        4 => volume.write_at(2, 1000, &pattern(3, 3000)).map(drop),
+        5 => volume.create(0, "b", Kind::File, 2).map(drop),
+        6 => volume.write_at(3, 0, &pattern(4, 12_345)).map(drop),
+        7 => volume.rename(3, 1, "moved"),
+        8 => volume.remove(2),
+        9 => volume.remove(3),
+        10 => volume.remove(1),
+        _ => unreachable!(),
+    }
+}
+
+const CRASH_STEPS: usize = 11;
+
+fn writes(volume: &Volume<&mut Memory>) -> u64 {
+    volume.store_ref().writes
+}
+
+#[test]
+fn an_interrupted_write_leaves_the_state_before_or_after() {
+    big_stack(an_interrupted_write_leaves_the_state_before_or_after_body);
+}
+
+fn an_interrupted_write_leaves_the_state_before_or_after_body() {
+    // The state after each step, and the writes of the whole workload.
+    let mut clean = Memory::new(1024);
+    let mut volume = Volume::format(&mut clean).unwrap();
+    let start = writes(&volume);
+    let mut states = vec![tree(&mut volume)];
+    for step in 0..CRASH_STEPS {
+        crash_workload(&mut volume, step).unwrap();
+        states.push(tree(&mut volume));
+    }
+    let total = writes(&volume) - start;
+    volume.into_store();
+    let mut tried = 0;
+    for fail in 0..total {
+        for torn in [0, 4] {
+            let mut memory = Memory::new(1024);
+            Volume::format(&mut memory).unwrap().into_store();
+            memory.fail_at = Some(memory.writes + fail);
+            memory.torn = torn;
+            let mut failed = None;
+            {
+                let mut volume = Volume::open(&mut memory).unwrap();
+                for step in 0..CRASH_STEPS {
+                    if crash_workload(&mut volume, step).is_err() {
+                        failed = Some(step);
+                        break;
+                    }
+                }
+            }
+            let step = failed.expect("the injected failure stopped the workload");
+            memory.fail_at = None;
+            let mut volume = Volume::open(&mut memory).unwrap();
+            let state = tree(&mut volume);
+            assert!(
+                state == states[step] || state == states[step + 1],
+                "write {fail} (torn {torn}) in step {step} left another state: {:?}",
+                state.keys().collect::<Vec<_>>()
+            );
+            check(&mut volume);
+            // The volume keeps working and finishes an interrupted removal.
+            let id = volume.create(0, "after", Kind::File, 3).unwrap();
+            volume.write_at(id, 0, b"recovered").unwrap();
+            let stats = check(&mut volume);
+            assert_eq!(stats.orphans, 0);
+            tried += 1;
+        }
+    }
+    assert!(tried >= 200, "only {tried} interruptions were tried");
+}
+
+#[test]
+fn a_volume_fills_its_device_with_many_files_and_empties_again() {
+    big_stack(a_volume_fills_its_device_with_many_files_and_empties_again_body);
+}
+
+fn a_volume_fills_its_device_with_many_files_and_empties_again_body() {
+    let mut memory = Memory::new(8192);
+    let mut volume = Volume::format(&mut memory).unwrap();
+    let empty_free = volume.free_blocks();
+    let mut files = Vec::new();
+    let mut directory = 0;
+    'fill: for group in 0.. {
+        directory = match volume.create(0, &format!("d{group}"), Kind::Directory, 1) {
+            Ok(id) => id,
+            Err(Error::Full) => break,
+            Err(other) => panic!("{other:?}"),
+        };
+        for index in 0..200 {
+            let id = match volume.create(directory, &format!("f{index}"), Kind::File, 1) {
+                Ok(id) => id,
+                Err(Error::Full) => break 'fill,
+                Err(other) => panic!("{other:?}"),
+            };
+            let bytes = pattern(id, 3000);
+            match volume.write_at(id, 0, &bytes) {
+                Ok(_) => files.push((id, bytes)),
+                Err(Error::Full) => {
+                    files.push((id, Vec::new()));
+                    break 'fill;
+                }
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+    }
+    let _ = directory;
+    // Only the reserve for removals remains.
+    assert!(volume.free_blocks() <= 2 * nova_abi::storage::v2::RESERVED_BLOCKS);
+    assert!(files.len() > 6000, "only {} files fit", files.len());
+    let stats = check(&mut volume);
+    assert_eq!(stats.files as usize, files.len());
+    for (id, bytes) in &files {
+        let mut read = vec![0; bytes.len()];
+        assert_eq!(volume.read_at(*id, 0, &mut read).unwrap(), bytes.len());
+        assert_eq!(&read, bytes);
+    }
+    // A full volume still removes everything.
+    for (id, _) in &files {
+        volume.remove(*id).unwrap();
+    }
+    let mut name = [0; 64];
+    while let Some((_, child, _)) = volume.next(0, None, &mut name).unwrap() {
+        volume.remove(child).unwrap();
+    }
+    assert_eq!(volume.free_blocks(), empty_free);
+    assert_eq!(volume.quota(1).unwrap(), Quota::default());
+    let stats = check(&mut volume);
+    assert_eq!((stats.files, stats.directories), (0, 1));
+}
+
+#[test]
+fn a_64_tib_volume_uses_its_last_blocks() {
+    big_stack(a_64_tib_volume_uses_its_last_blocks_body);
+}
+
+fn a_64_tib_volume_uses_its_last_blocks_body() {
+    // 64 TiB of 4 KiB blocks, the ceiling of ADR 0098.
+    let mut sparse = Sparse {
+        blocks: 1 << 34,
+        written: HashMap::new(),
+    };
+    let mut volume = Volume::format(&mut sparse).unwrap();
+    let file = volume.create(0, "far", Kind::File, 5).unwrap();
+    // The last data blocks of the volume.
+    volume.set_allocation_hint((1 << 34) - 1000);
+    let bytes = pattern(9, 3 * CHUNK_BYTES as usize / 2);
+    volume.write_at(file, 0, &bytes[..MAX_WRITE]).unwrap();
+    volume
+        .write_at(file, MAX_WRITE as u64, &bytes[MAX_WRITE..])
+        .unwrap();
+    let mut data = Vec::new();
+    volume
+        .check(|block, kind| {
+            if kind == Use::Data {
+                data.push(block);
+            }
+        })
+        .unwrap();
+    assert_eq!(data.len(), 24);
+    assert!(data.iter().all(|&block| block >= (1 << 34) - 32_640));
+    volume.into_store();
+    let mut volume = Volume::open(&mut sparse).unwrap();
+    let mut read = vec![0; bytes.len()];
+    assert_eq!(volume.read_at(file, 0, &mut read).unwrap(), bytes.len());
+    assert_eq!(read, bytes);
+}
+
+#[test]
+fn a_large_removal_takes_several_transactions_and_survives_an_interruption() {
+    big_stack(a_large_removal_takes_several_transactions_and_survives_an_interruption_body);
+}
+
+fn a_large_removal_takes_several_transactions_and_survives_an_interruption_body() {
+    let mut sparse = Sparse {
+        blocks: 48 * 32_640 + 100_000,
+        written: HashMap::new(),
+    };
+    let mut volume = Volume::format(&mut sparse).unwrap();
+    let file = volume.create(0, "spread", Kind::File, 4).unwrap();
+    // Each chunk in a bitmap block of its own.
+    let data_start = volume_data_start(&mut volume);
+    for chunk in 0..40_u64 {
+        volume.set_allocation_hint(data_start + chunk * 32_640);
+        volume
+            .write_at(file, chunk * CHUNK_BYTES, &pattern(chunk, MAX_WRITE))
+            .unwrap();
+    }
+    assert_eq!(volume.quota(4).unwrap().used, 640);
+    let before = volume.generation();
+    volume.remove(file).unwrap();
+    // The name went in one transaction and the data in at least two more.
+    assert!(volume.generation() >= before + 3);
+    assert_eq!(volume.quota(4).unwrap(), Quota::default());
+    let stats = check(&mut volume);
+    assert_eq!((stats.files, stats.orphans), (0, 0));
+}
+
+fn volume_data_start<S: Store>(volume: &mut Volume<S>) -> u64 {
+    // The first data block follows the regions; the root leaf is there.
+    let mut first = u64::MAX;
+    volume.check(|block, _| first = first.min(block)).unwrap();
+    first
+}
+
+#[test]
+fn an_orphan_left_by_an_interruption_is_reaped() {
+    big_stack(an_orphan_left_by_an_interruption_is_reaped_body);
+}
+
+fn an_orphan_left_by_an_interruption_is_reaped_body() {
+    let mut memory = Memory::new(1024);
+    let mut volume = Volume::format(&mut memory).unwrap();
+    let file = volume.create(0, "big", Kind::File, 6).unwrap();
+    volume.write_at(file, 0, &pattern(1, MAX_WRITE)).unwrap();
+    volume.into_store();
+    // Fail each write of the removal in turn until one leaves the name
+    // gone and the data not yet freed.
+    let mut found = false;
+    for fail in 0..200 {
+        let mut copy = memory.clone();
+        copy.fail_at = Some(copy.writes + fail);
+        if Volume::open(&mut copy).unwrap().remove(file).is_ok() {
+            break;
+        }
+        copy.fail_at = None;
+        let mut volume = Volume::open(&mut copy).unwrap();
+        if volume.lookup(["big"]) == Err(Error::NotFound) && check(&mut volume).orphans == 1 {
+            assert_eq!(volume.quota(6).unwrap().used, 16);
+            volume.create(0, "next", Kind::File, 6).unwrap();
+            assert_eq!(check(&mut volume).orphans, 0);
+            assert_eq!(volume.quota(6).unwrap(), Quota::default());
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "no interruption left an orphan");
+}
+
+/// A version-1 disk in memory.
+struct Sectors1 {
+    sectors: Vec<Sector>,
+}
+
+impl BlockDevice for &mut Sectors1 {
+    fn read(&mut self, sector: u32) -> Result<Sector, BlockError> {
+        self.sectors
+            .get(sector as usize)
+            .copied()
+            .ok_or(BlockError::Device)
+    }
+
+    fn write(&mut self, sector: u32, input: &Sector) -> Result<(), BlockError> {
+        *self
+            .sectors
+            .get_mut(sector as usize)
+            .ok_or(BlockError::Device)? = *input;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_version_one_volume_migrates() {
+    big_stack(a_version_one_volume_migrates_body);
+}
+
+fn a_version_one_volume_migrates_body() {
+    let mut old = Sectors1 {
+        sectors: vec![[0; SECTOR_BYTES]; data::IMAGE_BYTES as usize / SECTOR_BYTES],
+    };
+    let mut expected = BTreeMap::new();
+    {
+        let mut from = data::Volume::format(&mut old).unwrap();
+        let system = from.create(0, "system", data::Kind::Directory).unwrap();
+        let sources = from
+            .create(system, "sources", data::Kind::Directory)
+            .unwrap();
+        let note = from.create(0, "note.txt", data::Kind::File).unwrap();
+        from.write_at(note, 0, b"hello").unwrap();
+        let package = from.create(sources, "pkg.bin", data::Kind::File).unwrap();
+        let bytes = pattern(5, 40_000);
+        for (index, piece) in bytes.chunks(4000).enumerate() {
+            from.write_at(package, (index * 4000) as u64, piece)
+                .unwrap();
+        }
+        from.create(0, "empty", data::Kind::Directory).unwrap();
+        expected.insert("/system".to_string(), None);
+        expected.insert("/system/sources".to_string(), None);
+        expected.insert("/note.txt".to_string(), Some(b"hello".to_vec()));
+        expected.insert("/system/sources/pkg.bin".to_string(), Some(bytes));
+        expected.insert("/empty".to_string(), None);
+    }
+    let mut from = data::Volume::open(&mut old).unwrap();
+    let mut memory = Memory::new(2048);
+    let mut to = Volume::format(&mut memory).unwrap();
+    assert_eq!(migrate(&mut from, &mut to), Ok(5));
+    assert_eq!(tree(&mut to), expected);
+    check(&mut to);
+    // A second migration into the same volume is refused.
+    assert_eq!(
+        migrate(&mut from, &mut to),
+        Err(MigrateError::Target(Error::Exists))
+    );
+}
+
+#[test]
+fn sector_devices_address_blocks_within_32_bits() {
+    big_stack(sector_devices_address_blocks_within_32_bits_body);
+}
+
+fn sector_devices_address_blocks_within_32_bits_body() {
+    let mut old = Sectors1 {
+        sectors: vec![[0; SECTOR_BYTES]; 4096 * 8],
+    };
+    let mut store = Sectors::new(&mut old, 4096 * 8);
+    assert_eq!(store.blocks(), 4096);
+    let block = [7; BLOCK_BYTES];
+    store.write(4095, &block).unwrap();
+    let mut read = [0; BLOCK_BYTES];
+    store.read(4095, &mut read).unwrap();
+    assert_eq!(read, block);
+    assert_eq!(store.read(4096, &mut read), Err(BlockError::Device));
+    // Beyond 32-bit sector addresses the adapter fails instead of wrapping.
+    assert_eq!(store.read(1 << 29, &mut read), Err(BlockError::Device));
+    let mut volume = Volume::format(store).unwrap();
+    volume.create(0, "x", Kind::File, SYSTEM_OWNER).unwrap();
+    check(&mut volume);
+}
+
+#[test]
+fn a_torn_superblock_falls_back_to_the_previous_generation() {
+    big_stack(a_torn_superblock_falls_back_to_the_previous_generation_body);
+}
+
+fn a_torn_superblock_falls_back_to_the_previous_generation_body() {
+    let mut memory = Memory::new(512);
+    let mut volume = Volume::format(&mut memory).unwrap();
+    volume.create(0, "kept", Kind::File, SYSTEM_OWNER).unwrap();
+    let generation = volume.generation();
+    volume.into_store();
+    // Damage the newest superblock: the older one is still valid.
+    let newest = (1..=2)
+        .max_by_key(|&slot| u64::from_le_bytes(memory.blocks[slot][8..16].try_into().unwrap()))
+        .unwrap();
+    memory.blocks[newest][100] ^= 1;
+    let mut volume = Volume::open(&mut memory).unwrap();
+    assert_eq!(volume.generation(), generation - 1);
+    assert_eq!(volume.lookup(["kept"]), Err(Error::NotFound));
+    check(&mut volume);
+    // And an unformatted store is refused.
+    let mut blank = Memory::new(512);
+    assert!(matches!(Volume::open(&mut blank), Err(Error::Unformatted)));
+}
+
+#[test]
+fn damaged_data_and_nodes_are_refused() {
+    big_stack(damaged_data_and_nodes_are_refused_body);
+}
+
+fn damaged_data_and_nodes_are_refused_body() {
+    let mut memory = Memory::new(512);
+    let mut volume = Volume::format(&mut memory).unwrap();
+    let file = volume.create(0, "f", Kind::File, SYSTEM_OWNER).unwrap();
+    volume.write_at(file, 0, &pattern(7, 5000)).unwrap();
+    let mut blocks = Vec::new();
+    volume
+        .check(|block, kind| blocks.push((block, kind)))
+        .unwrap();
+    volume.into_store();
+    let data = blocks
+        .iter()
+        .find(|(_, kind)| *kind == Use::Data)
+        .unwrap()
+        .0;
+    memory.blocks[data as usize][10] ^= 0x40;
+    let mut volume = Volume::open(&mut memory).unwrap();
+    let generation = volume.generation();
+    let mut read = [0; 100];
+    assert_eq!(volume.read_at(file, 0, &mut read), Err(Error::Invalid));
+    assert_eq!(volume.check(|_, _| {}), Err(Error::Invalid));
+    volume.into_store();
+    memory.blocks[data as usize][10] ^= 0x40;
+    let node = blocks
+        .iter()
+        .find(|(_, kind)| *kind == Use::Node)
+        .unwrap()
+        .0;
+    memory.blocks[node as usize][40] ^= 1;
+    // The only node is the root: its generation is refused and the older
+    // one opens, or nothing does.
+    match Volume::open(&mut memory) {
+        Ok(volume) => assert!(volume.generation() < generation),
+        Err(error) => assert_eq!(error, Error::Invalid),
+    }
+}

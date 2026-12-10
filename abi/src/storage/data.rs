@@ -155,6 +155,18 @@ impl<D: BlockDevice> Volume<D> {
         self.generation
     }
 
+    /// The node with identity `id`; zero is the root directory.
+    pub fn node(&self, id: u64) -> Result<Node, Error> {
+        if id == 0 {
+            return Ok(Node {
+                id,
+                kind: Kind::Directory,
+                len: 0,
+            });
+        }
+        self.current.entry(id).map(Node::from)
+    }
+
     pub fn next(
         &self,
         parent: u64,

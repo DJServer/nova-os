@@ -8,6 +8,7 @@ pub mod gpt;
 pub mod installed;
 pub mod listing;
 pub mod media;
+pub mod v2;
 pub mod vfs_packages;
 pub mod virtio;
 pub mod volume;
