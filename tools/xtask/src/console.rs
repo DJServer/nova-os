@@ -34,7 +34,7 @@ mod tenants;
 pub use cpu::test as test_cpu_isolation;
 pub use desktop::{
     test as test_desktop, test_apps as test_desktop_apps, test_files,
-    test_recovery as test_desktop_recovery, test_settings,
+    test_recovery as test_desktop_recovery, test_sdk as test_desktop_sdk, test_settings,
 };
 pub use domains::test as test_domains;
 pub use tenants::test as test_tenants;

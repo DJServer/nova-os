@@ -20,6 +20,7 @@ mod release;
 mod repository;
 mod storage;
 mod vfs_disk;
+mod window_sdk;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TARGET: &str = "x86_64-unknown-none";
@@ -1252,6 +1253,19 @@ fn test_package_reclamation() -> Result<()> {
     console::test_package_reclamation(&image, &artifact("nova-echo", None))
 }
 
+fn test_desktop_sdk(package: Option<&Path>) -> Result<()> {
+    let bytes = match package {
+        Some(path) => window_sdk::read_example(path)?,
+        None => window_sdk::example_package()?,
+    };
+    console::test_desktop_sdk(&image(Some("serial-console"))?, &bytes)
+}
+
+fn test_desktop() -> Result<()> {
+    console::test_desktop(&image(Some("serial-console-desktop-probe"))?)?;
+    test_desktop_sdk(None)
+}
+
 fn main() -> Result<()> {
     let invoked_from = env::current_dir()?;
     env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
@@ -1270,9 +1284,10 @@ fn main() -> Result<()> {
             "console-image" => image(Some("serial-console")).map(|_| ()),
             "test-vfs" => test_vfs(),
             "test-fpu-context" => test_fpu_context(),
-            "test-desktop" => console::test_desktop(&image(Some("serial-console-desktop-probe"))?),
+            "test-desktop" => test_desktop(),
             "test-desktop-apps" => console::test_desktop_apps(&image(Some("serial-console-desktop-probe"))?),
             "test-desktop-recovery" => console::test_desktop_recovery(&image(Some("serial-console-desktop-probe"))?),
+            "test-desktop-sdk" => test_desktop_sdk(None),
             "test-files" => console::test_files(&image(Some("serial-console-desktop-probe"))?),
             "test-settings" => console::test_settings(&image(Some("serial-console-desktop-probe"))?),
             "test-shell" => console::test_shell(&image(Some("serial-console-probe"))?),
@@ -1393,7 +1408,7 @@ fn main() -> Result<()> {
                     &image(Some("serial-console-launch-fault-probe"))?,
                 )?;
                 console::test_keyboard(&console_image)?;
-                console::test_desktop(&image(Some("serial-console-desktop-probe"))?)?;
+                test_desktop()?;
                 console::test_domains(&image(Some("serial-console-domains-probe"))?)?;
                 console::test_tenants(&image(Some("serial-console-domains-probe"))?)?;
                 console::test_cpu_isolation(&image(Some("serial-console-domains-probe"))?)?;
@@ -1450,8 +1465,15 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-recovery, test-domains, test-tenants, test-cpu-isolation, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-cpu-isolation, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
         },
+        [task, path] if task == "sdk-init" => {
+            let destination = invoked_from.join(path);
+            window_sdk::initialize(&destination)?;
+            println!("Created NovaOS window example at {}", destination.display());
+            Ok(())
+        }
+        [task, path] if task == "test-desktop-sdk" => test_desktop_sdk(Some(&invoked_from.join(path))),
         [task, root, output] if task == "https-client" => {
             https::build(&invoked_from.join(root), &invoked_from.join(output))
         }
@@ -1553,7 +1575,7 @@ fn main() -> Result<()> {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net|--net-host] [--disk PATH] [--volume PATH|--volume-ata PATH] [APP ...]|console-image [APP ...]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|https-client ROOT.der OUTPUT.elf|repo-client ROOT.der PUBLIC.pem OUTPUT.elf|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|binary-remove VOLUME NAME|vfs-create PATH [--gpt]|vfs-import SOURCE TARGET [--gpt]|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net|--net-host] [--disk PATH] [--volume PATH|--volume-ata PATH] [APP ...]|console-image [APP ...]|sdk-init DIR|test-desktop-sdk [PACKAGE]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|https-client ROOT.der OUTPUT.elf|repo-client ROOT.der PUBLIC.pem OUTPUT.elf|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|binary-remove VOLUME NAME|vfs-create PATH [--gpt]|vfs-import SOURCE TARGET [--gpt]|check|test|release>".into()),
     }
 }
 

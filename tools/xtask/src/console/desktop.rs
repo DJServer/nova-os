@@ -2367,6 +2367,129 @@ pub fn test_apps(disk: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Verify the externally built SDK package on a regular console image.
+pub fn test_sdk(disk: &Path, package: &[u8]) -> Result<()> {
+    use crate::window_sdk::EXAMPLE_NAME;
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let backing = disk.with_extension(format!("desktop-sdk-{nonce}.img"));
+    let _scratch = Scratch::new(&backing);
+    vfs_disk::create(&backing, vfs_disk::Format::Raw)?;
+    vfs_disk::put_binary(&backing, "sdk-window.npkg", package)?;
+    let mut unsupported = package.to_vec();
+    // The native package header stores the 16-bit application ABI at byte 8.
+    unsupported[8..10].copy_from_slice(&2_u16.to_le_bytes());
+    vfs_disk::put_binary(&backing, "wrong-abi.npkg", &unsupported)?;
+
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = Guest::start_configured(command, disk, "desktop-sdk", true)?;
+    guest.prompt(1)?;
+    type_line(&mut guest, "run shell")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    type_line(&mut guest, "pkg install wrong-abi.npkg")?;
+    let trace = guest.prompt_text(SHELL_PROMPT, 2)?;
+    if !trace.contains("Invalid executable.\r\n") || trace.contains("Package installed.") {
+        return Err(format!(
+            "the shell did not reject the incompatible ABI. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    type_line(&mut guest, "pkg install sdk-window.npkg")?;
+    let trace = guest.prompt_text(SHELL_PROMPT, 3)?;
+    if !trace.contains("Package installed.\r\n") {
+        return Err(format!(
+            "the shell did not install the SDK package. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    type_line(&mut guest, "exit")?;
+    guest.prompt(2)?;
+    type_line(&mut guest, "run desktop")?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 1)?;
+    let layout = parse_layout(&trace)?;
+    wait_for(&mut guest, "Desktop: window 2 frame 1\r\n")?;
+    let (mut model, mut cursor) = settings_scene(&layout)?;
+    model.enable_notes();
+    model.enable_terminal();
+    model.enable_files();
+    let registry = format!("{EXAMPLE_NAME} 1.0.0\n");
+    model.set_installed_apps(
+        InstalledApps::decode(registry.as_bytes()).expect("SDK fixture registry"),
+    );
+    open_installed_apps(&mut guest, &mut model, &mut cursor, 1)?;
+    let row = model.launcher_item(App::Installed(0));
+    click_apps(&mut guest, &mut model, &mut cursor, row)?;
+    wait_for(&mut guest, "Task spawn: id=4 executable=disk ")?;
+    wait_for(&mut guest, "Desktop: window 3 frame 1\r\n")?;
+
+    let scale = layout.title / 12;
+    let frame = model.window(2).frame;
+    let pixel = |x: i64, y: i64| {
+        (
+            frame.x as i64 + (x + 1) * scale,
+            frame.y as i64 + layout.title + y * scale,
+        )
+    };
+    let initial = disk.with_extension("desktop-sdk-initial.ppm");
+    capture(&mut guest, &initial)?;
+    check_sdk_text(&initial, pixel(8, 8), scale, b"WINDOW SDK")?;
+    check_sdk_text(&initial, pixel(8, 24), scale, b"COUNT 00")?;
+
+    guest.keys(&["spc"])?;
+    settle(&mut guest)?;
+    let keyboard = disk.with_extension("desktop-sdk-keyboard.ppm");
+    capture(&mut guest, &keyboard)?;
+    check_sdk_text(&keyboard, pixel(8, 24), scale, b"COUNT 01")?;
+
+    click_at(&mut guest, &mut cursor, pixel(30, 49))?;
+    move_to(&mut guest, &mut cursor, (20, 20))?;
+    settle(&mut guest)?;
+    let clicked = disk.with_extension("desktop-sdk-window.ppm");
+    capture(&mut guest, &clicked)?;
+    check_sdk_text(&clicked, pixel(8, 24), scale, b"COUNT 02")?;
+    check_gui_text(
+        &clicked,
+        (
+            frame.x as i64 + 4 * scale,
+            frame.y as i64 + (layout.title - 7 * scale + 1) / 2,
+        ),
+        scale,
+        EXAMPLE_NAME.as_bytes(),
+        CONSOLE,
+        ACCENT,
+    )?;
+
+    let close = model.control(2, Control::Close);
+    click_apps(&mut guest, &mut model, &mut cursor, close)?;
+    wait_for(&mut guest, "Desktop client collected: id=4")?;
+    wait_for(&mut guest, "Desktop: window 3 closed\r\n")?;
+    guest.keys(&["esc"])?;
+    guest.prompt(3)?;
+    type_line(&mut guest, "halt")?;
+    guest.prompt_text("Halting NovaOS.\r\n", 1)?;
+    // The regular console halts the processor. Stop QEMU from its monitor.
+    guest.send(b"quit\n")?;
+    guest.exit(0)?;
+    println!(
+        "Window SDK: incompatible ABI refused, external package installed and opened from Apps, keyboard and pointer verified."
+    );
+    Ok(())
+}
+
+fn check_sdk_text(path: &Path, start: (i64, i64), scale: i64, text: &[u8]) -> Result<()> {
+    check_gui_text(
+        path,
+        start,
+        scale,
+        text,
+        [0xee, 0xf3, 0xfa],
+        [0x18, 0x23, 0x34],
+    )
+}
+
 fn open_installed_apps(
     guest: &mut Guest,
     model: &mut Desktop,

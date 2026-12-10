@@ -11,8 +11,15 @@ use crate::display;
 use core::sync::atomic::AtomicU32;
 use nova_abi::{
     buffers,
-    surface::{self, Event, Extent, Layout, Surface, SurfaceCanvas},
+    surface::{self, Layout, Surface},
     user::TASK_NOT_FOUND,
+};
+
+pub use nova_abi::{
+    desktop::Rect,
+    keyboard::NavigationKey,
+    paint::Canvas,
+    surface::{Event, Extent, RASTER_EXTENT, SurfaceCanvas},
 };
 
 /// Why a window application could not open its surface.

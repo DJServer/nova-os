@@ -1,0 +1,44 @@
+# NovaOS Window SDK
+
+The SDK builds a standalone Rust application for `x86_64-unknown-none` with the window runtime from your NovaOS checkout. Use the same checkout to build the guest and the application during the preview. The generated project uses the checkout's pinned Rust toolchain, an absolute path dependency on `nova-user`, and a copy of the reference user linker script.
+
+## Build the counter example
+
+Run these commands from the NovaOS checkout. The temporary project is a separate Cargo workspace.
+
+```sh
+sdk_work=$(mktemp -d)
+sdk_project="$sdk_work/window-counter"
+cargo xtask sdk-init "$sdk_project"
+(
+    cd "$sdk_project"
+    cargo build --release --locked --offline --target-dir target
+)
+cargo xtask package sdk-window 1.0.0 \
+    "$sdk_project/target/x86_64-unknown-none/release/sdk-window" \
+    "$sdk_work/sdk-window.npkg"
+cargo xtask package-info "$sdk_work/sdk-window.npkg"
+```
+
+`sdk-init` creates a new directory and a lockfile. Keep the checkout at the path recorded in the generated manifest, or update that path if you move it. The example's only application dependency is `nova-user`. Bring up the pinned compiler and target from the NovaOS checkout before building offline.
+
+## Install in NovaOS and launch from Apps
+
+```sh
+cargo xtask vfs-create "$sdk_work/data.img"
+cargo xtask binary-put "$sdk_work/data.img" sdk-window.npkg "$sdk_work/sdk-window.npkg"
+cargo xtask console --display --volume "$sdk_work/data.img"
+```
+
+1. At `nova>`, enter `run shell`.
+2. At `nova$`, enter `pkg install sdk-window.npkg` and then `exit`.
+3. At `nova>`, enter `run desktop`.
+4. Choose **Apps → Installed Apps → sdk-window**. Press Space or click **Add** to change the counter.
+
+Use `cargo xtask test-desktop-sdk "$sdk_work/sdk-window.npkg"` to verify that exact package with QEMU. Omit the package path to generate and build a fresh external copy. The example is staged locally. Use the signed repository workflow to publish packages with authenticated provenance. [Native packages](specifications/PACKAGES.md)
+
+## Build your own window
+
+Use `nova_user::entry!` with a function taking `process::Args<'_>`. Implement `window::Application` and pass it to `window::run`. The runtime receives the window grant, calls `resize` with the initial drawable extent, passes input to `event`, and presents pixels from `paint`. An event handler returns true when the surface needs repainting. `SurfaceCanvas` draws clipped rectangles and ASCII text. Use the supplied extent to lay out controls and keep state on the preview's one-page stack or allocate it explicitly on the user heap.
+
+Native package ABI 1 identifies the executable contract. The window surface has its own protocol version, currently 6. Host package inspection rejects unsupported package ABI identifiers. Guest installation reports `Invalid executable.` for an incompatible package. If the surface protocol itself differs, `window::open` returns `OpenError::Protocol` and `window::run` exits with status 4. Treat the Rust source API as a preview and use matching guest and SDK revisions. [ABI specification](specifications/ABI.md)
