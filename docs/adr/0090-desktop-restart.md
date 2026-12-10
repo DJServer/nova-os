@@ -1,5 +1,7 @@
 # ADR 0090 — Desktop restart after a server fault
 
+The [desktop recovery decision](gui-desktop-recovery.md) extends this policy to server-reported recoverable errors.
+
 Since [ADR 0086](0086-client-surfaces.md), a fault in the desktop server ends the desktop. Its retirement releases the display, destroys the surface buffers and cancels the clients, and the boot console prints `Desktop finished with errors.` and waits for a command. The roadmap asks for the server to be supervised and for a return to the console if the desktop cannot restart ([roadmap](../ROADMAP-DESKTOP-PREVIEW.md#nova-desktop)). This milestone makes the boot console restart a faulting server a bounded number of times.
 
 ## Supervisor

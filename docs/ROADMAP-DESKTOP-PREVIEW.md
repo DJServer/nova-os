@@ -6,6 +6,7 @@ Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53
 
 ## Parallel desktop development
 
+- [Desktop recovery](milestones/gui-desktop-recovery.md) restarts the server after a fault or a reported recoverable error, rebuilds the desktop from durable settings and files, and returns keyboard control to the console if the restart budget runs out.
 - [Desktop Settings](milestones/gui-desktop-settings.md) applies a contrast theme from the taskbar and restores it after reboot using the writable VFS volume.
 - [Files](milestones/gui-file-manager.md) browses and previews files and applies scoped creation and renaming on the writable VFS volume. The acceptance run verifies that its changes survive a reboot.
 - [Graphical Terminal](milestones/gui-terminal.md) starts from Apps and supports command editing, output history and read-only navigation of the boot and data volumes.

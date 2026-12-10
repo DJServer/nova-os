@@ -42,7 +42,10 @@ use nova_abi::{
     surface::Event as ClientEvent,
     surface::{self, Extent, Frame, Layout, Surface, SurfaceCanvas},
     trail::Trail,
-    user::{DESKTOP_FILES_MODE, DESKTOP_TERMINAL_MODE, TASK_BUSY, TASK_DENIED, TASK_NOT_FOUND},
+    user::{
+        DESKTOP_EXIT_RETRY, DESKTOP_FILES_MODE, DESKTOP_TERMINAL_MODE, TASK_BUSY, TASK_DENIED,
+        TASK_NOT_FOUND,
+    },
 };
 use nova_user::{
     console::Console,
@@ -203,15 +206,15 @@ fn server() -> u64 {
     // Keep the session off the one-page user stack. Fallible allocation
     // gives the same failure path as allocating the paint band.
     let mut session = Vec::new();
-    let Some(session) = initialize(&mut session) else {
-        return 1;
-    };
-    run_server(session)
+    match initialize(&mut session) {
+        Ok(session) => run_server(session),
+        Err(status) => status,
+    }
 }
 
 /// Return the initialization stack to the task before entering the paint loop.
 #[inline(never)]
-fn initialize(session: &mut Vec<Session>) -> Option<&mut Session> {
+fn initialize(session: &mut Vec<Session>) -> Result<&mut Session, u64> {
     let screen = match display::attach() {
         Ok(screen) => screen,
         Err(status) => {
@@ -221,14 +224,14 @@ fn initialize(session: &mut Vec<Session>) -> Option<&mut Session> {
                 _ => "unavailable",
             };
             let _ = writeln!(Console, "Display {reason}.");
-            return None;
+            return Err(1);
         }
     };
     let (width, height) = screen.dimensions();
     let scale = desktop::text_scale(width, height);
     let Some(mut model) = Desktop::new(desktop::geometry(width, height, scale)) else {
         let _ = writeln!(Console, "Display too small.");
-        return None;
+        return Err(1);
     };
     if let Ok(theme) = display::load_theme() {
         model.set_theme(theme, ThemeStatus::Saved);
@@ -236,7 +239,7 @@ fn initialize(session: &mut Vec<Session>) -> Option<&mut Session> {
     let mut band = Vec::new();
     if session.try_reserve_exact(1).is_err() || band.try_reserve_exact(BAND_PIXELS).is_err() {
         let _ = writeln!(Console, "Desktop memory unavailable.");
-        return None;
+        return Err(DESKTOP_EXIT_RETRY);
     }
     band.resize(BAND_PIXELS, 0);
     let notes = display::find_executable("notes.elf");
@@ -244,7 +247,7 @@ fn initialize(session: &mut Vec<Session>) -> Option<&mut Session> {
         Ok(clients) => clients,
         Err(reason) => {
             let _ = writeln!(Console, "Desktop clients unavailable: {reason}.");
-            return None;
+            return Err(DESKTOP_EXIT_RETRY);
         }
     };
     session.push(Session {
@@ -255,7 +258,7 @@ fn initialize(session: &mut Vec<Session>) -> Option<&mut Session> {
         clients,
         notes,
     });
-    session.last_mut()
+    Ok(&mut session[0])
 }
 
 fn run_server(session: &mut Session) -> u64 {
@@ -336,6 +339,8 @@ fn run_server(session: &mut Session) -> u64 {
                 // retires this task and nothing runs after it.
                 unsafe { core::arch::asm!("ud2", options(nomem, nostack, noreturn)) }
             }
+            #[cfg(feature = "desktop-fault-probe")]
+            Some(InputEvent::Key(b'~')) => return DESKTOP_EXIT_RETRY,
             Some(InputEvent::Key(byte)) => match clients.as_mut() {
                 Some(clients) => {
                     if let Some(focus) = model.focus()
@@ -422,7 +427,7 @@ fn run_server(session: &mut Session) -> u64 {
                             "Desktop: window {} teardown failed ({status})",
                             window + 1
                         );
-                        return 1;
+                        return DESKTOP_EXIT_RETRY;
                     }
                 }
                 WindowAction::Opened => match open_client(model, window, true, notes, scale) {

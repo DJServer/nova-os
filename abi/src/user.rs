@@ -186,6 +186,8 @@ pub const DESKTOP_FILES_MODE: &str = "files";
 pub const TASK_DESKTOP_THEME: u64 = 74;
 pub const DESKTOP_THEME_LOAD: u64 = 0;
 pub const DESKTOP_THEME_SAVE: u64 = 1;
+/// Exit status requesting a fresh session from the boot-console desktop supervisor.
+pub const DESKTOP_EXIT_RETRY: u64 = 2;
 /// Mailbox send right (ADR 0104).
 pub const MAILBOX_SEND: u64 = 1;
 /// Mailbox receive right (ADR 0104).

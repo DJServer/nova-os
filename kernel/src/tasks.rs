@@ -237,8 +237,6 @@ struct Runtime {
     services: [ServiceState; SERVICE_COUNT],
     retired_services: [Option<[Option<u64>; MAX_TASK_FRAMES]>; SERVICE_COUNT],
     clients_clean: bool,
-    /// Whether the program's first task ended with an exception.
-    parent_faulted: bool,
 }
 
 /// The ordinary task runtime, from program startup until the last task
@@ -599,7 +597,6 @@ pub unsafe fn start(
         services: [const { ServiceState::Ready }; SERVICE_COUNT],
         retired_services: [None; SERVICE_COUNT],
         clients_clean: true,
-        parent_faulted: false,
     });
     drop(slot);
     crate::ap::observer::start();
@@ -1985,9 +1982,6 @@ pub fn terminal_trap(
         if !managed_child {
             runtime.clients_clean &= clean;
         }
-        if index == 0 && !exited {
-            runtime.parent_faulted = true;
-        }
         runtime.clients_clean
     });
     // With nothing queued, the BSP waits for lent tasks, or answers a waiter
@@ -2023,9 +2017,19 @@ pub fn terminal_trap(
         report_observer(serial);
         // SAFETY: The active root is the bootstrap root and no user task remains.
         unsafe { x86::mask_timer() };
+        // The desktop parent's retirement cancels all its children above,
+        // so any desktop restart is decided on this final retirement.
+        use crate::console::DesktopFailure;
+        let desktop_failure = match (program, index, exited, marker) {
+            (Program::Desktop, children::PARENT_SLOT, false, _) => Some(DesktopFailure::Exception),
+            (Program::Desktop, children::PARENT_SLOT, true, nova_abi::user::DESKTOP_EXIT_RETRY) => {
+                Some(DesktopFailure::RetryRequested)
+            }
+            _ => None,
+        };
         let outcome = crate::console::Outcome {
             clean: clients_clean,
-            faulted: runtime.parent_faulted,
+            desktop_failure,
         };
         crate::console::resume(runtime.programs, program, outcome);
     }

@@ -246,7 +246,8 @@ pub fn test(disk: &Path) -> Result<()> {
         ],
     )?;
     test_files(disk)?;
-    test_settings(disk)
+    test_settings(disk)?;
+    test_recovery(disk)
 }
 
 fn parse_layout(trace: &str) -> Result<Layout> {
@@ -1604,6 +1605,15 @@ fn open_files(guest: &mut Guest) -> Result<FilesScene> {
         .rsplit_once("Starting desktop.")
         .ok_or("missing desktop run")?;
     let layout = parse_layout(current)?;
+    open_files_window(guest, &layout, layout.cursor, 1)
+}
+
+fn open_files_window(
+    guest: &mut Guest,
+    layout: &Layout,
+    mut cursor: (i64, i64),
+    run: usize,
+) -> Result<FilesScene> {
     let scale = layout.title / 12;
     let mut model = Desktop::new(desktop::geometry(
         layout.screen.0 as usize,
@@ -1614,24 +1624,23 @@ fn open_files(guest: &mut Guest) -> Result<FilesScene> {
     model.enable_notes();
     model.enable_terminal();
     model.enable_files();
-    let center = |rect: Rect| {
-        (
-            (rect.x + rect.width / 2) as i64,
-            (rect.y + rect.height / 2) as i64,
-        )
-    };
-    let mut cursor = layout.cursor;
-    wait_for(guest, "Desktop: window 2 frame 1\r\n")?;
-    click_at(guest, &mut cursor, center(model.launcher_button()))?;
-    wait_for(guest, "Desktop: launcher opened\r\n")?;
-    click_at(guest, &mut cursor, center(model.launcher_item(App::Files)))?;
-    wait_for(guest, "Desktop: window 3 opened\r\n")?;
-    wait_for(guest, "Task spawn: id=4 executable=0 ")?;
-    wait_for(
+    wait_after(
         guest,
-        "Files: write, remove and cross-directory rename denied.\r\n",
+        "Escape closes.",
+        run,
+        "Desktop: window 2 frame 1\r\n",
     )?;
-    wait_for(guest, "Desktop: window 3 frame 1\r\n")?;
+    click_at(guest, &mut cursor, center(model.launcher_button()))?;
+    wait_after(guest, "Escape closes.", run, "Desktop: launcher opened\r\n")?;
+    click_at(guest, &mut cursor, center(model.launcher_item(App::Files)))?;
+    for marker in [
+        "Desktop: window 3 opened\r\n",
+        "Task spawn: id=4 executable=0 ",
+        "Files: write, remove and cross-directory rename denied.\r\n",
+        "Desktop: window 3 frame 1\r\n",
+    ] {
+        wait_after(guest, "Escape closes.", run, marker)?;
+    }
     let frame = model.window(2).frame;
     let extent = desktop::body_extent(&model, 2, scale as usize).ok_or("missing file view")?;
     Ok(FilesScene {
@@ -1928,6 +1937,182 @@ fn check_settings_status(image: &Path, model: &Desktop, scale: i64, status: &[u8
         [0xff; 3],
         BORDER,
     )
+}
+
+/// Exercise recovery with today's desktop clients and settings in one guest.
+pub fn test_recovery(disk: &Path) -> Result<()> {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let backing = disk.with_extension(format!("desktop-recovery-{nonce}.img"));
+    let _scratch = Scratch::new(&backing);
+    window_data_disk(&backing)?;
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = Guest::start_configured(command, disk, "desktop-recovery", true)?;
+    guest.prompt(1)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(95);
+
+    const START: &str = "Starting desktop.";
+    const FAULT_RESTART: &str = "Desktop faulted; restarting (1 of 2).";
+    const RETRY_FIRST: &str = "Desktop reported a recoverable error; restarting (1 of 2).";
+    const RETRY_SECOND: &str = "Desktop reported a recoverable error; restarting (2 of 2).";
+    const FALLBACK: &str = "Desktop reported a recoverable error and could not restart.";
+    const FAULT: &str = "User FAULT: task=1 vector=6";
+    const EXIT: &str = " status=2 rsp0=verified";
+    const CONTRAST: &str = "Desktop: appearance Contrast (saved to disk)";
+
+    type_line(&mut guest, "run desktop")?;
+    let initial = recovery_desktop(
+        &mut guest,
+        1,
+        START,
+        "Desktop: appearance Default (default in use)",
+    )?;
+    let (model, mut cursor) = settings_scene(&initial)?;
+    open_settings(&mut guest, &model, &mut cursor)?;
+    guest.keys(&["2"])?;
+    wait_for(&mut guest, CONTRAST)?;
+    guest.keys(&["esc"])?;
+    wait_for(&mut guest, "Desktop: settings dismissed\r\n")?;
+
+    let mut files = open_files_window(&mut guest, &initial, cursor, 1)?;
+    files.action(&mut guest, Action::NewFolder)?;
+    type_line(&mut guest, "recovered")?;
+    settle(&mut guest)?;
+    let saved = disk.with_extension("desktop-recovery-created.ppm");
+    capture(&mut guest, &saved)?;
+    files.footer(&saved, b"Folder created")?;
+
+    guest.keys(&["grave_accent"])?;
+    check_recovery_boundary(&mut guest, 1, FAULT, FAULT_RESTART, 3)?;
+    let restored = recovery_desktop(&mut guest, 2, FAULT_RESTART, CONTRAST)?;
+    let desktop = disk.with_extension("desktop-recovery-restored.ppm");
+    capture(&mut guest, &desktop)?;
+    check_appearance(&desktop, &restored, [0, 0, 0], [0xff, 0xe8, 0x52])?;
+
+    let mut files = open_files_window(&mut guest, &restored, restored.cursor, 2)?;
+    files.row(&mut guest, 1)?;
+    files.action(&mut guest, Action::Open)?;
+    move_to(&mut guest, &mut files.cursor, (20, 20))?;
+    let reopened = disk.with_extension("desktop-recovery-files.ppm");
+    capture(&mut guest, &reopened)?;
+    files.path(&reopened, b"/data/recovered")?;
+
+    guest.keys(&["shift-grave_accent"])?;
+    check_recovery_boundary(&mut guest, 2, EXIT, RETRY_SECOND, 3)?;
+    recovery_desktop(&mut guest, 3, RETRY_SECOND, CONTRAST)?;
+    guest.keys(&["shift-grave_accent"])?;
+    check_recovery_boundary(&mut guest, 3, EXIT, FALLBACK, 2)?;
+    let trace = guest.prompt(2)?;
+    let (_, console) = trace
+        .split_once(FALLBACK)
+        .ok_or("missing fallback report")?;
+    if trace.matches("Escape closes.").count() != 3
+        || !console.contains("Type help for console commands, or run desktop to try again.")
+        || console.contains("Display attach:")
+    {
+        return Err(format!(
+            "the failed desktop did not return to its console. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+
+    type_line(&mut guest, "version")?;
+    let trace = guest.prompt(3)?;
+    if !trace
+        .rsplit_once(FALLBACK)
+        .is_some_and(|(_, rest)| rest.contains("Version: NovaOS "))
+    {
+        return Err("the fallback console did not run the keyboard command".into());
+    }
+    let screen = disk.with_extension("desktop-recovery-console.ppm");
+    capture(&mut guest, &screen)?;
+    check(
+        &screen,
+        &[
+            ((0, 0), ACCENT, "the recovered console accent"),
+            ((2, 8), CONSOLE, "the recovered console margin"),
+        ],
+    )?;
+
+    type_line(&mut guest, "run desktop")?;
+    recovery_desktop(&mut guest, 4, START, CONTRAST)?;
+    guest.keys(&["shift-grave_accent"])?;
+    check_recovery_boundary(&mut guest, 4, EXIT, RETRY_FIRST, 2)?;
+    recovery_desktop(&mut guest, 5, RETRY_FIRST, CONTRAST)?;
+    guest.keys(&["esc"])?;
+    let trace = guest.prompt(4)?;
+    if !trace
+        .rsplit_once(RETRY_FIRST)
+        .is_some_and(|(_, rest)| rest.contains("\r\nDesktop closed.\r\n"))
+    {
+        return Err("the desktop did not close normally after a fresh retry".into());
+    }
+    type_line(&mut guest, "halt")?;
+    guest.exit(59)?;
+    println!(
+        "Desktop recovery: both failure paths, restored theme and Files, cleanup, console input and fresh budget verified."
+    );
+    Ok(())
+}
+
+fn recovery_desktop(
+    guest: &mut Guest,
+    run: usize,
+    started: &str,
+    appearance: &str,
+) -> Result<Layout> {
+    let trace = guest.prompt_text("Escape closes.\r\n", run)?;
+    let (_, session) = trace
+        .rsplit_once(started)
+        .ok_or("missing desktop startup report")?;
+    if !session.contains(appearance) {
+        return Err(format!(
+            "desktop run {run} did not restore its appearance. See {}",
+            guest.log.display()
+        )
+        .into());
+    }
+    for window in 1..=2 {
+        wait_after(
+            guest,
+            "Escape closes.",
+            run,
+            &format!("Desktop: window {window} frame 1\r\n"),
+        )?;
+    }
+    parse_layout(session)
+}
+
+fn check_recovery_boundary(
+    guest: &mut Guest,
+    run: usize,
+    failure: &str,
+    report: &str,
+    children: usize,
+) -> Result<()> {
+    wait_after(guest, "Escape closes.", run, report)?;
+    let trace = guest.trace()?;
+    let (start, _) = trace
+        .match_indices("Escape closes.")
+        .nth(run - 1)
+        .ok_or("missing failed desktop run")?;
+    let (before, _) = trace[start..]
+        .split_once(report)
+        .ok_or("missing desktop recovery report")?;
+    let released = before.matches("Display release: task=1").count();
+    let cancelled = before.matches("Task cancel: ").count();
+    let destroyed = before.matches("Buffer destroy: ").count();
+    if !before.contains(failure)
+        || before.contains("Display attach:")
+        || (released, cancelled, destroyed) != (1, children, children)
+    {
+        return Err(format!(
+            "desktop run {run} had {released} display releases, {cancelled} child cancellations and {destroyed} destroyed buffers before recovery. See {}",
+            guest.log.display(),
+        ).into());
+    }
+    Ok(())
 }
 
 fn click_at(guest: &mut Guest, cursor: &mut (i64, i64), target: (i64, i64)) -> Result<()> {
