@@ -366,6 +366,33 @@ fn release_off_a_button_cancels_it_and_dragging_a_maximized_title_restores_it() 
     assert!(!desktop.window(1).maximized());
 }
 
+#[test]
+fn opted_in_window_stays_open_until_completion_or_a_second_close() {
+    let mut desktop = desktop();
+    let close = desktop.control(1, Control::Close);
+    let task = desktop.task_button(1);
+    desktop.enable_graceful_close(1);
+    assert_action(&mut desktop, close, WindowAction::Closing);
+    assert!(desktop.closing(1));
+    assert_eq!(desktop.window(1).visibility(), Visibility::Visible);
+    assert_eq!(desktop.focus(), Some(1));
+
+    // A later frame from the same client cannot re-arm its close.
+    desktop.enable_graceful_close(1);
+    assert_action(&mut desktop, close, WindowAction::Closed);
+    assert!(!desktop.closing(1));
+    assert_eq!(desktop.focus(), Some(0));
+    assert_action(&mut desktop, task, WindowAction::Opened);
+    assert_action(&mut desktop, close, WindowAction::Closed);
+
+    assert_action(&mut desktop, task, WindowAction::Opened);
+    desktop.enable_graceful_close(1);
+    assert_action(&mut desktop, close, WindowAction::Closing);
+    assert!(!desktop.close_window(1).is_empty());
+    assert_eq!(desktop.window(1).visibility(), Visibility::Closed);
+    assert_eq!(desktop.focus(), Some(0));
+}
+
 fn aim(desktop: &mut Desktop, target: Rect) {
     let (x, y) = desktop.cursor();
     desktop.pointer(step(

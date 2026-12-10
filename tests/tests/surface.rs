@@ -205,6 +205,37 @@ fn clients_check_the_protocol_and_size() {
 }
 
 #[test]
+fn negotiated_close_does_not_depend_on_the_input_ring_or_frame_ack() {
+    let words = words();
+    let client = Surface::new(&words).unwrap();
+    let server = Surface::new(&words).unwrap();
+    assert!(
+        !client.accept_close_notification(),
+        "an older server has no offer"
+    );
+    server.initialize(Layout::Raster);
+    assert!(
+        !server.accepts_close_notification(),
+        "an older client leaves its word zero"
+    );
+    assert!(client.accept_close_notification());
+    assert!(server.accepts_close_notification());
+    assert!(!client.close_requested());
+
+    for _ in 0..EVENTS {
+        assert!(server.send_event(Event::Key(b'x')));
+    }
+    assert!(!server.send_event(Event::Key(b'y')));
+    assert_eq!(client.present(client.canvas(Layout::Raster)), 1);
+    assert!(!client.may_draw());
+    server.request_close();
+    assert!(client.close_requested());
+    assert!(!client.accept_close_notification());
+    assert_eq!(client.next_event(), key(b'x'));
+    assert_eq!(server.presented(), 1);
+}
+
+#[test]
 fn the_surface_canvas_clips_to_the_surface() {
     let words = words();
     let surface = Surface::new(&words).unwrap();

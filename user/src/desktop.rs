@@ -432,19 +432,23 @@ fn run_server(session: &mut Session) -> u64 {
                     }
                 }
                 let presented = clients.as_mut().map_or([None; WINDOWS], |clients| {
-                    collect_frames(clients, hold_first_ack)
+                    collect_frames(model, clients, hold_first_ack)
                 });
+                let mut closed = [false; WINDOWS];
                 if let Some(clients) = clients.as_mut() {
-                    match collect_finished_apps(model, clients, &mut grab) {
+                    let previous = model.focus();
+                    match collect_finished_clients(model, clients, &mut grab, &mut closed) {
                         Ok(update) => damage = damage.union(update),
                         Err(status) => {
-                            let _ =
-                                writeln!(Console, "Desktop: package teardown failed ({status})");
+                            let _ = writeln!(Console, "Desktop: client teardown failed ({status})");
                             return DESKTOP_EXIT_RETRY;
                         }
                     }
-                    if presented.iter().any(Option::is_some) {
+                    if presented.iter().any(Option::is_some) || closed.contains(&true) {
                         update_hover(clients, &mut hover, model, scale);
+                    }
+                    if previous != model.focus() {
+                        route(clients, &mut grab, model, previous, None, scale);
                     }
                 }
                 for &(window, _) in presented.iter().flatten() {
@@ -455,7 +459,20 @@ fn run_server(session: &mut Session) -> u64 {
                 let painted = !damage.is_empty();
                 painter.draw(model, clients, core::mem::take(&mut damage));
                 for (window, frame) in presented.into_iter().flatten() {
-                    let _ = writeln!(Console, "Desktop: window {} frame {frame}", window + 1);
+                    if !closed[window] {
+                        let _ = writeln!(Console, "Desktop: window {} frame {frame}", window + 1);
+                    }
+                }
+                for (window, did_close) in closed.into_iter().enumerate() {
+                    if did_close {
+                        report(
+                            model,
+                            Event::Window {
+                                window,
+                                action: WindowAction::Closed,
+                            },
+                        );
+                    }
                 }
                 if !painted && clients.is_some() {
                     display::yield_now();
@@ -524,6 +541,16 @@ fn run_server(session: &mut Session) -> u64 {
         }
         if let Some(event) = event {
             report(model, event);
+            if let Event::Window {
+                window,
+                action: WindowAction::Closing,
+            } = event
+                && let Some(client) = clients
+                    .as_ref()
+                    .and_then(|clients| clients[window].as_ref())
+            {
+                client.surface().request_close();
+            }
         } else if typed && let Some(focus) = model.focus() {
             let text = core::str::from_utf8(model.window(focus).text()).unwrap_or("");
             let _ = writeln!(Console, "Desktop: window {} text \"{text}\"", focus + 1);
@@ -786,7 +813,11 @@ fn route(
 
 /// Copy each newly presented frame and release its client to draw again.
 /// Return the windows that changed with their frame numbers.
-fn collect_frames(clients: &mut Clients, hold_first_ack: bool) -> [Option<(usize, u32)>; WINDOWS] {
+fn collect_frames(
+    model: &mut Desktop,
+    clients: &mut Clients,
+    hold_first_ack: bool,
+) -> [Option<(usize, u32)>; WINDOWS] {
     let mut presented = [None; WINDOWS];
     for (index, client) in clients.iter_mut().enumerate() {
         let Some(client) = client else { continue };
@@ -799,8 +830,10 @@ fn collect_frames(clients: &mut Clients, hold_first_ack: bool) -> [Option<(usize
         if index != 0 || !hold_first_ack {
             surface.acknowledge(sequence);
         }
-        client.sequence = sequence;
         if let Some(frame) = copy {
+            if surface.accepts_close_notification() {
+                model.enable_graceful_close(index);
+            }
             if client
                 .frame
                 .is_some_and(|old| old.extent() != frame.extent())
@@ -815,20 +848,24 @@ fn collect_frames(clients: &mut Clients, hold_first_ack: bool) -> [Option<(usize
             client.frame = Some(frame);
             presented[index] = Some((index, sequence));
         }
+        client.sequence = sequence;
     }
     presented
 }
 
-fn collect_finished_apps(
+fn collect_finished_clients(
     model: &mut Desktop,
     clients: &mut Clients,
     grab: &mut Option<SurfaceGrab>,
+    closed: &mut [bool; WINDOWS],
 ) -> Result<Rect, u64> {
     let mut damage = Rect::default();
     for (window, slot) in clients.iter_mut().enumerate() {
-        let App::Installed(package) = model.window(window).application() else {
+        let app = model.window(window).application();
+        let closing = model.closing(window);
+        if !closing && !matches!(app, App::Installed(_)) {
             continue;
-        };
+        }
         let Some(client) = slot else {
             continue;
         };
@@ -840,21 +877,27 @@ fn collect_finished_apps(
             continue;
         };
         display::destroy_buffer(client.address)?;
-        let text: &[u8] = match (outcome == TASK_EXITED, client.frame.is_some()) {
-            (true, true) => b"Application ended",
-            (true, false) => b"No graphical window",
-            (false, _) => b"Application failed",
-        };
+        let had_frame = client.frame.is_some();
         *slot = None;
         if grab.is_some_and(|held| held.window() == window) {
             *grab = None;
         }
-        damage = damage.union(model.set_window_status(window, text));
-        let _ = writeln!(
-            Console,
-            "Desktop: installed app {} ended ({outcome})",
-            model.package_name(package).map_or("", PackageName::text),
-        );
+        if closing {
+            damage = damage.union(model.close_window(window));
+            closed[window] = true;
+        } else if let App::Installed(package) = app {
+            let text: &[u8] = match (outcome == TASK_EXITED, had_frame) {
+                (true, true) => b"Application ended",
+                (true, false) => b"No graphical window",
+                (false, _) => b"Application failed",
+            };
+            damage = damage.union(model.set_window_status(window, text));
+            let _ = writeln!(
+                Console,
+                "Desktop: installed app {} ended ({outcome})",
+                model.package_name(package).map_or("", PackageName::text),
+            );
+        }
     }
     Ok(damage)
 }
@@ -1057,6 +1100,13 @@ impl Application for TestClient {
                 // SAFETY: UD2 raises an invalid-opcode exception; the kernel
                 // retires this task and nothing runs after it.
                 unsafe { core::arch::asm!("ud2", options(nomem, nostack, noreturn)) }
+            }
+            // This test client advertises the feature but keeps running after
+            // a request, so QEMU can verify the operator's force-close path.
+            #[cfg(feature = "desktop-fault-probe")]
+            ClientEvent::Key(b'@') if self.index == 0 => {
+                return window::open()
+                    .is_ok_and(|(surface, _)| surface.accept_close_notification());
             }
             ClientEvent::Key(8 | 0x7f) | ClientEvent::Navigation(NavigationKey::Delete)
                 if self.length != 0 =>

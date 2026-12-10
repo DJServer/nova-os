@@ -18,6 +18,8 @@
 //! - **Events.** The server writes encoded [`Event`]s into a ring and
 //!   advances `EVENT_HEAD`. The client consumes them in order and advances
 //!   `EVENT_TAIL`. The server drops an event when the ring is full.
+//! - **Close.** If both peers opt in, the server can request a clean exit
+//!   through a dedicated word independently of the input ring.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -53,6 +55,10 @@ pub const FORMAT_WORD: usize = 7;
 /// First word of the event ring, one event per word.
 pub const EVENT_RING: usize = 8;
 pub const EVENTS: usize = 16;
+const CLOSE_SERVER: usize = 24;
+const CLOSE_CLIENT: usize = 25;
+const CLOSE_SUPPORTED: u32 = 1;
+const CLOSE_REQUESTED: u32 = 2;
 /// Index of the first pixel word.
 pub const PIXELS: usize = 32;
 /// Words a surface buffer must hold.
@@ -64,7 +70,7 @@ const RGB: u32 = 0xff_ffff;
 const TEXT_COMMAND: u32 = 1 << 24;
 const TEXT_GLYPHS: usize = 4;
 
-const _: () = assert!(EVENT_RING + EVENTS <= PIXELS);
+const _: () = assert!(EVENT_RING + EVENTS <= CLOSE_SERVER && CLOSE_CLIENT < PIXELS);
 const _: () = assert!((WORDS * 4) as u64 <= PAGES * FRAME_SIZE);
 
 /// A nonempty surface extent that fits the 12-bit pointer event coordinates.
@@ -253,6 +259,7 @@ impl<'a> Surface<'a> {
             u32::from(matches!(layout, Layout::Commands(_))),
             Ordering::Relaxed,
         );
+        self.words[CLOSE_SERVER].store(CLOSE_SUPPORTED, Ordering::Relaxed);
         self.words[PROTOCOL_WORD].store(PROTOCOL, Ordering::Release);
     }
 
@@ -267,6 +274,30 @@ impl<'a> Surface<'a> {
             1 => Some(Layout::Commands(extent)),
             _ => None,
         }
+    }
+
+    /// Client: opt in to the server's close notification if it is offered.
+    pub fn accept_close_notification(&self) -> bool {
+        if self.words[CLOSE_SERVER].load(Ordering::Acquire) != CLOSE_SUPPORTED {
+            return false;
+        }
+        self.words[CLOSE_CLIENT].store(CLOSE_SUPPORTED, Ordering::Release);
+        true
+    }
+
+    /// Server: whether the client can receive a close notification.
+    pub fn accepts_close_notification(&self) -> bool {
+        self.words[CLOSE_CLIENT].load(Ordering::Acquire) == CLOSE_SUPPORTED
+    }
+
+    /// Server: request that an opted-in client release its own resources and exit.
+    pub fn request_close(&self) {
+        self.words[CLOSE_SERVER].store(CLOSE_REQUESTED, Ordering::Release);
+    }
+
+    /// Client: check the latched request independently of pending input.
+    pub fn close_requested(&self) -> bool {
+        self.words[CLOSE_SERVER].load(Ordering::Acquire) == CLOSE_REQUESTED
     }
 
     /// Copy an acquired frame to server-owned storage before releasing it.

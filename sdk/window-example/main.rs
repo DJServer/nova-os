@@ -3,7 +3,9 @@
 #![no_std]
 #![no_main]
 
+use core::fmt::Write;
 use nova_user::{
+    console::Console,
     process::{self, Args},
     window::{self, Application, Canvas, Event, Extent, Rect, SurfaceCanvas},
 };
@@ -34,6 +36,10 @@ impl Counter {
 
     fn advance(&mut self) {
         self.count = (self.count + 1) % 100;
+    }
+
+    fn close(&mut self) {
+        let _ = writeln!(Console, "Window SDK: close callback, count {}", self.count);
     }
 }
 
@@ -86,12 +92,15 @@ impl Application for Counter {
 }
 
 fn main(_: Args<'_>) -> u64 {
-    window::run(&mut Counter {
-        extent: window::RASTER_EXTENT,
-        count: 0,
-        focused: false,
-        pressed: false,
-    })
+    window::run_with_close(
+        &mut Counter {
+            extent: window::RASTER_EXTENT,
+            count: 0,
+            focused: false,
+            pressed: false,
+        },
+        Counter::close,
+    )
 }
 
 #[panic_handler]

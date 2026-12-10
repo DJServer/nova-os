@@ -98,11 +98,22 @@ pub unsafe fn surface_at<'a>(address: u64) -> Surface<'a> {
 /// Run an application until the server retires its task.
 /// Return an [`OpenError`] code when the surface cannot be opened.
 pub fn run(application: &mut impl Application) -> u64 {
+    run_loop(application, None)
+}
+
+/// Opt in to a close notification and call `on_close` before exiting.
+/// The server retains the ability to stop an unresponsive task.
+pub fn run_with_close<A: Application>(application: &mut A, on_close: fn(&mut A)) -> u64 {
+    run_loop(application, Some(on_close))
+}
+
+fn run_loop<A: Application>(application: &mut A, on_close: Option<fn(&mut A)>) -> u64 {
     let (surface, mut layout) = match open() {
         Ok(surface) => surface,
         Err(error) => return error.code(),
     };
     application.resize(layout.extent());
+    let on_close = on_close.filter(|_| surface.accept_close_notification());
     let buffer = OnceCell::new();
     let mut dirty = true;
     let mut pending = None;
@@ -110,6 +121,12 @@ pub fn run(application: &mut impl Application) -> u64 {
         // Take initial focus before the first frame, and keep draining the
         // event ring even while the server has a presentation in flight.
         dirty |= take_events(&surface, application, &mut layout);
+        if let Some(on_close) = on_close
+            && surface.close_requested()
+        {
+            on_close(application);
+            return 0;
+        }
         if dirty {
             pending = None;
             if surface.may_draw() {

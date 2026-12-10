@@ -196,6 +196,8 @@ pub fn test(disk: &Path) -> Result<()> {
     test_terminal(&mut guest, disk)?;
     guest.deadline = std::time::Instant::now() + Duration::from_secs(45);
     test_back_buffer(&mut guest, disk)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(45);
+    test_force_close(&mut guest, disk)?;
     type_line(&mut guest, "halt")?;
     guest.exit(59)?;
     check_clients(&clients, &isolated, &layout)?;
@@ -355,6 +357,58 @@ fn test_back_buffer(guest: &mut Guest, disk: &Path) -> Result<()> {
             "the desktop published more than the latest buffered frame or failed to close".into(),
         );
     }
+    Ok(())
+}
+
+fn test_force_close(guest: &mut Guest, disk: &Path) -> Result<()> {
+    type_line(guest, "run desktop")?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 13)?;
+    let layout = parse_layout(
+        trace
+            .rsplit_once("Starting desktop.")
+            .ok_or("the desktop did not start for the close probe")?
+            .1,
+    )?;
+    let (model, mut cursor) = settings_scene(&layout)?;
+    wait_for(guest, "Desktop: window 1 frame 1\r\n")?;
+    let (left, top) = layout.first;
+    click_at(guest, &mut cursor, (left + layout.size.0 / 3, top + 6))?;
+    wait_for(guest, "Desktop: window 1 frame 2\r\n")?;
+    guest.keys(&["shift-2"])?;
+    wait_for(guest, "Desktop: window 1 frame 3\r\n")?;
+
+    let close = center(model.control(0, Control::Close));
+    click_at(guest, &mut cursor, close)?;
+    wait_for(guest, "Desktop: window 1 closing\r\n")?;
+    let scale = layout.title / 12;
+    let pending = disk.with_extension("desktop-close-pending.ppm");
+    capture(guest, &pending)?;
+    check_gui_text(
+        &pending,
+        (left + 4 * scale, top + (layout.title - 7 * scale + 1) / 2),
+        scale,
+        b"Closing - click X to force",
+        CONSOLE,
+        ACCENT,
+    )?;
+    let trace = guest.trace()?;
+    let after_request = trace
+        .rsplit_once("Desktop: window 1 closing")
+        .ok_or("missing close request")?
+        .1;
+    if after_request.contains("Desktop client collected: id=2")
+        || after_request.contains("Desktop: window 1 closed")
+    {
+        return Err("the first close click collected the unresponsive client".into());
+    }
+    click_at(guest, &mut cursor, close)?;
+    wait_for(guest, "Desktop client collected: id=2")?;
+    wait_for(guest, "Desktop: window 1 closed\r\n")?;
+    click_at(guest, &mut cursor, center(model.task_button(0)))?;
+    wait_for(guest, "Task spawn: id=4 executable=0 ")?;
+    wait_for(guest, "Desktop: window 1 opened\r\n")?;
+    guest.keys(&["esc"])?;
+    guest.prompt(11)?;
     Ok(())
 }
 
@@ -2430,7 +2484,7 @@ pub fn test_apps(disk: &Path) -> Result<()> {
 }
 
 /// Verify the externally built SDK package on a regular console image.
-pub fn test_sdk(disk: &Path, package: &[u8]) -> Result<()> {
+pub fn test_sdk(disk: &Path, package: &[u8], expect_graceful_close: bool) -> Result<()> {
     use crate::window_sdk::EXAMPLE_NAME;
 
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -2526,8 +2580,26 @@ pub fn test_sdk(disk: &Path, package: &[u8]) -> Result<()> {
 
     let close = model.control(2, Control::Close);
     click_apps(&mut guest, &mut model, &mut cursor, close)?;
-    wait_for(&mut guest, "Desktop client collected: id=4")?;
     wait_for(&mut guest, "Desktop: window 3 closed\r\n")?;
+    let trace = guest.trace()?;
+    let graceful = trace.contains("Desktop: window 3 closing\r\n");
+    if graceful {
+        let callback = trace.find("Window SDK: close callback, count 2\r\n");
+        let collected = trace.find("Task wait: id=4 collected");
+        let exited = trace
+            .lines()
+            .any(|line| line.starts_with("Task 4 exit:") && line.contains(" status=0 "));
+        if !matches!((callback, collected), (Some(callback), Some(collected)) if callback < collected)
+            || !exited
+            || trace.contains("Desktop client collected: id=4")
+        {
+            return Err(
+                "the SDK callback did not run before the client exited and was collected".into(),
+            );
+        }
+    } else if expect_graceful_close || !trace.contains("Desktop client collected: id=4") {
+        return Err("the SDK window did not exercise its expected close path".into());
+    }
     guest.keys(&["esc"])?;
     guest.prompt(3)?;
     type_line(&mut guest, "halt")?;
@@ -2537,6 +2609,14 @@ pub fn test_sdk(disk: &Path, package: &[u8]) -> Result<()> {
     guest.exit(0)?;
     println!(
         "Window SDK: incompatible ABI refused, external package installed and opened from Apps, keyboard and pointer verified."
+    );
+    println!(
+        "Window SDK: verified {}.",
+        if graceful {
+            "close callback and clean exit"
+        } else {
+            "legacy immediate close"
+        }
     );
     Ok(())
 }

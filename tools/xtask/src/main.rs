@@ -1258,7 +1258,7 @@ fn test_desktop_sdk(package: Option<&Path>) -> Result<()> {
         Some(path) => window_sdk::read_example(path)?,
         None => window_sdk::example_package()?,
     };
-    console::test_desktop_sdk(&image(Some("serial-console"))?, &bytes)
+    console::test_desktop_sdk(&image(Some("serial-console"))?, &bytes, package.is_none())
 }
 
 fn test_desktop() -> Result<()> {

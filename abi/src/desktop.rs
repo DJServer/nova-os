@@ -97,6 +97,7 @@ pub struct Window {
     visibility: Visibility,
     application: App,
     restore: Option<Rect>,
+    close: CloseMode,
 }
 
 impl Window {
@@ -134,6 +135,13 @@ pub enum Visibility {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CloseMode {
+    Immediate,
+    Cooperative,
+    Pending,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Control {
     Minimize,
     Maximize,
@@ -147,6 +155,7 @@ pub enum WindowAction {
     Minimized,
     Maximized,
     Restored,
+    Closing,
     Closed,
     Opened,
     Activated,
@@ -158,6 +167,7 @@ impl WindowAction {
             Self::Minimized => "minimized",
             Self::Maximized => "maximized",
             Self::Restored => "restored",
+            Self::Closing => "closing",
             Self::Closed => "closed",
             Self::Opened => "opened",
             Self::Activated => "activated",
@@ -392,6 +402,7 @@ impl Desktop {
             visibility: Visibility::Visible,
             application,
             restore: None,
+            close: CloseMode::Immediate,
         }
     }
 
@@ -953,10 +964,24 @@ impl Desktop {
         }
     }
 
-    /// Roll back a launch if the desktop server could not start its client.
+    /// Permit the first click on Close to notify this window's client.
+    pub fn enable_graceful_close(&mut self, index: usize) {
+        let window = &mut self.windows[index];
+        if window.close == CloseMode::Immediate {
+            window.close = CloseMode::Cooperative;
+        }
+    }
+
+    pub fn closing(&self, index: usize) -> bool {
+        self.windows[index].close == CloseMode::Pending
+    }
+
+    /// Remove a window after its client exits or when forcing it to close.
     pub fn close_window(&mut self, index: usize) -> Rect {
-        let frame = self.windows[index].frame;
-        self.windows[index].visibility = Visibility::Closed;
+        let window = &mut self.windows[index];
+        let frame = window.frame;
+        window.visibility = Visibility::Closed;
+        window.close = CloseMode::Immediate;
         self.with_focus_damage(frame)
     }
 
@@ -1051,6 +1076,12 @@ impl Desktop {
                     WindowAction::Maximized
                 };
                 (index, action, old.union(self.activate(index)))
+            }
+            Target::Control(index, Control::Close)
+                if self.windows[index].close == CloseMode::Cooperative =>
+            {
+                self.windows[index].close = CloseMode::Pending;
+                (index, WindowAction::Closing, self.title_bar(index))
             }
             Target::Control(index, Control::Close) => {
                 (index, WindowAction::Closed, self.close_window(index))
@@ -1449,7 +1480,11 @@ fn render_window(
         .x
         .saturating_sub(x + inset)
         / (6 * scale);
-    let label = desktop.window_label(index);
+    let label = if desktop.closing(index) {
+        b"Closing - click X to force"
+    } else {
+        desktop.window_label(index)
+    };
     draw_text(
         canvas,
         x + inset,
