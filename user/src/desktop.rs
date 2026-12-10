@@ -361,7 +361,9 @@ fn run_server(session: &mut Session) -> u64 {
                 previous = model.focus();
                 (model.dismiss_settings(), false)
             }
-            Some(InputEvent::Key(ESCAPE)) => break,
+            // A session sends Escape to the focused window and leaves
+            // through Apps > Exit to Console. The prototype exits on Escape.
+            Some(InputEvent::Key(ESCAPE)) if !model.is_session() => break,
             Some(InputEvent::Navigation(key))
                 if model.window_menu_open()
                     || (key == NavigationKey::WindowMenu
@@ -589,6 +591,9 @@ fn run_server(session: &mut Session) -> u64 {
         }
         if let Some(event) = event {
             report(model, event);
+            if event == Event::ExitDesktop {
+                break;
+            }
             if let Event::Window {
                 window,
                 action: WindowAction::Closing,
@@ -1099,6 +1104,7 @@ fn report(model: &Desktop, event: Event) {
             writeln!(Console, "Desktop: window {} menu {state}", window + 1)
         }
         Event::ChooseTheme(_) => return report_theme(model),
+        Event::ExitDesktop => writeln!(Console, "Desktop: exit to console"),
         Event::Window { window, action } => {
             writeln!(Console, "Desktop: window {} {}", window + 1, action.label())
         }

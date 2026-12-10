@@ -172,3 +172,43 @@ fn the_prototype_layout_keeps_its_pinned_windows() {
     let first = desktop.task_button(0);
     assert_eq!(desktop.hit(first.x + 1, first.y + 1), Target::Taskbar(0));
 }
+
+#[test]
+fn a_session_exits_from_the_launcher_instead_of_escape() {
+    let mut desktop = session();
+    desktop.launcher_key(Key::Navigation(NavigationKey::Menu));
+    let exit = desktop.launcher_link(Target::ExitDesktop);
+    assert!(!exit.is_empty());
+    let files = desktop.launcher_item(App::Files);
+    assert!(exit.y > files.y, "Exit follows the applications");
+    // End selects it from the keyboard and Enter leaves the session.
+    desktop.launcher_key(Key::Navigation(NavigationKey::End));
+    let update = desktop.launcher_key(Key::Byte(b'\r'));
+    assert_eq!(update.event, Some(Event::ExitDesktop));
+    assert!(!desktop.launcher_open());
+
+    desktop.launcher_key(Key::Navigation(NavigationKey::Menu));
+    assert_eq!(click(&mut desktop, exit), Some(Event::ExitDesktop));
+
+    let mut prototype = Desktop::new(desktop::geometry(1280, 800, 2)).unwrap();
+    prototype.launcher_key(Key::Navigation(NavigationKey::Menu));
+    assert!(prototype.launcher_link(Target::ExitDesktop).is_empty());
+}
+
+#[test]
+fn a_full_session_launcher_keeps_exit_above_the_capacity_message() {
+    let mut desktop = session();
+    for app in [App::Notes, App::Terminal, App::Files] {
+        launch(&mut desktop, app);
+    }
+    desktop.launcher_key(Key::Navigation(NavigationKey::Menu));
+    let exit = desktop.launcher_link(Target::ExitDesktop);
+    assert!(!exit.is_empty());
+    desktop.launcher_key(Key::Navigation(NavigationKey::Home));
+    let update = desktop.launcher_key(Key::Byte(b'\r'));
+    assert_eq!(
+        update.event,
+        Some(Event::ExitDesktop),
+        "with no free window, Exit is the only keyboard target"
+    );
+}

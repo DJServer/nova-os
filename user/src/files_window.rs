@@ -19,6 +19,8 @@ use nova_user::{
 };
 
 const BACKGROUND: u32 = 0x10_18_24;
+/// The Escape byte a session's Desktop forwards to the focused window.
+const ESCAPE: u8 = nova_abi::display::ESCAPE;
 const PANEL: u32 = 0x20_30_40;
 const SELECTED: u32 = 0x35_61_69;
 const TEXT: u32 = 0xe6_ec_f2;
@@ -64,29 +66,43 @@ pub fn run() -> u64 {
     }
     buffer.resize(PREVIEW_BYTES, 0);
     text.resize(EDITOR_BYTES, 0);
-    let mut files = Files {
+    let Some(mut files) = new_files(&mut buffer, &mut text) else {
+        return 1;
+    };
+    window::run(&mut files[0])
+}
+
+/// Build the window state on the heap: the event loop runs on a one-page
+/// user stack, which the deepest VFS actions nearly fill.
+#[inline(never)]
+fn new_files<'a>(preview: &'a mut [u8], text: &'a mut [u8]) -> Option<Vec<Files<'a>>> {
+    // Fallible allocation, as for the preview and editor buffers.
+    let mut holder = Vec::new();
+    holder.try_reserve_exact(1).ok()?;
+    holder.push(Files {
         path: AbsolutePath::default(),
         entries: Vec::new(),
         selection: Selection::default(),
         view: View::Directory,
         draft: Input::default(),
         status: b"",
-        preview: Transcript::new(&mut buffer),
+        preview: Transcript::new(preview),
         preview_path: AbsolutePath::default(),
         preview_first: 0,
-        editor: TextEditor::new(&mut text),
+        editor: TextEditor::new(text),
         discard_armed: false,
         extent: RASTER_EXTENT,
         pointer: Pointer::default(),
         focused: false,
-    };
+    });
+    let files = &mut holder[0];
     let data = files.path.child(DATA).expect("data mount name is valid");
     if files.browse(data).is_err()
         && let Err(error) = files.browse(AbsolutePath::default())
     {
         files.status = message(error);
     }
-    window::run(&mut files)
+    Some(holder)
 }
 
 #[cfg(feature = "desktop-fault-probe")]
@@ -493,6 +509,9 @@ impl Files<'_> {
         None
     }
 
+    // Keep each action's frame out of the event handler on the one-page
+    // user stack.
+    #[inline(never)]
     fn click(&mut self, click: Click, x: usize) -> Result<(), Error> {
         match click {
             Click::Action(action) => self.action(action),
@@ -708,6 +727,12 @@ impl Application for Files<'_> {
                 }
                 return update.changed;
             }
+            Event::Key(ESCAPE) => match self.view {
+                View::Directory => return false,
+                View::Preview => self.action(Action::Up),
+                View::Edit(_) => self.click(Click::Cancel, 0),
+                View::Text => self.close_editor(),
+            },
             Event::Key(byte) if self.view == View::Text => {
                 let changed = self.editor.key(byte);
                 if changed {

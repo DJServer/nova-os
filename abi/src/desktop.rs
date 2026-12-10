@@ -248,6 +248,8 @@ pub enum Target {
     DismissSettings,
     WindowMenuItem(WindowMenuItem),
     DismissWindowMenu,
+    /// Leave a session for the boot console.
+    ExitDesktop,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -301,6 +303,8 @@ pub enum Event {
         window: usize,
         action: WindowAction,
     },
+    /// The operator chose to leave the session.
+    ExitDesktop,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -681,6 +685,12 @@ impl Desktop {
         self.applications().count()
             + usize::from(self.free_window().is_none())
             + usize::from(!self.installed.names().is_empty())
+            + usize::from(self.offers_exit())
+    }
+
+    /// A session's main launcher page ends with Exit to Console.
+    fn offers_exit(&self) -> bool {
+        self.is_session() && self.installed_page.is_none()
     }
 
     fn launcher_row_height(&self) -> usize {
@@ -725,33 +735,46 @@ impl Desktop {
         )
     }
 
-    fn launcher_links(&self) -> impl Iterator<Item = (Target, Rect, &'static [u8])> {
-        let (first, second) = if self.installed_page.is_some() {
+    /// The launcher's link rows, computed one at a time so that hit tests
+    /// and painting keep small frames on the desktop's one-page stack.
+    fn launcher_links(&self) -> impl Iterator<Item = (Target, Rect, &'static [u8])> + '_ {
+        (0..3).filter_map(move |slot| self.launcher_link_at(slot))
+    }
+
+    #[inline(never)]
+    fn launcher_link_at(&self, slot: usize) -> Option<(Target, Rect, &'static [u8])> {
+        let installed = !self.installed.names().is_empty();
+        if self.installed_page.is_some() {
             let row = self.launcher_row(0);
             let half = row.width / 2;
-            let back = Rect::new(row.x, row.y, half, row.height);
-            let more = Rect::new(row.x + half, row.y, row.width - half, row.height);
-            (
-                Some((Target::LauncherBack, back, b"BACK".as_slice())),
-                self.has_more_installed().then_some((
+            return match slot {
+                0 => Some((
+                    Target::LauncherBack,
+                    Rect::new(row.x, row.y, half, row.height),
+                    b"BACK".as_slice(),
+                )),
+                1 if self.has_more_installed() => Some((
                     Target::LauncherMore,
-                    more,
+                    Rect::new(row.x + half, row.y, row.width - half, row.height),
                     b"MORE".as_slice(),
                 )),
-            )
-        } else {
-            (
-                (!self.installed.names().is_empty()).then(|| {
-                    (
-                        Target::BrowseInstalled,
-                        self.launcher_row(self.applications().count()),
-                        b"INSTALLED APPS".as_slice(),
-                    )
-                }),
-                None,
-            )
-        };
-        [first, second].into_iter().flatten()
+                _ => None,
+            };
+        }
+        let applications = self.applications().count();
+        match slot {
+            0 if installed => Some((
+                Target::BrowseInstalled,
+                self.launcher_row(applications),
+                b"INSTALLED APPS".as_slice(),
+            )),
+            2 if self.offers_exit() => Some((
+                Target::ExitDesktop,
+                self.launcher_row(applications + usize::from(installed)),
+                b"EXIT TO CONSOLE".as_slice(),
+            )),
+            _ => None,
+        }
     }
 
     pub fn launcher_link(&self, target: Target) -> Rect {
@@ -767,6 +790,7 @@ impl Desktop {
         let more = (submenu && self.has_more_installed()).then_some(Target::LauncherMore);
         let installed =
             (!submenu && !self.installed.names().is_empty()).then_some(Target::BrowseInstalled);
+        let exit = self.offers_exit().then_some(Target::ExitDesktop);
         back.into_iter()
             .chain(more)
             .chain(
@@ -775,6 +799,7 @@ impl Desktop {
                     .map(Target::Launch),
             )
             .chain(installed)
+            .chain(exit)
     }
 
     fn select_launcher(&mut self, target: Option<Target>) -> Rect {
@@ -1353,7 +1378,10 @@ impl Desktop {
                     Target::Taskbar(index) => damage = damage.union(self.task_button(index)),
                     Target::Launcher => damage = damage.union(self.launcher_button()),
                     Target::Launch(app) => damage = damage.union(self.launcher_item(app)),
-                    Target::BrowseInstalled | Target::LauncherBack | Target::LauncherMore => {
+                    Target::BrowseInstalled
+                    | Target::LauncherBack
+                    | Target::LauncherMore
+                    | Target::ExitDesktop => {
                         damage = damage.union(self.launcher_link(chrome));
                     }
                     Target::Settings => damage = damage.union(self.settings_button()),
@@ -1375,6 +1403,7 @@ impl Desktop {
                     | Target::BrowseInstalled
                     | Target::LauncherBack
                     | Target::LauncherMore
+                    | Target::ExitDesktop
                     | Target::DismissLauncher
                     | Target::Settings
                     | Target::ChooseTheme(_)
@@ -1664,6 +1693,11 @@ impl Desktop {
             Target::DismissSettings => return Some(self.dismiss_settings()),
             Target::WindowMenuItem(item) => return Some(self.activate_window_menu_item(item)),
             Target::DismissWindowMenu => return Some(self.dismiss_window_menu()),
+            Target::ExitDesktop => {
+                let mut update = self.dismiss_launcher();
+                update.event = Some(Event::ExitDesktop);
+                return Some(update);
+            }
             Target::ChooseTheme(theme) => {
                 return Some(Update {
                     damage: self.theme_choice(theme),

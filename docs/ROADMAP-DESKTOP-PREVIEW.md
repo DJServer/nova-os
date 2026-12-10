@@ -6,6 +6,7 @@ Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53
 
 ## Parallel desktop development
 
+- [Session exit](milestones/gui-session-exit.md) sends Escape to the focused window and leaves the session through Apps > Exit to Console.
 - [Text editor in Files](milestones/gui-text-editor.md) edits and saves plain-text files under `/data` from a file preview, with a caret, scrolling and a guard against discarding unsaved text.
 - [Ordinary desktop session](milestones/gui-desktop-session.md) starts the regular desktop with an empty workspace, shows taskbar buttons only for open applications and adds a UTC clock to the taskbar.
 - [Window actions menu](milestones/gui-window-menu.md) opens from a taskbar button or Alt+Space and can close a minimized window directly.

@@ -2817,10 +2817,18 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
         CLIENT_TEXT[1],
         CLIENT_BACKGROUNDS[1],
     )?;
+    // Escape belongs to the focused window in a session.
+    guest.keys(&["esc"])?;
+    settle(&mut guest)?;
+    if guest.trace()?.contains("Desktop closed") {
+        return Err("Escape closed the session instead of reaching Notes".into());
+    }
 
-    guest.keys(&["f10", "up"])?;
+    // Up wraps from the first row to Exit to Console, then Installed Apps.
+    guest.keys(&["f10", "up", "up"])?;
     guest.prompt_text("Desktop: launcher opened\r\n", 3)?;
     model.launcher_key(Key::Navigation(NavigationKey::Menu));
+    model.launcher_key(Key::Navigation(NavigationKey::Up));
     model.launcher_key(Key::Navigation(NavigationKey::Up));
     let installed = model.launcher_link(Target::BrowseInstalled);
     settle(&mut guest)?;
@@ -2989,7 +2997,9 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     } else if expect_current_example || !trace.contains(&collected_by_desktop) {
         return Err("the SDK window did not exercise its expected close path".into());
     }
-    guest.keys(&["esc"])?;
+    test_session_files_escape(&mut guest, disk, &mut model, scale)?;
+    guest.keys(&["f10", "end", "ret"])?;
+    wait_for(&mut guest, "Desktop: exit to console\r\n")?;
     guest.prompt(3)?;
     type_line(&mut guest, "halt")?;
     guest.prompt_text("Halting NovaOS.\r\n", 1)?;
@@ -2997,6 +3007,7 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     guest.send(b"quit\n")?;
     guest.exit(0)?;
     println!("Desktop session: empty workspace, packed taskbar and UTC clock verified.");
+    println!("Desktop session: Escape reaches the window and Apps exits to the console.");
     println!(
         "Window SDK: Apps keyboard launch, window shortcuts, package ABI refusal, client keyboard and pointer verified."
     );
@@ -3154,6 +3165,61 @@ fn test_sdk_window_menu(
     {
         return Err("the taskbar menu restored the window before closing it".into());
     }
+    Ok(())
+}
+
+/// Open Files from the keyboard as window 2, preview the first file and
+/// return to the folder with Escape.
+fn test_session_files_escape(
+    guest: &mut Guest,
+    disk: &Path,
+    model: &mut Desktop,
+    scale: i64,
+) -> Result<()> {
+    guest.keys(&["f10", "down", "down", "ret"])?;
+    for key in [
+        Key::Navigation(NavigationKey::Menu),
+        Key::Navigation(NavigationKey::Down),
+        Key::Navigation(NavigationKey::Down),
+        Key::Byte(b'\r'),
+    ] {
+        model.launcher_key(key);
+    }
+    if model.window(1).application() != App::Files {
+        return Err("the model did not open Files in window 2".into());
+    }
+    wait_after(
+        guest,
+        "Desktop: window 2 opened\r\n",
+        2,
+        "Desktop: window 2 frame ",
+    )?;
+    let frame = model.window(1).frame;
+    let path = (
+        frame.x as i64 + scale + 4 * scale,
+        frame.y as i64 + model.geometry().title as i64 + 4 * scale,
+    );
+    // /data holds the package store, whose registry file is read-only.
+    guest.keys(&["down", "ret"])?;
+    settle(guest)?;
+    guest.keys(&["down", "ret"])?;
+    settle(guest)?;
+    let preview = disk.with_extension("desktop-session-files-preview.ppm");
+    capture(guest, &preview)?;
+    check_gui_text(
+        &preview,
+        path,
+        scale,
+        b"/data/system/registry",
+        ACCENT,
+        CONSOLE,
+    )?;
+    guest.keys(&["esc"])?;
+    settle(guest)?;
+    let folder = disk.with_extension("desktop-session-files-escape.ppm");
+    capture(guest, &folder)?;
+    check_gui_text(&folder, path, scale, b"/data/system ", ACCENT, CONSOLE)?;
+    println!("Desktop session: Escape returns Files from a preview to its folder.");
     Ok(())
 }
 
