@@ -20,4 +20,5 @@
 
 - All 66 focused host tests passed. Clippy passed for the affected host crates and the freestanding Desktop and Notes binaries.
 - The placement probe showed a left-half outline before release. Notes rendered the same text in both 318×375 side placements, returned to 238×137 when pulled into the work area, then used 638×375 at the top edge. The capture preserved the taskbar, and QEMU shut down with its expected debug-exit status 59.
-- The initial `cargo xtask test-desktop` run passed all nine guests on base `7ece234`. After rebasing onto Milestone 125 (`91989fe`), all 66 host tests, Clippy and the QEMU placement guest passed again.
+- `cargo xtask test-desktop` passed all nine guests both before and after rebasing onto Milestone 125 (`91989fe`). On the final base the eight probe guests returned their expected status 59, and the regular console guest verified the installed SDK example and returned 0. All 66 focused host tests and Clippy passed again on that base.
+- `cargo xtask image` rebuilt the 16 MiB `target/genesis/novaos.img` on Milestone 125.
