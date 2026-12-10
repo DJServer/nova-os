@@ -53,3 +53,5 @@ Packages stay in a task-owned kernel buffer until the downloaded set and its fin
 ## Packages on the writable volume
 
 With `--volume` attached, the binary and package commands use the writable VFS store. It keeps up to 16 registered packages, with data space shared by the volume. The repository client queues at most four changed packages per guest transaction. The legacy four-slot disk continues to share its slots among new sources, retained update sources and other binaries. See the [writable volume package format](VFS-DATA.md#package-state) for rollback and automatic reclamation of retired sources.
+
+After `pkg install`, start the desktop from the boot console with `run desktop` and choose **Apps → Installed Apps**. Packages are shown by their registered manifest names. The launcher starts the selected package without arguments. A graphical package should use the current window surface protocol, for example through the native `nova_user::window` runtime. Console-only packages remain usable via `pkg run NAME [ARGS]`; their launcher window reports completion instead of displaying console output.

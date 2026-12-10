@@ -36,6 +36,7 @@ use nova_abi::{
         self, App, Content, Desktop, Event, Rect, SurfaceGrab, Target, ThemeStatus, Update,
         Visibility, WINDOWS, WindowAction,
     },
+    desktop_apps::PackageName,
     display::{ESCAPE, InputEvent},
     keyboard::NavigationKey,
     paint::{self, Canvas, draw_text},
@@ -44,7 +45,7 @@ use nova_abi::{
     trail::Trail,
     user::{
         DESKTOP_EXIT_RETRY, DESKTOP_FILES_MODE, DESKTOP_TERMINAL_MODE, TASK_BUSY, TASK_DENIED,
-        TASK_NOT_FOUND,
+        TASK_EXITED, TASK_NOT_FOUND,
     },
 };
 use nova_user::{
@@ -84,6 +85,8 @@ fn main(args: Args<'_>) -> u64 {
 struct Client {
     id: u64,
     address: u64,
+    /// Completion already collected if the task ended before its grant.
+    completed: Option<u64>,
     /// The last presentation number consumed, even when it was malformed.
     sequence: u32,
     frame: Option<Frame>,
@@ -110,7 +113,9 @@ impl Client {
     }
 
     fn close(self) -> Result<(), u64> {
-        display::close_client(self.id)?;
+        if self.completed.is_none() {
+            display::close_client(self.id)?;
+        }
         display::destroy_buffer(self.address)?;
         Ok(())
     }
@@ -207,7 +212,14 @@ fn server() -> u64 {
     // gives the same failure path as allocating the paint band.
     let mut session = Vec::new();
     match initialize(&mut session) {
-        Ok(session) => run_server(session),
+        Ok(session) => {
+            // The package listing needs a caller-stack packet. Read it after
+            // initialization returns its frame on the one-page user stack.
+            if session.clients.is_some() {
+                load_installed_apps(&mut session.model);
+            }
+            run_server(session)
+        }
         Err(status) => status,
     }
 }
@@ -259,6 +271,20 @@ fn initialize(session: &mut Vec<Session>) -> Result<&mut Session, u64> {
         notes,
     });
     Ok(&mut session[0])
+}
+
+#[inline(never)]
+fn load_installed_apps(model: &mut Desktop) {
+    if let Ok(apps) = display::installed_apps() {
+        #[cfg(feature = "desktop-fault-probe")]
+        if !apps.names().is_empty() && display::package_scope_is_read_only() {
+            let _ = writeln!(
+                Console,
+                "Desktop package scope: raw launch and mutations denied."
+            );
+        }
+        model.set_installed_apps(apps);
+    }
 }
 
 fn run_server(session: &mut Session) -> u64 {
@@ -381,10 +407,18 @@ fn run_server(session: &mut Session) -> u64 {
                     }
                 }
                 let presented = clients.as_mut().map_or([None; WINDOWS], collect_frames);
-                if presented.iter().any(Option::is_some)
-                    && let Some(clients) = clients.as_mut()
-                {
-                    update_hover(clients, &mut hover, model, scale);
+                if let Some(clients) = clients.as_mut() {
+                    match collect_finished_apps(model, clients, &mut grab) {
+                        Ok(update) => damage = damage.union(update),
+                        Err(status) => {
+                            let _ =
+                                writeln!(Console, "Desktop: package teardown failed ({status})");
+                            return DESKTOP_EXIT_RETRY;
+                        }
+                    }
+                    if presented.iter().any(Option::is_some) {
+                        update_hover(clients, &mut hover, model, scale);
+                    }
                 }
                 for &(window, _) in presented.iter().flatten() {
                     if model.window(window).visibility() == Visibility::Visible {
@@ -431,15 +465,26 @@ fn run_server(session: &mut Session) -> u64 {
                     }
                 }
                 WindowAction::Opened => match open_client(model, window, true, notes, scale) {
-                    Ok(client) => clients[window] = Some(client),
+                    Ok(client) => {
+                        clients[window] = Some(client);
+                        if matches!(model.window(window).application(), App::Installed(_)) {
+                            damage = damage
+                                .union(model.set_window_status(window, b"Opening application"));
+                        }
+                    }
                     Err(reason) => {
-                        damage = damage.union(model.close_window(window));
+                        if matches!(model.window(window).application(), App::Installed(_)) {
+                            damage = damage
+                                .union(model.set_window_status(window, b"Cannot start package"));
+                        } else {
+                            damage = damage.union(model.close_window(window));
+                            event = None;
+                        }
                         let _ = writeln!(
                             Console,
                             "Desktop: window {} launch failed: {reason}",
                             window + 1
                         );
-                        event = None;
                     }
                 },
                 _ => {}
@@ -508,6 +553,7 @@ fn start_clients(
         focus == Some(0),
         notes,
         first,
+        None,
     )?);
     clients[1] = Some(open_client(model, 1, focus == Some(1), notes, scale)?);
     Ok(Some(clients))
@@ -523,14 +569,20 @@ fn open_client(
     let app = model.window(index).application();
     let layout = match app {
         App::Demo => Layout::Raster,
-        App::Notes | App::Terminal | App::Files => {
+        App::Notes | App::Terminal | App::Files | App::Installed(_) => {
             Layout::Commands(desktop::body_extent(model, index, scale).ok_or("invalid viewport")?)
         }
     };
+    let package = if let App::Installed(slot) = app {
+        Some(*model.package_name(slot).ok_or("unknown package")?)
+    } else {
+        None
+    };
     let address = display::create_buffer(surface::PAGES).map_err(|_| "no surface buffer")?;
-    start_client(index, app, layout, focused, notes, address)
+    start_client(index, app, layout, focused, notes, address, package)
 }
 
+#[inline(never)]
 fn start_client(
     index: usize,
     app: App,
@@ -538,6 +590,7 @@ fn start_client(
     focused: bool,
     notes: Option<u64>,
     address: u64,
+    package: Option<PackageName>,
 ) -> Result<Client, &'static str> {
     {
         // SAFETY: The buffer is mapped and owned by this server. This
@@ -553,6 +606,7 @@ fn start_client(
             .and_then(|notes| display::spawn(notes, "")),
         App::Terminal => display::spawn_terminal(),
         App::Files => display::spawn_files(),
+        App::Installed(_) => display::spawn_package(package.expect("validated package name")),
     };
     let id = match spawn {
         Ok(id) => id,
@@ -561,9 +615,10 @@ fn start_client(
             return Err("spawn failed");
         }
     };
-    let client = Client {
+    let mut client = Client {
         id,
         address,
+        completed: None,
         sequence: 0,
         frame: None,
         requested: layout,
@@ -574,6 +629,12 @@ fn start_client(
         moves: 0,
     };
     if display::grant_buffer(id, address).is_err() {
+        if matches!(app, App::Installed(_))
+            && let Ok(Some(outcome)) = display::poll_client(id)
+        {
+            client.completed = Some(outcome);
+            return Ok(client);
+        }
         client.close().map_err(|_| "client cleanup failed")?;
         return Err("grant failed");
     }
@@ -729,6 +790,46 @@ fn collect_frames(clients: &mut Clients) -> [Option<(usize, u32)>; WINDOWS] {
     presented
 }
 
+fn collect_finished_apps(
+    model: &mut Desktop,
+    clients: &mut Clients,
+    grab: &mut Option<SurfaceGrab>,
+) -> Result<Rect, u64> {
+    let mut damage = Rect::default();
+    for (window, slot) in clients.iter_mut().enumerate() {
+        let App::Installed(package) = model.window(window).application() else {
+            continue;
+        };
+        let Some(client) = slot else {
+            continue;
+        };
+        let outcome = match client.completed {
+            Some(outcome) => Some(outcome),
+            None => display::poll_client(client.id)?,
+        };
+        let Some(outcome) = outcome else {
+            continue;
+        };
+        display::destroy_buffer(client.address)?;
+        let text: &[u8] = match (outcome == TASK_EXITED, client.frame.is_some()) {
+            (true, true) => b"Application ended",
+            (true, false) => b"No graphical window",
+            (false, _) => b"Application failed",
+        };
+        *slot = None;
+        if grab.is_some_and(|held| held.window() == window) {
+            *grab = None;
+        }
+        damage = damage.union(model.set_window_status(window, text));
+        let _ = writeln!(
+            Console,
+            "Desktop: installed app {} ended ({outcome})",
+            model.package_name(package).map_or("", PackageName::text),
+        );
+    }
+    Ok(damage)
+}
+
 /// Repaints damage through the off-screen band and counts the work.
 struct Painter<'a> {
     screen: &'a mut display::Display,
@@ -740,6 +841,7 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
+    #[inline(never)]
     fn draw(&mut self, model: &Desktop, clients: &Option<Clients>, damage: Rect) {
         let (width, height) = self.screen.dimensions();
         let area = damage.intersect(Rect::new(0, 0, width, height));
@@ -801,6 +903,10 @@ fn report(model: &Desktop, event: Event) {
             let state = if open { "opened" } else { "dismissed" };
             writeln!(Console, "Desktop: launcher {state}")
         }
+        Event::InstalledApps { page: Some(page) } => {
+            writeln!(Console, "Desktop: installed apps page {}", page + 1)
+        }
+        Event::InstalledApps { page: None } => writeln!(Console, "Desktop: built-in apps"),
         Event::Settings { open } => {
             let state = if open { "opened" } else { "dismissed" };
             writeln!(Console, "Desktop: settings {state}")
@@ -880,6 +986,7 @@ fn client(number: &str) -> u64 {
 #[cfg(feature = "desktop-fault-probe")]
 #[inline(never)]
 fn theme_access_denied() -> bool {
+    use nova_abi::desktop_apps::PackageName;
     use nova_abi::desktop_settings::Theme;
 
     if display::load_theme() != Err(TASK_DENIED)
@@ -888,6 +995,13 @@ fn theme_access_denied() -> bool {
         return false;
     }
     let _ = writeln!(Console, "Desktop client: theme load and save denied.");
+    if display::installed_apps().err() != Some(TASK_DENIED)
+        || display::spawn_package(PackageName::new("unregistered").expect("valid package name"))
+            != Err(TASK_DENIED)
+    {
+        return false;
+    }
+    let _ = writeln!(Console, "Desktop client: package list and launch denied.");
     true
 }
 

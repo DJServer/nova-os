@@ -6,6 +6,7 @@ Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53
 
 ## Parallel desktop development
 
+- [Installed Apps](milestones/gui-installed-apps.md) opens packages from the installed registry as ordinary window clients. The launcher lists registered names and reports applications that finish without drawing a window.
 - [Window widgets](milestones/gui-window-widgets.md) ship the basic toolkit in Files and Terminal. Buttons show hover, press and disabled states, and both applications let the pointer place the text caret.
 - [Desktop recovery](milestones/gui-desktop-recovery.md) restarts the server after a fault or a reported recoverable error, rebuilds the desktop from durable settings and files, and returns keyboard control to the console if the restart budget runs out.
 - [Desktop Settings](milestones/gui-desktop-settings.md) applies a contrast theme from the taskbar and restores it after reboot using the writable VFS volume.

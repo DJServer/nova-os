@@ -10,6 +10,7 @@
 use core::sync::atomic::AtomicU32;
 
 use crate::{
+    desktop_apps::{InstalledApps, PackageName},
     desktop_settings::Theme,
     paint::{Canvas, Clip, draw_text},
     pointer::{LEFT, Packet},
@@ -122,17 +123,7 @@ pub enum App {
     Notes,
     Terminal,
     Files,
-}
-
-impl App {
-    fn label(self) -> &'static [u8] {
-        match self {
-            Self::Demo => b"DEMO",
-            Self::Notes => b"NOTES",
-            Self::Terminal => b"TERMINAL",
-            Self::Files => b"FILES",
-        }
-    }
+    Installed(u8),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -199,6 +190,9 @@ pub enum Target {
     Taskbar(usize),
     Launcher,
     Launch(App),
+    BrowseInstalled,
+    LauncherBack,
+    LauncherMore,
     DismissLauncher,
     Settings,
     SettingsPanel,
@@ -227,6 +221,9 @@ pub enum Event {
     },
     Launcher {
         open: bool,
+    },
+    InstalledApps {
+        page: Option<usize>,
     },
     Settings {
         open: bool,
@@ -260,6 +257,8 @@ pub struct Desktop {
     notes_available: bool,
     terminal_available: bool,
     files_available: bool,
+    installed: InstalledApps,
+    installed_page: Option<usize>,
     launcher_open: bool,
     settings_open: bool,
     theme: Theme,
@@ -302,6 +301,8 @@ impl Desktop {
             notes_available: false,
             terminal_available: false,
             files_available: false,
+            installed: InstalledApps::default(),
+            installed_page: None,
             launcher_open: false,
             settings_open: false,
             theme: Theme::default(),
@@ -339,6 +340,28 @@ impl Desktop {
         self.files_available = true;
     }
 
+    /// Set the package snapshot before opening any installed windows.
+    pub fn set_installed_apps(&mut self, apps: InstalledApps) {
+        self.installed = apps;
+        self.installed_page = None;
+    }
+
+    pub fn package_name(&self, index: u8) -> Option<&PackageName> {
+        self.installed.names().get(usize::from(index))
+    }
+
+    fn app_label(&self, app: App) -> &[u8] {
+        match app {
+            App::Demo => b"DEMO",
+            App::Notes => b"NOTES",
+            App::Terminal => b"TERMINAL",
+            App::Files => b"FILES",
+            App::Installed(index) => self
+                .package_name(index)
+                .map_or(b"".as_slice(), |name| name.text().as_bytes()),
+        }
+    }
+
     /// Open window indices from back to front, including minimized windows.
     pub fn order(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
         self.order
@@ -372,16 +395,19 @@ impl Desktop {
         }
     }
 
-    fn window_label(&self, index: usize) -> &'static [u8] {
-        let app = if self.closed(index) {
-            self.default_app(index)
-        } else {
-            self.windows[index].application
-        };
-        match app {
-            App::Demo => [b"WINDOW 1", b"WINDOW 2", b"WINDOW 3"][index],
+    fn window_label(&self, index: usize) -> &[u8] {
+        let demo = [b"WINDOW 1".as_slice(), b"WINDOW 2", b"WINDOW 3"][index];
+        if self.closed(index) {
+            return if self.default_app(index) == App::Notes {
+                b"NOTES"
+            } else {
+                demo
+            };
+        }
+        match self.windows[index].application {
+            App::Demo => demo,
             App::Notes => [b"NOTES 1".as_slice(), b"NOTES", b"NOTES 2"][index],
-            App::Terminal | App::Files => app.label(),
+            app => self.app_label(app),
         }
     }
 
@@ -428,30 +454,64 @@ impl Desktop {
     fn applications(&self) -> impl DoubleEndedIterator<Item = App> + '_ {
         [App::Demo, App::Notes, App::Terminal, App::Files]
             .into_iter()
-            .filter(|app| match app {
-                App::Demo => true,
-                App::Notes => self.notes_available,
-                App::Terminal => self.terminal_available,
-                App::Files => self.files_available,
+            .filter(|app| {
+                self.installed_page.is_none()
+                    && match app {
+                        App::Demo => true,
+                        App::Notes => self.notes_available,
+                        App::Terminal => self.terminal_available,
+                        App::Files => self.files_available,
+                        App::Installed(_) => false,
+                    }
             })
+            .chain(
+                self.installed_entries()
+                    .map(|index| App::Installed(index as u8)),
+            )
+    }
+
+    fn installed_page_size(&self) -> usize {
+        let bar = self.taskbar();
+        // Reserve one row for navigation and one for the capacity message.
+        let rows = bar.y.saturating_sub(2 * (bar.height / 6)) / bar.height;
+        rows.saturating_sub(2).max(1)
+    }
+
+    fn installed_entries(&self) -> core::ops::Range<usize> {
+        let Some(page) = self.installed_page else {
+            return 0..0;
+        };
+        let names = self.installed.names();
+        let size = self.installed_page_size();
+        let first = (page * size).min(names.len());
+        first..(first + size).min(names.len())
+    }
+
+    fn launcher_rows(&self) -> usize {
+        self.applications().count()
+            + usize::from(self.free_window().is_none())
+            + usize::from(!self.installed.names().is_empty())
     }
 
     fn launcher_row_height(&self) -> usize {
         let bar = self.taskbar();
         let gap = bar.height / 6;
-        let rows = self.applications().count() + usize::from(self.free_window().is_none());
-        (bar.y.saturating_sub(2 * gap) / rows).min(bar.height)
+        (bar.y.saturating_sub(2 * gap) / self.launcher_rows()).min(bar.height)
     }
 
     fn launcher_bounds(&self) -> Rect {
         let bar = self.taskbar();
         let gap = bar.height / 6;
-        let rows = self.applications().count() + usize::from(self.free_window().is_none());
-        let height = self.launcher_row_height() * rows + 2 * gap;
+        let height = self.launcher_row_height() * self.launcher_rows() + 2 * gap;
+        let columns = if self.installed_page.is_some() {
+            12
+        } else {
+            10
+        };
         Rect::new(
             gap,
             bar.y - height,
-            (bar.width - 2 * gap).min(bar.height * 10),
+            (bar.width - 2 * gap).min(bar.height * columns),
             height,
         )
     }
@@ -460,15 +520,63 @@ impl Desktop {
         let Some(item) = self.applications().position(|entry| entry == app) else {
             return Rect::default();
         };
+        self.launcher_row(item + usize::from(self.installed_page.is_some()))
+    }
+
+    fn launcher_row(&self, index: usize) -> Rect {
         let panel = self.launcher_bounds();
         let height = self.launcher_row_height();
         let gap = self.taskbar().height / 6;
         Rect::new(
             panel.x + gap,
-            panel.y + gap + item * height,
+            panel.y + gap + index * height,
             panel.width - 2 * gap,
             height,
         )
+    }
+
+    fn launcher_links(&self) -> impl Iterator<Item = (Target, Rect, &'static [u8])> {
+        let (first, second) = if self.installed_page.is_some() {
+            let row = self.launcher_row(0);
+            let half = row.width / 2;
+            let back = Rect::new(row.x, row.y, half, row.height);
+            let more = Rect::new(row.x + half, row.y, row.width - half, row.height);
+            (
+                Some((Target::LauncherBack, back, b"BACK".as_slice())),
+                (self.installed.names().len() > self.installed_page_size()).then_some((
+                    Target::LauncherMore,
+                    more,
+                    b"MORE".as_slice(),
+                )),
+            )
+        } else {
+            (
+                (!self.installed.names().is_empty()).then(|| {
+                    (
+                        Target::BrowseInstalled,
+                        self.launcher_row(self.applications().count()),
+                        b"INSTALLED APPS".as_slice(),
+                    )
+                }),
+                None,
+            )
+        };
+        [first, second].into_iter().flatten()
+    }
+
+    pub fn launcher_link(&self, target: Target) -> Rect {
+        self.launcher_links()
+            .find_map(|(link, bounds, _)| (link == target).then_some(bounds))
+            .unwrap_or_default()
+    }
+
+    fn show_installed_page(&mut self, page: Option<usize>) -> Update {
+        let before = self.launcher_bounds();
+        self.installed_page = page;
+        Update {
+            damage: before.union(self.launcher_bounds()),
+            event: Some(Event::InstalledApps { page }),
+        }
     }
 
     pub fn dismiss_launcher(&mut self) -> Update {
@@ -476,10 +584,14 @@ impl Desktop {
     }
 
     fn set_launcher(&mut self, open: bool) -> Update {
+        let before = self.launcher_bounds();
         self.launcher_open = open;
+        self.installed_page = None;
         self.armed = None;
         Update {
-            damage: self.launcher_bounds().union(self.launcher_button()),
+            damage: before
+                .union(self.launcher_bounds())
+                .union(self.launcher_button()),
             event: Some(Event::Launcher { open }),
         }
     }
@@ -639,6 +751,12 @@ impl Desktop {
             return Target::Settings;
         }
         if self.launcher_open {
+            if let Some((target, _, _)) = self
+                .launcher_links()
+                .find(|(_, rect, _)| rect.contains(x, y))
+            {
+                return target;
+            }
             return self
                 .applications()
                 .find(|&app| self.launcher_item(app).contains(x, y))
@@ -727,6 +845,9 @@ impl Desktop {
                     Target::Taskbar(index) => damage = damage.union(self.task_button(index)),
                     Target::Launcher => damage = damage.union(self.launcher_button()),
                     Target::Launch(app) => damage = damage.union(self.launcher_item(app)),
+                    Target::BrowseInstalled | Target::LauncherBack | Target::LauncherMore => {
+                        damage = damage.union(self.launcher_link(chrome));
+                    }
                     Target::Settings => damage = damage.union(self.settings_button()),
                     Target::ChooseTheme(theme) => damage = damage.union(self.theme_choice(theme)),
                     _ => {}
@@ -740,6 +861,9 @@ impl Desktop {
                     | Target::Taskbar(_)
                     | Target::Launcher
                     | Target::Launch(_)
+                    | Target::BrowseInstalled
+                    | Target::LauncherBack
+                    | Target::LauncherMore
                     | Target::DismissLauncher
                     | Target::Settings
                     | Target::ChooseTheme(_)
@@ -836,6 +960,17 @@ impl Desktop {
         self.with_focus_damage(frame)
     }
 
+    pub fn set_window_status(&mut self, index: usize, text: &[u8]) -> Rect {
+        let window = &mut self.windows[index];
+        window.length = text.len().min(TEXT);
+        window.text[..window.length].copy_from_slice(&text[..window.length]);
+        if window.visibility == Visibility::Visible {
+            window.frame
+        } else {
+            Rect::default()
+        }
+    }
+
     fn with_focus_damage(&self, frame: Rect) -> Rect {
         let damage = frame.union(self.taskbar());
         self.focus()
@@ -865,6 +1000,17 @@ impl Desktop {
                 return Some(update);
             }
             Target::DismissLauncher => return Some(self.dismiss_launcher()),
+            Target::BrowseInstalled => return Some(self.show_installed_page(Some(0))),
+            Target::LauncherBack => return Some(self.show_installed_page(None)),
+            Target::LauncherMore => {
+                let current = self.installed_page?;
+                let pages = self
+                    .installed
+                    .names()
+                    .len()
+                    .div_ceil(self.installed_page_size());
+                return Some(self.show_installed_page(Some((current + 1) % pages)));
+            }
             Target::Settings => {
                 let mut update = self.set_settings(!self.settings_open);
                 if self.launcher_open {
@@ -1260,6 +1406,9 @@ pub fn render_with(
     }
 }
 
+// Keep the large window and panel paint frames separate on the desktop's
+// one-page user stack. The compositor paints them sequentially.
+#[inline(never)]
 fn render_window(
     canvas: &mut impl Canvas,
     desktop: &Desktop,
@@ -1397,6 +1546,7 @@ fn render_control(
     }
 }
 
+#[inline(never)]
 fn render_taskbar(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
     let bar = desktop.taskbar();
     canvas.fill_rect(bar.x, bar.y, bar.width, bar.height, colors::LABEL);
@@ -1483,40 +1633,56 @@ fn draw_button_label(
     );
 }
 
+#[inline(never)]
 fn render_launcher(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
     let panel = desktop.launcher_bounds();
     canvas.fill_rect(panel.x, panel.y, panel.width, panel.height, colors::BORDER);
     let full = desktop.free_window().is_none();
     let hover = desktop.hit(desktop.cursor.0, desktop.cursor.1);
     for app in desktop.applications() {
-        let row = desktop.launcher_item(app);
-        let target = Target::Launch(app);
-        let fill = match (full, hover == target, desktop.armed == Some(target)) {
-            (true, _, _) => 0x24_31_43,
-            (false, true, true) => 0x22_5b_58,
-            (false, true, false) => 0x50_69_7f,
-            _ => 0x32_44_58,
-        };
-        let ink = if full {
-            colors::UNFOCUSED
-        } else {
-            colors::CURSOR
-        };
-        canvas.fill_rect(row.x, row.y, row.width, row.height, fill);
-        draw_button_label(canvas, row, scale, ink, app.label());
+        let bounds = desktop.launcher_item(app);
+        render_launcher_item(
+            canvas,
+            desktop,
+            scale,
+            hover,
+            (Target::Launch(app), bounds, desktop.app_label(app)),
+            !full,
+        );
+    }
+    for link in desktop.launcher_links() {
+        render_launcher_item(canvas, desktop, scale, hover, link, true);
     }
     if full {
-        let mut row = desktop.launcher_item(
-            desktop
-                .applications()
-                .next_back()
-                .expect("demo is always available"),
-        );
-        row.y += row.height;
+        let row = desktop.launcher_row(desktop.launcher_rows() - 1);
         draw_button_label(canvas, row, scale, colors::UNFOCUSED, b"ALL WINDOWS IN USE");
     }
 }
 
+fn render_launcher_item(
+    canvas: &mut impl Canvas,
+    desktop: &Desktop,
+    scale: usize,
+    hover: Target,
+    (target, bounds, label): (Target, Rect, &[u8]),
+    enabled: bool,
+) {
+    let fill = match (enabled, hover == target, desktop.armed == Some(target)) {
+        (false, _, _) => 0x24_31_43,
+        (true, true, true) => 0x22_5b_58,
+        (true, true, false) => 0x50_69_7f,
+        _ => 0x32_44_58,
+    };
+    let ink = if enabled {
+        colors::CURSOR
+    } else {
+        colors::UNFOCUSED
+    };
+    canvas.fill_rect(bounds.x, bounds.y, bounds.width, bounds.height, fill);
+    draw_button_label(canvas, bounds, scale, ink, label);
+}
+
+#[inline(never)]
 fn render_settings(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
     let panel = desktop.settings_bounds();
     canvas.fill_rect(panel.x, panel.y, panel.width, panel.height, colors::BORDER);

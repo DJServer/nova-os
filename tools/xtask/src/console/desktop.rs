@@ -10,16 +10,19 @@ use std::{
 };
 
 use nova_abi::{
-    desktop::{self, App, Control, Desktop, Rect},
+    desktop::{self, App, Control, Desktop, Rect, Target},
+    desktop_apps::InstalledApps,
     desktop_settings::{self, Theme},
     file_browser::{self, Action, PADDING, ROW_HEIGHT},
     glyphs::glyph,
+    package::Version,
+    pointer::{LEFT, Packet},
     storage::data::{Kind, Volume},
     widgets::CELL_WIDTH,
 };
 
 use super::{Guest, SHELL_PROMPT, Scratch};
-use crate::{Result, qemu, release, storage, vfs_disk};
+use crate::{Result, artifact, package, qemu, release, storage, vfs_disk};
 
 const ACCENT: [u8; 3] = [0x64, 0xe8, 0xbc];
 const MUTED: [u8; 3] = [0xad, 0xbe, 0xd2];
@@ -248,7 +251,8 @@ pub fn test(disk: &Path) -> Result<()> {
     )?;
     test_files(disk)?;
     test_settings(disk)?;
-    test_recovery(disk)
+    test_recovery(disk)?;
+    test_apps(disk)
 }
 
 fn parse_layout(trace: &str) -> Result<Layout> {
@@ -2205,6 +2209,198 @@ fn check_recovery_boundary(
             guest.log.display(),
         ).into());
     }
+    Ok(())
+}
+
+pub fn test_apps(disk: &Path) -> Result<()> {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let backing = disk.with_extension(format!("desktop-apps-{nonce}.img"));
+    let _scratch = Scratch::new(&backing);
+    vfs_disk::create(&backing, vfs_disk::Format::Raw)?;
+    for (source, name, executable) in [
+        ("window.npkg", "pocket-notes", "nova-notes"),
+        ("plain.npkg", "quiet-tool", "nova-echo"),
+        ("staged.npkg", "staged-notes", "nova-notes"),
+    ] {
+        let executable = artifact(executable, Some("desktop-fault-probe"));
+        let bytes = package::encode(&executable, name, Version(1, 0, 0))?;
+        vfs_disk::put_binary(&backing, source, &bytes)?;
+    }
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = Guest::start_configured(command, disk, "desktop-apps", true)?;
+    guest.prompt(1)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(100);
+
+    type_line(&mut guest, "run shell")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    for (index, source) in ["window.npkg", "plain.npkg"].into_iter().enumerate() {
+        type_line(&mut guest, &format!("pkg install {source}"))?;
+        let trace = guest.prompt_text(SHELL_PROMPT, index + 2)?;
+        if trace.matches("Package installed.").count() != index + 1 {
+            return Err(format!("could not install {source}. See {}", guest.log.display()).into());
+        }
+    }
+    type_line(&mut guest, "exit")?;
+    guest.prompt(2)?;
+    type_line(&mut guest, "run desktop")?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 1)?;
+    let (_, session) = trace
+        .rsplit_once("Starting desktop.")
+        .ok_or("missing desktop run")?;
+    let layout = parse_layout(session)?;
+    let scale = layout.title / 12;
+    wait_for(
+        &mut guest,
+        "Desktop package scope: raw launch and mutations denied.\r\n",
+    )?;
+    wait_for(
+        &mut guest,
+        "Desktop client: package list and launch denied.\r\n",
+    )?;
+    wait_for(&mut guest, "Desktop: window 2 frame 1\r\n")?;
+    let (mut model, mut cursor) = settings_scene(&layout)?;
+    model.enable_notes();
+    model.enable_terminal();
+    model.enable_files();
+    model.set_installed_apps(
+        InstalledApps::decode(b"pocket-notes 1.0.0\nquiet-tool 1.0.0\n").expect("fixture registry"),
+    );
+    let pocket = App::Installed(0);
+    let quiet = App::Installed(1);
+
+    open_installed_apps(&mut guest, &mut model, &mut cursor, 1)?;
+    move_to(&mut guest, &mut cursor, (20, 20))?;
+    let menu = disk.with_extension("desktop-installed-apps.ppm");
+    capture(&mut guest, &menu)?;
+    for (app, label) in [(pocket, b"pocket-notes".as_slice()), (quiet, b"quiet-tool")] {
+        let row = model.launcher_item(app);
+        check_gui_text(
+            &menu,
+            (
+                row.x as i64 + 3 * scale,
+                row.y as i64 + (row.height as i64 - 7 * scale) / 2,
+            ),
+            scale,
+            label,
+            [0xff; 3],
+            [0x32, 0x44, 0x58],
+        )?;
+    }
+    let back = model.launcher_link(Target::LauncherBack);
+    check(
+        &menu,
+        &[(
+            ((back.x + 1) as i64, back.y as i64 - layout.title / 6 - 1),
+            DESK,
+            "the area above the installed package list; the staged package has no row",
+        )],
+    )?;
+    let row = model.launcher_item(pocket);
+    click_apps(&mut guest, &mut model, &mut cursor, row)?;
+    wait_for(&mut guest, "Task spawn: id=4 executable=disk ")?;
+    wait_for(&mut guest, "Desktop: window 3 frame 1\r\n")?;
+    guest.keys(&["p", "a", "c", "k"])?;
+    move_to(&mut guest, &mut cursor, (20, 20))?;
+    settle(&mut guest)?;
+    let window = disk.with_extension("desktop-installed-window.ppm");
+    capture(&mut guest, &window)?;
+    let frame = model.window(2).frame;
+    check_gui_text(
+        &window,
+        (
+            frame.x as i64 + 4 * scale,
+            frame.y as i64 + (layout.title - 7 * scale + 1) / 2,
+        ),
+        scale,
+        b"pocket-notes",
+        CONSOLE,
+        ACCENT,
+    )?;
+    check_gui_text(
+        &window,
+        (
+            frame.x as i64 + 5 * scale,
+            frame.y as i64 + layout.title + 16 * scale,
+        ),
+        scale,
+        b"pack",
+        CLIENT_TEXT[1],
+        CLIENT_BACKGROUNDS[1],
+    )?;
+    let close = model.control(2, Control::Close);
+    click_apps(&mut guest, &mut model, &mut cursor, close)?;
+    wait_for(&mut guest, "Desktop client collected: id=4")?;
+
+    open_installed_apps(&mut guest, &mut model, &mut cursor, 2)?;
+    let row = model.launcher_item(quiet);
+    click_apps(&mut guest, &mut model, &mut cursor, row)?;
+    wait_for(&mut guest, "Task spawn: id=5 executable=disk ")?;
+    wait_for(&mut guest, "Task wait: id=5 collected")?;
+    wait_for(
+        &mut guest,
+        "Desktop: installed app quiet-tool ended (0)\r\n",
+    )?;
+    let ended = disk.with_extension("desktop-installed-no-window.ppm");
+    capture(&mut guest, &ended)?;
+    check_gui_text(
+        &ended,
+        (
+            frame.x as i64 + 4 * scale,
+            frame.y as i64 + layout.title + 4 * scale,
+        ),
+        scale,
+        b"No graphical window",
+        CONSOLE,
+        BODY,
+    )?;
+    let close = model.control(2, Control::Close);
+    click_apps(&mut guest, &mut model, &mut cursor, close)?;
+    guest.prompt_text("Desktop: window 3 closed\r\n", 2)?;
+    guest.keys(&["esc"])?;
+    guest.prompt(3)?;
+    type_line(&mut guest, "halt")?;
+    guest.exit(59)?;
+    println!(
+        "Installed Apps: registered packages, graphical launch, client cleanup and console-only exit verified."
+    );
+    Ok(())
+}
+
+fn open_installed_apps(
+    guest: &mut Guest,
+    model: &mut Desktop,
+    cursor: &mut (i64, i64),
+    count: usize,
+) -> Result<()> {
+    let launcher = model.launcher_button();
+    click_apps(guest, model, cursor, launcher)?;
+    guest.prompt_text("Desktop: launcher opened\r\n", count)?;
+    let installed = model.launcher_link(Target::BrowseInstalled);
+    click_apps(guest, model, cursor, installed)?;
+    guest.prompt_text("Desktop: installed apps page 1\r\n", count)?;
+    Ok(())
+}
+
+fn click_apps(
+    guest: &mut Guest,
+    model: &mut Desktop,
+    cursor: &mut (i64, i64),
+    bounds: Rect,
+) -> Result<()> {
+    let (x, y) = center(bounds);
+    click_at(guest, cursor, (x, y))?;
+    let previous = model.cursor();
+    model.pointer(Packet {
+        dx: (x - previous.0 as i64) as i16,
+        dy: (y - previous.1 as i64) as i16,
+        buttons: LEFT,
+    });
+    model.pointer(Packet {
+        dx: 0,
+        dy: 0,
+        buttons: 0,
+    });
     Ok(())
 }
 

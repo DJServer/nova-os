@@ -1271,6 +1271,7 @@ fn main() -> Result<()> {
             "test-vfs" => test_vfs(),
             "test-fpu-context" => test_fpu_context(),
             "test-desktop" => console::test_desktop(&image(Some("serial-console-desktop-probe"))?),
+            "test-desktop-apps" => console::test_desktop_apps(&image(Some("serial-console-desktop-probe"))?),
             "test-desktop-recovery" => console::test_desktop_recovery(&image(Some("serial-console-desktop-probe"))?),
             "test-files" => console::test_files(&image(Some("serial-console-desktop-probe"))?),
             "test-settings" => console::test_settings(&image(Some("serial-console-desktop-probe"))?),
@@ -1449,7 +1450,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-recovery, test-domains, test-tenants, test-cpu-isolation, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-recovery, test-domains, test-tenants, test-cpu-isolation, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
         },
         [task, root, output] if task == "https-client" => {
             https::build(&invoked_from.join(root), &invoked_from.join(output))

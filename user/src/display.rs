@@ -3,10 +3,12 @@
 
 use core::arch::asm;
 use nova_abi::{
+    desktop_apps::{InstalledApps, PackageName},
     desktop_settings::Theme,
     display::InputEvent,
     framebuffer::Layout,
     paint::{Band, Canvas},
+    storage::vfs_packages::MAX_LIST_BYTES,
     user::{self, TASK_CONTROL_VECTOR, TASK_DISPLAY_ATTACH, TASK_INPUT_READ, TASK_OK},
 };
 
@@ -212,6 +214,58 @@ pub fn spawn_terminal() -> Result<u64, u64> {
 /// Start the Files client with scoped VFS metadata access.
 pub fn spawn_files() -> Result<u64, u64> {
     reply(control(user::TASK_DESKTOP_SPAWN_FILES, 0, 0, 0))
+}
+
+#[inline(never)]
+pub fn installed_apps() -> Result<InstalledApps, u64> {
+    let mut listing = [0_u8; MAX_LIST_BYTES];
+    let length = reply(control(
+        user::TASK_PACKAGE,
+        user::PACKAGE_LIST,
+        listing.as_mut_ptr().addr() as u64,
+        listing.len() as u64,
+    ))?;
+    let bytes = listing
+        .get(..length as usize)
+        .ok_or(user::TASK_BAD_ARGUMENT)?;
+    InstalledApps::decode(bytes).ok_or(user::TASK_BAD_ARGUMENT)
+}
+
+pub fn spawn_package(name: PackageName) -> Result<u64, u64> {
+    let mut packet = [0; nova_abi::package::MAX_NAME];
+    let name = name.text().as_bytes();
+    packet[..name.len()].copy_from_slice(name);
+    let result = reply(control(
+        user::TASK_SPAWN_PACKAGE,
+        packet.as_ptr().addr() as u64,
+        name.len() as u64,
+        0,
+    ));
+    core::hint::black_box(packet);
+    result
+}
+
+#[cfg(feature = "desktop-fault-probe")]
+pub fn package_scope_is_read_only() -> bool {
+    let packet = *b"unregistered.npkg";
+    let address = packet.as_ptr().addr() as u64;
+    let size = packet.len() as u64;
+    let results = [
+        control(user::TASK_SPAWN_DISK, address, size, 0).0,
+        control(user::TASK_PACKAGE, user::PACKAGE_INSTALL, address, size).0,
+        control(user::TASK_PACKAGE, user::PACKAGE_REMOVE, address, size).0,
+    ];
+    core::hint::black_box(packet);
+    results == [user::TASK_DENIED; 3]
+}
+
+/// Check and collect an exited desktop child without blocking the compositor.
+pub fn poll_client(id: u64) -> Result<Option<u64>, u64> {
+    match reply(control(user::TASK_WAIT_DETAIL, id, 0, 0)) {
+        Ok(outcome) => Ok(Some(outcome)),
+        Err(user::TASK_BUSY) => Ok(None),
+        Err(status) => Err(status),
+    }
 }
 
 pub fn load_theme() -> Result<Theme, u64> {

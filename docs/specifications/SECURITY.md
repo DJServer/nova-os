@@ -22,6 +22,8 @@ The Desktop parent can start a dedicated Terminal child with permission to read 
 
 The Desktop parent gives the built-in Files child explicit metadata authority to create entries and rename them within one directory under `/data`. The VFS still protects the system subtree and checks the mount and parent before committing a change. Write handles and removal require the shell-writer grant. [Files](../adr/gui-file-manager.md)
 
+The top-level Desktop parent may list and launch installed packages while holding the display grant. The kernel resolves the launch against the registry and verifies the selected executable's recorded source. A package child receives only its ordinary task rights and its own surface, with no package, raw launch, display or Files-specific authority. [Installed Apps](../adr/gui-installed-apps.md)
+
 The exclusive display holder can load and save the theme through a typed operation targeting the single reserved `/data/system/desktop-theme` entry. The operation accepts two theme values and grants no VFS handle or caller-selected path. Desktop clients have no authority to use it, and generic VFS mutations still reject the system subtree. [Desktop Settings](../adr/gui-desktop-settings.md)
 
 Each console run starts with fresh IPC connection state and user contexts after every previous task and wait has retired. A new run may reuse a physical root or a numeric handle. Its authority belongs to the newly initialized task.

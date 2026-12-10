@@ -690,8 +690,10 @@ fn with_user_stack(
 }
 
 fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) -> Result<u64, u64> {
-    let allowed = with_runtime(|runtime| {
-        runtime.program == Program::Shell && runtime.tasks.live().all(|slot| slot == PARENT_SLOT)
+    let allowed = with_runtime(|runtime| match runtime.program {
+        Program::Shell => runtime.tasks.live().all(|slot| slot == PARENT_SLOT),
+        Program::Desktop => operation == PACKAGE_LIST && runtime.display_owner == Some(PARENT_SLOT),
+        _ => false,
     });
     if !allowed {
         return Err(TASK_DENIED);
@@ -701,16 +703,16 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
         let window = &mut runtime.programs.window;
-        let shell = runtime
+        let parent = runtime
             .tasks
             .space_mut(PARENT_SLOT)
             .expect("package caller must be live");
         match operation {
             PACKAGE_LIST if matches!(size, PACKAGE_LIST_BYTES | LEGACY_PACKAGE_LIST_BYTES) => {
                 let mut listing = [0; PACKAGE_LIST_BYTES];
-                // SAFETY: The shell is alone on the BSP and the gate masks interrupts.
+                // SAFETY: This BSP gate masks interrupts and owns the storage controller.
                 let length = unsafe { crate::storage::list_packages(&mut listing[..size])? };
-                shell.with_stack(window, |page| {
+                parent.with_stack(window, |page| {
                     page.write_bytes(offset, &listing[..=length])
                         .map_err(|_| TASK_BAD_ARGUMENT)
                 })?;
@@ -719,7 +721,7 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
             PACKAGE_INSTALL | PACKAGE_REMOVE | PACKAGE_UPDATE if (1..=MAX_NAME).contains(&size) => {
                 let mut bytes = [0; MAX_NAME];
                 let name = &mut bytes[..size];
-                shell.with_stack(window, |page| {
+                parent.with_stack(window, |page| {
                     page.read_bytes(offset, name).map_err(|_| TASK_BAD_ARGUMENT)
                 })?;
                 let name = validated_file_name(name)?;
@@ -795,9 +797,17 @@ fn spawn(
             }
         );
         let desktop_mode = matches!(payload, SpawnPayload::Arguments { access, .. } if access.desktop_startup().is_some());
+        let desktop_package = matches!(
+            payload,
+            SpawnPayload::Disk {
+                installed: true,
+                argument_length: 0,
+                ..
+            }
+        ) && runtime.display_owner == Some(PARENT_SLOT);
         let allowed = match runtime.program {
             Program::Shell => !desktop_mode,
-            Program::Desktop => arguments || (desktop_mode && executable == 0),
+            Program::Desktop => arguments || desktop_package || (desktop_mode && executable == 0),
             // The domain supervisor starts tenants from its own image.
             Program::Domains | Program::Tenants | Program::Cpu => arguments,
             _ => matches!(payload, SpawnPayload::Legacy(_)),
@@ -818,6 +828,7 @@ fn spawn(
                 (CHILD_CAPACITY, Some(BUFFER_WORKER_MODE), None)
             }
             (Program::Shell, _) if matches!(payload, SpawnPayload::Disk { .. }) => (1, None, None),
+            (Program::Desktop, _) if desktop_package => (DESKTOP_CHILDREN, None, None),
             // Selection 0 is the server's own image; any other selection is
             // a catalog index, so the server can start window applications
             // but never the shell, which is catalog entry 0.
@@ -908,8 +919,8 @@ fn spawn(
                 let (name, arguments) = packet.split_at(name_length);
                 let name = validated_file_name(name)?;
                 let stack = InitialStack::build(name, arguments).ok_or(TASK_BAD_ARGUMENT)?;
-                // SAFETY: The shell is the sole task and is suspended while
-                // this BSP gate owns the controller and scratch storage.
+                // SAFETY: The BSP gate masks interrupts and owns the controller
+                // and launch scratch until the executable is copied.
                 let task = unsafe {
                     crate::storage::with_binary_executable(name, installed, |elf| {
                         programs
@@ -1372,7 +1383,8 @@ enum Wait {
 fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait, u64> {
     let detailed = context.operation() == TASK_WAIT_DETAIL;
     let (result, slot) = with_runtime_mut(|runtime| -> Result<(Wait, usize), u64> {
-        if detailed && runtime.program != Program::Shell {
+        let desktop_poll = detailed && runtime.program == Program::Desktop;
+        if detailed && runtime.program != Program::Shell && !desktop_poll {
             return Err(TASK_DENIED);
         }
         let slot = slot_of(runtime, id).ok_or(TASK_NOT_FOUND)?;
@@ -1381,6 +1393,7 @@ fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait
                 runtime.tasks.task_mut(slot).child = State::Empty;
                 Ok(Wait::Ready(completion))
             }
+            State::Running { .. } if desktop_poll => Err(TASK_BUSY),
             State::Running { .. } => {
                 assert!(
                     runtime.children.waiter.is_none() && !runtime.tasks.is_runnable(PARENT_SLOT)
