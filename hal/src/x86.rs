@@ -635,6 +635,26 @@ pub fn local_apic_id() -> Option<u32> {
     Some(features.ebx >> 24)
 }
 
+/// Return how many low bits of an x2APIC ID number the hardware threads of
+/// one core: the shift of the SMT level of CPUID leaf 0x1F or 0xB, or zero
+/// when neither reports one (ADR 0125).
+pub fn smt_shift() -> u32 {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+
+    /// The level type of CPUID leaves 0x1F and 0xB that numbers threads.
+    const SMT_LEVEL: u32 = 1;
+    let maximum = __cpuid(0).eax;
+    for leaf in [0x1f, 0xb] {
+        if maximum >= leaf {
+            let level = __cpuid_count(leaf, 0);
+            if level.ebx & 0xffff != 0 && (level.ecx >> 8) & 0xff == SMT_LEVEL {
+                return level.eax & 0x1f;
+            }
+        }
+    }
+    0
+}
+
 /// Read a cryptographic random word, or fail if RDRAND is unavailable.
 pub fn secure_random() -> Option<u64> {
     use core::arch::x86_64::{__cpuid, _rdrand64_step};

@@ -26,12 +26,13 @@ use nova_abi::{
         RESOURCES, ROOT, Record, Resource, SYSTEM, Store, rights,
     },
     objects::{self, Filled, MAX_BUFFERS, MAX_MAILBOXES, MAX_TASKS},
+    smp::CpuMask,
     user::{
         TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CPU,
-        TASK_DOMAIN_CPU_QUOTAS, TASK_DOMAIN_CPU_WEIGHT, TASK_DOMAIN_CREATE, TASK_DOMAIN_DESTROY,
-        TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE,
-        TASK_DOMAIN_SPAWN, TASK_DOMAIN_TIME, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK,
-        TASK_OVER_LIMIT, TASK_OVERCOMMIT,
+        TASK_DOMAIN_CPU_QUOTAS, TASK_DOMAIN_CPU_SET, TASK_DOMAIN_CPU_WEIGHT, TASK_DOMAIN_CREATE,
+        TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS,
+        TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN, TASK_DOMAIN_TIME, TASK_NO_MEMORY, TASK_NOT_FOUND,
+        TASK_OK, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
     },
 };
 use nova_hal::{Serial, x86};
@@ -783,6 +784,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             | TASK_DOMAIN_CPU
             | TASK_DOMAIN_CPU_QUOTAS
             | TASK_DOMAIN_CPU_WEIGHT
+            | TASK_DOMAIN_CPU_SET
     ) {
         return false;
     }
@@ -803,6 +805,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             TASK_DOMAIN_CPU => configure_cpu(&mut serial, index, slot, argument, length),
             TASK_DOMAIN_CPU_QUOTAS => with_runtime(|runtime| cpu_quotas_in(runtime, index, slot)),
             TASK_DOMAIN_CPU_WEIGHT => cpu_weight(&mut serial, index, slot, argument),
+            TASK_DOMAIN_CPU_SET => cpu_set(&mut serial, index, slot, argument),
             _ => match Resource::decode(slot) {
                 None => Err(TASK_BAD_ARGUMENT),
                 Some((resource, slot)) => match operation {
@@ -1054,6 +1057,11 @@ fn destroy(
             Err(Error::Stale | Error::Full | Error::Depth) => return Err(TASK_NOT_FOUND),
         };
         state.capabilities_mut(index).0.remove(slot);
+        // A destroyed tenant's exclusive CPUs return to the shared pool.
+        if crate::cpusets::holds(top) {
+            let cpus = crate::cpusets::release(top);
+            runtime.tasks.change_sets(&cpus, top as u16, || ());
+        }
         let state = &runtime.domains;
         let tasks = &runtime.tasks;
         let victims = collect_slots(tasks.live().filter(|&task| {
@@ -1088,6 +1096,77 @@ fn destroy(
     )
     .unwrap();
     Ok((cancelled, removed as u64))
+}
+
+/// Dedicate `cores` whole cores to the child of the root in `slot`, or
+/// with zero release its set, and return the logical CPUs of the set in
+/// effect (ADR 0125). The rules of [`configure_cpu`] apply. The cores are
+/// APs that serve loans, every thread of each, outside other sets and off
+/// the BSP's core; too few of them is TASK_BUSY. The domain's guarantee
+/// must cover a period per logical CPU.
+fn cpu_set(serial: &mut Serial, index: usize, slot: u64, cores: u64) -> Result<(u64, u64), u64> {
+    let result = with_runtime_mut(|runtime| {
+        let state = &mut runtime.domains;
+        let domain = state
+            .capabilities(index)
+            .check(&state.tree, slot, rights::CONFIGURE)
+            .map_err(status)?
+            .domain
+            .index();
+        let caller = domain_of(&runtime.tasks, index);
+        if matches!(domain, ROOT | SYSTEM) || state.tree.within(caller, domain) {
+            return Err(TASK_DENIED);
+        }
+        let tenant = domain as u16;
+        if cores == 0 {
+            state
+                .tree
+                .dedicate_cpus(domain, 0)
+                .map_err(|error| quota_status(Resource::Tasks, error))?;
+            let cpus = crate::cpusets::release(domain);
+            runtime.tasks.change_sets(&cpus, tenant, || ());
+            return Ok((domain, CpuMask::EMPTY));
+        }
+        if crate::cpusets::holds(domain) {
+            return Err(TASK_BAD_ARGUMENT);
+        }
+        let cores = usize::try_from(cores).map_err(|_| TASK_BAD_ARGUMENT)?;
+        let cpus = crate::cpusets::choose(cores, runtime.tasks.lending_aps()).ok_or(TASK_BUSY)?;
+        state
+            .tree
+            .dedicate_cpus(domain, cpus.count() as u64 * CPU_PERIOD_US)
+            .map_err(|error| quota_status(Resource::Tasks, error))?;
+        runtime
+            .tasks
+            .change_sets(&cpus, tenant, || crate::cpusets::dedicate(domain, &cpus));
+        Ok((domain, cpus))
+    });
+    match result {
+        Ok((domain, cpus)) => {
+            write!(
+                serial,
+                "Domain configure: id={domain} cpu set={} apic=",
+                cpus.count()
+            )
+            .unwrap();
+            for (position, cpu) in cpus.iter().enumerate() {
+                let separator = if position == 0 { "" } else { "," };
+                write!(serial, "{separator}{}", crate::cpusets::apic_id(cpu)).unwrap();
+            }
+            writeln!(serial).unwrap();
+            Ok((cpus.count() as u64, 0))
+        }
+        Err(status) => {
+            if matches!(status, TASK_OVERCOMMIT | TASK_BAD_ARGUMENT | TASK_BUSY) {
+                writeln!(
+                    serial,
+                    "Domain configure refused: cpu set={cores} status={status}"
+                )
+                .unwrap();
+            }
+            Err(status)
+        }
+    }
 }
 
 /// The status for a refused request or setting: memory that is not free

@@ -240,6 +240,7 @@ pub unsafe fn launch(
         let slot = unsafe { slots.add(index) };
         // The private root maps this slot's stacks for every reported AP.
         let base = stack_slot(index);
+        crate::cpusets::record_cpu(index + 1, cpu.processor.apic_id);
         let launch = Launch {
             root,
             apic_id: cpu.processor.apic_id,

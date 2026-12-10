@@ -730,3 +730,52 @@ fn cpu_weights_are_bounded_and_kept() {
     let child = create(&mut domains, tenant.index());
     assert_eq!(domains.cpu_quota(child.index()).weight, DEFAULT_CPU_WEIGHT);
 }
+
+#[test]
+fn exclusive_cpu_sets_are_part_of_the_guarantee() {
+    let mut domains = tree();
+    domains.set_cpu_capacity(800_000, 10_000);
+    let tenant = create(&mut domains, ROOT);
+    // A set needs a guarantee of one period per logical CPU.
+    assert_eq!(
+        domains.dedicate_cpus(tenant.index(), 200_000),
+        Err(QuotaError::Overcommit)
+    );
+    domains
+        .configure_cpu(tenant.index(), 200_000, 800_000)
+        .unwrap();
+    domains.dedicate_cpus(tenant.index(), 200_000).unwrap();
+    assert_eq!(domains.cpu_quota(tenant.index()).dedicated, 200_000);
+    // A set is released before it is replaced.
+    assert_eq!(
+        domains.dedicate_cpus(tenant.index(), 100_000),
+        Err(QuotaError::Invalid)
+    );
+    // The guarantee cannot fall below the set.
+    assert_eq!(
+        domains.configure_cpu(tenant.index(), 199_999, 800_000),
+        Err(QuotaError::Overcommit)
+    );
+    // Only children of the root hold sets, and not the system domain.
+    let child = create(&mut domains, tenant.index());
+    domains
+        .configure_cpu(child.index(), 100_000, 800_000)
+        .unwrap();
+    assert_eq!(
+        domains.dedicate_cpus(child.index(), 100_000),
+        Err(QuotaError::Invalid)
+    );
+    assert_eq!(domains.dedicate_cpus(SYSTEM, 0), Err(QuotaError::Invalid));
+    // The set's guarantee is carved from the root like any other, so other
+    // tenants' guarantees fit in the shared CPUs.
+    let other = create(&mut domains, ROOT);
+    assert_eq!(
+        domains.configure_cpu(other.index(), 590_001, 800_000),
+        Err(QuotaError::Overcommit)
+    );
+    domains.dedicate_cpus(tenant.index(), 0).unwrap();
+    domains
+        .configure_cpu(tenant.index(), 100_000, 800_000)
+        .unwrap();
+    assert_eq!(domains.cpu_quota(tenant.index()).dedicated, 0);
+}

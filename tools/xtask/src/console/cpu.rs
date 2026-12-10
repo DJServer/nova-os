@@ -5,7 +5,10 @@
 //! spins eight tasks per CPU, at most 64, and must get its guarantee in
 //! each period. Milestone 124: a tenant with three times the CPU weight of
 //! another, running half as many tasks, must get the larger share of the
-//! time on 1 and 4 vCPUs; the 16-vCPU share is reported.
+//! time on 1 and 4 vCPUs; the 16-vCPU share is reported. Milestone 125:
+//! with two hardware threads per core, a tenant given a quarter of the
+//! cores while another spins on every AP must hold every thread of its
+//! cores, and no other domain's task may start on them.
 
 use std::{path::Path, time::Duration};
 
@@ -21,7 +24,12 @@ const SLICE: u64 = 10_000;
 
 pub fn test(disk: &Path) -> Result<()> {
     for cpus in [1_u64, 4, 16] {
-        let command = crate::qemu_with_cpus(disk, 128, "none", cpus as u32)?;
+        // Two hardware threads per core, where there is more than one CPU.
+        let command = if cpus == 1 {
+            crate::qemu_with_cpus(disk, 128, "none", 1)?
+        } else {
+            crate::qemu_with_threads(disk, 128, "none", cpus as u32, THREADS)?
+        };
         let case = format!("cpu-isolation-{cpus}");
         let mut guest = Guest::start_configured(command, disk, &case, false)?;
         guest.deadline = std::time::Instant::now() + Duration::from_secs(240);
@@ -42,10 +50,114 @@ pub fn test(disk: &Path) -> Result<()> {
             "CPU weights: on {cpus} CPUs tenants weighted 100 and 300 used {light} us and {heavy} us in {window} us, a share of {}% for the heavier.",
             100 * heavy / (heavy + light).max(1),
         );
+        match verify_sets(&trace, cpus)
+            .map_err(|error| format!("{cpus} CPUs: {error}. See {}", guest.log.display()))?
+        {
+            None => println!("CPU sets: on 1 CPU no core could be dedicated."),
+            Some(sets) => println!(
+                "CPU sets: on {cpus} CPUs a tenant held APIC IDs {:?}, used {} us with {} tasks in {} us beside {} spinning tasks, which used {} us; tasks started on its CPUs {} times and other domains' tasks 0 times.",
+                sets.apic_ids,
+                sets.used,
+                sets.tasks,
+                sets.window,
+                spinners(cpus),
+                sets.rival,
+                sets.own_runs,
+            ),
+        }
         guest.send(b"halt\r")?;
         guest.exit(59)?;
     }
     Ok(())
+}
+
+/// Hardware threads per core in the guests with more than one CPU.
+const THREADS: u32 = 2;
+
+/// What the CPU set phase measured.
+struct Sets {
+    apic_ids: Vec<u64>,
+    used: u64,
+    tasks: u64,
+    window: u64,
+    rival: u64,
+    own_runs: u64,
+}
+
+/// Check the CPU set phase (ADR 0125). On one CPU the set is refused. With
+/// more, the owner was given a quarter of the cores twice, each time every
+/// thread of its cores, its tasks ran on its CPUs only and no other task
+/// started on them, and its tasks, one per core, ran at least half the
+/// window each.
+fn verify_sets(trace: &str, cpus: u64) -> Result<Option<Sets>> {
+    if cpus == 1 {
+        if !trace.contains("\nCPU: no core can be dedicated on 1 CPUs.\r\n")
+            || !trace.contains("\nDomain configure refused: cpu set=1 status=")
+        {
+            return Err("a set was not refused on one CPU".into());
+        }
+        return Ok(None);
+    }
+    let cores = cpus / 4;
+    let threads = cores * u64::from(THREADS);
+    let sets: Vec<Vec<u64>> = trace
+        .lines()
+        .filter_map(|line| line.trim_end().strip_prefix("Domain configure: id="))
+        .filter_map(|line| line.split_once(" cpu set="))
+        .map(|(_, set)| {
+            set.split(|character: char| !character.is_ascii_digit())
+                .filter(|word| !word.is_empty())
+                .map(str::parse)
+                .collect::<std::result::Result<Vec<u64>, _>>()
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    // Given, released, given again.
+    let [given, released, again] = &sets[..] else {
+        return Err(format!("unexpected CPU set lines: {sets:?}").into());
+    };
+    if released[..] != [0] || given != again {
+        return Err(format!("the set changed between grants: {sets:?}").into());
+    }
+    let (count, apic_ids) = given.split_first().ok_or("an empty CPU set line")?;
+    let mut apic_ids = apic_ids.to_vec();
+    apic_ids.sort_unstable();
+    // QEMU numbers the threads of core c as APIC IDs 2c and 2c + 1; the
+    // BSP's core, APIC IDs 0 and 1, stays shared.
+    let whole = apic_ids
+        .chunks(THREADS as usize)
+        .all(|core| core.len() == THREADS as usize && core[0] % 2 == 0 && core[1] == core[0] + 1);
+    if *count != threads || apic_ids.len() as u64 != threads || !whole || apic_ids[0] < 2 {
+        return Err(format!("the set is not {cores} whole cores off the BSP's: {given:?}").into());
+    }
+    let counts = super::domains::numbers_after(trace, "CPU sets: ")?;
+    let [2, most, own_runs, foreign, escaped] = counts[..] else {
+        return Err(format!("unexpected CPU sets line: {counts:?}").into());
+    };
+    if most != threads || own_runs == 0 || foreign != 0 || escaped != 0 {
+        return Err(format!(
+            "tasks started {own_runs} times on their own dedicated CPUs, ran {foreign} times on another's and {escaped} times outside their set"
+        )
+        .into());
+    }
+    let numbers = super::domains::numbers_after(trace, "CPU: a tenant with ")?;
+    let [held, used, tasks, window, spinning, rival] = numbers[..] else {
+        return Err(format!("unexpected CPU set summary: {numbers:?}").into());
+    };
+    if held != threads || tasks != cores || spinning != spinners(cpus) || 2 * used < tasks * window
+    {
+        return Err(format!(
+            "the owner used {used} us with {tasks} tasks in {window} us, under half a CPU each"
+        )
+        .into());
+    }
+    Ok(Some(Sets {
+        apic_ids,
+        used,
+        tasks,
+        window,
+        rival,
+        own_runs,
+    }))
 }
 
 /// The adversary's spinning tasks on `cpus` CPUs.

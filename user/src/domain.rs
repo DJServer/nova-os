@@ -273,3 +273,9 @@ pub fn destroy_mailbox(handle: u64) -> Result<(), u64> {
 pub fn cpu_weight(slot: u64, weight: u64) -> Result<u64, u64> {
     result(control(user::TASK_DOMAIN_CPU_WEIGHT, slot, weight, 0)).map(|(value, _)| value)
 }
+
+/// Dedicate `cores` whole cores to the tenant in `slot`, or release its set
+/// with zero, and return the logical CPUs of the set in effect (ADR 0125).
+pub fn cpu_set(slot: u64, cores: u64) -> Result<u64, u64> {
+    result(control(user::TASK_DOMAIN_CPU_SET, slot, cores, 0)).map(|(value, _)| value)
+}

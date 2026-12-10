@@ -185,12 +185,18 @@ pub const DESKTOP_FILES_MODE: &str = "files";
 /// Load (RDI = 0) or save (RDI = 1, theme in RSI) the display owner's theme.
 pub const TASK_DESKTOP_THEME: u64 = 74;
 pub const DESKTOP_THEME_LOAD: u64 = 0;
+pub const DESKTOP_THEME_SAVE: u64 = 1;
 /// Set the CPU weight (RSI) of the domain in capability slot RDI, from 1 to
 /// `domains::MAX_CPU_WEIGHT`, or with RSI zero only read it, and return the
 /// weight in effect. Setting follows the rules of TASK_DOMAIN_CPU; reading
 /// needs the read right. See ADR 0124.
 pub const TASK_DOMAIN_CPU_WEIGHT: u64 = 75;
-pub const DESKTOP_THEME_SAVE: u64 = 1;
+/// Dedicate RSI whole cores, every hardware thread of each, to the child of
+/// the root in capability slot RDI, or with RSI zero release its set, and
+/// return the logical CPUs of the set in effect. The domain's CPU guarantee
+/// must cover one period per logical CPU. Setting follows the rules of
+/// TASK_DOMAIN_CPU. See ADR 0125.
+pub const TASK_DOMAIN_CPU_SET: u64 = 76;
 /// Exit status requesting a fresh session from the boot-console desktop supervisor.
 pub const DESKTOP_EXIT_RETRY: u64 = 2;
 /// Mailbox send right (ADR 0104).

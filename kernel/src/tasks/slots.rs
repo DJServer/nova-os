@@ -50,7 +50,7 @@ use nova_abi::{
 use nova_hal::x86;
 
 use super::TASK_COUNT;
-use crate::{ap::loans, paging::TaskAddressSpace};
+use crate::{ap::loans, cpusets, paging::TaskAddressSpace};
 
 #[cfg(feature = "serial-console")]
 use core::ptr;
@@ -340,16 +340,20 @@ impl Tasks {
     /// [`Self::placement`] chooses, preferring AP `preferred`.
     /// A task over its domain's CPU limit is throttled instead.
     fn place(&mut self, slot: usize, context: x86::UserContext, preferred: Option<usize>) {
+        // The period counters charge the task's domain from now on, and its
+        // domain chooses its CPUs (ADR 0125).
+        #[cfg(feature = "serial-console")]
+        {
+            let record = self.task(slot);
+            if let (Some(domain), Some(space)) = (record.charge.domain, record.space.as_ref()) {
+                space.set_domain(domain as u16);
+            }
+        }
         let cpu = self.placement(slot, preferred);
         let record = self.task_mut(slot);
         assert!(record.saved.is_none(), "task already runnable or parked");
         assert!(record.lent.is_none(), "a lent task was made runnable");
         record.saved = Some(context);
-        // The period counters charge the task's domain from now on.
-        #[cfg(feature = "serial-console")]
-        if let (Some(domain), Some(space)) = (record.charge.domain, record.space.as_ref()) {
-            space.set_domain(domain as u16);
-        }
         if record.over_cpu_limit() {
             record.throttled = true;
             crate::cputime::note_throttle();
@@ -368,19 +372,22 @@ impl Tasks {
 
     /// The CPU whose run queue task `slot` joins (ADR 0118). A task bound to
     /// the BSP joins the BSP's. An ordinary task joins the queue of an AP
-    /// that serves loans: `preferred`, then its home, then the AP with the
-    /// shortest queue. Without such an AP it joins the BSP's queue, from
-    /// which the runtime still lends it.
+    /// that serves loans and may run it (ADR 0125): `preferred`, then its
+    /// home, then the AP with the shortest queue. Without such an AP a task
+    /// confined to an exclusive set joins the shortest queue of its set,
+    /// and another task the BSP's queue, from which the runtime still lends
+    /// it.
     fn placement(&self, slot: usize, preferred: Option<usize>) -> usize {
         if !self.lendable() || slot < TASK_COUNT || self.task(slot).restart {
             return super::BOOTSTRAP_CPU_SLOT;
         }
+        let domain = self.cpu_domain(slot);
         // The AP that just returned the task serves loans, though it is
         // neither idle nor lent while it settles.
-        if let Some(cpu) = preferred {
+        if let Some(cpu) = preferred.filter(|&cpu| cpusets::allows(cpu, domain)) {
             return cpu;
         }
-        let serving = self.serving();
+        let serving = cpusets::allowed_among(domain, self.serving());
         if let Some(cpu) = self
             .task(slot)
             .home
@@ -389,9 +396,15 @@ impl Tasks {
         {
             return cpu;
         }
-        serving
-            .iter()
-            .min_by_key(|&cpu| READY.len(cpu) + GUARANTEED.len(cpu))
+        let shortest = |cpus: CpuMask| {
+            cpus.iter()
+                .min_by_key(|&cpu| READY.len(cpu) + GUARANTEED.len(cpu))
+        };
+        shortest(serving)
+            .or_else(|| match cpusets::set_of(domain) {
+                crate::cputime::NO_DOMAIN => None,
+                set => shortest(cpusets::members(set, cpusets::dedicated())),
+            })
             .unwrap_or(super::BOOTSTRAP_CPU_SLOT)
     }
 
@@ -422,6 +435,19 @@ impl Tasks {
         cpus
     }
 
+    /// The APs that may join an exclusive CPU set: those that serve loans
+    /// now or ran a lent slice in this program, less an observer
+    /// (ADR 0125).
+    #[cfg(feature = "serial-console")]
+    pub(super) fn lending_aps(&self) -> CpuMask {
+        let mut cpus = self.serving() | loans::slice_cpus();
+        if let Some(observer) = crate::ap::observer::cpu() {
+            cpus.remove(observer);
+        }
+        cpus.remove(super::BOOTSTRAP_CPU_SLOT);
+        cpus
+    }
+
     /// Whether the BSP's run queue is empty. Tasks placed on APs wait for
     /// their APs, which wake the idle BSP when they change the runtime.
     pub(super) fn bsp_queue_is_empty() -> bool {
@@ -433,8 +459,10 @@ impl Tasks {
     #[cfg(feature = "serial-console")]
     pub(super) fn steal_for_bsp(&mut self) -> Option<(usize, x86::UserContext)> {
         let slot = loop {
+            // Tasks confined to exclusive sets stay on them (ADR 0125).
+            let victims = cpusets::peers(super::BOOTSTRAP_CPU_SLOT, GUARANTEED.queued_cpus());
             let slot = GUARANTEED
-                .steal(super::BOOTSTRAP_CPU_SLOT)
+                .steal_among(super::BOOTSTRAP_CPU_SLOT, &victims)
                 .map(|(slot, _)| slot)
                 .or_else(|| {
                     self.take_ordinary(super::BOOTSTRAP_CPU_SLOT)
@@ -527,7 +555,7 @@ impl Tasks {
             crate::cputime::runs_before(self.cpu_domain(a), self.cpu_domain(b))
         };
         let own = READY.best(cpu, WEIGHT_WINDOW, before);
-        let mut victims = READY.queued_cpus();
+        let mut victims = cpusets::peers(cpu, READY.queued_cpus());
         victims.remove(super::BOOTSTRAP_CPU_SLOT);
         victims.remove(cpu);
         let count = victims.count();
@@ -598,12 +626,23 @@ impl Tasks {
         if !self.lendable() {
             return offered;
         }
+        // An AP with nothing to run is given back once no other AP is
+        // offered a task. A shared AP with nothing means none of the other
+        // shared ones has anything, but an AP of an exclusive set may
+        // (ADR 0125).
+        let mut refused = CpuMask::EMPTY;
         while let Some(cpu) = loans::take_idle() {
-            if !self.lend_to(cpu) {
-                loans::give_back(cpu);
+            if self.lend_to(cpu) {
+                offered.insert(cpu);
+                continue;
+            }
+            refused.insert(cpu);
+            if cpusets::dedicated().is_empty() {
                 break;
             }
-            offered.insert(cpu);
+        }
+        for cpu in refused.iter() {
+            loans::give_back(cpu);
         }
         offered
     }
@@ -619,7 +658,7 @@ impl Tasks {
     /// Offer AP `cpu`, whose loan record is free, the next lendable task.
     /// Return false if there is none.
     fn lend_to(&mut self, cpu: usize) -> bool {
-        let Some((slot, context)) = self.pop_placed(cpu).or_else(|| self.pop_lendable()) else {
+        let Some((slot, context)) = self.pop_placed(cpu).or_else(|| self.pop_lendable(cpu)) else {
             return false;
         };
         let space = self.space(slot).expect("a runnable task is live");
@@ -647,7 +686,7 @@ impl Tasks {
                     Some(slot)
                 }
                 None => {
-                    let mut victims = GUARANTEED.queued_cpus();
+                    let mut victims = cpusets::peers(cpu, GUARANTEED.queued_cpus());
                     victims.remove(super::BOOTSTRAP_CPU_SLOT);
                     GUARANTEED.steal_among(cpu, &victims).map(|(slot, _)| {
                         loans::note_stolen();
@@ -725,18 +764,73 @@ impl Tasks {
         self.slots().any(|slot| self.task(slot).throttled)
     }
 
-    /// Take a runnable task of a paged slot from the head of the queue,
-    /// moving at most one fixed task, or one that must restart on the BSP,
-    /// from the head to the tail.
-    fn pop_lendable(&mut self) -> Option<(usize, x86::UserContext)> {
+    /// Take for AP `cpu` a runnable task of a paged slot from the head of
+    /// the BSP's queue, moving at most one fixed task, one that must
+    /// restart on the BSP or one that AP `cpu` may not run from the head:
+    /// to the tail or to its own CPUs (ADR 0125). An AP of an exclusive set
+    /// takes nothing from it, since its tasks never wait there.
+    fn pop_lendable(&mut self, cpu: usize) -> Option<(usize, x86::UserContext)> {
+        if cpusets::dedicated().contains(cpu) {
+            return None;
+        }
         for _ in 0..2 {
             let (slot, context) = self.pop_queued(false, None)?;
-            if slot >= TASK_COUNT && !self.task(slot).restart {
+            if slot >= TASK_COUNT
+                && !self.task(slot).restart
+                && cpusets::allows(cpu, self.cpu_domain(slot))
+            {
                 return Some((slot, context));
             }
             self.set_runnable(slot, context);
         }
         None
+    }
+
+    /// Change the exclusive CPU sets with `change` and move every task that
+    /// the change leaves where it may not run (ADR 0125). Tasks lent to
+    /// `cpus`, whose owner changes, and tasks of `tenant` are called back
+    /// first, so that no AP starts one after the change. Then every queued
+    /// task that its queue's CPU no longer allows, and every lendable task
+    /// on the BSP's queue, is placed again. The caller holds the kernel
+    /// lock.
+    #[cfg(feature = "serial-console")]
+    pub(super) fn change_sets(&mut self, cpus: &CpuMask, tenant: u16, change: impl FnOnce()) {
+        for cpu in 0..self.loans.len() {
+            let Some(slot) = self.loans[cpu].map(usize::from) else {
+                continue;
+            };
+            let domain = self.cpu_domain(slot);
+            if cpus.contains(cpu) || crate::cputime::tenant_of(domain) == tenant {
+                let (slot, context) = self.recall_from(cpu);
+                if let Some(context) = context {
+                    // The BSP's queue holds it until the sets change.
+                    self.place(slot, context, Some(super::BOOTSTRAP_CPU_SLOT));
+                }
+            }
+        }
+        change();
+        for band in bands() {
+            for cpu in band.queued_cpus().iter() {
+                for _ in 0..band.len(cpu) {
+                    let Some(slot) = band.pop(cpu) else { break };
+                    let movable = slot >= TASK_COUNT && !self.task(slot).restart;
+                    let stays = if cpu == super::BOOTSTRAP_CPU_SLOT {
+                        !movable
+                    } else {
+                        cpusets::allows(cpu, self.cpu_domain(slot))
+                    };
+                    let target = if stays {
+                        cpu
+                    } else {
+                        self.placement(slot, None)
+                    };
+                    band.push(target, slot);
+                    if cpu == super::BOOTSTRAP_CPU_SLOT && target != cpu {
+                        loans::note_placed();
+                    }
+                }
+            }
+        }
     }
 
     /// Take back the task lent to AP `cpu`, waiting for its slice to end.

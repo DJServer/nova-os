@@ -200,12 +200,15 @@ pub const MAX_CPU_WEIGHT: u64 = 10_000;
 /// A domain's CPU guarantee and limit, in microseconds of CPU time per
 /// period across the machine, and the guarantees carved from it for its
 /// children (ADR 0122). Its weight sets its share of the time that
-/// siblings use beyond their guarantees (ADR 0124).
+/// siblings use beyond their guarantees (ADR 0124). The CPU time of its
+/// exclusive CPU set, one period per logical CPU, is part of its guarantee
+/// (ADR 0125).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CpuQuota {
     pub guarantee: u64,
     pub limit: u64,
     pub weight: u64,
+    pub dedicated: u64,
     carved: u64,
 }
 
@@ -215,6 +218,7 @@ impl Default for CpuQuota {
             guarantee: 0,
             limit: 0,
             weight: DEFAULT_CPU_WEIGHT,
+            dedicated: 0,
             carved: 0,
         }
     }
@@ -465,7 +469,7 @@ impl<S: Store> Domains<S> {
     /// period, under the rules of the other resources: a guarantee within
     /// the limit, a limit within the parent's, the guarantees of siblings
     /// within the parent's guarantee, and no less than the domain's
-    /// children hold (ADR 0122).
+    /// children hold (ADR 0122) or its exclusive CPU set gives (ADR 0125).
     pub fn configure_cpu(
         &mut self,
         index: usize,
@@ -482,6 +486,7 @@ impl<S: Store> Domains<S> {
         if limit > above.limit
             || above.carved - own.guarantee + guarantee > above.guarantee
             || own.carved > guarantee
+            || own.dedicated > guarantee
             || self
                 .children(index)
                 .any(|child| self.record(child).cpu.limit > limit)
@@ -504,6 +509,25 @@ impl<S: Store> Domains<S> {
             return Err(QuotaError::Invalid);
         }
         self.record_mut(index).cpu.weight = weight;
+        Ok(())
+    }
+
+    /// Record that slot `index` holds an exclusive CPU set giving
+    /// `dedicated` microseconds per period, or with zero none (ADR 0125).
+    /// Only children of the root hold sets, a set is released before it is
+    /// replaced, and the domain's guarantee must cover it.
+    pub fn dedicate_cpus(&mut self, index: usize, dedicated: u64) -> Result<(), QuotaError> {
+        let record = self.record(index);
+        if usize::from(record.parent) != ROOT
+            || index == SYSTEM
+            || (dedicated != 0 && record.cpu.dedicated != 0)
+        {
+            return Err(QuotaError::Invalid);
+        }
+        if dedicated > record.cpu.guarantee {
+            return Err(QuotaError::Overcommit);
+        }
+        self.record_mut(index).cpu.dedicated = dedicated;
         Ok(())
     }
 

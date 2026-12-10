@@ -12,7 +12,7 @@ use nova_abi::{
     smp::{
         ApCall, AtomicCpuMask, Channel, ChannelCall, ConsoleLine, CpuMask, CpuQueues, IdleSet,
         MAX_CPUS, Mailbox, Residency, RunQueue, SpinLock, USER_CALLS_TEXT, USER_CALLS_TEXT_WORD,
-        ap_call, user_protection_read,
+        ap_call, choose_cores, user_protection_read,
     },
     user,
 };
@@ -1093,4 +1093,60 @@ mod kernel_lock {
     fn a_slot_past_the_ceiling_is_refused() {
         KernelLock::new(()).with(MAX_CPUS, |()| ());
     }
+}
+
+#[test]
+fn exclusive_sets_take_whole_cores() {
+    // Eight CPUs, two threads per core: APIC IDs 0 to 7, slot order mixed.
+    let apic_ids = [0, 1, 2, 3, 5, 4, 6, 7].map(Some);
+    let mask = |cpus: &[usize]| {
+        let mut mask = CpuMask::EMPTY;
+        for &cpu in cpus {
+            mask.insert(cpu);
+        }
+        mask
+    };
+    let mut eligible = mask(&[1, 2, 3, 4, 5, 6, 7]);
+    // The BSP's core is shared, so its sibling never qualifies.
+    assert_eq!(
+        choose_cores(&apic_ids, &eligible, 1, 2),
+        Some(mask(&[2, 3, 4, 5]))
+    );
+    assert_eq!(
+        choose_cores(&apic_ids, &eligible, 1, 3),
+        Some(mask(&[2, 3, 4, 5, 6, 7]))
+    );
+    assert_eq!(choose_cores(&apic_ids, &eligible, 1, 4), None);
+    assert_eq!(choose_cores(&apic_ids, &eligible, 1, 0), None);
+    // A core with one thread taken does not qualify.
+    eligible.remove(4);
+    assert_eq!(
+        choose_cores(&apic_ids, &eligible, 1, 2),
+        Some(mask(&[2, 3, 6, 7]))
+    );
+    // Without SMT every CPU is a core; absent slots are skipped.
+    let single = [Some(0), None, Some(2), Some(3)];
+    assert_eq!(
+        choose_cores(&single, &mask(&[1, 2, 3]), 0, 2),
+        Some(mask(&[2, 3]))
+    );
+    // Four threads per core.
+    assert_eq!(
+        choose_cores(&apic_ids, &mask(&[1, 2, 3, 4, 5, 6, 7]), 2, 1),
+        Some(mask(&[4, 5, 6, 7]))
+    );
+}
+
+#[test]
+fn cpu_masks_intersect_and_subtract() {
+    let mut a = CpuMask::EMPTY;
+    let mut b = CpuMask::EMPTY;
+    for cpu in [1, 64, 200] {
+        a.insert(cpu);
+    }
+    for cpu in [64, 255] {
+        b.insert(cpu);
+    }
+    assert_eq!(a.and(&b).iter().collect::<Vec<_>>(), [64]);
+    assert_eq!(a.without(&b).iter().collect::<Vec<_>>(), [1, 200]);
 }
