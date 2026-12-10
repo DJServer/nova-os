@@ -24,5 +24,9 @@ Open the desktop with `run desktop` and click **Settings** on the right of the t
 | `cargo xtask test-settings` | Exit 0. All three guests halted with exit 59. The console reported Contrast saved to disk, Contrast restored at startup, Default saved by keyboard and Contrast session only on the diskless guest. The framebuffer checks confirmed both palettes and the save status. Each guest's demo client reported that both operations were denied. |
 | `cargo xtask check` | Exit 0. Formatting, Clippy and the freestanding check matrix passed. |
 | `cargo xtask test-desktop` | Exit 0. Standalone desktop, window controls, launcher, Notes, Terminal, Files and Settings passed. |
+| `RUST_TEST_THREADS=1 cargo xtask test` | Exit 0 on `1340cdd`. All 257 host tests and 94 QEMU scenarios passed, including the ordinary no-VGA boot. That boot retired four tasks, returned replies 42 and 118, and reached `CPL=0 HLT=1 IF=0`. |
+| `cargo xtask image` | Exit 0. Built the 16 MiB `target/genesis/novaos.img`. |
 
 An initial full run stopped on a temporary disk lock in the host VFS import test. With host tests serialized via `RUST_TEST_THREADS=1`, the import passed. The first retry reached the desktop scenario and exposed an outdated exact serial expectation. The standalone desktop acceptance test now expects the startup appearance entry explicitly.
+
+The corrected run reached the repository tests, which require local listeners at `127.0.0.1`. The final successful run allowed those listeners.
