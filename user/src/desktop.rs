@@ -336,6 +336,10 @@ fn run_server(session: &mut Session) -> u64 {
     // The client surface that a press holds the pointer for.
     let mut grab = None;
     let mut hover = None;
+    let mut clock = Clock {
+        checked: None,
+        reported: false,
+    };
     #[cfg(feature = "desktop-fault-probe")]
     let mut hold_first_ack = false;
     #[cfg(not(feature = "desktop-fault-probe"))]
@@ -463,9 +467,16 @@ fn run_server(session: &mut Session) -> u64 {
                     collect_frames(model, clients, scale, &mut damage, hold_first_ack)
                 });
                 let mut closed = [false; WINDOWS];
+                let mut ended = [None; WINDOWS];
                 if let Some(clients) = clients.as_mut() {
                     let previous = model.focus();
-                    match collect_finished_clients(model, clients, &mut grab, &mut closed) {
+                    match collect_finished_clients(
+                        model,
+                        clients,
+                        &mut grab,
+                        &mut closed,
+                        &mut ended,
+                    ) {
                         Ok(update) => damage = damage.union(update),
                         Err(status) => {
                             let _ = writeln!(Console, "Desktop: client teardown failed ({status})");
@@ -479,6 +490,7 @@ fn run_server(session: &mut Session) -> u64 {
                         route(clients, &mut grab, model, previous, None, scale);
                     }
                 }
+                damage = damage.union(clock.poll(model));
                 for &(window, _) in presented.iter().flatten() {
                     if model.window(window).visibility() == Visibility::Visible {
                         damage = damage.union(model.window(window).frame);
@@ -490,6 +502,14 @@ fn run_server(session: &mut Session) -> u64 {
                     if !closed[window] {
                         let _ = writeln!(Console, "Desktop: window {} frame {frame}", window + 1);
                     }
+                }
+                // Report ended packages after their status is on screen.
+                for (package, outcome) in ended.into_iter().flatten() {
+                    let _ = writeln!(
+                        Console,
+                        "Desktop: installed app {} ended ({outcome})",
+                        model.package_name(package).map_or("", PackageName::text),
+                    );
                 }
                 for (window, did_close) in closed.into_iter().enumerate() {
                     if did_close {
@@ -626,8 +646,17 @@ fn start_clients(
     }
     model.enable_terminal();
     model.enable_files();
-    let focus = model.focus();
     let mut clients: Clients = [const { None }; WINDOWS];
+    // An ordinary session starts with an empty workspace. The QEMU probe
+    // image keeps the prototype's test client and Notes windows, which its
+    // protocol scenarios drive (see the desktop session decision record).
+    if !cfg!(feature = "desktop-fault-probe") {
+        // The first buffer only proved that this server may share buffers.
+        display::destroy_buffer(first).map_err(|_| "buffer cleanup failed")?;
+        model.start_session();
+        return Ok(Some(clients));
+    }
+    let focus = model.focus();
     clients[0] = Some(start_client(
         0,
         App::Demo,
@@ -905,6 +934,7 @@ fn collect_finished_clients(
     clients: &mut Clients,
     grab: &mut Option<SurfaceGrab>,
     closed: &mut [bool; WINDOWS],
+    ended: &mut [Option<(u8, u64)>; WINDOWS],
 ) -> Result<Rect, u64> {
     let mut damage = Rect::default();
     for (window, slot) in clients.iter_mut().enumerate() {
@@ -939,14 +969,48 @@ fn collect_finished_clients(
                 (false, _) => b"Application failed",
             };
             damage = damage.union(model.set_window_status(window, text));
-            let _ = writeln!(
-                Console,
-                "Desktop: installed app {} ended ({outcome})",
-                model.package_name(package).map_or("", PackageName::text),
-            );
+            ended[window] = Some((package, outcome));
         }
     }
     Ok(damage)
+}
+
+/// Polls the platform clock for the taskbar at most once a second.
+struct Clock {
+    /// Kernel nanoseconds at the last poll.
+    checked: Option<u64>,
+    reported: bool,
+}
+
+impl Clock {
+    const INTERVAL: u64 = 1_000_000_000;
+
+    /// Update the taskbar clock when a second has passed since the last
+    /// poll. Return the damage to repaint.
+    fn poll(&mut self, model: &mut Desktop) -> Rect {
+        let now = display::clock_nanoseconds();
+        if let (Some(now), Some(checked)) = (now, self.checked)
+            && now.wrapping_sub(checked) < Self::INTERVAL
+        {
+            return Rect::default();
+        }
+        self.checked = now;
+        let time = display::unix_seconds().map(|seconds| {
+            let minutes = seconds / 60;
+            ((minutes / 60 % 24) as u8, (minutes % 60) as u8)
+        });
+        let damage = model.set_clock(time);
+        // The probe image's scenarios expect an exact list of reports.
+        if !self.reported
+            && model.is_session()
+            && let Some(text) = model.clock_text()
+        {
+            self.reported = true;
+            let text = core::str::from_utf8(&text).unwrap_or("");
+            let _ = writeln!(Console, "Desktop: clock {text}");
+        }
+        damage
+    }
 }
 
 /// Repaints damage through the off-screen band and counts the work.

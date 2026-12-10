@@ -6,6 +6,7 @@ Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53
 
 ## Parallel desktop development
 
+- [Ordinary desktop session](milestones/gui-desktop-session.md) starts the regular desktop with an empty workspace, shows taskbar buttons only for open applications and adds a UTC clock to the taskbar.
 - [Window actions menu](milestones/gui-window-menu.md) opens from a taskbar button or Alt+Space and can close a minimized window directly.
 - [Keyboard window shortcuts](milestones/gui-window-shortcuts.md) switch between open windows, restore minimized windows and close the focused window through the existing Desktop actions.
 - [Keyboard Apps launcher](milestones/gui-keyboard-apps.md) opens and navigates built-in and installed applications from the keyboard and returns input to the active window after dismissal.
