@@ -22,3 +22,7 @@ Open the desktop with `run desktop` and click **Settings** on the right of the t
 | --- | --- |
 | Focused host tests | Exit 0. All 24 pointer and data VFS tests passed. |
 | `cargo xtask test-settings` | Exit 0. All three guests halted with exit 59. The console reported Contrast saved to disk, Contrast restored at startup, Default saved by keyboard and Contrast session only on the diskless guest. The framebuffer checks confirmed both palettes and the save status. Each guest's demo client reported that both operations were denied. |
+| `cargo xtask check` | Exit 0. Formatting, Clippy and the freestanding check matrix passed. |
+| `cargo xtask test-desktop` | Exit 0. Standalone desktop, window controls, launcher, Notes, Terminal, Files and Settings passed. |
+
+An initial full run stopped on a temporary disk lock in the host VFS import test. With host tests serialized via `RUST_TEST_THREADS=1`, the import passed. The first retry reached the desktop scenario and exposed an outdated exact serial expectation. The standalone desktop acceptance test now expects the startup appearance entry explicitly.

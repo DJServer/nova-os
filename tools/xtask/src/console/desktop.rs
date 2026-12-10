@@ -81,7 +81,7 @@ pub fn test(disk: &Path) -> Result<()> {
     let (w, h) = layout.size;
     let t = layout.title;
     let scale = t / 12;
-    let mut reports = Vec::new();
+    let mut reports = vec!["Desktop: appearance Default (default in use)\r\n".to_owned()];
 
     // Grab the second window's title bar.
     let grab = (c + 30, d + t / 2);
