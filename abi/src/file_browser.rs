@@ -14,14 +14,16 @@ pub enum Action {
     NewFile,
     NewFolder,
     Rename,
+    Delete,
 }
 
-pub const ACTIONS: [Action; 5] = [
+pub const ACTIONS: [Action; 6] = [
     Action::Up,
     Action::Open,
     Action::NewFile,
     Action::NewFolder,
     Action::Rename,
+    Action::Delete,
 ];
 
 impl Action {
@@ -32,6 +34,7 @@ impl Action {
             Self::NewFile => b"NEW FILE",
             Self::NewFolder => b"NEW FOLDER",
             Self::Rename => b"RENAME",
+            Self::Delete => b"DELETE",
         }
     }
 }

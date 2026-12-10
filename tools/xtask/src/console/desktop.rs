@@ -2020,12 +2020,15 @@ fn exercise_files(guest: &mut Guest, disk: &Path) -> Result<()> {
     scene.action(guest, Action::NewFile)?;
     guest.keys(&["n", "e", "w", "dot", "t", "x", "t"])?;
     scene.click(guest, scene.layout.save)?;
+    move_to(guest, &mut scene.cursor, (20, 20))?;
+    settle(guest)?;
     let folder = disk.with_extension("desktop-files-folder.ppm");
     capture(guest, &folder)?;
     scene.path(&folder, b"/data/work")?;
     scene.check_row(&folder, 0, b"new.txt", FILE_SELECTION)?;
     scene.footer(&folder, b"File created")?;
     exercise_text_editor(guest, disk, &mut scene)?;
+    exercise_delete(guest, disk, &mut scene)?;
 
     scene.action(guest, Action::Up)?;
     scene.row(guest, 0)?;
@@ -2090,6 +2093,50 @@ fn exercise_files(guest: &mut Guest, disk: &Path) -> Result<()> {
 
     guest.keys(&["esc"])?;
     guest.prompt(2)?;
+    Ok(())
+}
+
+/// In /data/work, delete a new file with the Delete button and then the
+/// Delete key, and leave a non-empty folder that the VFS refuses to remove.
+/// The reboot phase checks the volume.
+fn exercise_delete(guest: &mut Guest, disk: &Path, scene: &mut FilesScene) -> Result<()> {
+    scene.action(guest, Action::NewFile)?;
+    type_line(guest, "old.txt")?;
+    settle(guest)?;
+    scene.action(guest, Action::Delete)?;
+    move_to(guest, &mut scene.cursor, (20, 20))?;
+    settle(guest)?;
+    let armed = disk.with_extension("desktop-files-delete-armed.ppm");
+    capture(guest, &armed)?;
+    scene.check_row(&armed, 1, b"old.txt", FILE_SELECTION)?;
+    scene.footer(&armed, b"Press Delete again to remove it")?;
+    guest.keys(&["delete"])?;
+    settle(guest)?;
+    let deleted = disk.with_extension("desktop-files-deleted.ppm");
+    capture(guest, &deleted)?;
+    scene.check_row(&deleted, 0, b"new.txt", FILE_SELECTION)?;
+    scene.check_row(&deleted, 1, b"       ", CONSOLE)?;
+    scene.footer(&deleted, b"Deleted")?;
+
+    scene.action(guest, Action::NewFolder)?;
+    type_line(guest, "keep")?;
+    settle(guest)?;
+    guest.keys(&["ret"])?;
+    settle(guest)?;
+    scene.action(guest, Action::NewFile)?;
+    type_line(guest, "inner.txt")?;
+    settle(guest)?;
+    scene.action(guest, Action::Up)?;
+    // keep sorts before new.txt.
+    scene.row(guest, 0)?;
+    move_to(guest, &mut scene.cursor, (20, 20))?;
+    guest.keys(&["delete", "delete"])?;
+    settle(guest)?;
+    let refused = disk.with_extension("desktop-files-delete-refused.ppm");
+    capture(guest, &refused)?;
+    scene.check_row(&refused, 0, b"keep", FILE_SELECTION)?;
+    scene.footer(&refused, b"Folder is not empty")?;
+    println!("Desktop Files: confirmed delete by button and key, non-empty folder refused.");
     Ok(())
 }
 
@@ -2216,7 +2263,8 @@ fn test_files_reboot(disk: &Path, backing: &Path) -> Result<()> {
     let folder = disk.with_extension("desktop-files-folder-reboot.ppm");
     capture(&mut guest, &folder)?;
     scene.path(&folder, b"/data/work")?;
-    scene.check_row(&folder, 0, b"new.txt", CONSOLE)?;
+    scene.check_row(&folder, 0, b"keep", CONSOLE)?;
+    scene.check_row(&folder, 1, b"new.txt", CONSOLE)?;
     guest.keys(&["esc"])?;
     guest.prompt(2)?;
     type_line(&mut guest, "halt")?;
@@ -2242,6 +2290,11 @@ fn test_files_reboot(disk: &Path, backing: &Path) -> Result<()> {
             != Err(nova_abi::storage::data::Error::NotFound)
     {
         return Err("the editor did not replace new.txt with the saved text".into());
+    }
+    if volume.lookup(["work", "old.txt"]) != Err(nova_abi::storage::data::Error::NotFound)
+        || volume.lookup(["work", "keep", "inner.txt"]).is_err()
+    {
+        return Err("Files did not delete old.txt or removed a non-empty folder".into());
     }
     println!(
         "Desktop Files: create, rename, collision, preview, edit and persistence verified after reboot."

@@ -91,6 +91,7 @@ fn new_files<'a>(preview: &'a mut [u8], text: &'a mut [u8]) -> Option<Vec<Files<
         preview_first: 0,
         editor: TextEditor::new(text),
         discard_armed: false,
+        delete_armed: None,
         extent: RASTER_EXTENT,
         pointer: Pointer::default(),
         focused: false,
@@ -218,6 +219,8 @@ struct Files<'a> {
     editor: TextEditor<'a>,
     /// Close was pressed once with unsaved changes.
     discard_armed: bool,
+    /// The entry index Delete was pressed on once; a second press removes it.
+    delete_armed: Option<usize>,
     extent: Extent,
     pointer: Pointer<Click>,
     focused: bool,
@@ -232,6 +235,7 @@ impl Files<'_> {
         self.view = View::Directory;
         self.pointer = Pointer::default();
         self.status = b"";
+        self.delete_armed = None;
         Ok(())
     }
 
@@ -384,7 +388,7 @@ impl Files<'_> {
             (View::Directory, Action::Up) => self.path.text() != "/",
             (View::Directory, Action::Open) => self.selected().is_some(),
             (View::Directory, Action::NewFile | Action::NewFolder) => self.is_writable(),
-            (View::Directory, Action::Rename) => {
+            (View::Directory, Action::Rename | Action::Delete) => {
                 self.is_writable()
                     && self
                         .selected()
@@ -398,6 +402,9 @@ impl Files<'_> {
         if !self.enabled(action) {
             return Ok(());
         }
+        if action != Action::Delete {
+            self.delete_armed = None;
+        }
         match action {
             Action::Up if self.view == View::Preview => {
                 self.view = View::Directory;
@@ -405,6 +412,7 @@ impl Files<'_> {
             }
             Action::Up => self.browse(self.path.resolve("..").expect("parent path is valid"))?,
             Action::Open => self.open_selected()?,
+            Action::Delete => self.delete()?,
             Action::NewFile | Action::NewFolder | Action::Rename => {
                 self.draft.clear();
                 if action == Action::Rename
@@ -416,6 +424,43 @@ impl Files<'_> {
                 }
                 self.view = View::Edit(action);
                 self.status = b"";
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove the selected entry on the second Delete for the same entry.
+    /// Folders must be empty: the VFS refuses the rest.
+    #[inline(never)]
+    fn delete(&mut self) -> Result<(), Error> {
+        let index = self.selection.index.ok_or(Error::NotFound)?;
+        if self.delete_armed != Some(index) {
+            self.delete_armed = Some(index);
+            self.status = b"Press Delete again to remove it";
+            return Ok(());
+        }
+        self.delete_armed = None;
+        let entry = self.selected().ok_or(Error::NotFound)?;
+        let target = self.path.child(entry.name()).ok_or(Error::InvalidPath)?;
+        vfs::remove(target.text())?;
+        match directory(&self.path) {
+            Ok(entries) => {
+                self.entries = entries;
+                if self.entries.is_empty() {
+                    self.selection = Selection::default();
+                } else {
+                    self.selection.choose(
+                        index.min(self.entries.len() - 1),
+                        self.entries.len(),
+                        Layout::new(self.extent).rows(),
+                    );
+                }
+                self.status = b"Deleted";
+            }
+            Err(_) => {
+                self.entries.clear();
+                self.selection = Selection::default();
+                self.status = b"Deleted. Open this folder again to refresh."
             }
         }
         Ok(())
@@ -540,6 +585,9 @@ impl Files<'_> {
                 self.selection
                     .choose(index, self.entries.len(), Layout::new(self.extent).rows());
                 self.status = b"";
+                if self.delete_armed != Some(index) {
+                    self.delete_armed = None;
+                }
                 Ok(())
             }
         }
@@ -600,7 +648,15 @@ impl Files<'_> {
         };
         self.selection
             .choose(next, self.entries.len(), layout.rows());
+        self.disarm_delete();
         self.selection.index != selected
+    }
+
+    /// A selection change cancels a pending Delete.
+    fn disarm_delete(&mut self) {
+        if self.delete_armed.take().is_some() {
+            self.status = b"";
+        }
     }
 
     fn after_edit(&mut self) {
@@ -773,6 +829,9 @@ impl Application for Files<'_> {
                 }
                 return changed;
             }
+            Event::Navigation(NavigationKey::Delete) if self.view == View::Directory => {
+                self.action(Action::Delete)
+            }
             Event::Navigation(key) => return self.navigation(key),
             _ => return false,
         };
@@ -899,6 +958,7 @@ fn message(error: Error) -> &'static [u8] {
         Error::Full => b"No room for another entry",
         Error::TooLong => b"Name too long to save safely",
         Error::OverQuota => b"Disk quota exceeded",
+        Error::NotEmpty => b"Folder is not empty",
         _ => b"VFS operation failed",
     }
 }
