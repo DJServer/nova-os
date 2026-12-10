@@ -24,7 +24,7 @@ pub use nova_abi::{
     desktop::Rect,
     keyboard::NavigationKey,
     paint::Canvas,
-    surface::{Event, Extent, RASTER_EXTENT, SurfaceCanvas},
+    surface::{Event, Extent, RASTER_EXTENT, SurfaceCanvas, WindowOptions, WindowTitle},
 };
 
 /// Why a window application could not open its surface.
@@ -48,6 +48,11 @@ impl OpenError {
 
 /// A window application's picture and its reaction to events.
 pub trait Application {
+    /// Suggest a title and logical drawable size for the first window frame.
+    fn window_options(&self) -> WindowOptions {
+        WindowOptions::default()
+    }
+
     /// Apply one event. Return whether the picture changed.
     fn event(&mut self, event: Event) -> bool;
     /// Apply the initial or updated drawable extent.
@@ -112,6 +117,7 @@ fn run_loop<A: Application>(application: &mut A, on_close: Option<fn(&mut A)>) -
         Ok(surface) => surface,
         Err(error) => return error.code(),
     };
+    surface.set_window_options(application.window_options());
     application.resize(layout.extent());
     let on_close = on_close.filter(|_| surface.accept_close_notification());
     let buffer = OnceCell::new();

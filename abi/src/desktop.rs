@@ -14,7 +14,7 @@ use crate::{
     desktop_settings::Theme,
     paint::{Canvas, Clip, draw_text},
     pointer::{LEFT, Packet},
-    surface::{self, Extent, Frame, Image, PAYLOAD_WORDS},
+    surface::{self, Extent, Frame, Image, PAYLOAD_WORDS, WindowOptions, WindowTitle},
 };
 
 /// Maximum simultaneous windows, including minimized windows.
@@ -98,6 +98,8 @@ pub struct Window {
     application: App,
     restore: Option<Rect>,
     close: CloseMode,
+    title: Option<WindowTitle>,
+    geometry_chosen: bool,
 }
 
 impl Window {
@@ -403,6 +405,8 @@ impl Desktop {
             application,
             restore: None,
             close: CloseMode::Immediate,
+            title: None,
+            geometry_chosen: false,
         }
     }
 
@@ -976,6 +980,44 @@ impl Desktop {
         self.windows[index].close == CloseMode::Pending
     }
 
+    /// Apply the client's opening parameters, keeping geometry chosen by the user.
+    pub fn configure_window(&mut self, index: usize, options: WindowOptions, scale: usize) -> Rect {
+        if self.closed(index) {
+            return Rect::default();
+        }
+        let Geometry { width, title, .. } = self.geometry;
+        let bottom = self.taskbar().y;
+        let window = &mut self.windows[index];
+        let previous = window.frame;
+        let title_changed = window.title != options.title;
+        window.title = options.title;
+        if let Some(extent) = options.preferred_extent
+            && scale != 0
+            && !window.geometry_chosen
+            && self.drag.is_none_or(|drag| drag.window != index)
+        {
+            let (columns, rows) = extent.size();
+            let frame = &mut window.frame;
+            let minimum = 2 * title;
+            frame.width = (columns + 2).saturating_mul(scale).clamp(minimum, width);
+            frame.height = (rows + 1)
+                .saturating_mul(scale)
+                .saturating_add(title)
+                .clamp(minimum, bottom);
+            frame.x = frame.x.min(width - frame.width);
+            frame.y = frame.y.min(bottom - frame.height);
+        }
+        if window.visibility != Visibility::Visible {
+            Rect::default()
+        } else if window.frame != previous {
+            previous.union(window.frame)
+        } else if title_changed {
+            self.title_bar(index)
+        } else {
+            Rect::default()
+        }
+    }
+
     /// Remove a window after its client exits or when forcing it to close.
     pub fn close_window(&mut self, index: usize) -> Rect {
         let window = &mut self.windows[index];
@@ -1067,6 +1109,7 @@ impl Desktop {
                 let work_area = Rect::new(0, 0, self.geometry.width, self.taskbar().y);
                 let window = &mut self.windows[index];
                 let old = window.frame;
+                window.geometry_chosen = true;
                 let action = if let Some(restore) = window.restore.take() {
                     window.frame = restore;
                     WindowAction::Restored
@@ -1171,6 +1214,7 @@ impl Desktop {
         if *frame == before {
             return Rect::default();
         }
+        window.geometry_chosen = true;
         before.union(*frame)
     }
 }
@@ -1482,6 +1526,8 @@ fn render_window(
         / (6 * scale);
     let label = if desktop.closing(index) {
         b"Closing - click X to force"
+    } else if let Some(title) = &window.title {
+        title.as_bytes()
     } else {
         desktop.window_label(index)
     };

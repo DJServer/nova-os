@@ -1,10 +1,11 @@
 use nova_abi::{
     desktop::{
-        App, Control, Desktop, Event, Geometry, Rect, TEXT, Target, ThemeStatus, Visibility,
+        self, App, Control, Desktop, Event, Geometry, Rect, TEXT, Target, ThemeStatus, Visibility,
         WindowAction,
     },
     desktop_settings::Theme,
     pointer::{LEFT, Packet, PacketDecoder, RIGHT},
+    surface::{Extent, WindowOptions},
 };
 
 fn decode(bytes: &[u8]) -> (Vec<Packet>, u32) {
@@ -391,6 +392,35 @@ fn opted_in_window_stays_open_until_completion_or_a_second_close() {
     assert!(!desktop.close_window(1).is_empty());
     assert_eq!(desktop.window(1).visibility(), Visibility::Closed);
     assert_eq!(desktop.focus(), Some(0));
+}
+
+#[test]
+fn preferred_initial_size_obeys_work_area_and_user_geometry() {
+    let mut desktop = Desktop::new(desktop::geometry(1280, 800, 2)).unwrap();
+    let before = desktop.window(1).frame;
+    let configure = |desktop: &mut Desktop, width, height| {
+        desktop.configure_window(
+            1,
+            WindowOptions {
+                preferred_extent: Extent::new(width, height),
+                ..WindowOptions::default()
+            },
+            2,
+        )
+    };
+    let damage = configure(&mut desktop, 260, 116);
+    let placed = Rect::new(before.x, before.y, 524, 258);
+    assert_eq!(desktop.window(1).frame, placed);
+    assert_eq!(damage, placed.union(before));
+    let full = Rect::new(0, 0, 1280, 776);
+    assert_eq!(configure(&mut desktop, 4095, 4095), full);
+    assert_eq!(desktop.window(1).frame, full);
+
+    let bar = desktop.control(1, Control::Maximize);
+    assert_action(&mut desktop, bar, WindowAction::Maximized);
+    assert_action(&mut desktop, bar, WindowAction::Restored);
+    assert!(configure(&mut desktop, 260, 116).is_empty());
+    assert_eq!(desktop.window(1).frame, full);
 }
 
 fn aim(desktop: &mut Desktop, target: Rect) {

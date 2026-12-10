@@ -7,7 +7,9 @@ use core::fmt::Write;
 use nova_user::{
     console::Console,
     process::{self, Args},
-    window::{self, Application, Canvas, Event, Extent, Rect, SurfaceCanvas},
+    window::{
+        self, Application, Canvas, Event, Extent, Rect, SurfaceCanvas, WindowOptions, WindowTitle,
+    },
 };
 
 nova_user::entry!(main);
@@ -44,6 +46,13 @@ impl Counter {
 }
 
 impl Application for Counter {
+    fn window_options(&self) -> WindowOptions {
+        WindowOptions {
+            title: WindowTitle::new("SDK Counter"),
+            preferred_extent: Extent::new(260, 116),
+        }
+    }
+
     fn event(&mut self, event: Event) -> bool {
         match event {
             Event::Focus(focused) => {

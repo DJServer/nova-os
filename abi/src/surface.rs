@@ -20,6 +20,8 @@
 //!   `EVENT_TAIL`. The server drops an event when the ring is full.
 //! - **Close.** If both peers opt in, the server can request a clean exit
 //!   through a dedicated word independently of the input ring.
+//! - **Opening.** A client can publish optional window metadata with its
+//!   first frame. The server remains in charge of the drawable extent.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -59,6 +61,12 @@ const CLOSE_SERVER: usize = 24;
 const CLOSE_CLIENT: usize = 25;
 const CLOSE_SUPPORTED: u32 = 1;
 const CLOSE_REQUESTED: u32 = 2;
+/// Optional preferred initial extent, encoded like the drawable extent.
+pub const OPEN_EXTENT_WORD: usize = 26;
+/// First word of the zero-padded, little-endian opening title.
+pub const OPEN_TITLE_WORD: usize = 27;
+const TITLE_WORDS: usize = 5;
+const TITLE_BYTES: usize = TITLE_WORDS * 4;
 /// Index of the first pixel word.
 pub const PIXELS: usize = 32;
 /// Words a surface buffer must hold.
@@ -70,7 +78,12 @@ const RGB: u32 = 0xff_ffff;
 const TEXT_COMMAND: u32 = 1 << 24;
 const TEXT_GLYPHS: usize = 4;
 
-const _: () = assert!(EVENT_RING + EVENTS <= CLOSE_SERVER && CLOSE_CLIENT < PIXELS);
+const _: () = assert!(
+    EVENT_RING + EVENTS <= CLOSE_SERVER
+        && CLOSE_CLIENT < OPEN_EXTENT_WORD
+        && OPEN_EXTENT_WORD < OPEN_TITLE_WORD
+        && OPEN_TITLE_WORD + TITLE_WORDS <= PIXELS
+);
 const _: () = assert!((WORDS * 4) as u64 <= PAGES * FRAME_SIZE);
 
 /// A nonempty surface extent that fits the 12-bit pointer event coordinates.
@@ -110,6 +123,50 @@ impl Extent {
 
     fn decode(word: u32) -> Option<Self> {
         Self::new((word & 0xffff) as usize, (word >> 16) as usize)
+    }
+}
+
+/// The optional parameters a client supplies when opening its window.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WindowOptions {
+    pub title: Option<WindowTitle>,
+    pub preferred_extent: Option<Extent>,
+}
+
+/// A nonblank title of up to 20 printable ASCII bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowTitle([u8; TITLE_BYTES]);
+
+impl WindowTitle {
+    pub fn new(title: &str) -> Option<Self> {
+        let text = title.as_bytes();
+        if text.len() > TITLE_BYTES || !Self::valid_text(text) {
+            return None;
+        }
+        let mut bytes = [0; TITLE_BYTES];
+        bytes[..text.len()].copy_from_slice(text);
+        Some(Self(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        let end = self
+            .0
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(TITLE_BYTES);
+        &self.0[..end]
+    }
+
+    fn decode(bytes: [u8; TITLE_BYTES]) -> Option<Self> {
+        let title = Self(bytes);
+        let text = title.as_bytes();
+        (Self::valid_text(text) && bytes[text.len()..].iter().all(|&byte| byte == 0))
+            .then_some(title)
+    }
+
+    fn valid_text(text: &[u8]) -> bool {
+        text.iter().any(|&byte| byte != b' ')
+            && text.iter().all(|byte| (b' '..=b'~').contains(byte))
     }
 }
 
@@ -298,6 +355,33 @@ impl<'a> Surface<'a> {
     /// Client: check the latched request independently of pending input.
     pub fn close_requested(&self) -> bool {
         self.words[CLOSE_SERVER].load(Ordering::Acquire) == CLOSE_REQUESTED
+    }
+
+    /// Client: supply opening parameters before publishing the first frame.
+    pub fn set_window_options(&self, options: WindowOptions) {
+        self.words[OPEN_EXTENT_WORD].store(
+            options.preferred_extent.map_or(0, Extent::encode),
+            Ordering::Relaxed,
+        );
+        let title = options.title.map_or([0; TITLE_BYTES], |title| title.0);
+        for (offset, bytes) in title.as_chunks::<4>().0.iter().enumerate() {
+            self.words[OPEN_TITLE_WORD + offset]
+                .store(u32::from_le_bytes(*bytes), Ordering::Relaxed);
+        }
+    }
+
+    /// Server: snapshot and validate the opening parameters of an acquired frame.
+    pub fn window_options(&self) -> WindowOptions {
+        let mut title = [0; TITLE_BYTES];
+        for (offset, bytes) in title.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *bytes = self.words[OPEN_TITLE_WORD + offset]
+                .load(Ordering::Relaxed)
+                .to_le_bytes();
+        }
+        WindowOptions {
+            title: WindowTitle::decode(title),
+            preferred_extent: Extent::decode(self.words[OPEN_EXTENT_WORD].load(Ordering::Relaxed)),
+        }
     }
 
     /// Copy an acquired frame to server-owned storage before releasing it.

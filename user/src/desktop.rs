@@ -41,7 +41,7 @@ use nova_abi::{
     keyboard::NavigationKey,
     paint::{self, Canvas, draw_text},
     surface::Event as ClientEvent,
-    surface::{self, Extent, Frame, Layout, Surface, SurfaceCanvas},
+    surface::{self, Extent, Frame, Layout, Surface, SurfaceCanvas, WindowOptions},
     trail::Trail,
     user::{
         DESKTOP_EXIT_RETRY, DESKTOP_FILES_MODE, DESKTOP_TERMINAL_MODE, TASK_BUSY, TASK_DENIED,
@@ -432,7 +432,7 @@ fn run_server(session: &mut Session) -> u64 {
                     }
                 }
                 let presented = clients.as_mut().map_or([None; WINDOWS], |clients| {
-                    collect_frames(model, clients, hold_first_ack)
+                    collect_frames(model, clients, scale, &mut damage, hold_first_ack)
                 });
                 let mut closed = [false; WINDOWS];
                 if let Some(clients) = clients.as_mut() {
@@ -816,6 +816,8 @@ fn route(
 fn collect_frames(
     model: &mut Desktop,
     clients: &mut Clients,
+    scale: usize,
+    damage: &mut Rect,
     hold_first_ack: bool,
 ) -> [Option<(usize, u32)>; WINDOWS] {
     let mut presented = [None; WINDOWS];
@@ -827,12 +829,29 @@ fn collect_frames(
             continue;
         }
         let copy = surface.copy_frame(client.sent, &FRAMES[index]);
+        let options = (client.frame.is_none()
+            && copy.is_some()
+            && matches!(client.sent, Layout::Commands(_)))
+        .then(|| surface.window_options())
+        .filter(|&options| options != WindowOptions::default());
+        let accepts_close = surface.accepts_close_notification();
         if index != 0 || !hold_first_ack {
             surface.acknowledge(sequence);
         }
         if let Some(frame) = copy {
-            if surface.accepts_close_notification() {
+            if accepts_close {
                 model.enable_graceful_close(index);
+            }
+            if let Some(options) = options {
+                *damage = damage.union(model.configure_window(index, options, scale));
+                if let Some(extent) = desktop::body_extent(model, index, scale) {
+                    client.resize(extent);
+                }
+                let _ = writeln!(
+                    Console,
+                    "Desktop: window {} applied startup options",
+                    index + 1
+                );
             }
             if client
                 .frame

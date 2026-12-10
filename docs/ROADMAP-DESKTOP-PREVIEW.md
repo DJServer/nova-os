@@ -6,6 +6,7 @@ Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53
 
 ## Parallel desktop development
 
+- [Client window options](milestones/gui-window-options.md) let an application supply its title and preferred drawable size as it opens its first window.
 - [Cooperative window close](milestones/gui-window-close.md) gives opted-in window clients a cleanup callback before exit. The operator can force an unresponsive window to close.
 - [Client surface back buffers](milestones/gui-surface-back-buffer.md) let window apps process events and prepare the next frame while the compositor holds the published frame.
 - [Window SDK](milestones/gui-window-sdk.md) builds a standalone Rust window project outside the NovaOS checkout, packages it as a native application and verifies installation, input and compatibility in QEMU.

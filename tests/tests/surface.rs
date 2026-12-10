@@ -6,7 +6,8 @@ use nova_abi::{
     paint::{Canvas, draw_text},
     surface::{
         self, ACKNOWLEDGED, EVENT_HEAD, EVENT_TAIL, EVENTS, Event, Extent, HEIGHT, Image, Layout,
-        PRESENTED, PROTOCOL_WORD, RASTER_EXTENT, SIZE_WORD, Surface, SurfaceCanvas, WIDTH, WORDS,
+        OPEN_EXTENT_WORD, OPEN_TITLE_WORD, PRESENTED, PROTOCOL_WORD, RASTER_EXTENT, SIZE_WORD,
+        Surface, SurfaceCanvas, WIDTH, WORDS, WindowOptions, WindowTitle,
     },
 };
 
@@ -233,6 +234,51 @@ fn negotiated_close_does_not_depend_on_the_input_ring_or_frame_ack() {
     assert!(!client.accept_close_notification());
     assert_eq!(client.next_event(), key(b'x'));
     assert_eq!(server.presented(), 1);
+}
+
+#[test]
+fn opening_options_round_trip_and_validate_properties_independently() {
+    let words = words();
+    let client = Surface::new(&words).unwrap();
+    let server = Surface::new(&words).unwrap();
+    let layout = Layout::Commands(Extent::new(212, 90).unwrap());
+    server.initialize(layout);
+    assert_eq!(server.window_options(), WindowOptions::default());
+    for invalid in ["", "  ", "a\0b", "a\nb", "Рус", "123456789012345678901"] {
+        assert!(WindowTitle::new(invalid).is_none());
+    }
+
+    let options = WindowOptions {
+        title: WindowTitle::new("12345678901234567890"),
+        preferred_extent: Extent::new(260, 116),
+    };
+    client.set_window_options(options);
+    client.present(client.canvas(layout));
+    assert_eq!(server.presented(), 1);
+    assert_eq!(server.initial_layout(), Some(layout));
+    assert_eq!(server.window_options(), options);
+    assert_eq!(
+        words[OPEN_TITLE_WORD].load(Ordering::Relaxed),
+        u32::from_le_bytes(*b"1234")
+    );
+
+    words[OPEN_EXTENT_WORD].store(116 << 16 | 4096, Ordering::Relaxed);
+    assert_eq!(
+        server.window_options(),
+        WindowOptions {
+            preferred_extent: None,
+            ..options
+        }
+    );
+    words[OPEN_EXTENT_WORD].store(116 << 16 | 260, Ordering::Relaxed);
+    words[OPEN_TITLE_WORD].store(u32::from_le_bytes(*b"a\0b!"), Ordering::Relaxed);
+    assert_eq!(
+        server.window_options(),
+        WindowOptions {
+            title: None,
+            ..options
+        }
+    );
 }
 
 #[test]

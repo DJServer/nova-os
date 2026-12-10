@@ -18,6 +18,7 @@ use nova_abi::{
     package::Version,
     pointer::{LEFT, Packet},
     storage::data::{Kind, Volume},
+    surface::{Extent, WindowOptions, WindowTitle},
     widgets::CELL_WIDTH,
 };
 
@@ -2484,7 +2485,7 @@ pub fn test_apps(disk: &Path) -> Result<()> {
 }
 
 /// Verify the externally built SDK package on a regular console image.
-pub fn test_sdk(disk: &Path, package: &[u8], expect_graceful_close: bool) -> Result<()> {
+pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Result<()> {
     use crate::window_sdk::EXAMPLE_NAME;
 
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -2542,6 +2543,31 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_graceful_close: bool) -> Res
     wait_for(&mut guest, "Desktop: window 3 frame 1\r\n")?;
 
     let scale = layout.title / 12;
+    let configured = guest
+        .trace()?
+        .contains("Desktop: window 3 applied startup options\r\n");
+    if expect_current_example && !configured {
+        return Err("the rebuilt SDK example did not configure its window".into());
+    }
+    let title = if configured {
+        model.configure_window(
+            2,
+            WindowOptions {
+                title: WindowTitle::new("SDK Counter"),
+                preferred_extent: Extent::new(260, 116),
+            },
+            scale as usize,
+        );
+        wait_after(
+            &mut guest,
+            "Desktop: window 3 surface 260x116\r\n",
+            1,
+            "Desktop: window 3 frame ",
+        )?;
+        b"SDK Counter".as_slice()
+    } else {
+        EXAMPLE_NAME.as_bytes()
+    };
     let frame = model.window(2).frame;
     let pixel = |x: i64, y: i64| {
         (
@@ -2573,10 +2599,46 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_graceful_close: bool) -> Res
             frame.y as i64 + (layout.title - 7 * scale + 1) / 2,
         ),
         scale,
-        EXAMPLE_NAME.as_bytes(),
+        title,
         CONSOLE,
         ACCENT,
     )?;
+
+    if configured {
+        let task = model.task_button(2);
+        check_gui_text(
+            &clicked,
+            (
+                task.x as i64 + 3 * scale,
+                (task.y + (task.height - 7 * scale as usize) / 2) as i64,
+            ),
+            scale,
+            b"sdk-",
+            [0xff, 0xff, 0xff],
+            [0x2b, 0x53, 0x59],
+        )?;
+        let maximize = model.control(2, Control::Maximize);
+        click_apps(&mut guest, &mut model, &mut cursor, maximize)?;
+        let extent = desktop::body_extent(&model, 2, scale as usize)
+            .ok_or("the maximized SDK window has no drawable extent")?;
+        let (width, height) = extent.size();
+        let surface = format!("Desktop: window 3 surface {width}x{height}\r\n");
+        wait_after(&mut guest, &surface, 1, "Desktop: window 3 frame ")?;
+        move_to(
+            &mut guest,
+            &mut cursor,
+            (layout.screen.0 - 20, layout.screen.1 - 8),
+        )?;
+        settle(&mut guest)?;
+        let maximized = disk.with_extension("desktop-sdk-maximized.ppm");
+        capture(&mut guest, &maximized)?;
+        check_sdk_text(
+            &maximized,
+            (9 * scale, layout.title + 24 * scale),
+            scale,
+            b"COUNT 02",
+        )?;
+    }
 
     let close = model.control(2, Control::Close);
     click_apps(&mut guest, &mut model, &mut cursor, close)?;
@@ -2597,7 +2659,7 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_graceful_close: bool) -> Res
                 "the SDK callback did not run before the client exited and was collected".into(),
             );
         }
-    } else if expect_graceful_close || !trace.contains("Desktop client collected: id=4") {
+    } else if expect_current_example || !trace.contains("Desktop client collected: id=4") {
         return Err("the SDK window did not exercise its expected close path".into());
     }
     guest.keys(&["esc"])?;
@@ -2618,6 +2680,11 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_graceful_close: bool) -> Res
             "legacy immediate close"
         }
     );
+    if configured {
+        println!(
+            "Window SDK: initial title and extent, package identity and user maximize verified."
+        );
+    }
     Ok(())
 }
 
