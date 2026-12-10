@@ -38,7 +38,7 @@ use nova_abi::{
     },
     desktop_apps::PackageName,
     display::{ESCAPE, InputEvent},
-    keyboard::NavigationKey,
+    keyboard::{Key, NavigationKey},
     paint::{self, Canvas, draw_text},
     surface::Event as ClientEvent,
     surface::{self, Extent, Frame, Layout, Surface, SurfaceCanvas, WindowOptions},
@@ -354,8 +354,15 @@ fn run_server(session: &mut Session) -> u64 {
                 (model.dismiss_settings(), false)
             }
             Some(InputEvent::Key(ESCAPE)) => break,
-            Some(InputEvent::Key(_) | InputEvent::Navigation(_)) if model.launcher_open() => {
-                continue;
+            Some(InputEvent::Navigation(key))
+                if key == NavigationKey::Menu || model.launcher_open() =>
+            {
+                previous = model.focus();
+                (model.launcher_key(Key::Navigation(key)), false)
+            }
+            Some(InputEvent::Key(byte)) if model.launcher_open() => {
+                previous = model.focus();
+                (model.launcher_key(Key::Byte(byte)), false)
             }
             Some(InputEvent::Key(byte)) if model.settings_open() => {
                 let Some(theme) = model.settings_key(byte) else {

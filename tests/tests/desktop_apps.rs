@@ -1,6 +1,7 @@
 use nova_abi::{
     desktop::{App, Desktop, Event, Geometry, Rect, Target, WindowAction},
     desktop_apps::{InstalledApps, PackageName},
+    keyboard::{Key, NavigationKey},
     pointer::{LEFT, Packet},
     storage::vfs_packages::PACKAGE_LIMIT,
 };
@@ -122,4 +123,99 @@ fn a_small_launcher_reaches_every_installed_app_and_obeys_the_window_limit() {
         Some(Event::Window { .. })
     ));
     assert_eq!(desktop.window(2).application(), application);
+}
+
+#[test]
+fn keyboard_launch_reaches_later_pages_and_keeps_full_menu_navigation_enabled() {
+    use NavigationKey::{Down, End, Home, Menu, Up};
+    let mut desktop = Desktop::new(Geometry {
+        width: 240,
+        height: 115,
+        title: 12,
+        cursor: (8, 12),
+    })
+    .unwrap();
+    desktop.set_installed_apps(InstalledApps::decode(registry(10).as_bytes()).unwrap());
+    let enter = Key::Byte(b'\r');
+    assert_eq!(
+        desktop.launcher_key(Key::Navigation(Menu)).event,
+        Some(Event::Launcher { open: true })
+    );
+    desktop.launcher_key(Key::Navigation(Up));
+    assert_eq!(
+        desktop.launcher_key(enter).event,
+        Some(Event::InstalledApps { page: Some(0) })
+    );
+    desktop.launcher_key(Key::Navigation(Home));
+    desktop.launcher_key(Key::Navigation(Down));
+    assert_eq!(
+        desktop.launcher_key(enter).event,
+        Some(Event::InstalledApps { page: Some(1) })
+    );
+    let next = (0..10)
+        .map(App::Installed)
+        .find(|&app| !desktop.launcher_item(app).is_empty())
+        .unwrap();
+    assert_ne!(next, App::Installed(0));
+    assert_eq!(
+        desktop.launcher_key(enter).event,
+        Some(Event::Window {
+            window: 2,
+            action: WindowAction::Opened
+        })
+    );
+    assert_eq!(desktop.window(2).application(), next);
+    assert_eq!(desktop.focus(), Some(2));
+
+    desktop.launcher_key(Key::Navigation(Menu));
+    assert_eq!(
+        desktop.launcher_key(enter).event,
+        Some(Event::InstalledApps { page: Some(0) })
+    );
+    desktop.launcher_key(Key::Navigation(End));
+    assert_eq!(
+        desktop.launcher_key(enter).event,
+        Some(Event::InstalledApps { page: Some(1) })
+    );
+    desktop.launcher_key(Key::Navigation(Home));
+    assert_eq!(
+        desktop.launcher_key(enter).event,
+        Some(Event::InstalledApps { page: None })
+    );
+    assert!(desktop.launcher_open());
+    assert_eq!(desktop.window(2).application(), next);
+    assert_eq!(
+        desktop.launcher_key(Key::Navigation(Menu)).event,
+        Some(Event::Launcher { open: false })
+    );
+}
+
+#[test]
+fn pointer_motion_cancels_keyboard_selection_without_activating_a_row() {
+    let mut desktop = Desktop::new(Geometry {
+        width: 800,
+        height: 600,
+        title: 12,
+        cursor: (8, 12),
+    })
+    .unwrap();
+    let enter = Key::Byte(b'\r');
+    desktop.launcher_key(Key::Navigation(NavigationKey::Menu));
+    let row = desktop.launcher_item(App::Demo);
+    let update = desktop.pointer(Packet {
+        dx: 1,
+        dy: 0,
+        buttons: 0,
+    });
+    assert_eq!(update.damage.intersect(row), row);
+    assert_eq!(desktop.launcher_key(enter).event, None);
+    assert_eq!(desktop.focus(), Some(1));
+    assert!(desktop.launcher_open());
+    assert_eq!(
+        click(&mut desktop, row),
+        Some(Event::Window {
+            window: 2,
+            action: WindowAction::Opened,
+        })
+    );
 }

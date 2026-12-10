@@ -12,6 +12,7 @@ use core::sync::atomic::AtomicU32;
 use crate::{
     desktop_apps::{InstalledApps, PackageName},
     desktop_settings::Theme,
+    keyboard::{Key, NavigationKey},
     paint::{Canvas, Clip, draw_text},
     pointer::{LEFT, Packet},
     surface::{self, Extent, Frame, Image, PAYLOAD_WORDS, WindowOptions, WindowTitle},
@@ -305,6 +306,7 @@ pub struct Desktop {
     installed: InstalledApps,
     installed_page: Option<usize>,
     launcher_open: bool,
+    launcher_selection: Option<Target>,
     settings_open: bool,
     theme: Theme,
     theme_status: ThemeStatus,
@@ -349,6 +351,7 @@ impl Desktop {
             installed: InstalledApps::default(),
             installed_page: None,
             launcher_open: false,
+            launcher_selection: None,
             settings_open: false,
             theme: Theme::default(),
             theme_status: ThemeStatus::default(),
@@ -525,6 +528,10 @@ impl Desktop {
         rows.saturating_sub(2).max(1)
     }
 
+    fn has_more_installed(&self) -> bool {
+        self.installed.names().len() > self.installed_page_size()
+    }
+
     fn installed_entries(&self) -> core::ops::Range<usize> {
         let Some(page) = self.installed_page else {
             return 0..0;
@@ -591,7 +598,7 @@ impl Desktop {
             let more = Rect::new(row.x + half, row.y, row.width - half, row.height);
             (
                 Some((Target::LauncherBack, back, b"BACK".as_slice())),
-                (self.installed.names().len() > self.installed_page_size()).then_some((
+                self.has_more_installed().then_some((
                     Target::LauncherMore,
                     more,
                     b"MORE".as_slice(),
@@ -618,9 +625,111 @@ impl Desktop {
             .unwrap_or_default()
     }
 
+    fn launcher_targets(&self) -> impl Iterator<Item = Target> + '_ {
+        let submenu = self.installed_page.is_some();
+        let has_slot = self.free_window().is_some();
+        let back = submenu.then_some(Target::LauncherBack);
+        let more = (submenu && self.has_more_installed()).then_some(Target::LauncherMore);
+        let installed =
+            (!submenu && !self.installed.names().is_empty()).then_some(Target::BrowseInstalled);
+        back.into_iter()
+            .chain(more)
+            .chain(
+                self.applications()
+                    .filter(move |_| has_slot)
+                    .map(Target::Launch),
+            )
+            .chain(installed)
+    }
+
+    fn select_launcher(&mut self, target: Option<Target>) -> Rect {
+        let previous = core::mem::replace(&mut self.launcher_selection, target);
+        if previous == target {
+            Rect::default()
+        } else {
+            self.launcher_bounds()
+        }
+    }
+
+    /// Handle a launcher shortcut or a key owned by the open launcher.
+    #[inline(never)]
+    pub fn launcher_key(&mut self, key: Key) -> Update {
+        if self.buttons & LEFT != 0 {
+            return Update::default();
+        }
+        if key == Key::Navigation(NavigationKey::Menu) {
+            let update = self.toggle_launcher();
+            if self.launcher_open {
+                let first = self.launcher_targets().next();
+                self.launcher_selection = first;
+            }
+            return update;
+        }
+        if !self.launcher_open {
+            return Update::default();
+        }
+        match key {
+            Key::Byte(b'\r') => self.activate_launcher_selection(),
+            Key::Navigation(
+                key @ (NavigationKey::Up
+                | NavigationKey::Down
+                | NavigationKey::Home
+                | NavigationKey::End),
+            ) => self.move_launcher_selection(key),
+            _ => Update::default(),
+        }
+    }
+
+    #[inline(never)]
+    fn move_launcher_selection(&mut self, key: NavigationKey) -> Update {
+        let count = self.launcher_targets().count();
+        if count == 0 {
+            return Update::default();
+        }
+        let current = self
+            .launcher_targets()
+            .position(|target| Some(target) == self.launcher_selection);
+        let index = match key {
+            NavigationKey::Up => current.map_or(count - 1, |index| (index + count - 1) % count),
+            NavigationKey::Down => current.map_or(0, |index| (index + 1) % count),
+            NavigationKey::Home => 0,
+            NavigationKey::End => count - 1,
+            _ => unreachable!(),
+        };
+        let selected = self.launcher_targets().nth(index);
+        Update {
+            damage: self.select_launcher(selected),
+            event: None,
+        }
+    }
+
+    #[inline(never)]
+    fn activate_launcher_selection(&mut self) -> Update {
+        let Some(target) = self
+            .launcher_selection
+            .filter(|&selected| self.launcher_targets().any(|target| target == selected))
+        else {
+            return Update::default();
+        };
+        let update = self.click(target).unwrap_or_default();
+        let next = match target {
+            Target::BrowseInstalled | Target::LauncherMore => self
+                .launcher_targets()
+                .find(|target| matches!(target, Target::Launch(_)))
+                .or_else(|| self.launcher_targets().next()),
+            Target::LauncherBack => Some(Target::BrowseInstalled),
+            _ => None,
+        };
+        if self.launcher_open {
+            self.launcher_selection = next;
+        }
+        update
+    }
+
     fn show_installed_page(&mut self, page: Option<usize>) -> Update {
         let before = self.launcher_bounds();
         self.installed_page = page;
+        self.launcher_selection = None;
         Update {
             damage: before.union(self.launcher_bounds()),
             event: Some(Event::InstalledApps { page }),
@@ -631,10 +740,19 @@ impl Desktop {
         self.set_launcher(false)
     }
 
+    fn toggle_launcher(&mut self) -> Update {
+        let mut update = self.set_launcher(!self.launcher_open);
+        if self.settings_open {
+            update.damage = update.damage.union(self.dismiss_settings().damage);
+        }
+        update
+    }
+
     fn set_launcher(&mut self, open: bool) -> Update {
         let before = self.launcher_bounds();
         self.launcher_open = open;
         self.installed_page = None;
+        self.launcher_selection = None;
         self.armed = None;
         Update {
             damage: before
@@ -880,6 +998,9 @@ impl Desktop {
         let pressed = packet.buttons & LEFT != 0 && self.buttons & LEFT == 0;
         let released = packet.buttons & LEFT == 0 && self.buttons & LEFT != 0;
         self.buttons = packet.buttons;
+        if self.launcher_selection.is_some() && (pressed || (before.x, before.y) != self.cursor) {
+            damage = damage.union(self.select_launcher(None));
+        }
         let mut event = None;
         if let Some(mut drag) = self.drag {
             if let DragAction::Move { moved, .. } = &mut drag.action {
@@ -1178,13 +1299,7 @@ impl Desktop {
 
     fn click(&mut self, target: Target) -> Option<Update> {
         match target {
-            Target::Launcher => {
-                let mut update = self.set_launcher(!self.launcher_open);
-                if self.settings_open {
-                    update.damage = update.damage.union(self.dismiss_settings().damage);
-                }
-                return Some(update);
-            }
+            Target::Launcher => return Some(self.toggle_launcher()),
             Target::DismissLauncher => return Some(self.dismiss_launcher()),
             Target::BrowseInstalled => return Some(self.show_installed_page(Some(0))),
             Target::LauncherBack => return Some(self.show_installed_page(None)),
@@ -1877,8 +1992,11 @@ fn render_launcher_item(
     (target, bounds, label): (Target, Rect, &[u8]),
     enabled: bool,
 ) {
-    let fill = match (enabled, hover == target, desktop.armed == Some(target)) {
+    let selected = desktop.launcher_selection == Some(target);
+    let hover = desktop.launcher_selection.is_none() && hover == target;
+    let fill = match (enabled, hover, desktop.armed == Some(target)) {
         (false, _, _) => 0x24_31_43,
+        (true, _, _) if selected => 0x2b_53_59,
         (true, true, true) => 0x22_5b_58,
         (true, true, false) => 0x50_69_7f,
         _ => 0x32_44_58,
@@ -1889,6 +2007,9 @@ fn render_launcher_item(
         colors::UNFOCUSED
     };
     canvas.fill_rect(bounds.x, bounds.y, bounds.width, bounds.height, fill);
+    if enabled && selected {
+        canvas.fill_rect(bounds.x, bounds.y, scale, bounds.height, colors::FOCUSED);
+    }
     draw_button_label(canvas, bounds, scale, ink, label);
 }
 

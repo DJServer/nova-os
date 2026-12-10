@@ -6,6 +6,7 @@ Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53
 
 ## Parallel desktop development
 
+- [Keyboard Apps launcher](milestones/gui-keyboard-apps.md) opens and navigates built-in and installed applications from the keyboard and returns input to the active window after dismissal.
 - [Window edge placement](milestones/gui-window-snap.md) previews left, right and top placement while dragging a title bar, then applies it on release. Dragging the window back restores its floating size and keeps its live client.
 - [Client window options](milestones/gui-window-options.md) let an application supply its title and preferred drawable size as it opens its first window.
 - [Cooperative window close](milestones/gui-window-close.md) gives opted-in window clients a cleanup callback before exit. The operator can force an unresponsive window to close.

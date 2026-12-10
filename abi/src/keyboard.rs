@@ -7,7 +7,7 @@ pub enum Key {
     Escape,
 }
 
-/// Navigation keys shared by the display input and client surface protocols.
+/// Navigation keys reported by display input.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NavigationKey {
@@ -18,6 +18,8 @@ pub enum NavigationKey {
     Home = 5,
     End = 6,
     Delete = 7,
+    /// F10 opens or closes the desktop's Apps menu.
+    Menu = 8,
 }
 
 impl NavigationKey {
@@ -30,6 +32,7 @@ impl NavigationKey {
             5 => Some(Self::Home),
             6 => Some(Self::End),
             7 => Some(Self::Delete),
+            8 => Some(Self::Menu),
             _ => None,
         }
     }
@@ -42,6 +45,7 @@ pub struct Keyboard {
     right_shift: bool,
     caps_lock: bool,
     caps_down: bool,
+    menu_down: bool,
     extended: bool,
     pause_remaining: u8,
 }
@@ -87,6 +91,11 @@ impl Keyboard {
                     self.caps_lock = !self.caps_lock;
                 }
                 self.caps_down = down;
+            }
+            0x44 => {
+                if !core::mem::replace(&mut self.menu_down, down) && down {
+                    return Some(Key::Navigation(NavigationKey::Menu));
+                }
             }
             0x01 if down => return Some(Key::Escape),
             _ if down => {

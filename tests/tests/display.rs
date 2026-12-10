@@ -42,12 +42,12 @@ fn input_events_round_trip_through_one_register() {
 fn navigation_has_a_separate_register_kind_from_text() {
     use NavigationKey::*;
 
-    for key in [Left, Right, Up, Down, Home, End, Delete] {
+    for key in [Left, Right, Up, Down, Home, End, Delete, Menu] {
         let event = InputEvent::Navigation(key);
         assert_eq!(event.encode(), 3 << 56 | u64::from(key as u8));
         assert_eq!(InputEvent::decode(event.encode()), Some(event));
     }
-    for word in [3 << 56, 3 << 56 | 8, 3 << 56 | 0x101] {
+    for word in [3 << 56, 3 << 56 | 9, 3 << 56 | 0x101] {
         assert_eq!(InputEvent::decode(word), None);
     }
 }

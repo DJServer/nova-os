@@ -15,6 +15,7 @@ use nova_abi::{
     desktop_settings::{self, Theme},
     file_browser::{self, Action, PADDING, ROW_HEIGHT},
     glyphs::glyph,
+    keyboard::{Key, NavigationKey},
     package::Version,
     pointer::{LEFT, Packet},
     storage::data::{Kind, Volume},
@@ -2686,6 +2687,7 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     storage::attach_vfs(&mut command, &backing)?;
     let mut guest = Guest::start_configured(command, disk, "desktop-sdk", true)?;
     guest.prompt(1)?;
+    guest.keys(&["f10"])?;
     type_line(&mut guest, "run shell")?;
     guest.prompt_text(SHELL_PROMPT, 1)?;
     type_line(&mut guest, "pkg install wrong-abi.npkg")?;
@@ -2720,13 +2722,56 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     model.set_installed_apps(
         InstalledApps::decode(registry.as_bytes()).expect("SDK fixture registry"),
     );
-    open_installed_apps(&mut guest, &mut model, &mut cursor, 1)?;
-    let row = model.launcher_item(App::Installed(0));
-    click_apps(&mut guest, &mut model, &mut cursor, row)?;
+    guest.keys(&["f10", "z", "down", "esc"])?;
+    wait_for(&mut guest, "Desktop: launcher dismissed\r\n")?;
+    guest.keys(&["t"])?;
+    wait_for(&mut guest, "Desktop: window 2 frame 2\r\n")?;
+    let scale = layout.title / 12;
+    let resumed = disk.with_extension("desktop-sdk-menu-dismissed.ppm");
+    capture(&mut guest, &resumed)?;
+    check_gui_text(
+        &resumed,
+        (
+            layout.second.0 + 5 * scale,
+            layout.second.1 + layout.title + 16 * scale,
+        ),
+        scale,
+        b"t ",
+        CLIENT_TEXT[1],
+        CLIENT_BACKGROUNDS[1],
+    )?;
+
+    guest.keys(&["f10", "up"])?;
+    guest.prompt_text("Desktop: launcher opened\r\n", 2)?;
+    model.launcher_key(Key::Navigation(NavigationKey::Menu));
+    model.launcher_key(Key::Navigation(NavigationKey::Up));
+    let installed = model.launcher_link(Target::BrowseInstalled);
+    settle(&mut guest)?;
+    let selected = disk.with_extension("desktop-sdk-keyboard-menu.ppm");
+    capture(&mut guest, &selected)?;
+    check(
+        &selected,
+        &[
+            (
+                (installed.x as i64, (installed.y + 3) as i64),
+                ACCENT,
+                "the keyboard selection stripe",
+            ),
+            (
+                (installed.x as i64 + 2 * scale, (installed.y + 3) as i64),
+                [0x2b, 0x53, 0x59],
+                "the selected Installed Apps link",
+            ),
+        ],
+    )?;
+    guest.keys(&["ret"])?;
+    model.launcher_key(Key::Byte(b'\r'));
+    wait_for(&mut guest, "Desktop: installed apps page 1\r\n")?;
+    guest.keys(&["ret"])?;
+    model.launcher_key(Key::Byte(b'\r'));
     wait_for(&mut guest, "Task spawn: id=4 executable=disk ")?;
     wait_for(&mut guest, "Desktop: window 3 frame 1\r\n")?;
 
-    let scale = layout.title / 12;
     let configured = guest
         .trace()?
         .contains("Desktop: window 3 applied startup options\r\n");
@@ -2854,7 +2899,7 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     guest.send(b"quit\n")?;
     guest.exit(0)?;
     println!(
-        "Window SDK: incompatible ABI refused, external package installed and opened from Apps, keyboard and pointer verified."
+        "Window SDK: Apps keyboard launch and cancellation, package ABI refusal, client keyboard and pointer verified."
     );
     println!(
         "Window SDK: verified {}.",

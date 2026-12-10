@@ -79,3 +79,20 @@ fn desktop_navigation_requires_an_extended_make_code() {
         assert_eq!(keyboard.decode(scan | 0x80), None);
     }
 }
+
+#[test]
+fn f10_reports_one_menu_key_per_press() {
+    let mut keyboard = Keyboard::default();
+    let keys: Vec<_> = [0x44, 0x44, 0xc4, 0xe0, 0x44, 0x1e, 0x44, 0xc4]
+        .into_iter()
+        .filter_map(|scan| keyboard.decode(scan))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            Key::Navigation(NavigationKey::Menu),
+            Key::Byte(b'a'),
+            Key::Navigation(NavigationKey::Menu)
+        ]
+    );
+}
