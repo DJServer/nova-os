@@ -248,6 +248,12 @@ impl TaskAddressSpace {
         crate::cputime::over_limit(self.domain.load(Ordering::Relaxed), running)
     }
 
+    /// Whether the task's domain or one above it has guaranteed CPU time
+    /// left this period (ADR 0123).
+    pub(crate) fn cpu_entitled(&self) -> bool {
+        crate::cputime::entitled(self.domain.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn execution_cpu(&self) -> Option<usize> {
         self.residency.execution_cpu()
     }

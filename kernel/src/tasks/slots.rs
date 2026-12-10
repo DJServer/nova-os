@@ -29,6 +29,12 @@
 //! A task whose domain, or a domain above it, reached its CPU limit for the
 //! period is throttled instead of queued: its record keeps its context, off
 //! the run queues, until the next period queues it again (ADR 0122).
+//!
+//! Each CPU has two run queues. A task that is entitled when it is queued,
+//! because its domain or one above it has guaranteed CPU time left in the
+//! period, joins the guaranteed band, which every CPU takes before the
+//! other (ADR 0123). The start of a period moves queued tasks that became
+//! entitled again to the guaranteed band.
 
 use nova_abi::{
     objects::MAX_TASKS as MAX_SLOTS,
@@ -109,6 +115,14 @@ impl Task {
         self.saved.is_some() && !self.parked && !self.throttled
     }
 
+    /// Whether the task's domain or one above it has guaranteed CPU time
+    /// left this period.
+    fn entitled(&self) -> bool {
+        self.space
+            .as_ref()
+            .is_some_and(TaskAddressSpace::cpu_entitled)
+    }
+
     /// Whether the task's domain or one above it reached its CPU limit.
     fn over_cpu_limit(&self) -> bool {
         self.space
@@ -165,6 +179,30 @@ fn paging_address(slot: usize) -> u64 {
 /// nothing. Each AP's queue holds the ordinary tasks placed on it, which
 /// that AP takes and any other AP may steal (ADR 0118).
 static READY: CpuQueues<MAX_SLOTS> = CpuQueues::new();
+
+/// The guaranteed band of the run queues: entitled tasks, which each CPU
+/// takes before those in [`READY`] (ADR 0123). The same rules hold for it,
+/// and a slot is queued in at most one of the two.
+static GUARANTEED: CpuQueues<MAX_SLOTS> = CpuQueues::new();
+
+/// The bands in the order CPUs take them.
+fn bands() -> [&'static CpuQueues<MAX_SLOTS>; 2] {
+    [&GUARANTEED, &READY]
+}
+
+/// The CPU whose run queue, in either band, holds `slot`.
+fn queue_of(slot: usize) -> Option<usize> {
+    bands().iter().find_map(|band| band.queue_of(slot))
+}
+
+/// The CPUs whose run queues, in either band, hold a slot.
+fn queued_cpus() -> CpuMask {
+    let mut cpus = READY.queued_cpus();
+    for cpu in GUARANTEED.queued_cpus().iter() {
+        cpus.insert(cpu);
+    }
+    cpus
+}
 
 const _: () = assert!(super::TASK_COUNT <= MAX_SLOTS);
 
@@ -297,7 +335,12 @@ impl Tasks {
             crate::cputime::note_throttle();
             return;
         }
-        READY.push(cpu, slot);
+        let band = if record.entitled() {
+            &GUARANTEED
+        } else {
+            &READY
+        };
+        band.push(cpu, slot);
         if cpu != super::BOOTSTRAP_CPU_SLOT {
             loans::note_placed();
         }
@@ -328,7 +371,7 @@ impl Tasks {
         }
         serving
             .iter()
-            .min_by_key(|&cpu| READY.len(cpu))
+            .min_by_key(|&cpu| READY.len(cpu) + GUARANTEED.len(cpu))
             .unwrap_or(super::BOOTSTRAP_CPU_SLOT)
     }
 
@@ -341,7 +384,7 @@ impl Tasks {
 
     /// Whether any AP's run queue holds a task.
     pub(super) fn placed_work() -> bool {
-        let mut cpus = READY.queued_cpus();
+        let mut cpus = queued_cpus();
         cpus.remove(super::BOOTSTRAP_CPU_SLOT);
         !cpus.is_empty()
     }
@@ -362,7 +405,7 @@ impl Tasks {
     /// Whether the BSP's run queue is empty. Tasks placed on APs wait for
     /// their APs, which wake the idle BSP when they change the runtime.
     pub(super) fn bsp_queue_is_empty() -> bool {
-        !READY.queued_cpus().contains(super::BOOTSTRAP_CPU_SLOT)
+        !queued_cpus().contains(super::BOOTSTRAP_CPU_SLOT)
     }
 
     /// Take, for the BSP, a task placed on an AP that no AP took: the BSP
@@ -370,7 +413,9 @@ impl Tasks {
     #[cfg(feature = "serial-console")]
     pub(super) fn steal_for_bsp(&mut self) -> Option<(usize, x86::UserContext)> {
         let slot = loop {
-            let (slot, _) = READY.steal(super::BOOTSTRAP_CPU_SLOT)?;
+            let (slot, _) = bands()
+                .iter()
+                .find_map(|band| band.steal(super::BOOTSTRAP_CPU_SLOT))?;
             if !self.throttle_queued(slot) {
                 break slot;
             }
@@ -402,7 +447,7 @@ impl Tasks {
         }
         let context = task.saved.take();
         assert_eq!(
-            READY.remove(slot).is_some(),
+            bands().iter().find_map(|band| band.remove(slot)).is_some(),
             context.is_some(),
             "a runnable task must be queued"
         );
@@ -410,17 +455,31 @@ impl Tasks {
     }
 
     /// Take the head of the BSP's run queue and its saved context, for the
-    /// BSP to run.
-    pub(super) fn pop_runnable(&mut self) -> Option<(usize, x86::UserContext)> {
-        let (slot, context) = self.pop_queued()?;
+    /// BSP to run: of the guaranteed band only, if `entitled_only`.
+    pub(super) fn pop_runnable(
+        &mut self,
+        entitled_only: bool,
+    ) -> Option<(usize, x86::UserContext)> {
+        let (slot, context) = self.pop_queued(entitled_only)?;
         self.task_mut(slot).restart = false;
         Some((slot, context))
     }
 
-    /// Take the head of the BSP's run queue and its saved context.
-    fn pop_queued(&mut self) -> Option<(usize, x86::UserContext)> {
+    /// Whether the task the BSP runs as slot `slot` is entitled, so that a
+    /// tick hands its CPU only to another entitled task (ADR 0123).
+    pub(super) fn is_entitled(&self, slot: usize) -> bool {
+        self.task(slot).entitled()
+    }
+
+    /// Take the head of the BSP's run queue, the guaranteed band first, and
+    /// its saved context: of the guaranteed band only, if `entitled_only`.
+    fn pop_queued(&mut self, entitled_only: bool) -> Option<(usize, x86::UserContext)> {
         let slot = loop {
-            let slot = READY.pop(super::BOOTSTRAP_CPU_SLOT)?;
+            let slot = GUARANTEED.pop(super::BOOTSTRAP_CPU_SLOT).or_else(|| {
+                (!entitled_only)
+                    .then(|| READY.pop(super::BOOTSTRAP_CPU_SLOT))
+                    .flatten()
+            })?;
             if !self.throttle_queued(slot) {
                 break slot;
             }
@@ -481,24 +540,24 @@ impl Tasks {
     }
 
     /// Take the head of AP `cpu`'s own run queue, or steal the head of
-    /// another AP's. The BSP's queue holds only tasks bound to it, apart
-    /// from those placed while no AP served loans, which
-    /// [`Self::pop_lendable`] takes.
+    /// another AP's, in the guaranteed band and then in the other. The
+    /// BSP's queue holds only tasks bound to it, apart from those placed
+    /// while no AP served loans, which [`Self::pop_lendable`] takes.
     fn pop_placed(&mut self, cpu: usize) -> Option<(usize, x86::UserContext)> {
         let slot = loop {
-            let slot = match READY.pop(cpu) {
+            let slot = bands().iter().find_map(|band| match band.pop(cpu) {
                 Some(slot) => {
                     loans::note_own();
-                    slot
+                    Some(slot)
                 }
                 None => {
-                    let mut victims = READY.queued_cpus();
+                    let mut victims = band.queued_cpus();
                     victims.remove(super::BOOTSTRAP_CPU_SLOT);
-                    let (slot, _) = READY.steal_among(cpu, &victims)?;
+                    let (slot, _) = band.steal_among(cpu, &victims)?;
                     loans::note_stolen();
-                    slot
+                    Some(slot)
                 }
-            };
+            })?;
             if !self.throttle_queued(slot) {
                 break slot;
             }
@@ -538,6 +597,22 @@ impl Tasks {
         }
     }
 
+    /// Move every queued task that is entitled again, at the start of a
+    /// period, to the guaranteed band of the same CPU (ADR 0123).
+    pub(super) fn promote_entitled(&mut self) {
+        for slot in 0..MAX_SLOTS {
+            let Some(cpu) = READY.queue_of(slot) else {
+                continue;
+            };
+            if !self.task(slot).entitled() {
+                continue;
+            }
+            READY.remove(slot);
+            GUARANTEED.push(cpu, slot);
+            crate::cputime::note_promotion();
+        }
+    }
+
     #[cfg(feature = "serial-console")]
     /// Whether any task waits for the next period.
     pub(super) fn any_throttled(&self) -> bool {
@@ -549,7 +624,7 @@ impl Tasks {
     /// from the head to the tail.
     fn pop_lendable(&mut self) -> Option<(usize, x86::UserContext)> {
         for _ in 0..2 {
-            let (slot, context) = self.pop_queued()?;
+            let (slot, context) = self.pop_queued(false)?;
             if slot >= TASK_COUNT && !self.task(slot).restart {
                 return Some((slot, context));
             }
@@ -741,12 +816,13 @@ impl Tasks {
             {
                 return Err("a lent task is runnable, retired or unrecorded");
             }
-            if task.is_runnable() != READY.queue_of(slot).is_some() {
+            if task.is_runnable() != queue_of(slot).is_some() {
                 return Err("a slot is runnable but not queued, or the reverse");
             }
-            if READY
-                .queue_of(slot)
-                .is_some_and(|cpu| cpu != super::BOOTSTRAP_CPU_SLOT)
+            if READY.queue_of(slot).is_some() && GUARANTEED.queue_of(slot).is_some() {
+                return Err("a slot is queued in both bands");
+            }
+            if queue_of(slot).is_some_and(|cpu| cpu != super::BOOTSTRAP_CPU_SLOT)
                 && (slot < TASK_COUNT || task.restart)
             {
                 return Err("a task bound to the BSP is queued on an AP");
@@ -771,7 +847,11 @@ impl Tasks {
             live += usize::from(task.space.is_some());
             runnable += usize::from(task.is_runnable());
         }
-        if (0..MAX_CPUS).map(|cpu| READY.len(cpu)).sum::<usize>() != runnable {
+        if (0..MAX_CPUS)
+            .map(|cpu| READY.len(cpu) + GUARANTEED.len(cpu))
+            .sum::<usize>()
+            != runnable
+        {
             return Err("the run queues' lengths differ from the runnable slots");
         }
         Ok((live, runnable))
@@ -780,7 +860,7 @@ impl Tasks {
     /// Whether no slot is queued, as at program start and after the last
     /// task retires.
     pub(super) fn queue_is_empty() -> bool {
-        !READY.has_work()
+        !READY.has_work() && !GUARANTEED.has_work()
     }
 
     /// The lowest paged slot without a record.

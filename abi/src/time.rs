@@ -5,6 +5,9 @@
 /// The CPU scheduling period: domains' CPU guarantees and limits are
 /// microseconds of CPU time per period (ADR 0122).
 pub const CPU_PERIOD_US: u64 = 100_000;
+/// The CPU time per period guaranteed to the system domain, which holds
+/// the supervisor: a tenth of one CPU (ADR 0122).
+pub const SYSTEM_CPU_US: u64 = CPU_PERIOD_US / 10;
 
 /// The PIT's input clock in Hz.
 pub const PIT_HZ: u64 = 1_193_182;

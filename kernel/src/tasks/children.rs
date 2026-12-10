@@ -799,7 +799,7 @@ fn spawn(
             Program::Shell => !desktop_mode,
             Program::Desktop => arguments || (desktop_mode && executable == 0),
             // The domain supervisor starts tenants from its own image.
-            Program::Domains | Program::Tenants => arguments,
+            Program::Domains | Program::Tenants | Program::Cpu => arguments,
             _ => matches!(payload, SpawnPayload::Legacy(_)),
         };
         if !allowed {
@@ -836,7 +836,7 @@ fn spawn(
                     .expect("validated catalog executable");
                 (DESKTOP_CHILDREN, None, Some((template, name)))
             }
-            (Program::Domains | Program::Tenants, 0) => {
+            (Program::Domains | Program::Tenants | Program::Cpu, 0) => {
                 // The domain supervisor's children use paged slots.
                 let fs = runtime
                     .programs
@@ -1462,7 +1462,7 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
         runtime.tasks.set_runnable(current, *context);
         let quiet = matches!(
             runtime.program,
-            Program::Desktop | Program::Domains | Program::Tenants
+            Program::Desktop | Program::Domains | Program::Tenants | Program::Cpu
         );
         // A yield also offers runnable tasks to idle APs (ADR 0112).
         Some((task_id, root, next, quiet, runtime.tasks.lend()))

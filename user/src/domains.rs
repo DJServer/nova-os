@@ -65,6 +65,9 @@ fn main(args: Args<'_>) -> u64 {
         ["compute"] => compute(),
         ["busy"] => busy(),
         ["burn"] => burn(),
+        ["churn"] => churn(),
+        ["work"] => work(),
+        ["cpu"] => cpu(),
         ["relay", request, reply] => relay(request, reply),
         [] => supervise(),
         _ => Err("unknown role"),
@@ -588,6 +591,109 @@ fn limited() -> Result<(), &'static str> {
     let periods = elapsed / (CPU_PERIOD_US * 1000) + 1;
     if used > periods * (LIMITED_US + 2 * 10_000) * 1000 {
         return Err("the limited tenant passed its CPU limit");
+    }
+    Ok(())
+}
+
+/// The CPU time per period guaranteed to the victim of the CPU scenario
+/// for each of its tasks: seven tenths of one CPU (ADR 0123). With one
+/// task, more than strict alternation with other tasks gives it; with two,
+/// more than one CPU gives them.
+const VICTIM_US: u64 = 70_000;
+
+/// Spinning tasks per CPU in the CPU scenario's adversary, at most
+/// [`MAX_SPINNERS`] in all.
+const SPINNERS_PER_CPU: u64 = 8;
+const MAX_SPINNERS: usize = 64;
+
+/// The checksums the CPU scenario's victim works out: several periods of
+/// its guarantee.
+const VICTIM_COMPUTES: u64 = 30;
+
+/// The longest a CPU runs a task before it notices a period's start or a
+/// task that is entitled: a BSP tick or an AP slice.
+const SLICE_US: u64 = 10_000;
+
+/// Work out the compute checksum until the domain is destroyed, without a
+/// system call, so that only a timer takes the CPU back.
+fn churn() -> Result<(), &'static str> {
+    loop {
+        compute()?;
+    }
+}
+
+/// Work out the compute checksum [`VICTIM_COMPUTES`] times.
+fn work() -> Result<(), &'static str> {
+    for _ in 0..VICTIM_COMPUTES {
+        compute()?;
+    }
+    Ok(())
+}
+
+/// Guarantee a victim tenant seven tenths of one CPU per task, let an
+/// adversary tenant spin eight tasks per CPU with no guarantee, run one
+/// task of fixed work in a subdomain of the victim, two with more than one
+/// CPU, while the supervisor waits for them, and check that the victim got
+/// its guarantee in each period (ADR 0123).
+fn cpu() -> Result<(), &'static str> {
+    let capacity = expect(domain::cpu_quotas(ROOT), "read the CPU capacity")?.limit;
+    let cpus = capacity / CPU_PERIOD_US;
+    let workers = cpus.min(2);
+    let guarantee = VICTIM_US * workers;
+    let (victim, _) = expect(domain::create(ROOT), "create the CPU victim")?;
+    expect(
+        domain::configure_cpu(victim, guarantee, capacity),
+        "guarantee the victim CPU time",
+    )?;
+    // The guarantee covers the victim's subdomains too.
+    let (below, _) = expect(domain::create(victim), "create the victim's subdomain")?;
+    let (adversary, _) = expect(domain::create(ROOT), "create the CPU adversary")?;
+    let spinners = (SPINNERS_PER_CPU * cpus).min(MAX_SPINNERS as u64);
+    let mut ids = [0; MAX_SPINNERS];
+    for id in &mut ids[..spinners as usize] {
+        *id = expect(domain::spawn(adversary, "churn"), "spawn a spinning task")?;
+    }
+    let before = expect(domain::time(adversary), "read the adversary's time")?.total;
+    let start = expect(domain::clock(), "read the clock")?;
+    let mut tasks = [0; 2];
+    for task in &mut tasks[..workers as usize] {
+        *task = expect(domain::spawn(below, "work"), "spawn a victim's task")?;
+    }
+    for &task in &tasks[..workers as usize] {
+        if expect(domain::wait(task), "wait for a victim's task")? != TASK_EXITED {
+            return Err("a victim's task failed");
+        }
+    }
+    let elapsed = expect(domain::clock(), "read the clock")? - start;
+    let used = expect(domain::time(victim), "read the victim's time")?.total;
+    let rival = expect(domain::time(adversary), "read the adversary's time")?.total - before;
+    if expect(domain::destroy(adversary), "destroy the CPU adversary")? != (spinners, 1) {
+        return Err("the CPU adversary was not torn down");
+    }
+    for &id in &ids[..spinners as usize] {
+        if expect(domain::wait(id), "collect a spinning task")? != TASK_CANCELLED {
+            return Err("a spinning task was not cancelled");
+        }
+    }
+    if expect(domain::destroy(victim), "destroy the CPU victim")? != (0, 2) {
+        return Err("the CPU victim was not torn down");
+    }
+    let _ = writeln!(
+        Console,
+        "CPU: a victim guaranteed {} ms per {} ms used {} us of CPU time with {workers} tasks in {} us beside {spinners} spinning tasks on {cpus} CPUs, which used {} us meanwhile.",
+        guarantee / 1000,
+        CPU_PERIOD_US / 1000,
+        used / 1000,
+        elapsed / 1000,
+        rival / 1000,
+    );
+    // Every full period gives the victim its guarantee. A period starts at
+    // the first tick or slice end after the last one ended, so it lasts at
+    // most a period and a slice, and a window holds at least one period
+    // fewer than fit in it whole.
+    let periods = elapsed / ((CPU_PERIOD_US + SLICE_US) * 1000);
+    if used < periods.saturating_sub(1) * guarantee * 1000 {
+        return Err("the victim did not get its CPU guarantee");
     }
     Ok(())
 }
@@ -1321,7 +1427,17 @@ fn tenants() -> Result<(), &'static str> {
         }
         domain::yield_now();
     }
-    if taken != free || usage(adversary, "query the adversary")?.tasks != 1 {
+    // The hoarder reports its count after its last mailbox, which the
+    // supervisor, entitled to the system domain's CPU guarantee, may see
+    // first (ADR 0123). It creates a subdomain once it reported.
+    for _ in 0..100_000 {
+        if usage(adversary, "query the adversary")?.domains == 2 {
+            break;
+        }
+        domain::yield_now();
+    }
+    let adversary_usage = usage(adversary, "query the adversary")?;
+    if taken != free || adversary_usage.tasks != 1 || adversary_usage.domains != 2 {
         return Err("the adversary did not take exactly the free mailboxes");
     }
     refused(
@@ -1341,7 +1457,7 @@ fn tenants() -> Result<(), &'static str> {
     );
 
     // Teardown cancels every task and returns every frame.
-    if expect(domain::destroy(adversary), "destroy the adversary")? != (1, 1)
+    if expect(domain::destroy(adversary), "destroy the adversary")? != (1, 2)
         || expect(domain::wait(hoarder), "collect the hoarder")? != TASK_CANCELLED
     {
         return Err("the adversary was not torn down");
@@ -1503,6 +1619,9 @@ fn hoarder() -> Result<(), &'static str> {
     if status != TASK_BUSY {
         return Err("the hoarder stopped for the wrong reason");
     }
+    // A subdomain tells the supervisor that the report is out: its
+    // mailbox count stops changing before the report.
+    expect(domain::create(OWN), "create the hoarder's signal domain")?;
     spin()
 }
 

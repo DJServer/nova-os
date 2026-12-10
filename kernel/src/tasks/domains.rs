@@ -41,7 +41,7 @@ use super::{
     slots::Tasks, switch_tracked_root, with_runtime, with_runtime_mut,
 };
 use crate::paging;
-use nova_abi::time::CPU_PERIOD_US;
+use nova_abi::time::{CPU_PERIOD_US, SYSTEM_CPU_US};
 
 const _: () = assert!(MAX_DOMAINS.is_multiple_of(64));
 
@@ -309,7 +309,7 @@ impl State {
         // Every CPU that runs tasks gives one period per period; the system
         // domain keeps a tenth of one CPU (ADR 0122).
         let cpus = 1 + crate::ap::loans::idle_cpus().count() as u64;
-        tree.set_cpu_capacity(cpus * CPU_PERIOD_US, CPU_PERIOD_US / 10);
+        tree.set_cpu_capacity(cpus * CPU_PERIOD_US, SYSTEM_CPU_US);
         let mut state = Self { tree, target: None };
         for (slot, frames) in frames.into_iter().enumerate() {
             if let Some(frames) = frames {
@@ -1180,6 +1180,7 @@ fn configure_cpu(
             .map_err(|error| quota_status(Resource::Tasks, error))?;
         let capacity = state.tree.cpu_quota(ROOT).limit;
         crate::cputime::set_limit(domain, (limit < capacity).then_some(limit));
+        crate::cputime::set_guarantee(domain, guarantee);
         Ok(domain)
     });
     match result {

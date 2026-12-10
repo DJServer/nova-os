@@ -8,6 +8,11 @@
 //! task's domain and every domain above it; the scheduler throttles a task
 //! whose domain or an ancestor reached its limit until the next period.
 //!
+//! A domain's CPU guarantee is time its subtree runs first (ADR 0123): a
+//! task is entitled while a domain from its own up to, not including, the
+//! root has used less than its guarantee this period, and the scheduler
+//! takes entitled tasks before the others.
+//!
 //! Ownership: the frequency and the startup flags are written once by the
 //! BSP before any task runs. Each CPU adds only to its own slot of
 //! [`CHARGED`]. The program counters are reset by the BSP at a program's
@@ -19,7 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use nova_abi::domains::MAX_DOMAINS;
 use nova_abi::smp::MAX_CPUS;
-use nova_abi::time::{CPU_PERIOD_US, calibrated_hz, pit_nanoseconds};
+use nova_abi::time::{CPU_PERIOD_US, SYSTEM_CPU_US, calibrated_hz, pit_nanoseconds};
 use nova_hal::{Serial, x86};
 
 /// The calibrated TSC frequency in Hz, or zero without a usable TSC.
@@ -46,9 +51,14 @@ static PARENT: [AtomicU16; MAX_DOMAINS] = [const { AtomicU16::new(NO_DOMAIN) }; 
 /// Each domain's limit in cycles per period, `u64::MAX` for none. Written
 /// under the kernel lock.
 static LIMIT: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(u64::MAX) }; MAX_DOMAINS];
-/// Periods rolled and tasks throttled in the running program.
+/// Each domain's guarantee in cycles per period, zero for none. Written
+/// under the kernel lock.
+static GUARANTEE: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(0) }; MAX_DOMAINS];
+/// Periods rolled, tasks throttled and entitled tasks queued again at a
+/// period's start in the running program.
 static PERIODS: AtomicU64 = AtomicU64::new(0);
 static THROTTLES: AtomicU64 = AtomicU64::new(0);
+static PROMOTIONS: AtomicU64 = AtomicU64::new(0);
 
 /// The TSC frequency in Hz, zero if CPU time is not measured.
 pub fn hz() -> u64 {
@@ -131,6 +141,7 @@ pub fn begin_program() {
     PERIOD_START.store(now(), Ordering::Relaxed);
     PERIODS.store(0, Ordering::Relaxed);
     THROTTLES.store(0, Ordering::Relaxed);
+    PROMOTIONS.store(0, Ordering::Relaxed);
     for used in &USED {
         used.store(0, Ordering::Relaxed);
     }
@@ -138,6 +149,7 @@ pub fn begin_program() {
     // Created domains are recorded by `add_domain`.
     add_domain(nova_abi::domains::ROOT, None);
     add_domain(nova_abi::domains::SYSTEM, Some(nova_abi::domains::ROOT));
+    set_guarantee(nova_abi::domains::SYSTEM, SYSTEM_CPU_US);
 }
 
 /// Cycles in `us` microseconds, at least one, or `u64::MAX` for `None`.
@@ -149,7 +161,8 @@ fn cycles_of(us: Option<u64>) -> u64 {
     })
 }
 
-/// Record domain `index` below `parent`, with no limit and nothing used.
+/// Record domain `index` below `parent`, with no guarantee, no limit and
+/// nothing used.
 /// Call under the kernel lock when the domain is created.
 pub fn add_domain(index: usize, parent: Option<usize>) {
     PARENT[index].store(
@@ -157,7 +170,41 @@ pub fn add_domain(index: usize, parent: Option<usize>) {
         Ordering::Relaxed,
     );
     LIMIT[index].store(u64::MAX, Ordering::Relaxed);
+    GUARANTEE[index].store(0, Ordering::Relaxed);
     USED[index].store(0, Ordering::Relaxed);
+}
+
+/// Set domain `index`'s CPU guarantee to `us` microseconds per period.
+/// Call under the kernel lock.
+pub fn set_guarantee(index: usize, us: u64) {
+    let cycles = if us == 0 { 0 } else { cycles_of(Some(us)) };
+    GUARANTEE[index].store(cycles, Ordering::Relaxed);
+}
+
+/// Whether a task of `domain` is entitled: a domain from `domain` up to,
+/// not including, the root has used less than its guarantee this period.
+/// A task without a domain never is.
+pub fn entitled(domain: u16) -> bool {
+    let mut current = domain;
+    while current != NO_DOMAIN {
+        let index = usize::from(current);
+        let parent = PARENT[index].load(Ordering::Relaxed);
+        if parent == NO_DOMAIN {
+            return false;
+        }
+        let guarantee = GUARANTEE[index].load(Ordering::Relaxed);
+        if guarantee != 0 && USED[index].load(Ordering::Relaxed) < guarantee {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// Count an entitled task queued again in the guaranteed band at the
+/// start of a period.
+pub fn note_promotion() {
+    PROMOTIONS.fetch_add(1, Ordering::Relaxed);
 }
 
 #[cfg(feature = "serial-console")]
@@ -284,10 +331,11 @@ pub unsafe fn report(serial: &mut Serial, domains: Option<u64>) {
     .unwrap();
     writeln!(
         serial,
-        "CPU limits: {} periods of {} ms rolled and tasks were throttled {} times.",
+        "CPU limits: {} periods of {} ms rolled, tasks were throttled {} times and entitled tasks were moved ahead {} times.",
         PERIODS.load(Ordering::Relaxed),
         CPU_PERIOD_US / 1000,
         THROTTLES.load(Ordering::Relaxed),
+        PROMOTIONS.load(Ordering::Relaxed),
     )
     .unwrap();
 }

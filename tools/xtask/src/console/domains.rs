@@ -578,7 +578,7 @@ fn verify_timed(trace: &str) -> Result<()> {
 }
 
 /// Pull every number out of the line that starts with `prefix`.
-fn numbers_after(trace: &str, prefix: &str) -> Result<Vec<u64>> {
+pub(super) fn numbers_after(trace: &str, prefix: &str) -> Result<Vec<u64>> {
     let line = trace
         .lines()
         .rev()
@@ -609,7 +609,7 @@ fn verify_limited(trace: &str) -> Result<()> {
         );
     }
     let numbers = numbers_after(trace, "CPU limits: ")?;
-    let [rolled, 100, throttled] = numbers[..] else {
+    let [rolled, 100, throttled, _] = numbers[..] else {
         return Err(format!("unexpected CPU limits report: {numbers:?}").into());
     };
     if rolled < 10 || throttled == 0 {

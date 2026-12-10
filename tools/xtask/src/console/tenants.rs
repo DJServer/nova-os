@@ -158,10 +158,12 @@ fn verify(trace: &str) -> Result<()> {
             &format!(
                 "Tenants: the adversary holds {free} mailboxes; every tenant still created its guaranteed third."
             ),
+            // The hoarder then creates a subdomain to say that it reported
+            // (ADR 0123), whose record takes one more frame.
             "Task cancel: id=66",
             &format!(
-                "Domain destroy: id=66 domains=1 tasks=1 frames={}",
-                free + 12
+                "Domain destroy: id=66 domains=2 tasks=1 frames={}",
+                free + 13
             ),
             "Task cancel: id=2",
             "Domain destroy: id=2 domains=1 tasks=1 frames=15",

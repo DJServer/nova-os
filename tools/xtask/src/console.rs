@@ -26,10 +26,12 @@ use crate::{
     verify_reclaimed_frames, verify_task_launch, verify_task_launch_at,
 };
 
+mod cpu;
 mod desktop;
 mod domains;
 mod tenants;
 
+pub use cpu::test as test_cpu_isolation;
 pub use desktop::{
     test as test_desktop, test_files, test_recovery as test_desktop_recovery, test_settings,
 };

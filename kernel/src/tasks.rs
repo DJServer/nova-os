@@ -86,6 +86,10 @@ pub enum Program {
     /// `tenants` and a tree that holds every frame (ADR 0105).
     #[cfg(feature = "serial-console")]
     Tenants,
+    /// The same supervisor in its CPU isolation scenario, with the argument
+    /// `cpu` (ADR 0123).
+    #[cfg(feature = "serial-console")]
+    Cpu,
 }
 
 impl Program {
@@ -102,7 +106,8 @@ impl Program {
             | Self::Shell
             | Self::Desktop
             | Self::Domains
-            | Self::Tenants => false,
+            | Self::Tenants
+            | Self::Cpu => false,
         }
     }
 
@@ -119,13 +124,14 @@ impl Program {
             Self::Desktop => "Desktop",
             Self::Domains => "Domains",
             Self::Tenants => "Tenants",
+            Self::Cpu => "CPU",
         }
     }
 
     /// Programs run by the resource-domain supervisor.
     #[cfg(feature = "serial-console")]
     pub(crate) fn supervises_domains(self) -> bool {
-        matches!(self, Self::Domains | Self::Tenants)
+        matches!(self, Self::Domains | Self::Tenants | Self::Cpu)
     }
 
     /// Programs whose parent may share buffers with its children.
@@ -302,18 +308,27 @@ impl Runtime {
         Some((self.task(index).root(), context))
     }
 
-    /// Take the task at the head of the BSP's run queue. The current task,
-    /// if it stays runnable, is queued at the tail afterwards.
-    /// Start the next CPU period if the current one ended, and queue the
-    /// tasks that waited for it (ADR 0122).
+    /// Start the next CPU period if the current one ended, queue the tasks
+    /// that waited for it (ADR 0122) and move queued tasks that are entitled
+    /// again to the guaranteed band (ADR 0123).
     fn roll_cpu_period(&mut self) {
         if crate::cputime::roll_period() {
             self.tasks.unthrottle_all();
+            self.tasks.promote_entitled();
         }
     }
 
+    /// Take the task at the head of the BSP's run queue, the guaranteed
+    /// band first. The current task, if it stays runnable, is queued at the
+    /// tail afterwards.
     fn take_next(&mut self) -> Option<(usize, u64, x86::UserContext)> {
-        let (index, context) = self.tasks.pop_runnable()?;
+        self.take_next_of(false)
+    }
+
+    /// As [`Self::take_next`], of the guaranteed band only if
+    /// `entitled_only`.
+    fn take_next_of(&mut self, entitled_only: bool) -> Option<(usize, u64, x86::UserContext)> {
+        let (index, context) = self.tasks.pop_runnable(entitled_only)?;
         Some((index, self.task(index).root(), context))
     }
 
@@ -507,7 +522,7 @@ pub unsafe fn start(
                 .expect("missing desktop ELF")
         }
         #[cfg(feature = "serial-console")]
-        Program::Domains | Program::Tenants => {
+        Program::Domains | Program::Tenants | Program::Cpu => {
             assert_eq!(count, 1);
             programs
                 .ramfs
@@ -775,6 +790,7 @@ pub(crate) fn serve_lent_call(
                 | Program::Desktop
                 | Program::Domains
                 | Program::Tenants
+                | Program::Cpu
         ) {
             return None;
         }
@@ -1020,7 +1036,8 @@ fn console_allowed(program: Program, index: usize) -> bool {
         | Program::Shell
         | Program::Desktop
         | Program::Domains
-        | Program::Tenants => true,
+        | Program::Tenants
+        | Program::Cpu => true,
     }
 }
 
@@ -1249,6 +1266,7 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
                 | Program::Desktop
                 | Program::Domains
                 | Program::Tenants
+                | Program::Cpu
         ) && operation == nova_abi::user::TASK_YIELD
         {
             children::yield_task(context, index);
@@ -1388,12 +1406,14 @@ fn resize_heap(
 
 /// The argument vector of a program's first task, if it has one: the
 /// supervisor's scale scenario is the domain supervisor with the argument
-/// `tenants`.
+/// `tenants`, and its CPU scenario with `cpu`.
 #[cfg(feature = "serial-console")]
 fn startup_stack(program: Program) -> Option<nova_abi::args::InitialStack> {
-    (program == Program::Tenants)
-        .then(|| nova_abi::args::InitialStack::build("domains", b"tenants"))
-        .flatten()
+    match program {
+        Program::Tenants => nova_abi::args::InitialStack::build("domains", b"tenants"),
+        Program::Cpu => nova_abi::args::InitialStack::build("domains", b"cpu"),
+        _ => None,
+    }
 }
 
 fn task_context(entry: u64, index: usize) -> x86::UserContext {
@@ -1435,10 +1455,10 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
         (0, Program::Buffers) => context.with_startup_argument(nova_abi::user::BUFFERS_MODE, 0),
         // A Rust process without an argument vector expects a zero RSI.
         (0, Program::Desktop | Program::Domains) => context.with_startup_argument(0, 0),
-        // The scale scenario's supervisor starts with its argument vector
-        // on its stack (ADR 0105).
-        (0, Program::Tenants) => {
-            let stack = startup_stack(Program::Tenants).expect("tenants has arguments");
+        // The scale and CPU scenarios' supervisor starts with its argument
+        // vector on its stack (ADR 0105).
+        (0, program @ (Program::Tenants | Program::Cpu)) => {
+            let stack = startup_stack(program).expect("the scenario has arguments");
             x86::UserContext::initial(entry, stack.pointer(), 1, 0)
                 .with_startup_argument(0, stack.argv())
         }
@@ -1576,7 +1596,9 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         // its time before the next task is chosen (ADR 0122).
         runtime.task(current).charge_running(BOOTSTRAP_CPU_SLOT);
         runtime.roll_cpu_period();
-        let next = runtime.take_next();
+        // An entitled task yields the BSP at a tick only to another
+        // entitled task (ADR 0123).
+        let next = runtime.take_next_of(runtime.tasks.is_entitled(current));
         // A task whose domain reached its CPU limit stops at the tick even
         // when nothing else waits (ADR 0122).
         let throttled = next.is_none() && runtime.task(current).over_cpu_limit();
@@ -1900,7 +1922,7 @@ pub fn terminal_trap(
     #[cfg(feature = "serial-console")]
     let shell = matches!(
         program,
-        Program::Shell | Program::Desktop | Program::Domains | Program::Tenants
+        Program::Shell | Program::Desktop | Program::Domains | Program::Tenants | Program::Cpu
     );
     #[cfg(not(feature = "serial-console"))]
     let shell = false;
