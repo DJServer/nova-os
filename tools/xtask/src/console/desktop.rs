@@ -15,6 +15,7 @@ use nova_abi::{
     file_browser::{self, Action, PADDING, ROW_HEIGHT},
     glyphs::glyph,
     storage::data::{Kind, Volume},
+    widgets::CELL_WIDTH,
 };
 
 use super::{Guest, SHELL_PROMPT, Scratch};
@@ -1388,7 +1389,26 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
     wait_for(guest, "Desktop: window 3 opened\r\n")?;
     wait_for(guest, "Task spawn: id=4 executable=0 ")?;
     wait_for(guest, "Desktop: window 3 frame 1\r\n")?;
-    guest.keys(&["e", "c", "h", "o", "spc", "a", "b", "d", "left", "c", "ret"])?;
+    guest.keys(&["e", "c", "h", "o", "spc", "a", "b", "d"])?;
+    let after_a = 4 + b"nova> echo a".len() as i64 * CELL_WIDTH as i64;
+    click_at(
+        guest,
+        &mut cursor,
+        (origin.0 + after_a * scale, origin.1 + 16 * scale),
+    )?;
+    move_to(guest, &mut cursor, (20, 20))?;
+    settle(guest)?;
+    let caret = disk.with_extension("desktop-widgets-terminal-caret.ppm");
+    capture(guest, &caret)?;
+    check(
+        &caret,
+        &[(
+            (origin.0 + after_a * scale, origin.1 + 20 * scale),
+            ACCENT,
+            "the terminal caret after the clicked character",
+        )],
+    )?;
+    guest.keys(&["right", "c", "ret"])?;
     settle(guest)?;
     let edited = disk.with_extension("desktop-terminal-edit.ppm");
     capture(guest, &edited)?;
@@ -1466,7 +1486,9 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
     wait_for(guest, "Desktop client collected: id=4")?;
     guest.keys(&["esc"])?;
     guest.prompt(9)?;
-    println!("Desktop Terminal: edited input, mounted VFS output and window lifetime verified.");
+    println!(
+        "Desktop Terminal: pointer and keyboard editing, mounted VFS output and window lifetime verified."
+    );
     Ok(())
 }
 
@@ -1525,6 +1547,9 @@ fn check_gui_text(
 
 const FILE_SELECTION: [u8; 3] = [0x35, 0x61, 0x69];
 const FILE_PANEL: [u8; 3] = [0x20, 0x30, 0x40];
+const FILE_BUTTON: [u8; 3] = [0x32, 0x44, 0x58];
+const FILE_BUTTON_HOVER: [u8; 3] = [0x50, 0x69, 0x7f];
+const FILE_BUTTON_PRESSED: [u8; 3] = [0x22, 0x5b, 0x58];
 
 struct FilesScene {
     layout: file_browser::Layout,
@@ -1545,6 +1570,11 @@ impl FilesScene {
         let center = self.point(rect.x + rect.width / 2, rect.y + rect.height / 2);
         click_at(guest, &mut self.cursor, center)?;
         settle(guest)
+    }
+
+    fn aim(&mut self, guest: &mut Guest, rect: Rect) -> Result<()> {
+        let center = self.point(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        move_to(guest, &mut self.cursor, center)
     }
 
     fn action(&mut self, guest: &mut Guest, action: Action) -> Result<()> {
@@ -1669,6 +1699,7 @@ pub fn test_files(disk: &Path) -> Result<()> {
 
 fn exercise_files(guest: &mut Guest, disk: &Path) -> Result<()> {
     let mut scene = open_files(guest)?;
+    exercise_file_widgets(guest, disk, &mut scene)?;
     scene.action(guest, Action::NewFolder)?;
     type_line(guest, "work")?;
     settle(guest)?;
@@ -1692,10 +1723,24 @@ fn exercise_files(guest: &mut Guest, disk: &Path) -> Result<()> {
     scene.action(guest, Action::Up)?;
     scene.row(guest, 0)?;
     scene.action(guest, Action::Rename)?;
-    guest.keys(&[
-        "home", "delete", "delete", "delete", "delete", "delete", "delete", "g", "u", "i", "d",
-        "e", "ret",
-    ])?;
+    let field = scene.layout.field;
+    let before_extension = field.x + 2 + b"readme".len() * CELL_WIDTH;
+    let insertion = scene.point(before_extension, field.y + 5);
+    click_at(guest, &mut scene.cursor, insertion)?;
+    move_to(guest, &mut scene.cursor, (20, 20))?;
+    settle(guest)?;
+    let caret = disk.with_extension("desktop-widgets-caret.ppm");
+    capture(guest, &caret)?;
+    check(
+        &caret,
+        &[(
+            scene.point(before_extension, field.y + 10),
+            ACCENT,
+            "the filename caret before the extension",
+        )],
+    )?;
+    guest.keys(&["backspace"; 6])?;
+    guest.keys(&["g", "u", "i", "d", "e", "ret"])?;
     settle(guest)?;
     let renamed = disk.with_extension("desktop-files-renamed.ppm");
     capture(guest, &renamed)?;
@@ -1738,6 +1783,54 @@ fn exercise_files(guest: &mut Guest, disk: &Path) -> Result<()> {
 
     guest.keys(&["esc"])?;
     guest.prompt(2)?;
+    Ok(())
+}
+
+fn exercise_file_widgets(guest: &mut Guest, disk: &Path, scene: &mut FilesScene) -> Result<()> {
+    let new_folder = scene.layout.button(Action::NewFolder);
+    let new_file = scene.layout.button(Action::NewFile);
+    let folder_pixel = scene.point(new_folder.x + 1, new_folder.y + 1);
+    let file_pixel = scene.point(new_file.x + 1, new_file.y + 1);
+    scene.aim(guest, new_folder)?;
+    settle(guest)?;
+    let hovered = disk.with_extension("desktop-widgets-hover.ppm");
+    capture(guest, &hovered)?;
+    check(
+        &hovered,
+        &[(folder_pixel, FILE_BUTTON_HOVER, "the hovered folder button")],
+    )?;
+
+    guest.send(b"mouse_button 1\n")?;
+    settle(guest)?;
+    let pressed = disk.with_extension("desktop-widgets-pressed.ppm");
+    capture(guest, &pressed)?;
+    check(
+        &pressed,
+        &[(
+            folder_pixel,
+            FILE_BUTTON_PRESSED,
+            "the pressed folder button",
+        )],
+    )?;
+
+    scene.aim(guest, new_file)?;
+    guest.send(b"mouse_button 0\n")?;
+    settle(guest)?;
+    let cancelled = disk.with_extension("desktop-widgets-cancelled.ppm");
+    capture(guest, &cancelled)?;
+    check(
+        &cancelled,
+        &[
+            (folder_pixel, FILE_BUTTON, "the released folder button"),
+            (
+                file_pixel,
+                FILE_BUTTON_HOVER,
+                "the other button under the pointer",
+            ),
+        ],
+    )?;
+    scene.check_row(&cancelled, 0, b"readme.txt", CONSOLE)?;
+    println!("Desktop widgets: hover, press and drag-off cancellation verified.");
     Ok(())
 }
 

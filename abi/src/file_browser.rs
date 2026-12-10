@@ -1,6 +1,6 @@
 //! Geometry and list selection for the Files application.
 
-use crate::{desktop::Rect, surface::Extent};
+use crate::{desktop::Rect, surface::Extent, widgets::CELL_WIDTH};
 
 pub const PADDING: usize = 4;
 pub const ROW_HEIGHT: usize = 11;
@@ -53,7 +53,7 @@ impl Layout {
         let mut x = PADDING;
         let mut y = 16;
         let buttons = ACTIONS.map(|action| {
-            let width = (action.label().len() * 6 + 7).min(interior);
+            let width = (action.label().len() * CELL_WIDTH + 7).min(interior);
             if x != PADDING && x + width > PADDING + interior {
                 x = PADDING;
                 y += BUTTON_HEIGHT + GAP;

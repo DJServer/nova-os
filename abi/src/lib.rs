@@ -32,6 +32,7 @@ pub mod time;
 pub mod trail;
 pub mod user;
 pub mod vfs;
+pub mod widgets;
 
 pub const FRAME_SIZE: u64 = 4096;
 /// Returned frames the allocator keeps inline, before the kernel extends the

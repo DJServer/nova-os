@@ -30,6 +30,11 @@ impl Input {
         self.caret
     }
 
+    pub fn place_caret(&mut self, position: usize) -> bool {
+        let next = position.min(self.length);
+        core::mem::replace(&mut self.caret, next) != next
+    }
+
     pub fn clear(&mut self) {
         self.length = 0;
         self.caret = 0;
@@ -67,7 +72,7 @@ impl Input {
             }
             _ => return false,
         };
-        core::mem::replace(&mut self.caret, next) != next
+        self.place_caret(next)
     }
 
     fn delete(&mut self) {

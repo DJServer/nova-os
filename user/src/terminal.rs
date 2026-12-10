@@ -3,11 +3,13 @@
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use nova_abi::{
+    desktop::Rect,
     keyboard::NavigationKey,
     paint::Canvas,
     surface::{Event, Extent, MAX_COMMANDS, RASTER_EXTENT, SurfaceCanvas},
     terminal::{COLUMNS, Input, LINE_BYTES, Transcript},
     vfs::AbsolutePath,
+    widgets::{self, CELL_WIDTH, GLYPH_HEIGHT},
 };
 use nova_user::{
     vfs::{Error, Handle, MAX_NAME, MAX_READ, READ, TRAVERSE},
@@ -19,7 +21,6 @@ const TEXT: u32 = 0xe6_ec_f2;
 const PROMPT_COLOR: u32 = 0x64_e8_bc;
 const PROMPT: &[u8] = b"nova> ";
 const PADDING: usize = 4;
-const CELL_WIDTH: usize = 6;
 const CELL_HEIGHT: usize = 9;
 const MAX_ROWS: usize = 42;
 const HISTORY_BYTES: usize = 4096;
@@ -192,6 +193,28 @@ impl Terminal<'_> {
         };
         core::mem::replace(&mut self.back, next) != next
     }
+
+    fn visible_output(&self, grid: &Grid) -> (usize, usize) {
+        let total = self.transcript.rows(grid.columns).count();
+        let first = total.saturating_sub(grid.output_rows + self.back);
+        (first, (total - first).min(grid.output_rows))
+    }
+
+    fn click_input(&mut self, x: usize, y: usize) -> bool {
+        let grid = self.grid();
+        let (_, output_rows) = self.visible_output(&grid);
+        let Some(row) = y.checked_sub(PADDING + output_rows * CELL_HEIGHT) else {
+            return false;
+        };
+        let row = row / CELL_HEIGHT;
+        if row >= grid.input_rows {
+            return false;
+        }
+        let column = widgets::text_column(x, PADDING).min(grid.columns - 1);
+        let position = (grid.first_input_row + row) * grid.columns + column;
+        self.input
+            .place_caret(position.saturating_sub(PROMPT.len()))
+    }
 }
 
 struct Grid {
@@ -213,6 +236,7 @@ impl Application for Terminal<'_> {
             Event::Navigation(NavigationKey::Up) => return self.scroll(true),
             Event::Navigation(NavigationKey::Down) => return self.scroll(false),
             Event::Navigation(key) => self.input.navigate(key),
+            Event::Press { x, y } => return self.click_input(x.into(), y.into()),
             Event::Focus(focused) => {
                 return core::mem::replace(&mut self.focused, focused) != focused;
             }
@@ -230,24 +254,28 @@ impl Application for Terminal<'_> {
         let (width, height) = self.extent.size();
         canvas.fill_rect(0, 0, width, height, BACKGROUND);
         let grid = self.grid();
-        let total = self.transcript.rows(grid.columns).count();
-        let first = total.saturating_sub(grid.output_rows + self.back);
-        let mut row = 0;
-        for line in self
+        let (first, output_rows) = self.visible_output(&grid);
+        for (row, line) in self
             .transcript
             .rows(grid.columns)
             .skip(first)
-            .take(grid.output_rows)
+            .take(output_rows)
+            .enumerate()
         {
-            canvas.text(PADDING, PADDING + row * CELL_HEIGHT, TEXT, line.text());
-            row += 1;
+            let bounds = Rect::new(
+                PADDING,
+                PADDING + row * CELL_HEIGHT,
+                grid.columns * CELL_WIDTH,
+                GLYPH_HEIGHT,
+            );
+            widgets::label(canvas, bounds, TEXT, line.text());
         }
         let mut input = [b' '; PROMPT.len() + LINE_BYTES];
         input[..PROMPT.len()].copy_from_slice(PROMPT);
         let end = PROMPT.len() + self.input.text().len();
         input[PROMPT.len()..end].copy_from_slice(self.input.text());
         for offset in 0..grid.input_rows {
-            let y = PADDING + (row + offset) * CELL_HEIGHT;
+            let y = PADDING + (output_rows + offset) * CELL_HEIGHT;
             let start = (grid.first_input_row + offset) * grid.columns;
             let stop = (start + grid.columns).min(end);
             if let Some(visible) = input.get(start..stop) {
@@ -257,7 +285,7 @@ impl Application for Terminal<'_> {
             }
             if self.focused && (start..start + grid.columns).contains(&grid.caret) {
                 let x = PADDING + (grid.caret - start) * CELL_WIDTH;
-                canvas.fill_rect(x, y + 7, 5, 1, PROMPT_COLOR);
+                widgets::caret(canvas, x, y + GLYPH_HEIGHT, PROMPT_COLOR);
             }
         }
     }

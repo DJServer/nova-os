@@ -10,6 +10,7 @@ use nova_abi::{
     surface::{Event, Extent, MAX_COMMANDS, RASTER_EXTENT, SurfaceCanvas},
     terminal::{COLUMNS, Input, Transcript},
     vfs::{AbsolutePath, DATA, Path},
+    widgets::{self, ButtonColors, ButtonState, CELL_WIDTH, FieldColors, Pointer, TextField},
 };
 use nova_user::{
     vfs::{self, Error, Handle, MAX_NAME, MAX_READ, READ, TRAVERSE},
@@ -19,10 +20,22 @@ use nova_user::{
 const BACKGROUND: u32 = 0x10_18_24;
 const PANEL: u32 = 0x20_30_40;
 const SELECTED: u32 = 0x35_61_69;
-const BUTTON: u32 = 0x32_44_58;
 const TEXT: u32 = 0xe6_ec_f2;
 const MUTED: u32 = 0xad_be_d2;
 const ACCENT: u32 = 0x64_e8_bc;
+const BUTTON_COLORS: ButtonColors = ButtonColors {
+    disabled_fill: PANEL,
+    idle_fill: 0x32_44_58,
+    hover_fill: 0x50_69_7f,
+    pressed_fill: 0x22_5b_58,
+    text: TEXT,
+    disabled_text: MUTED,
+};
+const FIELD_COLORS: FieldColors = FieldColors {
+    fill: PANEL,
+    text: TEXT,
+    caret: ACCENT,
+};
 const PREVIEW_BYTES: usize = 2048;
 const PREVIEW_ROWS: usize = 40;
 const _: () = assert!(PREVIEW_ROWS * COLUMNS.div_ceil(4) + 80 < MAX_COMMANDS);
@@ -49,7 +62,7 @@ pub fn run() -> u64 {
         preview_path: AbsolutePath::default(),
         preview_first: 0,
         extent: RASTER_EXTENT,
-        pressed: None,
+        pointer: Pointer::default(),
         focused: false,
     };
     let data = files.path.child(DATA).expect("data mount name is valid");
@@ -138,6 +151,7 @@ enum View {
 enum Click {
     Action(Action),
     Entry(usize),
+    Field,
     Save,
     Cancel,
 }
@@ -153,7 +167,7 @@ struct Files<'a> {
     preview_path: AbsolutePath,
     preview_first: usize,
     extent: Extent,
-    pressed: Option<Click>,
+    pointer: Pointer<Click>,
     focused: bool,
 }
 
@@ -164,6 +178,7 @@ impl Files<'_> {
         self.entries = entries;
         self.selection = Selection::default();
         self.view = View::Directory;
+        self.pointer = Pointer::default();
         self.status = b"";
         Ok(())
     }
@@ -307,6 +322,9 @@ impl Files<'_> {
     fn hit(&self, x: usize, y: usize) -> Option<Click> {
         let layout = Layout::new(self.extent);
         if matches!(self.view, View::Edit(_)) {
+            if layout.field.contains(x, y) {
+                return Some(Click::Field);
+            }
             if layout.save.contains(x, y) {
                 return Some(Click::Save);
             }
@@ -334,9 +352,15 @@ impl Files<'_> {
         None
     }
 
-    fn click(&mut self, click: Click) -> Result<(), Error> {
+    fn click(&mut self, click: Click, x: usize) -> Result<(), Error> {
         match click {
             Click::Action(action) => self.action(action),
+            Click::Field => {
+                let position =
+                    TextField::new(Layout::new(self.extent).field, &self.draft).position(x);
+                self.draft.place_caret(position);
+                Ok(())
+            }
             Click::Save => {
                 if let View::Edit(action) = self.view {
                     self.save(action)?;
@@ -355,6 +379,23 @@ impl Files<'_> {
                 Ok(())
             }
         }
+    }
+
+    fn paint_button(
+        &self,
+        canvas: &mut SurfaceCanvas<'_>,
+        bounds: Rect,
+        label: &[u8],
+        target: Click,
+        enabled: bool,
+    ) {
+        widgets::button(
+            canvas,
+            bounds,
+            label,
+            self.pointer.button_state(target, enabled),
+            &BUTTON_COLORS,
+        );
     }
 
     fn navigation(&mut self, key: NavigationKey) -> bool {
@@ -400,10 +441,17 @@ impl Files<'_> {
             .take(layout.rows())
         {
             let y = layout.list.y + (row - self.selection.first) * ROW_HEIGHT;
-            if Some(row) == self.selection.index {
-                canvas.fill_rect(layout.list.x, y, layout.list.width, ROW_HEIGHT, SELECTED);
+            let fill = if Some(row) == self.selection.index {
+                Some(SELECTED)
+            } else if self.pointer.button_state(Click::Entry(row), true) != ButtonState::Idle {
+                Some(PANEL)
+            } else {
+                None
+            };
+            if let Some(fill) = fill {
+                canvas.fill_rect(layout.list.x, y, layout.list.width, ROW_HEIGHT, fill);
             }
-            text(
+            widgets::label(
                 canvas,
                 Rect::new(layout.list.x, y + 2, layout.list.width, 7),
                 TEXT,
@@ -411,7 +459,7 @@ impl Files<'_> {
             );
         }
         if self.entries.is_empty() {
-            text(canvas, layout.list, MUTED, b"Empty folder");
+            widgets::label(canvas, layout.list, MUTED, b"Empty folder");
         }
     }
 
@@ -422,55 +470,37 @@ impl Files<'_> {
             Action::NewFolder => b"New folder",
             _ => b"Name",
         };
-        text(
+        widgets::label(
             canvas,
             Rect::new(layout.field.x, 16, layout.field.width, 9),
             ACCENT,
             label,
         );
-        let field = layout.field;
-        canvas.fill_rect(field.x, field.y, field.width, field.height, PANEL);
-        let limit = (field.width.saturating_sub(4) / 6).max(1);
-        let first = (self.draft.caret() + 1).saturating_sub(limit);
-        let visible = &self.draft.text()[first..];
-        canvas.text(
-            field.x + 2,
-            field.y + 2,
-            TEXT,
-            &visible[..visible.len().min(limit)],
-        );
-        if self.focused {
-            canvas.fill_rect(
-                field.x + 2 + (self.draft.caret() - first) * 6,
-                field.y + 10,
-                5,
-                1,
-                ACCENT,
-            );
-        }
-        button(canvas, layout.save, b"SAVE", true);
-        button(canvas, layout.cancel, b"CANCEL", true);
+        TextField::new(layout.field, &self.draft).paint(canvas, self.focused, &FIELD_COLORS);
+        self.paint_button(canvas, layout.save, b"SAVE", Click::Save, true);
+        self.paint_button(canvas, layout.cancel, b"CANCEL", Click::Cancel, true);
     }
 }
 
 impl Application for Files<'_> {
     fn event(&mut self, event: Event) -> bool {
+        let previous_view = self.view;
         let result = match event {
             Event::Focus(focused) => {
-                return core::mem::replace(&mut self.focused, focused) != focused;
+                let updated = core::mem::replace(&mut self.focused, focused) != focused;
+                return updated | self.pointer.event(event, |_, _| None).changed;
             }
-            Event::Press { x, y } => {
-                self.pressed = self.hit(x.into(), y.into());
-                return false;
-            }
-            Event::Release { x, y } => {
-                let pressed = self.pressed.take();
-                if let Some(click) = pressed
-                    && self.hit(x.into(), y.into()) == pressed
-                {
-                    self.click(click)
-                } else {
-                    return false;
+            Event::Hover { .. }
+            | Event::Leave
+            | Event::Move { .. }
+            | Event::Press { .. }
+            | Event::Release { .. } => {
+                let mut pointer = self.pointer;
+                let update = pointer.event(event, |x, y| self.hit(x, y));
+                self.pointer = pointer;
+                match (event, update.activated) {
+                    (Event::Release { x, .. }, Some(click)) => self.click(click, x.into()),
+                    _ => return update.changed,
                 }
             }
             Event::Key(b'\r' | b'\n') => match self.view {
@@ -495,12 +525,15 @@ impl Application for Files<'_> {
         if let Err(error) = result {
             self.status = message(error);
         }
+        if self.view != previous_view {
+            self.pointer = Pointer::default();
+        }
         true
     }
 
     fn resize(&mut self, extent: Extent) {
         self.extent = extent;
-        self.pressed = None;
+        self.pointer = Pointer::default();
         self.preview_first = 0;
         self.selection
             .reveal(self.entries.len(), Layout::new(extent).rows());
@@ -515,7 +548,7 @@ impl Application for Files<'_> {
         } else {
             &self.path
         };
-        text(
+        widgets::label(
             canvas,
             Rect::new(PADDING, 4, width.saturating_sub(2 * PADDING), 7),
             ACCENT,
@@ -525,17 +558,24 @@ impl Application for Files<'_> {
             View::Edit(action) => self.paint_edit(canvas, &layout, action),
             View::Directory => {
                 for action in ACTIONS {
-                    button(
+                    self.paint_button(
                         canvas,
                         layout.button(action),
                         action.label(),
+                        Click::Action(action),
                         self.enabled(action),
                     );
                 }
                 self.paint_list(canvas, &layout);
             }
             View::Preview => {
-                button(canvas, layout.back, b"BACK", true);
+                self.paint_button(
+                    canvas,
+                    layout.back,
+                    b"BACK",
+                    Click::Action(Action::Up),
+                    true,
+                );
                 for (index, row) in self
                     .preview
                     .rows(columns(layout.list))
@@ -555,7 +595,7 @@ impl Application for Files<'_> {
         if !self.status.is_empty() {
             let footer = layout.footer;
             canvas.fill_rect(footer.x, footer.y, footer.width, footer.height, PANEL);
-            text(
+            widgets::label(
                 canvas,
                 Rect::new(
                     footer.x + 2,
@@ -571,33 +611,7 @@ impl Application for Files<'_> {
 }
 
 fn columns(rect: Rect) -> usize {
-    (rect.width / 6).min(COLUMNS)
-}
-
-fn text(canvas: &mut SurfaceCanvas<'_>, rect: Rect, color: u32, label: &[u8]) {
-    canvas.text(
-        rect.x,
-        rect.y,
-        color,
-        &label[..label.len().min(columns(rect))],
-    );
-}
-
-fn button(canvas: &mut SurfaceCanvas<'_>, rect: Rect, label: &[u8], enabled: bool) {
-    canvas.fill_rect(
-        rect.x,
-        rect.y,
-        rect.width,
-        rect.height,
-        if enabled { BUTTON } else { PANEL },
-    );
-    let label_rect = Rect::new(rect.x + 3, rect.y + 2, rect.width.saturating_sub(6), 7);
-    text(
-        canvas,
-        label_rect,
-        if enabled { TEXT } else { MUTED },
-        label,
-    );
+    (rect.width / CELL_WIDTH).min(COLUMNS)
 }
 
 fn message(error: Error) -> &'static [u8] {
