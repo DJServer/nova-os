@@ -324,3 +324,13 @@ pub fn spawn(selection: u64, arguments: &str) -> Result<u64, u64> {
 pub fn yield_now() {
     let _ = control(user::TASK_YIELD, 0, 0, 0);
 }
+
+/// Nanoseconds since the kernel calibrated its time source.
+pub fn clock_nanoseconds() -> Option<u64> {
+    reply(control(user::TASK_CLOCK, 0, 0, 0)).ok()
+}
+
+/// Seconds since the Unix epoch from the platform clock, in UTC.
+pub fn unix_seconds() -> Option<u64> {
+    reply(control(user::TASK_UNIX_TIME, 0, 0, 0)).ok()
+}

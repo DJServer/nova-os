@@ -2713,28 +2713,39 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     type_line(&mut guest, "run desktop")?;
     let trace = guest.prompt_text("Escape closes.\r\n", 1)?;
     let layout = parse_layout(&trace)?;
-    wait_for(&mut guest, "Desktop: window 2 frame 1\r\n")?;
     let (mut model, mut cursor) = settings_scene(&layout)?;
     model.enable_notes();
     model.enable_terminal();
     model.enable_files();
+    model.start_session();
     let registry = format!("{EXAMPLE_NAME} 1.0.0\n");
     model.set_installed_apps(
         InstalledApps::decode(registry.as_bytes()).expect("SDK fixture registry"),
     );
+    let scale = layout.title / 12;
+    test_session_start(&mut guest, disk, &mut model, scale)?;
     guest.keys(&["f10", "z", "down", "alt-tab", "alt-f4", "esc"])?;
     wait_for(&mut guest, "Desktop: launcher dismissed\r\n")?;
+    // The session opens Notes from the keyboard launcher as window 1.
+    guest.keys(&["f10"])?;
+    guest.prompt_text("Desktop: launcher opened\r\n", 2)?;
+    model.launcher_key(Key::Navigation(NavigationKey::Menu));
+    guest.keys(&["ret"])?;
+    model.launcher_key(Key::Byte(b'\r'));
+    wait_for(&mut guest, "Desktop: window 1 opened\r\n")?;
+    wait_for(&mut guest, "Desktop: window 1 frame 1\r\n")?;
+    let notes = model.window(0).frame;
+    let notes_text = (
+        notes.x as i64 + 5 * scale,
+        notes.y as i64 + layout.title + 16 * scale,
+    );
     guest.keys(&["t"])?;
-    wait_for(&mut guest, "Desktop: window 2 frame 2\r\n")?;
-    let scale = layout.title / 12;
+    wait_for(&mut guest, "Desktop: window 1 frame 2\r\n")?;
     let resumed = disk.with_extension("desktop-sdk-menu-dismissed.ppm");
     capture(&mut guest, &resumed)?;
     check_gui_text(
         &resumed,
-        (
-            layout.second.0 + 5 * scale,
-            layout.second.1 + layout.title + 16 * scale,
-        ),
+        notes_text,
         scale,
         b"t ",
         CLIENT_TEXT[1],
@@ -2742,7 +2753,7 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     )?;
 
     guest.keys(&["f10", "up"])?;
-    guest.prompt_text("Desktop: launcher opened\r\n", 2)?;
+    guest.prompt_text("Desktop: launcher opened\r\n", 3)?;
     model.launcher_key(Key::Navigation(NavigationKey::Menu));
     model.launcher_key(Key::Navigation(NavigationKey::Up));
     let installed = model.launcher_link(Target::BrowseInstalled);
@@ -2769,18 +2780,30 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     wait_for(&mut guest, "Desktop: installed apps page 1\r\n")?;
     guest.keys(&["ret"])?;
     model.launcher_key(Key::Byte(b'\r'));
-    wait_for(&mut guest, "Task spawn: id=4 executable=disk ")?;
-    wait_for(&mut guest, "Desktop: window 3 frame 1\r\n")?;
+    wait_for(&mut guest, " executable=disk ")?;
+    let sdk_task = guest
+        .trace()?
+        .rsplit_once("Starting desktop.")
+        .ok_or("missing SDK desktop run")?
+        .1
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Task spawn: id=")?
+                .split_once(" executable=disk ")
+                .map(|(id, _)| id.to_owned())
+        })
+        .ok_or("the SDK package spawn was not reported")?;
+    wait_for(&mut guest, "Desktop: window 2 frame 1\r\n")?;
 
     let configured = guest
         .trace()?
-        .contains("Desktop: window 3 applied startup options\r\n");
+        .contains("Desktop: window 2 applied startup options\r\n");
     if expect_current_example && !configured {
         return Err("the rebuilt SDK example did not configure its window".into());
     }
     let title = if configured {
         model.configure_window(
-            2,
+            1,
             WindowOptions {
                 title: WindowTitle::new("SDK Counter"),
                 preferred_extent: Extent::new(260, 116),
@@ -2789,15 +2812,15 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
         );
         wait_after(
             &mut guest,
-            "Desktop: window 3 surface 260x116\r\n",
+            "Desktop: window 2 surface 260x116\r\n",
             1,
-            "Desktop: window 3 frame ",
+            "Desktop: window 2 frame ",
         )?;
         b"SDK Counter".as_slice()
     } else {
         EXAMPLE_NAME.as_bytes()
     };
-    let frame = model.window(2).frame;
+    let frame = model.window(1).frame;
     let pixel = |x: i64, y: i64| {
         (
             frame.x as i64 + (x + 1) * scale,
@@ -2834,7 +2857,7 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     )?;
 
     if configured {
-        let task = model.task_button(2);
+        let task = model.task_button(1);
         check_gui_text(
             &clicked,
             (
@@ -2846,13 +2869,13 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
             [0xff, 0xff, 0xff],
             [0x2b, 0x53, 0x59],
         )?;
-        let maximize = model.control(2, Control::Maximize);
+        let maximize = model.control(1, Control::Maximize);
         click_apps(&mut guest, &mut model, &mut cursor, maximize)?;
-        let extent = desktop::body_extent(&model, 2, scale as usize)
+        let extent = desktop::body_extent(&model, 1, scale as usize)
             .ok_or("the maximized SDK window has no drawable extent")?;
         let (width, height) = extent.size();
-        let surface = format!("Desktop: window 3 surface {width}x{height}\r\n");
-        wait_after(&mut guest, &surface, 1, "Desktop: window 3 frame ")?;
+        let surface = format!("Desktop: window 2 surface {width}x{height}\r\n");
+        wait_after(&mut guest, &surface, 1, "Desktop: window 2 frame ")?;
         move_to(
             &mut guest,
             &mut cursor,
@@ -2869,26 +2892,35 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
         )?;
     }
 
-    test_sdk_window_shortcuts(&mut guest, disk, &layout, &mut model, &mut cursor)?;
+    test_sdk_window_shortcuts(
+        &mut guest,
+        disk,
+        &layout,
+        &mut model,
+        &mut cursor,
+        notes_text,
+    )?;
     test_sdk_window_menu(&mut guest, disk, &layout, &mut model, &mut cursor)?;
-    wait_for(&mut guest, "Desktop: window 3 closed\r\n")?;
+    wait_for(&mut guest, "Desktop: window 2 closed\r\n")?;
     let trace = guest.trace()?;
-    let graceful = trace.contains("Desktop: window 3 closing\r\n");
+    let graceful = trace.contains("Desktop: window 2 closing\r\n");
+    let collected_by_desktop = format!("Desktop client collected: id={sdk_task}");
     if graceful {
         let callback = trace.find("Window SDK: close callback, count 2\r\n");
-        let collected = trace.find("Task wait: id=4 collected");
+        let collected = trace.find(&format!("Task wait: id={sdk_task} collected"));
+        let exit = format!("Task {sdk_task} exit:");
         let exited = trace
             .lines()
-            .any(|line| line.starts_with("Task 4 exit:") && line.contains(" status=0 "));
+            .any(|line| line.starts_with(&exit) && line.contains(" status=0 "));
         if !matches!((callback, collected), (Some(callback), Some(collected)) if callback < collected)
             || !exited
-            || trace.contains("Desktop client collected: id=4")
+            || trace.contains(&collected_by_desktop)
         {
             return Err(
                 "the SDK callback did not run before the client exited and was collected".into(),
             );
         }
-    } else if expect_current_example || !trace.contains("Desktop client collected: id=4") {
+    } else if expect_current_example || !trace.contains(&collected_by_desktop) {
         return Err("the SDK window did not exercise its expected close path".into());
     }
     guest.keys(&["esc"])?;
@@ -2898,6 +2930,7 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     // The regular console halts the processor. Stop QEMU from its monitor.
     guest.send(b"quit\n")?;
     guest.exit(0)?;
+    println!("Desktop session: empty workspace, packed taskbar and UTC clock verified.");
     println!(
         "Window SDK: Apps keyboard launch, window shortcuts, package ABI refusal, client keyboard and pointer verified."
     );
@@ -2924,13 +2957,14 @@ fn test_sdk_window_shortcuts(
     layout: &Layout,
     model: &mut Desktop,
     cursor: &mut (i64, i64),
+    notes_text: (i64, i64),
 ) -> Result<()> {
-    let minimize = model.control(2, Control::Minimize);
-    let frame = model.window(2).frame;
+    let minimize = model.control(1, Control::Minimize);
+    let frame = model.window(1).frame;
     click_apps(guest, model, cursor, minimize)?;
-    wait_for(guest, "Desktop: window 3 minimized\r\n")?;
+    wait_for(guest, "Desktop: window 2 minimized\r\n")?;
     guest.keys(&["alt-tab"])?;
-    wait_for(guest, "Desktop: window 3 restored\r\n")?;
+    wait_for(guest, "Desktop: window 2 restored\r\n")?;
     model.window_shortcut(NavigationKey::NextWindow);
     guest.keys(&["alt-tab", "d", "spc"])?;
     model.window_shortcut(NavigationKey::NextWindow);
@@ -2946,18 +2980,15 @@ fn test_sdk_window_shortcuts(
     capture(guest, &switched)?;
     check_gui_text(
         &switched,
-        (
-            layout.first.0 + 5 * scale,
-            layout.first.1 + layout.title + 16 * scale,
-        ),
+        notes_text,
         scale,
-        b"d ",
-        CLIENT_TEXT[0],
-        CLIENT_BACKGROUNDS[0],
+        b"td  ",
+        CLIENT_TEXT[1],
+        CLIENT_BACKGROUNDS[1],
     )?;
 
     guest.keys(&["alt-shift-tab"])?;
-    wait_for(guest, "Desktop: window 3 activated\r\n")?;
+    wait_for(guest, "Desktop: window 2 activated\r\n")?;
     model.window_shortcut(NavigationKey::PreviousWindow);
     settle(guest)?;
     let restored = disk.with_extension("desktop-sdk-switch-restored.ppm");
@@ -2976,8 +3007,8 @@ fn test_sdk_window_shortcuts(
         .rsplit_once("Starting desktop.")
         .ok_or("missing SDK desktop run")?
         .1;
-    if session.matches("Task spawn: ").count() != 3 {
-        return Err("window switching must reuse all three client tasks".into());
+    if session.matches("Task spawn: ").count() != 2 {
+        return Err("window switching must reuse both client tasks".into());
     }
     Ok(())
 }
@@ -2989,7 +3020,7 @@ fn test_sdk_window_menu(
     model: &mut Desktop,
     cursor: &mut (i64, i64),
 ) -> Result<()> {
-    const OPEN: &str = "Desktop: window 3 menu opened\r\n";
+    const OPEN: &str = "Desktop: window 2 menu opened\r\n";
     let menu = Key::Navigation(NavigationKey::WindowMenu);
     let enter = Key::Byte(b'\r');
     guest.keys(&["alt-spc"])?;
@@ -3009,9 +3040,9 @@ fn test_sdk_window_menu(
     )?;
     guest.keys(&["end", "home", "ret"])?;
     model.window_menu_key(enter);
-    wait_after(guest, OPEN, 1, "Desktop: window 3 minimized\r\n")?;
+    wait_after(guest, OPEN, 1, "Desktop: window 2 minimized\r\n")?;
 
-    let (x, y) = center(model.task_button(2));
+    let (x, y) = center(model.task_button(1));
     move_to(guest, cursor, (x, y))?;
     guest.send(b"mouse_button 2\nmouse_button 0\n")?;
     let (from_x, from_y) = model.cursor();
@@ -3047,15 +3078,69 @@ fn test_sdk_window_menu(
     }
     let close = model.window_menu_item(WindowMenuItem::Close);
     click_apps(guest, model, cursor, close)?;
-    wait_for(guest, "Desktop: window 3 closed\r\n")?;
+    wait_for(guest, "Desktop: window 2 closed\r\n")?;
     let trace = guest.trace()?;
     if trace
         .rsplit_once(OPEN)
         .ok_or("missing taskbar menu")?
         .1
-        .contains("Desktop: window 3 restored")
+        .contains("Desktop: window 2 restored")
     {
         return Err("the taskbar menu restored the window before closing it".into());
+    }
+    Ok(())
+}
+
+/// The ordinary session starts with no window and no task button, and the
+/// taskbar shows the UTC time the desktop reported.
+fn test_session_start(
+    guest: &mut Guest,
+    disk: &Path,
+    model: &mut Desktop,
+    scale: i64,
+) -> Result<()> {
+    wait_for(guest, "Desktop: clock ")?;
+    let trace = guest.trace()?;
+    let session = trace
+        .rsplit_once("Starting desktop.")
+        .ok_or("missing desktop run")?
+        .1;
+    if session.contains("Desktop: window 1 frame") || session.contains("Task spawn: ") {
+        return Err("the session started a window before the user asked for one".into());
+    }
+    let reported = session
+        .lines()
+        .find_map(|line| line.strip_prefix("Desktop: clock "))
+        .ok_or("missing clock report")?
+        .trim_end()
+        .to_owned();
+    let empty = disk.with_extension("desktop-session-empty.ppm");
+    settle(guest)?;
+    capture(guest, &empty)?;
+    let button = model.task_button(0);
+    check(
+        &empty,
+        &[(
+            (button.x as i64 + 2 * scale, button.y as i64 + 2 * scale),
+            CONSOLE,
+            "the taskbar without task buttons",
+        )],
+    )?;
+    let clock = model.clock_bounds();
+    let at = (
+        clock.x as i64 + 3 * scale,
+        clock.y as i64 + (clock.height as i64 - 7 * scale) / 2,
+    );
+    // The minute may turn between the report and the capture.
+    let shown = |text: &str| check_gui_text(&empty, at, scale, text.as_bytes(), [0xff; 3], CONSOLE);
+    if shown(&reported).is_err() {
+        let (hours, minutes) = reported
+            .split_once(' ')
+            .and_then(|(time, _)| time.split_once(':'))
+            .and_then(|(h, m)| Some((h.parse::<u8>().ok()?, m.parse::<u8>().ok()?)))
+            .ok_or("malformed clock report")?;
+        let next = (u16::from(hours) * 60 + u16::from(minutes) + 1) % (24 * 60);
+        shown(&format!("{:02}:{:02} UTC", next / 60, next % 60))?;
     }
     Ok(())
 }

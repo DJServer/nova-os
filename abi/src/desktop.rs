@@ -24,6 +24,8 @@ pub const WINDOWS: usize = 3;
 const PINNED: usize = 2;
 /// Bytes of text a window keeps.
 pub const TEXT: usize = 24;
+/// The taskbar clock's format, with digits replaced at runtime.
+const CLOCK_TEXT: &[u8; 9] = b"00:00 UTC";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Rect {
@@ -331,6 +333,13 @@ pub struct Desktop {
     window_menu: Option<WindowMenu>,
     theme: Theme,
     theme_status: ThemeStatus,
+    /// Startup windows that keep a taskbar button while closed: two in the
+    /// prototype layout, none in a session.
+    pinned: usize,
+    /// Whether the launcher offers the protocol test client.
+    demo_available: bool,
+    /// Hours and minutes of UTC that the taskbar clock shows.
+    clock: Option<(u8, u8)>,
     /// Window indices from back to front. The front window has focus.
     order: [usize; WINDOWS],
     drag: Option<Drag>,
@@ -377,6 +386,9 @@ impl Desktop {
             window_menu: None,
             theme: Theme::default(),
             theme_status: ThemeStatus::default(),
+            pinned: PINNED,
+            demo_available: true,
+            clock: None,
             order: core::array::from_fn(|index| index),
             drag: None,
             armed: None,
@@ -386,6 +398,66 @@ impl Desktop {
 
     pub fn geometry(&self) -> Geometry {
         self.geometry
+    }
+
+    /// Start an ordinary user session instead of the prototype layout: no
+    /// window is open, the taskbar shows only open applications and the
+    /// launcher no longer offers the protocol test client. Call before any
+    /// window opens.
+    pub fn start_session(&mut self) {
+        for window in &mut self.windows {
+            window.visibility = Visibility::Closed;
+        }
+        self.pinned = 0;
+        self.demo_available = false;
+    }
+
+    /// Whether this desktop runs an ordinary session.
+    pub fn is_session(&self) -> bool {
+        self.pinned == 0
+    }
+
+    /// Show `time` as hours and minutes of UTC, or hide the clock. Return
+    /// the taskbar area to repaint, empty when nothing changed.
+    pub fn set_clock(&mut self, time: Option<(u8, u8)>) -> Rect {
+        let time = time.filter(|&(hours, minutes)| hours < 24 && minutes < 60);
+        if self.clock == time {
+            return Rect::default();
+        }
+        self.clock = time;
+        self.clock_bounds()
+    }
+
+    pub fn clock(&self) -> Option<(u8, u8)> {
+        self.clock
+    }
+
+    /// The taskbar area that holds the clock, left of Settings. The space
+    /// stays reserved while the clock is hidden, so the taskbar keeps its
+    /// layout when the time appears.
+    pub fn clock_bounds(&self) -> Rect {
+        let bar = self.taskbar();
+        let gap = bar.height / 6;
+        let scale = (self.geometry.title / 12).max(1);
+        let width = (CLOCK_TEXT.len() * 6 + 6) * scale;
+        let right = self.settings_button().x.saturating_sub(gap);
+        Rect::new(
+            right.saturating_sub(width),
+            bar.y + gap,
+            width.min(right),
+            bar.height - 2 * gap,
+        )
+    }
+
+    /// The clock text, such as `09:41 UTC`.
+    pub fn clock_text(&self) -> Option<[u8; CLOCK_TEXT.len()]> {
+        let (hours, minutes) = self.clock?;
+        let mut text = *CLOCK_TEXT;
+        text[0] = b'0' + hours / 10;
+        text[1] = b'0' + hours % 10;
+        text[3] = b'0' + minutes / 10;
+        text[4] = b'0' + minutes % 10;
+        Some(text)
     }
 
     pub fn cursor(&self) -> (usize, usize) {
@@ -469,6 +541,9 @@ impl Desktop {
     }
 
     fn window_label(&self, index: usize) -> &[u8] {
+        if self.is_session() {
+            return self.app_label(self.windows[index].application);
+        }
         let demo = [b"WINDOW 1".as_slice(), b"WINDOW 2", b"WINDOW 3"][index];
         if self.closed(index) {
             return if self.default_app(index) == App::Notes {
@@ -568,7 +643,7 @@ impl Desktop {
             .filter(|app| {
                 self.installed_page.is_none()
                     && match app {
-                        App::Demo => true,
+                        App::Demo => self.demo_available,
                         App::Notes => self.notes_available,
                         App::Terminal => self.terminal_available,
                         App::Files => self.files_available,
@@ -907,7 +982,7 @@ impl Desktop {
     }
 
     fn has_task_button(&self, index: usize) -> bool {
-        index < PINNED || !self.closed(index)
+        index < self.pinned || !self.closed(index)
     }
 
     pub fn task_button(&self, index: usize) -> Rect {
@@ -915,13 +990,15 @@ impl Desktop {
         let gap = bar.height / 6;
         let launcher = self.launcher_button();
         let start = launcher.x + launcher.width + gap;
-        let available = self
-            .settings_button()
-            .x
-            .saturating_sub(start + WINDOWS * gap);
+        let available = self.clock_bounds().x.saturating_sub(start + WINDOWS * gap);
         let width = (available / WINDOWS).min(bar.height * 5);
+        // Buttons pack from the left in window order, so a session without
+        // pinned windows shows no gaps.
+        let position = (0..index)
+            .filter(|&other| self.has_task_button(other))
+            .count();
         Rect::new(
-            start + index * (width + gap),
+            start + position * (width + gap),
             bar.y + gap,
             width,
             bar.height - 2 * gap,
@@ -2215,6 +2292,17 @@ fn render_taskbar(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
             colors::CURSOR
         };
         draw_button_label(canvas, button, scale, ink, desktop.window_label(index));
+    }
+    if let Some(text) = desktop.clock_text() {
+        let clock = desktop.clock_bounds();
+        draw_text(
+            canvas,
+            clock.x + 3 * scale,
+            clock.y + clock.height.saturating_sub(7 * scale) / 2,
+            scale,
+            colors::CURSOR,
+            &text,
+        );
     }
 }
 
