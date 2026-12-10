@@ -38,6 +38,14 @@ pub enum Error {
     Full,
     TooLong,
     BufferTooSmall,
+    /// The owner would pass a limit of its quota (ADR 0129). Only version 2
+    /// keeps quotas.
+    OverQuota,
+    /// A guarantee does not fit, or a limit is below what the owner holds.
+    Overcommit,
+    /// A version-2 volume of an older revision, which is read but changed
+    /// only after `vfs-migrate` (ADR 0129).
+    OldRevision,
 }
 
 impl From<BlockError> for Error {

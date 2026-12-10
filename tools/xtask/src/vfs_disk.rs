@@ -83,8 +83,8 @@ pub fn migrate(source: &Path, target: &Path, format: Format, bytes: u64) -> Resu
         return Err("the destination volume already exists".into());
     }
     let (disk, layout) = image(File::open(&source)?)?;
-    if layout.format != data_volume::Format::V1 {
-        return Err("the source is not a version-1 volume".into());
+    if layout.format == data_volume::Format::V2 {
+        return migrate_v2(open_disk(disk, layout)?, &target, format, bytes);
     }
     let mut source: HostVolume = storage_result(Volume::open(disk))?.into();
     let expected = tree(&mut source)?;
@@ -113,6 +113,68 @@ pub fn migrate(source: &Path, target: &Path, format: Format, bytes: u64) -> Resu
     )?;
     println!(
         "Migrated and verified {} nodes at {}",
+        copied.get(),
+        target.display()
+    );
+    Ok(())
+}
+
+/// Copy a version-2 volume of any revision into a new one of the current
+/// revision, with every record's owner and the quotas of the owners that
+/// hold records (ADR 0129).
+fn migrate_v2(mut source: HostVolume, target: &Path, format: Format, bytes: u64) -> Result<()> {
+    let expected = tree(&mut source)?;
+    let owners = owners(&mut source)?;
+    let mut quotas = std::collections::BTreeMap::new();
+    for &(_, owner) in &owners {
+        if let std::collections::btree_map::Entry::Vacant(entry) = quotas.entry(owner) {
+            entry.insert(storage_result(source.quota(owner))?);
+        }
+    }
+    let copied = std::cell::Cell::new(0);
+    build(
+        target,
+        format,
+        Version::V2(bytes),
+        false,
+        |volume| {
+            // Parents come before children in the sorted list.
+            let mut ids = std::collections::HashMap::from([(String::new(), data_volume::ROOT)]);
+            let contents: std::collections::HashMap<_, _> = expected.iter().cloned().collect();
+            for (path, owner) in &owners {
+                let (parent, name) = path.rsplit_once('/').ok_or("a path without a parent")?;
+                let parent = *ids.get(parent).ok_or("a path before its parent")?;
+                let kind = if contents[path].is_some() {
+                    Kind::File
+                } else {
+                    Kind::Directory
+                };
+                let id = storage_result(volume.create_owned(parent, name, kind, *owner))?;
+                if let Some(bytes) = &contents[path] {
+                    let mut offset = 0;
+                    for chunk in bytes.chunks(v2::MAX_WRITE) {
+                        storage_result(volume.write_at(id, offset, chunk))?;
+                        offset += chunk.len() as u64;
+                    }
+                }
+                ids.insert(path.clone(), id);
+                copied.set(copied.get() + 1);
+            }
+            for (&owner, quota) in &quotas {
+                storage_result(volume.set_quota(owner, quota.guarantee, quota.limit))?;
+                storage_result(volume.set_record_limit(owner, quota.record_limit))?;
+            }
+            Ok(())
+        },
+        |volume| {
+            if tree(volume)? != expected || self::owners(volume)? != owners {
+                return Err("the migrated volume differs from its source".into());
+            }
+            Ok(())
+        },
+    )?;
+    println!(
+        "Migrated and verified {} nodes with their owners at {}",
         copied.get(),
         target.display()
     );
@@ -638,6 +700,44 @@ mod tests {
         assert_eq!(layout.format, data_volume::Format::V2);
         assert_eq!(layout.extent.sectors(), 8192);
         assert_eq!(tree(&mut open(&blank)?)?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_a_version_two_volume_with_owners_and_quotas() -> Result<()> {
+        let work = repository::Scratch::new()?;
+        let source = work.write("source.img", &[])?;
+        fs::remove_file(&source)?;
+        create_version(&source, Format::Raw, Version::V2(4 * 1024 * 1024))?;
+        {
+            let mut volume = open_writable(&source)?;
+            let tenant = storage_result(volume.create_owned(0, "tenant", Kind::Directory, 101))?;
+            let file = storage_result(volume.create_owned(tenant, "file", Kind::File, 101))?;
+            storage_result(volume.write_at(file, 0, &[7; 70_000]))?;
+            storage_result(volume.set_quota(101, 40, 100))?;
+            storage_result(volume.set_record_limit(101, 9))?;
+        }
+        let expected = (tree(&mut open(&source)?)?, owners(&mut open(&source)?)?);
+        let target = source.with_file_name("target.img");
+        migrate(&source, &target, Format::Gpt, 8 * 1024 * 1024)?;
+        let mut volume = open(&target)?;
+        assert_eq!((tree(&mut volume)?, owners(&mut volume)?), expected);
+        let quota = storage_result(volume.quota(101))?;
+        assert_eq!(
+            (
+                quota.guarantee,
+                quota.limit,
+                quota.used,
+                quota.records,
+                quota.record_limit
+            ),
+            (40, 100, 18, 2, 9)
+        );
+        let DataVolume::V2(volume) = &mut volume else {
+            panic!("a version-2 target");
+        };
+        assert_eq!(volume.revision(), v2::REVISION);
+        storage_result(volume.check(|_, _| {}))?;
         Ok(())
     }
 

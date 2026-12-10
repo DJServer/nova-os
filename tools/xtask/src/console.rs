@@ -28,6 +28,7 @@ use crate::{
 
 mod cpu;
 mod desktop;
+mod disk;
 mod domains;
 mod namespaces;
 mod tenants;
@@ -37,6 +38,7 @@ pub use desktop::{
     test as test_desktop, test_apps as test_desktop_apps, test_files,
     test_recovery as test_desktop_recovery, test_sdk as test_desktop_sdk, test_settings,
 };
+pub use disk::test as test_disk_quotas;
 pub use domains::test as test_domains;
 pub use namespaces::test as test_namespaces;
 pub use tenants::test as test_tenants;

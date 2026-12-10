@@ -28,8 +28,8 @@ use nova_abi::{
         TASK_BAD_ARGUMENT, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_DIRECTORY_FULL, TASK_DISK_EMPTY,
         TASK_DISK_INVALID, TASK_DISK_IO_ERROR, TASK_DISK_UNAVAILABLE, TASK_FILE_EXISTS,
         TASK_FILE_MISSING, TASK_FILE_TOO_LONG, TASK_INVALID_EXECUTABLE, TASK_INVALID_FILE_NAME,
-        TASK_INVALID_FILE_OFFSET, TASK_INVALID_OPERATION, TASK_NOT_FOUND,
-        TASK_PACKAGE_DEPENDENCY_CYCLE, TASK_PACKAGE_DEPENDENCY_UNSATISFIED,
+        TASK_INVALID_FILE_OFFSET, TASK_INVALID_OPERATION, TASK_NOT_FOUND, TASK_OVER_LIMIT,
+        TASK_OVERCOMMIT, TASK_PACKAGE_DEPENDENCY_CYCLE, TASK_PACKAGE_DEPENDENCY_UNSATISFIED,
         TASK_PACKAGE_NOT_INSTALLED, TASK_PACKAGE_REQUIRED, TASK_PACKAGE_VERSION_NOT_NEWER,
         TASK_VFS_IS_DIRECTORY, TASK_VFS_NOT_DIRECTORY, TASK_VFS_NOT_EMPTY,
     },
@@ -800,7 +800,9 @@ pub fn data_status(error: data::Error) -> u64 {
     match error {
         data::Error::Block(BlockError::Absent) | data::Error::NotFound => TASK_NOT_FOUND,
         data::Error::Block(_) => TASK_DISK_IO_ERROR,
-        data::Error::Invalid | data::Error::Unformatted => TASK_DISK_INVALID,
+        data::Error::Invalid | data::Error::Unformatted | data::Error::OldRevision => {
+            TASK_DISK_INVALID
+        }
         data::Error::NotDirectory => TASK_VFS_NOT_DIRECTORY,
         data::Error::IsDirectory => TASK_VFS_IS_DIRECTORY,
         data::Error::InvalidName => TASK_INVALID_FILE_NAME,
@@ -810,5 +812,7 @@ pub fn data_status(error: data::Error) -> u64 {
         data::Error::Full => TASK_DIRECTORY_FULL,
         data::Error::TooLong => TASK_FILE_TOO_LONG,
         data::Error::BufferTooSmall => TASK_BUFFER_TOO_SMALL,
+        data::Error::OverQuota => TASK_OVER_LIMIT,
+        data::Error::Overcommit => TASK_OVERCOMMIT,
     }
 }

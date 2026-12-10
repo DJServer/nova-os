@@ -29,10 +29,10 @@ Every record is an item of one copy-on-write B+-tree. A key is an object identit
 | Inode | (id, 1, 0) | Kind, parent, length, owning domain, data blocks charged, the offset of its directory entry. 56 bytes. |
 | Entry | (parent, 2, hash) | Child identity, kind and name. The offset is a 56-bit FNV-1a hash of the name with eight low bits for colliding names. |
 | Chunk | (id, 3, index) | Up to 16 blocks (64 KiB) of a file as extents of start and length, then a CRC-32C of each block. |
-| Quota | (owner, 4, 0) | Guarantee, limit and blocks used of an owning domain. 32 bytes. |
+| Quota | (owner, 4, 0) | Guarantee, limit and blocks used of an owning domain. 32 bytes; 48 bytes with record counts since revision 1 ([ADR 0129](0129-disk-quotas.md)). |
 | Orphan | (2^64 − 1, 5, id) | Empty: a removed file whose data is still being freed. |
 
-The root directory is identity 0, owned by the system (owner 0). Identities are never reused. Every inode records its owning domain, so item 12 can bound a tenant's subtree and item 13 can charge it. Each owner's quota record holds the data blocks charged to its files; the volume maintains it, and its guarantee and limit are stored but not enforced until item 13.
+The root directory is identity 0, owned by the system (owner 0). Identities are never reused. Every inode records its owning domain, so item 12 can bound a tenant's subtree and item 13 can charge it. Each owner's quota record holds the data blocks charged to its files; the volume maintains it, and its guarantee and limit are stored but not enforced until item 13. [ADR 0129](0129-disk-quotas.md) enforces them, adds a revision and the sum of reservations to the superblock, and makes volumes of this first revision read-only until migrated.
 
 ## Transactions
 

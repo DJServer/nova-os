@@ -6,7 +6,10 @@
 //! `/data`, only the namespace of its domain: a directory that a
 //! supervisor bound to the domain, or to a domain above it. It may change
 //! only records of its namespace's owner, and every record it creates is
-//! recorded with that owner.
+//! recorded with that owner. A supervisor sets each tenant owner's disk
+//! quota here too (ADR 0129).
+
+use core::fmt::Write;
 
 use super::{
     Program, TASK_COUNT,
@@ -347,6 +350,79 @@ pub(super) fn bind(
     });
     switch_tracked_root(caller_root);
     result
+}
+
+/// Set the disk quota of a tenant's namespace owner (ADR 0129). `selector`
+/// holds the capability slot in bits 7–0 and the resource in bits 15–8.
+pub(super) fn disk(
+    serial: &mut nova_hal::Serial,
+    index: usize,
+    caller_root: u64,
+    selector: u64,
+    guarantee: u64,
+    limit: u64,
+) -> Result<(u64, u64), u64> {
+    let (capability, resource) = disk_selector(selector)?;
+    if (resource == DISK_RECORDS && guarantee != 0) || (limit != 0 && guarantee > limit) {
+        return Err(TASK_BAD_ARGUMENT);
+    }
+    enter_bootstrap_root();
+    let result: Result<_, u64> = with_runtime_mut(|runtime| {
+        let (domain, namespace) = runtime
+            .domains
+            .disk_owner(&runtime.tasks, index, capability)?;
+        with_gate(runtime, index, |gate| {
+            with_data(gate, |_, volume| {
+                match resource {
+                    DISK_BLOCKS => volume.set_quota(namespace.owner, guarantee, limit),
+                    _ => volume.set_record_limit(namespace.owner, limit),
+                }
+                .map_err(data_status)
+            })
+        })?;
+        Ok((domain, namespace.owner))
+    });
+    switch_tracked_root(caller_root);
+    let (domain, owner) = result?;
+    let what = if resource == DISK_BLOCKS {
+        "blocks"
+    } else {
+        "records"
+    };
+    writeln!(
+        serial,
+        "Domain disk: id={domain} owner={owner} {what} guarantee={guarantee} limit={limit}"
+    )
+    .unwrap();
+    Ok((0, 0))
+}
+
+/// What a domain's namespace owner uses of a disk resource, and its limit.
+pub(super) fn disk_usage(index: usize, caller_root: u64, selector: u64) -> Result<(u64, u64), u64> {
+    let (capability, resource) = disk_selector(selector)?;
+    enter_bootstrap_root();
+    let result = with_runtime_mut(|runtime| {
+        let namespace = runtime.domains.readable_namespace(index, capability)?;
+        let quota = with_gate(runtime, index, |gate| {
+            with_data(gate, |_, volume| {
+                volume.quota(namespace.owner).map_err(data_status)
+            })
+        })?;
+        Ok(match resource {
+            DISK_BLOCKS => (quota.used, quota.limit),
+            _ => (quota.records, quota.record_limit),
+        })
+    });
+    switch_tracked_root(caller_root);
+    result
+}
+
+fn disk_selector(selector: u64) -> Result<(u64, u64), u64> {
+    let resource = selector >> 8;
+    if !matches!(resource, DISK_BLOCKS | DISK_RECORDS) {
+        return Err(TASK_BAD_ARGUMENT);
+    }
+    Ok((selector & 0xff, resource))
 }
 
 pub(super) fn namespace_status(error: NamespaceError) -> u64 {

@@ -206,6 +206,21 @@ pub const TASK_DOMAIN_CPU_SET: u64 = 76;
 /// configure right, a version-2 volume and an owner that no other tenant's
 /// namespace uses. See ADR 0128.
 pub const TASK_DOMAIN_NAMESPACE: u64 = 77;
+/// Set the disk quota of the tenant in capability slot RDI bits 7–0, which
+/// must hold its own namespace with no namespace above it. RDI bits 15–8
+/// select the resource: `DISK_BLOCKS` takes a guarantee (RSI) and a limit
+/// (RDX) in 4 KiB data blocks, and `DISK_RECORDS` a limit (RDX) of records,
+/// with RSI zero. A limit of zero is none. Needs the configure right. See
+/// ADR 0129.
+pub const TASK_DOMAIN_DISK: u64 = 78;
+/// Return what the namespace owner of the domain in capability slot RDI
+/// bits 7–0 uses of the resource in RDI bits 15–8, with its limit in the
+/// auxiliary value. Needs the read right. See ADR 0129.
+pub const TASK_DOMAIN_DISK_USAGE: u64 = 79;
+/// Data blocks of the volume, for TASK_DOMAIN_DISK.
+pub const DISK_BLOCKS: u64 = 0;
+/// Records (files and directories) of the volume, for TASK_DOMAIN_DISK.
+pub const DISK_RECORDS: u64 = 1;
 /// Exit status requesting a fresh session from the boot-console desktop supervisor.
 pub const DESKTOP_EXIT_RETRY: u64 = 2;
 /// Mailbox send right (ADR 0104).

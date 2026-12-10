@@ -439,6 +439,15 @@ impl<S: Store> Domains<S> {
         None
     }
 
+    /// The namespace of live slot `index` if it holds its own and no domain
+    /// above it holds one: the domain whose quota is its owner's (ADR 0129).
+    pub fn top_namespace(&self, index: usize) -> Option<Namespace> {
+        let record = self.store.get(index).filter(|record| record.live)?;
+        let own = record.namespace?;
+        let parent = usize::from(record.parent);
+        (index != ROOT && self.namespace(parent).is_none()).then_some(own)
+    }
+
     /// Check that live slot `index` may be bound to a namespace of `owner`,
     /// before the caller resolves or creates its directory. A domain is
     /// bound at most once and before any domain below it. Below a bound

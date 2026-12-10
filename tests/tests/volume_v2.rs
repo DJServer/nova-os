@@ -260,7 +260,7 @@ fn files_and_directories_round_trip_body() {
         Quota {
             guarantee: 100,
             limit: 200,
-            used: 0
+            ..Quota::default()
         }
     );
     let stats = check(&mut volume);
@@ -595,7 +595,14 @@ fn an_orphan_left_by_an_interruption_is_reaped_body() {
             assert_eq!(volume.quota(6).unwrap().used, 16);
             volume.create(0, "next", Kind::File, 6).unwrap();
             assert_eq!(check(&mut volume).orphans, 0);
-            assert_eq!(volume.quota(6).unwrap(), Quota::default());
+            // Only the new file is left, as one record.
+            assert_eq!(
+                volume.quota(6).unwrap(),
+                Quota {
+                    records: 1,
+                    ..Quota::default()
+                }
+            );
             found = true;
             break;
         }
@@ -873,4 +880,141 @@ fn a_write_and_removals_commit_together_body() {
         }
     }
     assert!(finished);
+}
+
+#[test]
+fn quotas_limit_blocks_and_records() {
+    big_stack(quotas_limit_blocks_and_records_body);
+}
+
+fn quotas_limit_blocks_and_records_body() {
+    let mut buffers = Box::new(Buffers::new());
+    let mut memory = Memory::new(1024);
+    let mut volume = Volume::format(&mut memory, &mut buffers).unwrap();
+    assert_eq!(volume.revision(), nova_abi::storage::v2::REVISION);
+    // The root directory is the system's record.
+    assert_eq!(volume.quota(SYSTEM_OWNER).unwrap().records, 1);
+    assert_eq!(volume.set_quota(5, 20, 10), Err(Error::Invalid));
+    volume.set_quota(5, 0, 10).unwrap();
+    volume.set_record_limit(5, 3).unwrap();
+    let file = volume.create(0, "file", Kind::File, 5).unwrap();
+    // Ten blocks fit, the eleventh does not, and the failed write changes
+    // nothing.
+    let block = [7; BLOCK_BYTES];
+    for index in 0..10 {
+        volume
+            .write_at(file, (index * BLOCK_BYTES) as u64, &block)
+            .unwrap();
+    }
+    let generation = volume.generation();
+    assert_eq!(
+        volume.write_at(file, (10 * BLOCK_BYTES) as u64, &block),
+        Err(Error::OverQuota)
+    );
+    assert_eq!(volume.generation(), generation);
+    assert_eq!(volume.node(file).unwrap().len, (10 * BLOCK_BYTES) as u64);
+    // Overwriting holds the charge.
+    volume.write_at(file, 0, &[9; 100]).unwrap();
+    assert_eq!(volume.quota(5).unwrap().used, 10);
+    // Records: the file and two more.
+    volume.create(0, "a", Kind::File, 5).unwrap();
+    volume.create(0, "b", Kind::Directory, 5).unwrap();
+    assert_eq!(volume.create(0, "c", Kind::File, 5), Err(Error::OverQuota));
+    assert_eq!(volume.quota(5).unwrap().records, 3);
+    // Limits below what the owner holds are refused.
+    assert_eq!(volume.set_quota(5, 0, 9), Err(Error::Overcommit));
+    assert_eq!(volume.set_record_limit(5, 2), Err(Error::Overcommit));
+    // Removal returns blocks and records.
+    volume.remove(file).unwrap();
+    let quota = volume.quota(5).unwrap();
+    assert_eq!((quota.used, quota.records), (0, 2));
+    volume.create(0, "c", Kind::File, 5).unwrap();
+    check(&mut volume);
+}
+
+#[test]
+fn a_guarantee_survives_an_owner_that_fills_the_volume() {
+    big_stack(a_guarantee_survives_an_owner_that_fills_the_volume_body);
+}
+
+fn a_guarantee_survives_an_owner_that_fills_the_volume_body() {
+    use nova_abi::storage::v2::{RESERVED_BLOCKS, TREE_RESERVE};
+    let mut buffers = Box::new(Buffers::new());
+    let mut memory = Memory::new(1024);
+    let mut volume = Volume::format(&mut memory, &mut buffers).unwrap();
+    const GUARANTEE: u64 = 100;
+    volume.set_quota(1, GUARANTEE, 0).unwrap();
+    assert_eq!(volume.reserved_blocks(), GUARANTEE + TREE_RESERVE);
+    // A guarantee larger than what is left is refused.
+    let left = volume.free_blocks() - RESERVED_BLOCKS - volume.reserved_blocks();
+    assert_eq!(
+        volume.set_quota(3, left - TREE_RESERVE + 1, 0),
+        Err(Error::Overcommit)
+    );
+    let victim = volume.create(0, "victim", Kind::File, 1).unwrap();
+    let adversary = volume.create(0, "adversary", Kind::File, 2).unwrap();
+    let block = [5; BLOCK_BYTES];
+    let mut taken = 0_u64;
+    loop {
+        match volume.write_at(adversary, taken * BLOCK_BYTES as u64, &block) {
+            Ok(_) => taken += 1,
+            Err(Error::Full) => break,
+            Err(error) => panic!("adversary: {error:?}"),
+        }
+    }
+    assert!(taken > 600, "the adversary took {taken} blocks");
+    // Everything the reserve and the guarantee do not keep is gone, but
+    // for the few blocks the adversary's last write needed for the tree.
+    let free = volume.free_blocks();
+    assert!(
+        free >= RESERVED_BLOCKS + GUARANTEE + TREE_RESERVE,
+        "free {free}"
+    );
+    assert!(
+        free <= RESERVED_BLOCKS + GUARANTEE + TREE_RESERVE + 8,
+        "free {free}"
+    );
+    assert_eq!(volume.set_quota(3, 1, 0), Err(Error::Overcommit));
+    // A write that fails at any of its device writes, before or after its
+    // charge, leaves the reservations as they were.
+    let reserved = volume.reserved_blocks();
+    for step in 0..40 {
+        let writes = volume.store_ref().writes;
+        volume.store_mut().fail_at = Some(writes + step);
+        let result = volume.write_at(victim, 0, &[6; MAX_WRITE]);
+        volume.store_mut().fail_at = None;
+        if result.is_ok() {
+            assert!(
+                step > 16,
+                "a write of sixteen blocks took {step} device writes"
+            );
+            volume.remove(victim).unwrap();
+            break;
+        }
+        assert_eq!(
+            volume.reserved_blocks(),
+            reserved,
+            "failure at write {step}"
+        );
+        assert_eq!(volume.quota(1).unwrap().used, 0);
+    }
+    let victim = volume.create(0, "victim2", Kind::File, 1).unwrap();
+    // The victim writes its whole guarantee, sixteen blocks a transaction,
+    // which allocates them all before it charges them.
+    let chunk = [5; MAX_WRITE];
+    let mut written = 0;
+    while written < GUARANTEE * BLOCK_BYTES as u64 {
+        let length = (GUARANTEE * BLOCK_BYTES as u64 - written).min(MAX_WRITE as u64) as usize;
+        volume
+            .write_at(victim, written, &chunk[..length])
+            .unwrap_or_else(|error| panic!("victim at {written}: {error:?}"));
+        written += length as u64;
+    }
+    assert_eq!(volume.quota(1).unwrap().used, GUARANTEE);
+    assert_eq!(volume.reserved_blocks(), TREE_RESERVE);
+    check(&mut volume);
+    // Removing the adversary's file frees its blocks for both.
+    volume.remove(adversary).unwrap();
+    assert!(volume.set_quota(3, 100, 0).is_ok());
+    check(&mut volume);
 }

@@ -30,9 +30,10 @@ use nova_abi::{
     user::{
         TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CPU,
         TASK_DOMAIN_CPU_QUOTAS, TASK_DOMAIN_CPU_SET, TASK_DOMAIN_CPU_WEIGHT, TASK_DOMAIN_CREATE,
-        TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY, TASK_DOMAIN_NAMESPACE, TASK_DOMAIN_QUERY,
-        TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN, TASK_DOMAIN_TIME,
-        TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
+        TASK_DOMAIN_DESTROY, TASK_DOMAIN_DISK, TASK_DOMAIN_DISK_USAGE, TASK_DOMAIN_MEMORY,
+        TASK_DOMAIN_NAMESPACE, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE,
+        TASK_DOMAIN_SPAWN, TASK_DOMAIN_TIME, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK,
+        TASK_OVER_LIMIT, TASK_OVERCOMMIT,
     },
 };
 use nova_hal::{Serial, x86};
@@ -378,6 +379,45 @@ impl State {
             .check_bind(domain, owner)
             .map_err(super::vfs::namespace_status)?;
         Ok(domain)
+    }
+
+    /// The domain in task `slot`'s capability slot `capability`, with the
+    /// namespace whose owner's disk quota the task may set: the domain must
+    /// hold its own namespace, with none above it, and the task needs the
+    /// configure right and must be outside the domain (ADR 0129).
+    pub(super) fn disk_owner(
+        &self,
+        tasks: &Tasks,
+        slot: usize,
+        capability: u64,
+    ) -> Result<(usize, Namespace), u64> {
+        let domain = self
+            .capabilities(slot)
+            .check(&self.tree, capability, rights::CONFIGURE)
+            .map_err(status)?
+            .domain
+            .index();
+        if self.tree.within(domain_of(tasks, slot), domain) {
+            return Err(TASK_DENIED);
+        }
+        let namespace = self.tree.top_namespace(domain).ok_or(TASK_DENIED)?;
+        Ok((domain, namespace))
+    }
+
+    /// The namespace in effect for the domain in task `slot`'s capability
+    /// slot `capability`, which the task may read.
+    pub(super) fn readable_namespace(
+        &self,
+        slot: usize,
+        capability: u64,
+    ) -> Result<Namespace, u64> {
+        let domain = self
+            .capabilities(slot)
+            .check(&self.tree, capability, rights::READ)
+            .map_err(status)?
+            .domain
+            .index();
+        self.tree.namespace(domain).ok_or(TASK_NOT_FOUND)
     }
 
     pub(super) fn bind(
@@ -829,6 +869,8 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             | TASK_DOMAIN_CPU_WEIGHT
             | TASK_DOMAIN_CPU_SET
             | TASK_DOMAIN_NAMESPACE
+            | TASK_DOMAIN_DISK
+            | TASK_DOMAIN_DISK_USAGE
     ) {
         return false;
     }
@@ -853,6 +895,10 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             TASK_DOMAIN_NAMESPACE => {
                 namespace(&mut serial, index, slot, argument, length, caller_root)
             }
+            TASK_DOMAIN_DISK => {
+                super::vfs::disk(&mut serial, index, caller_root, slot, argument, length)
+            }
+            TASK_DOMAIN_DISK_USAGE => super::vfs::disk_usage(index, caller_root, slot),
             _ => match Resource::decode(slot) {
                 None => Err(TASK_BAD_ARGUMENT),
                 Some((resource, slot)) => match operation {

@@ -67,6 +67,13 @@ pub const MAX_PATH_BYTES: usize = crate::vfs::MAX_PATH - "/data".len();
 
 /// The system owner of records, such as the root directory.
 pub const SYSTEM_OWNER: u64 = 0;
+/// The volume's revision. Revision 1 counts each owner's records and keeps
+/// the blocks that guarantees reserve (ADR 0129). A volume of revision 0,
+/// written before, is read but not changed.
+pub const REVISION: u8 = 1;
+/// Blocks that each guarantee reserves beyond its unused data blocks, for
+/// the tree's changes in its owner's transactions (ADR 0129).
+pub const TREE_RESERVE: u64 = 32;
 
 const INODE: u8 = 1;
 const ENTRY: u8 = 2;
@@ -76,7 +83,12 @@ const ORPHAN: u8 = 5;
 /// The object identity that holds orphan items.
 const ORPHANS: u64 = u64::MAX;
 const INODE_BYTES: usize = 56;
-const QUOTA_BYTES: usize = 32;
+const QUOTA_BYTES: usize = 48;
+/// A quota record of revision 0: guarantee, limit and blocks used.
+const LEGACY_QUOTA_BYTES: usize = 32;
+/// Where the superblock keeps the revision and the reserved blocks.
+const REVISION_OFFSET: usize = 25;
+const RESERVED_OFFSET: usize = 80 + 8 * MAX_DIRTY;
 /// The root directory's identity.
 pub const ROOT: u64 = 0;
 
@@ -163,6 +175,13 @@ pub enum Error {
     /// The transaction would change more bitmap blocks than it can hold.
     TooLarge,
     BufferTooSmall,
+    /// The owner would pass a limit of its quota.
+    OverQuota,
+    /// A guarantee does not fit in the free blocks that others' guarantees
+    /// and the reserve leave, or a limit is below what the owner holds.
+    Overcommit,
+    /// The volume has an older revision, which this version does not change.
+    OldRevision,
 }
 
 impl From<BlockError> for Error {
@@ -189,13 +208,28 @@ pub struct Node {
     pub charged: u64,
 }
 
-/// An owner's quota record: the guarantee and limit are kept for later
-/// milestones, and the volume keeps the blocks used.
+/// An owner's quota record (ADR 0129). The volume keeps the data blocks
+/// and the records (inodes) charged to the owner. A limit of zero is none.
+/// The guarantee reserves data blocks that no other owner may take.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Quota {
     pub guarantee: u64,
     pub limit: u64,
     pub used: u64,
+    pub records: u64,
+    pub record_limit: u64,
+}
+
+impl Quota {
+    /// The free blocks this owner's guarantee keeps from other owners: its
+    /// unused guaranteed blocks and the tree's reserve.
+    pub fn reservation(&self) -> u64 {
+        if self.guarantee == 0 {
+            0
+        } else {
+            self.guarantee.saturating_sub(self.used) + TREE_RESERVE
+        }
+    }
 }
 
 /// What [`Volume::check`] found.
@@ -333,6 +367,9 @@ struct Super {
     hint: u64,
     dirty: [u64; MAX_DIRTY],
     dirty_len: usize,
+    revision: u8,
+    /// The sum of every owner's reservation.
+    reserved: u64,
 }
 
 impl Super {
@@ -342,6 +379,7 @@ impl Super {
         put64(&mut block, 8, self.generation);
         put64(&mut block, 16, self.root);
         block[24] = self.height as u8;
+        block[REVISION_OFFSET] = self.revision;
         put64(&mut block, 32, self.next_id);
         put64(&mut block, 40, self.used);
         put64(&mut block, 48, self.inodes);
@@ -351,6 +389,7 @@ impl Super {
         for (index, &dirty) in self.dirty[..self.dirty_len].iter().enumerate() {
             put64(&mut block, 80 + 8 * index, dirty);
         }
+        put64(&mut block, RESERVED_OFFSET, self.reserved);
         node::seal(&mut block);
         block
     }
@@ -361,7 +400,13 @@ impl Super {
         }
         let dirty_len = usize::from(u16::from_le_bytes([block[72], block[73]]));
         let height = usize::from(block[24]);
-        if dirty_len > MAX_DIRTY || height > MAX_HEIGHT {
+        let revision = block[REVISION_OFFSET];
+        let reserved = le64(block, RESERVED_OFFSET);
+        if dirty_len > MAX_DIRTY
+            || height > MAX_HEIGHT
+            || revision > REVISION
+            || (revision == 0 && reserved != 0)
+        {
             return None;
         }
         let mut dirty = [0; MAX_DIRTY];
@@ -383,6 +428,8 @@ impl Super {
             hint: le64(block, 56),
             dirty,
             dirty_len,
+            revision,
+            reserved,
         })
     }
 }
@@ -630,6 +677,11 @@ pub struct Volume<'b, S> {
     free_now: u64,
     /// Whether the transaction may use the reserve.
     privileged: bool,
+    /// The owner whose transaction allocates, with its reservation, which
+    /// its own allocations may use.
+    context: Option<(u64, u64)>,
+    /// The sum of every owner's reservation in the working state.
+    reserved: u64,
     dirty_len: usize,
     /// Whether orphans may wait to be reaped.
     orphans: bool,
@@ -668,6 +720,8 @@ impl<'b, S: Store> Volume<'b, S> {
             hint: 0,
             dirty: [0; MAX_DIRTY],
             dirty_len: 0,
+            revision: REVISION,
+            reserved: 0,
         };
         let mut volume = Self::with(store, buffers, layout, empty, 1);
         volume.transaction(|volume| {
@@ -681,7 +735,7 @@ impl<'b, S: Store> Volume<'b, S> {
             };
             volume.put(Key::new(ROOT, INODE, 0), &root.encode())?;
             volume.inodes = 1;
-            Ok(())
+            volume.charge_record(SYSTEM_OWNER, 1)
         })?;
         volume.store.write(0, &layout.header())?;
         Ok(volume)
@@ -742,6 +796,8 @@ impl<'b, S: Store> Volume<'b, S> {
             in_transaction: false,
             free_now: 0,
             privileged: false,
+            context: None,
+            reserved: committed.reserved,
             dirty_len: 0,
             orphans: true,
             addresses: [0; MAX_HEIGHT],
@@ -756,6 +812,11 @@ impl<'b, S: Store> Volume<'b, S> {
 
     pub fn store_ref(&self) -> &S {
         &self.store
+    }
+
+    /// The store, for tests that inject failures into an open volume.
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
     }
 
     pub fn generation(&self) -> u64 {
@@ -773,6 +834,15 @@ impl<'b, S: Store> Volume<'b, S> {
 
     pub fn inodes(&self) -> u64 {
         self.committed.inodes
+    }
+
+    pub fn revision(&self) -> u8 {
+        self.committed.revision
+    }
+
+    /// The blocks that guarantees keep free, beside the reserve.
+    pub fn reserved_blocks(&self) -> u64 {
+        self.committed.reserved
     }
 
     /// Start allocating at `block`, or the first data block after it. For
@@ -803,10 +873,12 @@ impl<'b, S: Store> Volume<'b, S> {
         self.generation = self.committed.generation + 1;
         self.free_now = self.layout.data_blocks() - self.committed.used;
         self.privileged = false;
+        self.context = None;
         let result = body(self).and_then(|value| self.commit().map(|()| value));
         if result.is_err() {
             self.abort();
         }
+        self.context = None;
         self.in_transaction = false;
         result
     }
@@ -845,6 +917,8 @@ impl<'b, S: Store> Volume<'b, S> {
             hint: self.hint,
             dirty: [0; MAX_DIRTY],
             dirty_len: self.dirty_len,
+            revision: self.committed.revision,
+            reserved: self.reserved,
         };
         for (slot, dirty) in committed
             .dirty
@@ -870,6 +944,7 @@ impl<'b, S: Store> Volume<'b, S> {
         self.inodes = committed.inodes;
         self.hint = committed.hint;
         self.generation = committed.generation;
+        self.reserved = committed.reserved;
         self.dirty_len = 0;
     }
 
@@ -911,7 +986,14 @@ impl<'b, S: Store> Volume<'b, S> {
 
     /// Allocate a data block that the committed state does not use.
     fn allocate(&mut self) -> Result<u64, Error> {
-        let floor = if self.privileged { 0 } else { RESERVED_BLOCKS };
+        // Other owners' reservations stay free; the transaction's owner
+        // may use its own.
+        let own = self.context.map_or(0, |(_, reservation)| reservation);
+        let floor = if self.privileged {
+            0
+        } else {
+            RESERVED_BLOCKS + self.reserved - own
+        };
         if self.free_now <= floor {
             return Err(Error::Full);
         }
@@ -1341,14 +1423,58 @@ impl<'b, S: Store> Volume<'b, S> {
         }
     }
 
-    /// Add `delta` blocks to the usage of `owner`.
+    /// Change `owner`'s quota record with `change`, keeping the sum of
+    /// reservations and the transaction owner's own.
+    fn update_quota(
+        &mut self,
+        owner: u64,
+        change: impl FnOnce(&mut Quota) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let old = self.quota(owner)?;
+        let mut quota = old;
+        change(&mut quota)?;
+        self.reserved = self.reserved - old.reservation() + quota.reservation();
+        if let Some((context, reservation)) = &mut self.context
+            && *context == owner
+        {
+            *reservation = quota.reservation();
+        }
+        self.set_quota_record(owner, quota)
+    }
+
+    /// Add `delta` data blocks to the usage of `owner`, within its limit.
     fn charge(&mut self, owner: u64, delta: i64) -> Result<(), Error> {
         if delta == 0 {
             return Ok(());
         }
-        let mut quota = self.quota(owner)?;
-        quota.used = quota.used.checked_add_signed(delta).ok_or(Error::Invalid)?;
-        self.set_quota_record(owner, quota)
+        self.update_quota(owner, |quota| {
+            quota.used = quota.used.checked_add_signed(delta).ok_or(Error::Invalid)?;
+            if delta > 0 && quota.limit != 0 && quota.used > quota.limit {
+                return Err(Error::OverQuota);
+            }
+            Ok(())
+        })
+    }
+
+    /// Add `delta` records to the count of `owner`, within its limit.
+    fn charge_record(&mut self, owner: u64, delta: i64) -> Result<(), Error> {
+        self.update_quota(owner, |quota| {
+            quota.records = quota
+                .records
+                .checked_add_signed(delta)
+                .ok_or(Error::Invalid)?;
+            if delta > 0 && quota.record_limit != 0 && quota.records > quota.record_limit {
+                return Err(Error::OverQuota);
+            }
+            Ok(())
+        })
+    }
+
+    /// Let the transaction allocate for `owner`, using its reservation.
+    fn allocate_for(&mut self, owner: u64) -> Result<(), Error> {
+        let reservation = self.quota(owner)?.reservation();
+        self.context = Some((owner, reservation));
+        Ok(())
     }
 
     fn set_quota_record(&mut self, owner: u64, quota: Quota) -> Result<(), Error> {
@@ -1363,30 +1489,78 @@ impl<'b, S: Store> Volume<'b, S> {
         put64(&mut bytes, 0, quota.guarantee);
         put64(&mut bytes, 8, quota.limit);
         put64(&mut bytes, 16, quota.used);
+        put64(&mut bytes, 24, quota.records);
+        put64(&mut bytes, 32, quota.record_limit);
         self.put(key, &bytes)
     }
 
     /// The quota record of `owner`.
     pub fn quota(&mut self, owner: u64) -> Result<Quota, Error> {
         let mut value = [0; MAX_VALUE];
+        let legacy = self.committed.revision == 0;
         match self.get(Key::new(owner, QUOTA, 0), &mut value)? {
             None => Ok(Quota::default()),
-            Some(QUOTA_BYTES) if value[24..32] == [0; 8] => Ok(Quota {
+            Some(QUOTA_BYTES) if !legacy && value[40..48] == [0; 8] => Ok(Quota {
                 guarantee: le64(&value, 0),
                 limit: le64(&value, 8),
                 used: le64(&value, 16),
+                records: le64(&value, 24),
+                record_limit: le64(&value, 32),
+            }),
+            Some(LEGACY_QUOTA_BYTES) if legacy && value[24..32] == [0; 8] => Ok(Quota {
+                guarantee: le64(&value, 0),
+                limit: le64(&value, 8),
+                used: le64(&value, 16),
+                records: 0,
+                record_limit: 0,
             }),
             Some(_) => Err(Error::Invalid),
         }
     }
 
-    /// Record `owner`'s guarantee and limit. Later milestones enforce them.
+    /// Set `owner`'s data block guarantee and limit; a limit of zero is
+    /// none. The limit must cover the guarantee and the blocks the owner
+    /// uses. A larger reservation must fit in the free blocks that the
+    /// reserve and the other owners' reservations leave (ADR 0129).
     pub fn set_quota(&mut self, owner: u64, guarantee: u64, limit: u64) -> Result<(), Error> {
+        if limit != 0 && guarantee > limit {
+            return Err(Error::Invalid);
+        }
         self.mutate(|volume| {
-            let mut quota = volume.quota(owner)?;
-            quota.guarantee = guarantee;
-            quota.limit = limit;
-            volume.set_quota_record(owner, quota)
+            let old = volume.quota(owner)?;
+            if limit != 0 && old.used > limit {
+                return Err(Error::Overcommit);
+            }
+            let new = Quota {
+                guarantee,
+                limit,
+                ..old
+            };
+            let others = volume.reserved - old.reservation();
+            let free = volume.layout.data_blocks() - volume.used;
+            if new.reservation() > old.reservation()
+                && free < RESERVED_BLOCKS + others + new.reservation()
+            {
+                return Err(Error::Overcommit);
+            }
+            volume.update_quota(owner, |quota| {
+                *quota = new;
+                Ok(())
+            })
+        })
+    }
+
+    /// Set the most records `owner` may hold; zero is none. It must cover
+    /// the records the owner holds.
+    pub fn set_record_limit(&mut self, owner: u64, limit: u64) -> Result<(), Error> {
+        self.mutate(|volume| {
+            volume.update_quota(owner, |quota| {
+                if limit != 0 && quota.records > limit {
+                    return Err(Error::Overcommit);
+                }
+                quota.record_limit = limit;
+                Ok(())
+            })
         })
     }
 
@@ -1394,6 +1568,9 @@ impl<'b, S: Store> Volume<'b, S> {
 
     /// Run a mutation after reaping orphans left by an interrupted removal.
     fn mutate<T>(&mut self, body: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        if self.committed.revision < REVISION {
+            return Err(Error::OldRevision);
+        }
         self.reap()?;
         self.transaction(body)
     }
@@ -1474,6 +1651,8 @@ impl<'b, S: Store> Volume<'b, S> {
             if volume.path_len(parent)? + 1 + name.len() > MAX_PATH_BYTES {
                 return Err(Error::InvalidName);
             }
+            volume.allocate_for(owner)?;
+            volume.charge_record(owner, 1)?;
             let id = volume.next_id;
             volume.next_id = id
                 .checked_add(1)
@@ -1580,7 +1759,7 @@ impl<'b, S: Store> Volume<'b, S> {
         if inode.charged == 0 {
             self.delete(Key::new(id, INODE, 0))?;
             self.inodes -= 1;
-            return Ok(());
+            return self.charge_record(inode.owner, -1);
         }
         inode.parent = ORPHANS;
         inode.entry = 0;
@@ -1650,7 +1829,7 @@ impl<'b, S: Store> Volume<'b, S> {
                 self.delete(Key::new(id, INODE, 0))?;
                 self.delete(Key::new(ORPHANS, ORPHAN, id))?;
                 self.inodes -= 1;
-                return Ok(());
+                return self.charge_record(inode.owner, -1);
             }
             let key = Key::new(id, CHUNK, chunks - 1);
             let length = self.get(key, &mut value)?.ok_or(Error::Invalid)?;
@@ -1750,6 +1929,7 @@ impl<'b, S: Store> Volume<'b, S> {
     /// Write within the open transaction.
     fn write_in(&mut self, id: u64, offset: u64, input: &[u8]) -> Result<usize, Error> {
         let mut inode = self.file(id)?;
+        self.allocate_for(inode.owner)?;
         if offset > inode.len {
             return Err(Error::InvalidOffset);
         }
@@ -1824,6 +2004,8 @@ impl<'b, S: Store> Volume<'b, S> {
         let mut key = Key::MIN;
         let mut owners_used = 0_u64;
         let mut quotas_used = 0_u64;
+        let mut quota_records = 0_u64;
+        let mut reserved = 0_u64;
         while let Some((found, length)) = self.seek(key, &mut value)? {
             let bytes = &value[..length];
             match found.kind {
@@ -1868,7 +2050,10 @@ impl<'b, S: Store> Volume<'b, S> {
                 }
                 CHUNK => {}
                 QUOTA => {
-                    quotas_used += self.quota(found.id)?.used;
+                    let quota = self.quota(found.id)?;
+                    quotas_used += quota.used;
+                    quota_records += quota.records;
+                    reserved += quota.reservation();
                 }
                 ORPHAN if found.id == ORPHANS && length == 0 => {
                     if self.inode(found.offset)?.parent != ORPHANS {
@@ -1882,7 +2067,11 @@ impl<'b, S: Store> Volume<'b, S> {
                 key = Key::new(found.id, found.kind.wrapping_add(1), 0);
             }
         }
+        // Revision 0 counted no records and kept no reservations.
+        let counted = self.committed.revision >= 1;
         if owners_used != quotas_used
+            || (counted && quota_records != self.committed.inodes)
+            || (counted && reserved != self.committed.reserved)
             || stats.files + stats.directories != self.committed.inodes
             || referenced != self.committed.used
         {

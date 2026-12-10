@@ -1319,6 +1319,7 @@ fn main() -> Result<()> {
             "test-tenants" => console::test_tenants(&image(Some("serial-console-domains-probe"))?),
             "test-cpu-isolation" => console::test_cpu_isolation(&image(Some("serial-console-domains-probe"))?),
             "test-namespaces" => console::test_namespaces(&image(Some("serial-console-domains-probe"))?),
+            "test-disk-quotas" => console::test_disk_quotas(&image(Some("serial-console-domains-probe"))?),
             "test-cpu-topology" => console::test_cpu_topology(
                 &image(Some("serial-console-probe"))?,
                 &image(Some("serial-console-no-rsdp-probe"))?,
@@ -1448,6 +1449,7 @@ fn main() -> Result<()> {
                 test_vfs_data()?;
                 test_volume_v2()?;
                 console::test_namespaces(&image(Some("serial-console-domains-probe"))?)?;
+                console::test_disk_quotas(&image(Some("serial-console-domains-probe"))?)?;
                 test_gpt()?;
                 test_block_cache()?;
                 test_package_reclamation()?;
@@ -1493,7 +1495,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-cpu-isolation, test-namespaces, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-cpu-isolation, test-namespaces, test-disk-quotas, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
         },
         [task, path] if task == "sdk-init" => {
             let destination = invoked_from.join(path);
@@ -1544,9 +1546,11 @@ fn main() -> Result<()> {
             vfs_disk::create_version(&invoked_from.join(path), format, version)
         }
         [task, source, target, options @ ..] if task == "vfs-migrate" => {
+            // The target is always version 2, 64 MiB unless --size says.
             let (format, version) = volume_options(options)?;
-            let vfs_disk::Version::V2(bytes) = version else {
-                return Err("vfs-migrate creates a version-2 volume".into());
+            let bytes = match version {
+                vfs_disk::Version::V2(bytes) => bytes,
+                vfs_disk::Version::V1 => vfs_disk::V2_BYTES,
             };
             vfs_disk::migrate(&invoked_from.join(source), &invoked_from.join(target), format, bytes)
         }

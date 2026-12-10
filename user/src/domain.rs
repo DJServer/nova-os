@@ -302,3 +302,27 @@ pub fn namespace(slot: u64, path: &str, owner: u64) -> Result<u64, u64> {
     core::hint::black_box(packet);
     result.map(|(id, _)| id)
 }
+
+/// Set the disk quota of the tenant in `slot`: for `user::DISK_BLOCKS` a
+/// guarantee and limit in 4 KiB blocks, for `user::DISK_RECORDS` a limit of
+/// records with a zero guarantee (ADR 0129).
+pub fn disk(slot: u64, resource: u64, guarantee: u64, limit: u64) -> Result<(), u64> {
+    result(control(
+        user::TASK_DOMAIN_DISK,
+        slot | resource << 8,
+        guarantee,
+        limit,
+    ))
+    .map(|_| ())
+}
+
+/// What the namespace owner of the domain in `slot` uses of `resource`,
+/// and its limit (ADR 0129).
+pub fn disk_usage(slot: u64, resource: u64) -> Result<(u64, u64), u64> {
+    result(control(
+        user::TASK_DOMAIN_DISK_USAGE,
+        slot | resource << 8,
+        0,
+        0,
+    ))
+}

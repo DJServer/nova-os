@@ -25,7 +25,9 @@
 //!
 //! With the argument `namespaces`, it binds tenants to directories of the
 //! data volume, and its tasks `alpha`, `beta`, `inner` and `outsider`
-//! check what each tenant reaches (ADR 0128).
+//! check what each tenant reaches (ADR 0128). With `disk`, it gives
+//! tenants disk quotas, and its tasks `capped`, `filler` and `claimer`
+//! check them (ADR 0129).
 
 #![no_std]
 #![no_main]
@@ -36,8 +38,9 @@ use nova_abi::{
     domains::{DEFAULT_CPU_WEIGHT, MAX_CPU_WEIGHT, Resource, rights},
     user::{COMPUTE_ROUNDS, COMPUTED, checksum},
     user::{
-        MAILBOX_RECEIVE, MAILBOX_SEND, TASK_BAD_ARGUMENT, TASK_BUSY, TASK_CANCELLED, TASK_DENIED,
-        TASK_EMPTY, TASK_EXITED, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
+        DISK_BLOCKS, DISK_RECORDS, MAILBOX_RECEIVE, MAILBOX_SEND, TASK_BAD_ARGUMENT, TASK_BUSY,
+        TASK_CANCELLED, TASK_DENIED, TASK_EMPTY, TASK_EXITED, TASK_NO_MEMORY, TASK_NOT_FOUND,
+        TASK_OVER_LIMIT, TASK_OVERCOMMIT,
     },
 };
 use nova_user::{
@@ -80,6 +83,10 @@ fn main(args: Args<'_>) -> u64 {
         ["inner"] => inner(),
         ["outsider"] => outsider(),
         ["holder"] => holder(),
+        ["disk"] => disk(),
+        ["capped"] => capped(),
+        ["filler"] => filler(),
+        ["claimer"] => claimer(),
         ["remover"] => remover(),
         [] => supervise(),
         _ => Err("unknown role"),
@@ -2406,4 +2413,238 @@ fn outsider() -> Result<(), &'static str> {
         "a tenant without a namespace created a file",
     )?;
     writeln!(Console, "Namespace C: every path refused.").map_err(|_| "console")
+}
+
+/// The disk scenario's tenants: a victim with a guarantee, a tenant with
+/// limits and one that takes what is left (ADR 0129).
+const OWNER_VICTIM: u64 = 301;
+const OWNER_CAPPED: u64 = 302;
+const OWNER_FILLER: u64 = 303;
+/// Data blocks guaranteed to the victim and allowed to the capped tenant.
+const VICTIM_BLOCKS: u64 = 64;
+const CAPPED_BLOCKS: u64 = 64;
+/// Records allowed to the capped tenant: its directory and three more.
+const CAPPED_RECORDS: u64 = 4;
+const BLOCK: usize = 4096;
+
+fn disk() -> Result<(), &'static str> {
+    let (victim, _) = expect(domain::create(ROOT), "create the victim")?;
+    let (capped, _) = expect(domain::create(ROOT), "create the capped tenant")?;
+    let (filler, _) = expect(domain::create(ROOT), "create the filler")?;
+    let (unbound, _) = expect(domain::create(ROOT), "create an unbound tenant")?;
+    let (below, _) = expect(domain::create(victim), "create the victim's subdomain")?;
+    let (nested, _) = expect(domain::create(filler), "create the filler's subdomain")?;
+    for (slot, path, owner) in [
+        (victim, "/data/tenants/victim", OWNER_VICTIM),
+        (capped, "/data/tenants/capped", OWNER_CAPPED),
+        (filler, "/data/tenants/filler", OWNER_FILLER),
+    ] {
+        expect(domain::namespace(slot, path, owner), "bind a disk tenant")?;
+    }
+    // A namespace inside the filler's, whose path is in the filler's view:
+    // its quota is the filler's.
+    expect(
+        domain::namespace(nested, "/data/inner", OWNER_FILLER),
+        "bind a nested namespace",
+    )?;
+    let refusals = [
+        (
+            unbound,
+            DISK_BLOCKS,
+            0,
+            10,
+            TASK_DENIED,
+            "a tenant without a namespace got a quota",
+        ),
+        (
+            below,
+            DISK_BLOCKS,
+            0,
+            10,
+            TASK_DENIED,
+            "a subdomain set its tenant's quota",
+        ),
+        (
+            nested,
+            DISK_BLOCKS,
+            0,
+            10,
+            TASK_DENIED,
+            "a nested namespace got a quota",
+        ),
+        (
+            ROOT,
+            DISK_BLOCKS,
+            0,
+            10,
+            TASK_DENIED,
+            "the root got a quota",
+        ),
+        (
+            capped,
+            DISK_RECORDS,
+            1,
+            10,
+            TASK_BAD_ARGUMENT,
+            "records were guaranteed",
+        ),
+        (
+            capped,
+            DISK_BLOCKS,
+            20,
+            10,
+            TASK_BAD_ARGUMENT,
+            "a guarantee above its limit",
+        ),
+        (
+            capped,
+            2,
+            0,
+            10,
+            TASK_BAD_ARGUMENT,
+            "an unknown disk resource",
+        ),
+        (
+            capped,
+            DISK_BLOCKS,
+            1 << 40,
+            0,
+            TASK_OVERCOMMIT,
+            "a guarantee beyond the volume",
+        ),
+    ];
+    for (slot, resource, guarantee, limit, status, what) in refusals {
+        refused(domain::disk(slot, resource, guarantee, limit), status, what)?;
+    }
+    expect(
+        domain::disk(victim, DISK_BLOCKS, VICTIM_BLOCKS, 0),
+        "guarantee the victim blocks",
+    )?;
+    expect(
+        domain::disk(capped, DISK_BLOCKS, 0, CAPPED_BLOCKS),
+        "limit the capped tenant's blocks",
+    )?;
+    expect(
+        domain::disk(capped, DISK_RECORDS, 0, CAPPED_RECORDS),
+        "limit the capped tenant's records",
+    )?;
+    run_task(capped, "capped")?;
+    if expect(
+        domain::disk_usage(capped, DISK_BLOCKS),
+        "read the capped blocks",
+    )? != (CAPPED_BLOCKS, CAPPED_BLOCKS)
+        || expect(
+            domain::disk_usage(capped, DISK_RECORDS),
+            "read the capped records",
+        )? != (CAPPED_RECORDS, CAPPED_RECORDS)
+    {
+        return Err("the capped tenant's usage differs from its limits");
+    }
+    run_task(filler, "filler")?;
+    let (filled, _) = expect(
+        domain::disk_usage(filler, DISK_BLOCKS),
+        "read the filler's blocks",
+    )?;
+    // Nothing is left to guarantee.
+    refused(
+        domain::disk(filler, DISK_BLOCKS, 1, 0),
+        TASK_OVERCOMMIT,
+        "a guarantee was given from a full volume",
+    )?;
+    // The victim's subdomain writes within the victim's guarantee.
+    run_task(below, "claimer")?;
+    let (claimed, _) = expect(
+        domain::disk_usage(below, DISK_BLOCKS),
+        "read the victim's blocks",
+    )?;
+    if claimed < VICTIM_BLOCKS {
+        return Err("the victim did not get its guarantee");
+    }
+    writeln!(
+        Console,
+        "Disk quotas: the capped tenant held {CAPPED_BLOCKS} blocks and {CAPPED_RECORDS} records, the filler took {filled} blocks, and the victim then wrote {claimed}; 8 settings refused."
+    )
+    .map_err(|_| "console")
+}
+
+fn run_task(slot: u64, role: &str) -> Result<(), &'static str> {
+    let task = expect(domain::spawn(slot, role), "spawn a disk task")?;
+    if expect(domain::wait(task), "wait for a disk task")? != TASK_EXITED {
+        return Err("a disk task failed");
+    }
+    Ok(())
+}
+
+/// Append blocks of `byte` to `path` until a write fails, and return the
+/// whole blocks written and the error.
+fn fill(path: &str, byte: u8, most: u64) -> Result<(u64, vfs::Error), &'static str> {
+    vfs_expect(vfs::create_file(path), "create a file to fill")?;
+    let mut file = vfs_expect(Handle::open(path, vfs::WRITE), "open a file to fill")?;
+    let chunk = [byte; vfs::MAX_WRITE];
+    let mut blocks = 0;
+    loop {
+        if blocks == most {
+            return Err("a fill did not stop");
+        }
+        for _ in 0..BLOCK / vfs::MAX_WRITE {
+            // Each write copies its block, so the volume may fill inside
+            // one; a quota stops a write that would add a block.
+            if let Err(error) = file.write(&chunk) {
+                return Ok((blocks, error));
+            }
+        }
+        blocks += 1;
+    }
+}
+
+/// The capped tenant stops at its block limit and its record limit.
+fn capped() -> Result<(), &'static str> {
+    let (blocks, error) = fill("/data/big", 1, 1000)?;
+    if (blocks, error) != (CAPPED_BLOCKS, vfs::Error::OverQuota) {
+        return Err("the capped tenant passed its block limit");
+    }
+    // Its directory and the file are two records; two more fit.
+    for name in ["/data/r1", "/data/r2"] {
+        vfs_expect(vfs::create_file(name), "create a record within the limit")?;
+    }
+    vfs_refused(
+        vfs::create_file("/data/r3"),
+        vfs::Error::OverQuota,
+        "the capped tenant passed its record limit",
+    )?;
+    writeln!(
+        Console,
+        "Disk capped: stopped at {blocks} blocks and 4 records."
+    )
+    .map_err(|_| "console")
+}
+
+/// The filler takes every block it may.
+fn filler() -> Result<(), &'static str> {
+    let (blocks, error) = fill("/data/big", 2, 100_000)?;
+    if error != vfs::Error::Full {
+        return Err("the filler stopped for another reason");
+    }
+    writeln!(Console, "Disk filler: took {blocks} blocks.").map_err(|_| "console")
+}
+
+/// The victim's subdomain writes its tenant's whole guarantee.
+fn claimer() -> Result<(), &'static str> {
+    vfs_expect(vfs::create_file("/data/claim"), "create the victim's file")?;
+    let mut file = vfs_expect(
+        Handle::open("/data/claim", vfs::WRITE),
+        "open the victim's file",
+    )?;
+    let chunk = [3; vfs::MAX_WRITE];
+    for _ in 0..VICTIM_BLOCKS as usize * BLOCK / vfs::MAX_WRITE {
+        vfs_expect(
+            file.write(&chunk),
+            "the victim could not write its guarantee",
+        )?;
+    }
+    writeln!(
+        Console,
+        "Disk victim: wrote {VICTIM_BLOCKS} guaranteed blocks."
+    )
+    .map_err(|_| "console")
 }

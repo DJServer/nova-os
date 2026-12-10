@@ -23,6 +23,8 @@ pub enum Error {
     TooLong,
     CrossMount,
     Busy,
+    /// The owner's disk quota is used up (ADR 0129).
+    OverQuota,
     Unexpected(u64),
 }
 
@@ -169,6 +171,7 @@ fn invoke(operation: u64, address: u64, length: usize, value: u64) -> Result<u64
         TASK_FILE_TOO_LONG => Err(Error::TooLong),
         TASK_VFS_CROSS_MOUNT => Err(Error::CrossMount),
         TASK_BUSY => Err(Error::Busy),
+        TASK_OVER_LIMIT => Err(Error::OverQuota),
         status => Err(Error::Unexpected(status)),
     }
 }

@@ -95,6 +95,9 @@ pub fn error(error: v2::Error) -> Error {
         v2::Error::Full => Error::Full,
         v2::Error::TooLong | v2::Error::TooLarge => Error::TooLong,
         v2::Error::BufferTooSmall => Error::BufferTooSmall,
+        v2::Error::OverQuota => Error::OverQuota,
+        v2::Error::Overcommit => Error::Overcommit,
+        v2::Error::OldRevision => Error::OldRevision,
     }
 }
 
@@ -260,6 +263,30 @@ impl<'b, D: BlockDevice> DataVolume<'b, D> {
         match self {
             Self::V1(volume) => volume.remove(id),
             Self::V2(volume) => volume.remove(id).map_err(error),
+        }
+    }
+
+    /// The quota record of `owner`. Version 1 keeps none.
+    pub fn quota(&mut self, owner: u64) -> Result<v2::Quota, Error> {
+        match self {
+            Self::V1(_) => Err(Error::Invalid),
+            Self::V2(volume) => volume.quota(owner).map_err(error),
+        }
+    }
+
+    /// Set `owner`'s data block guarantee and limit (ADR 0129).
+    pub fn set_quota(&mut self, owner: u64, guarantee: u64, limit: u64) -> Result<(), Error> {
+        match self {
+            Self::V1(_) => Err(Error::Invalid),
+            Self::V2(volume) => volume.set_quota(owner, guarantee, limit).map_err(error),
+        }
+    }
+
+    /// Set the most records `owner` may hold (ADR 0129).
+    pub fn set_record_limit(&mut self, owner: u64, limit: u64) -> Result<(), Error> {
+        match self {
+            Self::V1(_) => Err(Error::Invalid),
+            Self::V2(volume) => volume.set_record_limit(owner, limit).map_err(error),
         }
     }
 
