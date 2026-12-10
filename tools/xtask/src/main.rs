@@ -285,6 +285,25 @@ fn qemu_with_display(img: &Path, ram: u32, display: &str) -> Result<Command> {
 }
 
 fn qemu_with_cpus(img: &Path, ram: u32, display: &str, cpus: u32) -> Result<Command> {
+    qemu_with_smp(img, ram, display, &cpus.to_string())
+}
+
+/// A guest with `cpus` CPUs in cores of `threads` hardware threads each.
+fn qemu_with_threads(
+    img: &Path,
+    ram: u32,
+    display: &str,
+    cpus: u32,
+    threads: u32,
+) -> Result<Command> {
+    let smp = format!(
+        "{cpus},sockets=1,cores={},threads={threads}",
+        cpus / threads
+    );
+    qemu_with_smp(img, ram, display, &smp)
+}
+
+fn qemu_with_smp(img: &Path, ram: u32, display: &str, smp: &str) -> Result<Command> {
     let (code, template) = firmware()?;
     let vars = Path::new(OUTPUT).join("vars.fd");
     fs::copy(template, &vars)?;
@@ -295,7 +314,7 @@ fn qemu_with_cpus(img: &Path, ram: u32, display: &str, cpus: u32) -> Result<Comm
         "-m",
         &ram.to_string(),
         "-smp",
-        &cpus.to_string(),
+        smp,
         "-display",
         display,
         "-monitor",

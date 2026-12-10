@@ -64,6 +64,12 @@ pub(crate) fn enable() {
     AVAILABLE.store(true, Ordering::Relaxed);
 }
 
+/// The CPU slot of the observer running now, if one claimed the request.
+#[cfg(feature = "serial-console")]
+pub(crate) fn cpu() -> Option<usize> {
+    STATE.load(Ordering::Acquire).checked_sub(RUNNING)
+}
+
 /// Ask an idle AP to observe the program that the BSP just published.
 pub(crate) fn start() {
     if !AVAILABLE.load(Ordering::Relaxed) {

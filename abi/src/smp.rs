@@ -203,6 +203,70 @@ impl CpuMask {
     }
 }
 
+impl CpuMask {
+    /// The members of `self` that are also in `other`.
+    pub fn and(&self, other: &Self) -> Self {
+        let mut mask = *self;
+        for (word, other) in mask.0.iter_mut().zip(other.0) {
+            *word &= other;
+        }
+        mask
+    }
+
+    /// The members of `self` that are not in `other`.
+    pub fn without(&self, other: &Self) -> Self {
+        let mut mask = *self;
+        for (word, other) in mask.0.iter_mut().zip(other.0) {
+            *word &= !other;
+        }
+        mask
+    }
+}
+
+/// Choose `cores` whole cores for an exclusive CPU set (ADR 0125). CPU slot
+/// `i` has APIC ID `apic_ids[i]`, or is absent, and CPUs whose APIC IDs
+/// agree above the low `smt_shift` bits are hardware threads of one core.
+/// A core qualifies when every present thread of it is `eligible`. Return
+/// every thread of the qualifying cores with the lowest slots, or `None`
+/// if fewer than `cores` qualify.
+pub fn choose_cores(
+    apic_ids: &[Option<u32>],
+    eligible: &CpuMask,
+    smt_shift: u32,
+    cores: usize,
+) -> Option<CpuMask> {
+    let core_of = |apic: u32| apic.checked_shr(smt_shift).unwrap_or(0);
+    let mut chosen = CpuMask::EMPTY;
+    let mut found = 0;
+    for (cpu, apic) in apic_ids.iter().enumerate().take(MAX_CPUS) {
+        if found == cores {
+            break;
+        }
+        let Some(apic) = *apic else { continue };
+        if chosen.contains(cpu) || !eligible.contains(cpu) {
+            continue;
+        }
+        let core = core_of(apic);
+        let threads = || {
+            apic_ids
+                .iter()
+                .enumerate()
+                .take(MAX_CPUS)
+                .filter(move |(_, other)| other.is_some_and(|other| core_of(other) == core))
+                .map(|(thread, _)| thread)
+        };
+        // A core seen earlier was refused at its lowest thread.
+        if threads().next() != Some(cpu) || !threads().all(|thread| eligible.contains(thread)) {
+            continue;
+        }
+        for thread in threads() {
+            chosen.insert(thread);
+        }
+        found += 1;
+    }
+    (found == cores && cores != 0).then_some(chosen)
+}
+
 impl core::ops::BitOr for CpuMask {
     type Output = Self;
 

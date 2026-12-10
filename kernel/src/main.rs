@@ -5,6 +5,7 @@ mod ap;
 #[cfg(feature = "serial-console")]
 mod console;
 mod cpu;
+mod cpusets;
 mod cputime;
 mod display;
 mod ipc;

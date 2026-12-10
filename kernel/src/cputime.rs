@@ -159,6 +159,7 @@ pub fn begin_program() {
     add_domain(nova_abi::domains::ROOT, None);
     add_domain(nova_abi::domains::SYSTEM, Some(nova_abi::domains::ROOT));
     set_guarantee(nova_abi::domains::SYSTEM, SYSTEM_CPU_US);
+    crate::cpusets::begin_program();
 }
 
 /// Cycles in `us` microseconds, at least one, or `u64::MAX` for `None`.
@@ -207,6 +208,14 @@ fn path(domain: u16) -> ([u16; nova_abi::domains::MAX_DEPTH as usize + 1], usize
     }
     path[..length].reverse();
     (path, length)
+}
+
+/// The domain below the root on domain `domain`'s path, or [`NO_DOMAIN`]
+/// for the root and for tasks without a domain: the tenant that may hold
+/// an exclusive CPU set for it (ADR 0125).
+pub fn tenant_of(domain: u16) -> u16 {
+    let (path, length) = path(domain);
+    if length == 0 { NO_DOMAIN } else { path[0] }
 }
 
 /// The cycles domain `index`'s subtree used this period beyond its
@@ -400,4 +409,6 @@ pub unsafe fn report(serial: &mut Serial, domains: Option<u64>) {
         PROMOTIONS.load(Ordering::Relaxed),
     )
     .unwrap();
+    #[cfg(feature = "serial-console")]
+    crate::cpusets::report(serial);
 }

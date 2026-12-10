@@ -128,6 +128,7 @@ pub(crate) fn enable() {
     // SAFETY: The BSP runs this in ring zero with interrupts masked, after
     // installing its wake and spurious gates with its descriptor tables.
     unsafe { super::this_apic().enable_bsp_receiver() };
+    crate::cpusets::record_bsp();
     ENABLED.store(true, Ordering::Relaxed);
 }
 
@@ -183,6 +184,12 @@ pub(crate) fn take_idle() -> Option<usize> {
 /// The APs announced idle now.
 pub(crate) fn idle_cpus() -> CpuMask {
     super::queue_probe::IDLE.cpus()
+}
+
+/// The APs that started a lent slice in the current program.
+#[cfg(feature = "serial-console")]
+pub(crate) fn slice_cpus() -> CpuMask {
+    CPUS.load(Ordering::Relaxed)
 }
 
 /// Count a task queued on an AP's run queue.
@@ -433,6 +440,8 @@ pub(super) unsafe fn start(cpu: usize, kernel_root: u64, lapic: &lapic::LocalApi
         give_up(loan);
         return true;
     }
+    // The AP's own check of the exclusive CPU sets (ADR 0125).
+    crate::cpusets::note_run(cpu, space.cpu_domain());
     if !space.pin_on(cpu) {
         assert!(space.release_execution(cpu));
         give_up(loan);
@@ -675,6 +684,9 @@ pub(super) unsafe fn depart(cpu: usize) -> bool {
     let loan = &LOANS[cpu];
     // SAFETY: This AP owns the running record and the space stays live.
     let space = unsafe { &*loan.space.get().read() };
+    // The slice ran to here: a task that this CPU stopped allowing while
+    // the slice ran is counted as well (ADR 0125).
+    crate::cpusets::note_end(cpu, space.cpu_domain());
     // SAFETY: The caller switched roots and flushed the task's translations.
     if !unsafe { space.unpin_after_switch(cpu) } || !space.release_execution(cpu) {
         return false;

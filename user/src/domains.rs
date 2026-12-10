@@ -697,7 +697,8 @@ fn cpu() -> Result<(), &'static str> {
     if 4 * used < 3 * periods.saturating_sub(1) * guarantee * 1000 {
         return Err("the victim did not get its CPU guarantee");
     }
-    weights(cpus)
+    weights(cpus)?;
+    sets(cpus)
 }
 
 /// The CPU weights of the light and the heavy tenant in the CPU scenario.
@@ -773,6 +774,105 @@ fn weights(cpus: u64) -> Result<(), &'static str> {
         elapsed / 1000,
     );
     // The harness checks the shares, which depend on the CPUs.
+    Ok(())
+}
+
+/// The hardware threads per core that the CPU set scenario assumes: the
+/// harness starts its guests with two.
+const THREADS_PER_CORE: u64 = 2;
+/// The spinning tenant's CPU time, in nanoseconds, before the set is
+/// given, so that its tasks run on every AP first.
+const CROWD_WARMUP_NS: u64 = 50_000_000;
+
+/// Let a crowd tenant spin eight tasks per CPU, then dedicate a quarter of
+/// the cores to an owner tenant, which runs one task of fixed work per core
+/// in a subdomain, half the set's threads, so that the rest of the set
+/// idles beside the crowd. The kernel counts every task start on an AP by
+/// whether the CPU allowed it, and the harness checks the counts and the
+/// set's threads (ADR 0125). With one CPU no core can be dedicated.
+fn sets(cpus: u64) -> Result<(), &'static str> {
+    let cores = cpus / 4;
+    let (crowd, _) = expect(domain::create(ROOT), "create the crowd tenant")?;
+    let (owner, _) = expect(domain::create(ROOT), "create the owner tenant")?;
+    if cores == 0 {
+        refused(
+            domain::cpu_set(owner, 1),
+            TASK_BUSY,
+            "a core was dedicated beside the BSP alone",
+        )?;
+        if expect(domain::destroy(owner), "destroy the owner tenant")? != (0, 1)
+            || expect(domain::destroy(crowd), "destroy the crowd tenant")? != (0, 1)
+        {
+            return Err("the set tenants were not torn down");
+        }
+        let _ = writeln!(Console, "CPU: no core can be dedicated on {cpus} CPUs.");
+        return Ok(());
+    }
+    refused(
+        domain::cpu_set(owner, cores),
+        TASK_OVERCOMMIT,
+        "a set beyond the tenant's guarantee was accepted",
+    )?;
+    let threads = THREADS_PER_CORE * cores;
+    expect(
+        domain::configure_cpu(owner, threads * CPU_PERIOD_US, cpus * CPU_PERIOD_US),
+        "guarantee the owner its set",
+    )?;
+    let spinners = (SPINNERS_PER_CPU * cpus).min(MAX_SPINNERS as u64);
+    let mut ids = [0; MAX_SPINNERS];
+    for id in &mut ids[..spinners as usize] {
+        *id = expect(domain::spawn(crowd, "churn"), "spawn a crowd spinning task")?;
+    }
+    while expect(domain::time(crowd), "read the crowd's time")?.total < CROWD_WARMUP_NS {
+        domain::yield_now();
+    }
+    // The set is given while the crowd runs on every AP.
+    if expect(domain::cpu_set(owner, cores), "dedicate the owner's cores")? != threads {
+        return Err("the set does not hold every thread of its cores");
+    }
+    refused(
+        domain::cpu_set(owner, cores),
+        TASK_BAD_ARGUMENT,
+        "a second set was given",
+    )?;
+    let (below, _) = expect(domain::create(owner), "create the owner subdomain")?;
+    let crowd_before = expect(domain::time(crowd), "read the crowd's time")?.total;
+    let start = expect(domain::clock(), "read the clock")?;
+    let mut tasks = [0; MAX_SPINNERS / 2];
+    for task in &mut tasks[..cores as usize] {
+        *task = expect(domain::spawn(below, "work"), "spawn an owner task")?;
+    }
+    for &task in &tasks[..cores as usize] {
+        if expect(domain::wait(task), "wait for an owner task")? != TASK_EXITED {
+            return Err("an owner task failed");
+        }
+    }
+    let elapsed = expect(domain::clock(), "read the clock")? - start;
+    let crowd_used = expect(domain::time(crowd), "read the crowd's time")?.total - crowd_before;
+    let owner_used = expect(domain::time(owner), "read the owner's time")?.total;
+    if expect(domain::cpu_set(owner, 0), "release the owner's cores")? != 0 {
+        return Err("a released set kept CPUs");
+    }
+    if expect(domain::cpu_set(owner, cores), "dedicate the cores again")? != threads {
+        return Err("released cores could not be dedicated again");
+    }
+    if expect(domain::destroy(owner), "destroy the owner tenant")? != (0, 2)
+        || expect(domain::destroy(crowd), "destroy the crowd tenant")? != (spinners, 1)
+    {
+        return Err("the set tenants were not torn down");
+    }
+    for &id in &ids[..spinners as usize] {
+        if expect(domain::wait(id), "collect a crowd spinning task")? != TASK_CANCELLED {
+            return Err("a crowd spinning task was not cancelled");
+        }
+    }
+    let _ = writeln!(
+        Console,
+        "CPU: a tenant with {threads} dedicated CPUs used {} us of CPU time with {cores} tasks in {} us beside {spinners} spinning tasks, which used {} us.",
+        owner_used / 1000,
+        elapsed / 1000,
+        crowd_used / 1000,
+    );
     Ok(())
 }
 
