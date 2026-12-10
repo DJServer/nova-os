@@ -16,6 +16,8 @@ Use the [Window SDK guide](../WINDOW-SDK.md) to build and stage the example. [SD
 - The example built with `cargo build --release --locked --offline` in a standalone directory. The package inspector reported `sdk-window` 1.0.0 with a 21,112-byte executable. The tested `.npkg` SHA-256 was `3459cba3c1126e8e7236aae218f73867db3f695eba80497a1ebb968d93b3e470`.
 - All 25 package, surface and desktop Apps host tests passed. Clippy passed with warnings treated as errors for `xtask`, `nova-abi`, `nova-tests` and the standalone release example.
 - The regular console image rejected the ABI 2 copy, installed the tested `.npkg`, launched its window from Apps and rendered all three expected counter values. Closing the window collected the child, and QEMU exited with status 0 after guest shutdown.
+- `cargo xtask test-desktop` passed all nine QEMU runs. The eight probe guests returned their expected debug-exit status 59, and the regular console guest passed the SDK scenario with a freshly generated example and exited with status 0.
+- `cargo xtask image` built `target/genesis/novaos.img` (16 MiB).
 
 ## Reproduce
 
