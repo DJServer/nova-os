@@ -11,6 +11,7 @@ use std::{
 
 use nova_abi::{
     desktop::{self, App, Control, Desktop, Rect},
+    desktop_settings::{self, Theme},
     file_browser::{self, Action, PADDING, ROW_HEIGHT},
     glyphs::glyph,
     storage::data::{Kind, Volume},
@@ -244,7 +245,8 @@ pub fn test(disk: &Path) -> Result<()> {
             ),
         ],
     )?;
-    test_files(disk)
+    test_files(disk)?;
+    test_settings(disk)
 }
 
 fn parse_layout(trace: &str) -> Result<Layout> {
@@ -958,12 +960,6 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
     model.enable_notes();
     model.enable_terminal();
     model.enable_files();
-    let center = |rect: Rect| {
-        (
-            (rect.x + rect.width / 2) as i64,
-            (rect.y + rect.height / 2) as i64,
-        )
-    };
     let button = center(model.launcher_button());
     let mut cursor = layout.cursor;
     let third = model.window(2).frame;
@@ -1777,6 +1773,161 @@ fn test_files_reboot(disk: &Path, backing: &Path) -> Result<()> {
         "Desktop Files: create, rename, collision, preview and persistence verified after reboot."
     );
     Ok(())
+}
+
+pub fn test_settings(disk: &Path) -> Result<()> {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let backing = disk.with_extension(format!("desktop-settings-{nonce}.img"));
+    let _scratch = Scratch::new(&backing);
+    vfs_disk::create(&backing, vfs_disk::Format::Raw)?;
+
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = Guest::start_configured(command, disk, "desktop-settings", true)?;
+    let layout = open_settings_session(&mut guest, "Default (default in use)")?;
+    let (model, mut cursor) = settings_scene(&layout)?;
+    let initial = disk.with_extension("desktop-settings-default.ppm");
+    capture(&mut guest, &initial)?;
+    check_appearance(&initial, &layout, DESK, ACCENT)?;
+    open_settings(&mut guest, &model, &mut cursor)?;
+    click_at(
+        &mut guest,
+        &mut cursor,
+        center(model.theme_choice(Theme::Contrast)),
+    )?;
+    wait_for(
+        &mut guest,
+        "Desktop: appearance Contrast (saved to disk)\r\n",
+    )?;
+    move_to(&mut guest, &mut cursor, (20, 20))?;
+    let changed = disk.with_extension("desktop-settings-contrast.ppm");
+    capture(&mut guest, &changed)?;
+    check_appearance(&changed, &layout, [0, 0, 0], [0xff, 0xe8, 0x52])?;
+    check_settings_status(&changed, &model, layout.title / 12, b"SAVED TO DISK")?;
+    finish_settings(&mut guest)?;
+
+    let mut command = qemu(disk, 128)?;
+    storage::attach_vfs(&mut command, &backing)?;
+    let mut guest = Guest::start_configured(command, disk, "desktop-settings-reboot", true)?;
+    let layout = open_settings_session(&mut guest, "Contrast (saved to disk)")?;
+    let restored = disk.with_extension("desktop-settings-reboot.ppm");
+    capture(&mut guest, &restored)?;
+    check_appearance(&restored, &layout, [0, 0, 0], [0xff, 0xe8, 0x52])?;
+    let (model, mut cursor) = settings_scene(&layout)?;
+    open_settings(&mut guest, &model, &mut cursor)?;
+    guest.keys(&["1"])?;
+    wait_for(
+        &mut guest,
+        "Desktop: appearance Default (saved to disk)\r\n",
+    )?;
+    finish_settings(&mut guest)?;
+
+    let mut volume = vfs_disk::open(&backing)?;
+    if desktop_settings::load(&mut volume) != Ok(Theme::Default) {
+        return Err(
+            "the keyboard-selected default theme was not saved to the backing volume".into(),
+        );
+    }
+
+    let command = qemu(disk, 128)?;
+    let mut guest = Guest::start_configured(command, disk, "desktop-settings-session", true)?;
+    let layout = open_settings_session(&mut guest, "Default (default in use)")?;
+    let (model, mut cursor) = settings_scene(&layout)?;
+    open_settings(&mut guest, &model, &mut cursor)?;
+    guest.keys(&["2"])?;
+    wait_for(
+        &mut guest,
+        "Desktop: appearance Contrast (session only)\r\n",
+    )?;
+    move_to(&mut guest, &mut cursor, (20, 20))?;
+    let session = disk.with_extension("desktop-settings-session.ppm");
+    capture(&mut guest, &session)?;
+    check_appearance(&session, &layout, [0, 0, 0], [0xff, 0xe8, 0x52])?;
+    check_settings_status(&session, &model, layout.title / 12, b"SESSION ONLY")?;
+    finish_settings(&mut guest)?;
+    println!(
+        "Desktop Settings: contrast, client denial, reboot persistence and diskless fallback verified."
+    );
+    Ok(())
+}
+
+fn open_settings_session(guest: &mut Guest, appearance: &str) -> Result<Layout> {
+    guest.prompt(1)?;
+    type_line(guest, "run desktop")?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 1)?;
+    wait_for(guest, &format!("Desktop: appearance {appearance}\r\n"))?;
+    wait_for(guest, "Desktop client: theme load and save denied.\r\n")?;
+    wait_for(guest, "Desktop: window 2 frame 1\r\n")?;
+    parse_layout(&trace)
+}
+
+fn settings_scene(layout: &Layout) -> Result<(Desktop, (i64, i64))> {
+    let model = Desktop::new(desktop::geometry(
+        layout.screen.0 as usize,
+        layout.screen.1 as usize,
+        (layout.title / 12) as usize,
+    ))
+    .ok_or("invalid desktop geometry for Settings")?;
+    Ok((model, layout.cursor))
+}
+
+fn center(rect: Rect) -> (i64, i64) {
+    (
+        (rect.x + rect.width / 2) as i64,
+        (rect.y + rect.height / 2) as i64,
+    )
+}
+
+fn open_settings(guest: &mut Guest, model: &Desktop, cursor: &mut (i64, i64)) -> Result<()> {
+    click_at(guest, cursor, center(model.settings_button()))?;
+    wait_for(guest, "Desktop: settings opened\r\n")
+}
+
+fn finish_settings(guest: &mut Guest) -> Result<()> {
+    guest.keys(&["esc"])?;
+    wait_for(guest, "Desktop: settings dismissed\r\n")?;
+    guest.keys(&["esc"])?;
+    guest.prompt(2)?;
+    type_line(guest, "halt")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
+fn check_appearance(
+    image: &Path,
+    layout: &Layout,
+    background: [u8; 3],
+    focused: [u8; 3],
+) -> Result<()> {
+    check(
+        image,
+        &[
+            ((2, 2), background, "the desktop background"),
+            (
+                (
+                    layout.second.0 + layout.size.0 / 2,
+                    layout.second.1 + layout.title / 2,
+                ),
+                focused,
+                "the focused window title",
+            ),
+        ],
+    )
+}
+
+fn check_settings_status(image: &Path, model: &Desktop, scale: i64, status: &[u8]) -> Result<()> {
+    let row = model.theme_choice(Theme::Contrast);
+    check_gui_text(
+        image,
+        (
+            row.x as i64 + 3 * scale,
+            (row.y + row.height) as i64 + (row.height as i64 - 7 * scale) / 2,
+        ),
+        scale,
+        status,
+        [0xff; 3],
+        BORDER,
+    )
 }
 
 fn click_at(guest: &mut Guest, cursor: &mut (i64, i64), target: (i64, i64)) -> Result<()> {

@@ -33,8 +33,8 @@ use alloc::vec::Vec;
 use core::{fmt::Write, sync::atomic::AtomicU32};
 use nova_abi::{
     desktop::{
-        self, App, Content, Desktop, Event, Rect, SurfaceGrab, Target, Visibility, WINDOWS,
-        WindowAction,
+        self, App, Content, Desktop, Event, Rect, SurfaceGrab, Target, ThemeStatus, Update,
+        Visibility, WINDOWS, WindowAction,
     },
     display::{ESCAPE, InputEvent},
     keyboard::NavigationKey,
@@ -230,6 +230,9 @@ fn initialize(session: &mut Vec<Session>) -> Option<&mut Session> {
         let _ = writeln!(Console, "Display too small.");
         return None;
     };
+    if let Ok(theme) = display::load_theme() {
+        model.set_theme(theme, ThemeStatus::Saved);
+    }
     let mut band = Vec::new();
     if session.try_reserve_exact(1).is_err() || band.try_reserve_exact(BAND_PIXELS).is_err() {
         let _ = writeln!(Console, "Desktop memory unavailable.");
@@ -274,6 +277,7 @@ fn run_server(session: &mut Session) -> u64 {
         damaged: 0,
     };
     painter.draw(model, clients, Rect::new(0, 0, width, height));
+    report_theme(model);
     let (x, y) = model.cursor();
     let (first, second) = (model.window(0).frame, model.window(1).frame);
     let _ = writeln!(
@@ -303,10 +307,28 @@ fn run_server(session: &mut Session) -> u64 {
                 previous = model.focus();
                 (model.dismiss_launcher(), false)
             }
+            Some(InputEvent::Key(ESCAPE)) if model.settings_open() => {
+                previous = model.focus();
+                (model.dismiss_settings(), false)
+            }
             Some(InputEvent::Key(ESCAPE)) => break,
             Some(InputEvent::Key(_) | InputEvent::Navigation(_)) if model.launcher_open() => {
                 continue;
             }
+            Some(InputEvent::Key(byte)) if model.settings_open() => {
+                let Some(theme) = model.settings_key(byte) else {
+                    continue;
+                };
+                previous = model.focus();
+                (
+                    Update {
+                        event: Some(Event::ChooseTheme(theme)),
+                        ..Update::default()
+                    },
+                    false,
+                )
+            }
+            Some(InputEvent::Navigation(_)) if model.settings_open() => continue,
             // Test images fault the server on a grave accent (ADR 0090).
             #[cfg(feature = "desktop-fault-probe")]
             Some(InputEvent::Key(b'`')) => {
@@ -377,6 +399,16 @@ fn run_server(session: &mut Session) -> u64 {
         };
         damage = damage.union(update.damage);
         let mut event = update.event;
+        if let Some(Event::ChooseTheme(theme)) = event {
+            let saved = (theme == model.theme() && model.theme_status() == ThemeStatus::Saved)
+                || display::save_theme(theme).is_ok();
+            let status = if saved {
+                ThemeStatus::Saved
+            } else {
+                ThemeStatus::SessionOnly
+            };
+            damage = damage.union(model.set_theme(theme, status));
+        }
         if let Some(clients) = clients.as_mut()
             && let Some(Event::Window { window, action }) = event
         {
@@ -764,6 +796,11 @@ fn report(model: &Desktop, event: Event) {
             let state = if open { "opened" } else { "dismissed" };
             writeln!(Console, "Desktop: launcher {state}")
         }
+        Event::Settings { open } => {
+            let state = if open { "opened" } else { "dismissed" };
+            writeln!(Console, "Desktop: settings {state}")
+        }
+        Event::ChooseTheme(_) => return report_theme(model),
         Event::Window { window, action } => {
             writeln!(Console, "Desktop: window {} {}", window + 1, action.label())
         }
@@ -789,6 +826,19 @@ fn report(model: &Desktop, event: Event) {
     };
 }
 
+fn report_theme(model: &Desktop) {
+    let status = match model.theme_status() {
+        ThemeStatus::Default => "default in use",
+        ThemeStatus::Saved => "saved to disk",
+        ThemeStatus::SessionOnly => "session only",
+    };
+    let _ = writeln!(
+        Console,
+        "Desktop: appearance {} ({status})",
+        model.theme().label()
+    );
+}
+
 /// Client colors: background and text.
 const CLIENT_COLORS: [(u32, u32); WINDOWS] = [
     (0x30_50_a0, 0xff_ff_ff),
@@ -807,6 +857,10 @@ fn client(number: &str) -> u64 {
         "3" => 2,
         _ => return 2,
     };
+    #[cfg(feature = "desktop-fault-probe")]
+    if index == 0 && !theme_access_denied() {
+        return 1;
+    }
     window::run(&mut TestClient {
         index,
         text: [0; CLIENT_TEXT],
@@ -816,6 +870,20 @@ fn client(number: &str) -> u64 {
         trail: Trail::new(),
         release: None,
     })
+}
+
+#[cfg(feature = "desktop-fault-probe")]
+#[inline(never)]
+fn theme_access_denied() -> bool {
+    use nova_abi::desktop_settings::Theme;
+
+    if display::load_theme() != Err(TASK_DENIED)
+        || display::save_theme(Theme::Contrast) != Err(TASK_DENIED)
+    {
+        return false;
+    }
+    let _ = writeln!(Console, "Desktop client: theme load and save denied.");
+    true
 }
 
 /// What a test client shows.

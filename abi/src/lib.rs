@@ -6,6 +6,7 @@ pub mod acpi;
 pub mod args;
 pub mod buffers;
 pub mod desktop;
+pub mod desktop_settings;
 pub mod display;
 pub mod domains;
 pub mod elf;

@@ -3,6 +3,7 @@
 
 use core::arch::asm;
 use nova_abi::{
+    desktop_settings::Theme,
     display::InputEvent,
     framebuffer::Layout,
     paint::{Band, Canvas},
@@ -211,6 +212,26 @@ pub fn spawn_terminal() -> Result<u64, u64> {
 /// Start the Files client with scoped VFS metadata access.
 pub fn spawn_files() -> Result<u64, u64> {
     reply(control(user::TASK_DESKTOP_SPAWN_FILES, 0, 0, 0))
+}
+
+pub fn load_theme() -> Result<Theme, u64> {
+    let code = reply(control(
+        user::TASK_DESKTOP_THEME,
+        user::DESKTOP_THEME_LOAD,
+        0,
+        0,
+    ))?;
+    Theme::from_code(code).ok_or(user::TASK_BAD_ARGUMENT)
+}
+
+pub fn save_theme(theme: Theme) -> Result<(), u64> {
+    reply(control(
+        user::TASK_DESKTOP_THEME,
+        user::DESKTOP_THEME_SAVE,
+        theme as u64,
+        0,
+    ))
+    .map(|_| ())
 }
 
 /// Return the RAM filesystem catalog index of the executable `name`. Catalog

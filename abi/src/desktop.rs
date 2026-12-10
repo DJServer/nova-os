@@ -10,6 +10,7 @@
 use core::sync::atomic::AtomicU32;
 
 use crate::{
+    desktop_settings::Theme,
     paint::{Canvas, Clip, draw_text},
     pointer::{LEFT, Packet},
     surface::{self, Extent, Frame, Image, PAYLOAD_WORDS},
@@ -199,6 +200,10 @@ pub enum Target {
     Launcher,
     Launch(App),
     DismissLauncher,
+    Settings,
+    SettingsPanel,
+    ChooseTheme(Theme),
+    DismissSettings,
 }
 
 /// What a pointer packet did, for diagnostics.
@@ -223,6 +228,10 @@ pub enum Event {
     Launcher {
         open: bool,
     },
+    Settings {
+        open: bool,
+    },
+    ChooseTheme(Theme),
     Window {
         window: usize,
         action: WindowAction,
@@ -236,6 +245,14 @@ pub struct Update {
     pub event: Option<Event>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ThemeStatus {
+    #[default]
+    Default,
+    Saved,
+    SessionOnly,
+}
+
 pub struct Desktop {
     geometry: Geometry,
     cursor: (usize, usize),
@@ -244,6 +261,9 @@ pub struct Desktop {
     terminal_available: bool,
     files_available: bool,
     launcher_open: bool,
+    settings_open: bool,
+    theme: Theme,
+    theme_status: ThemeStatus,
     /// Window indices from back to front. The front window has focus.
     order: [usize; WINDOWS],
     drag: Option<Drag>,
@@ -283,6 +303,9 @@ impl Desktop {
             terminal_available: false,
             files_available: false,
             launcher_open: false,
+            settings_open: false,
+            theme: Theme::default(),
+            theme_status: ThemeStatus::default(),
             order: core::array::from_fn(|index| index),
             drag: None,
             armed: None,
@@ -461,6 +484,90 @@ impl Desktop {
         }
     }
 
+    pub fn settings_button(&self) -> Rect {
+        let bar = self.taskbar();
+        let gap = bar.height / 6;
+        let width = (bar.height * 5).min(bar.width / 4);
+        Rect::new(
+            bar.width - width - gap,
+            bar.y + gap,
+            width,
+            bar.height - 2 * gap,
+        )
+    }
+
+    pub fn settings_open(&self) -> bool {
+        self.settings_open
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    pub fn theme_status(&self) -> ThemeStatus {
+        self.theme_status
+    }
+
+    /// Changing the theme can affect any visible compositor pixel.
+    pub fn set_theme(&mut self, theme: Theme, status: ThemeStatus) -> Rect {
+        let changed = self.theme != theme;
+        self.theme = theme;
+        self.theme_status = status;
+        if changed {
+            Rect::new(0, 0, self.geometry.width, self.geometry.height)
+        } else {
+            self.settings_bounds()
+        }
+    }
+
+    pub fn settings_key(&self, byte: u8) -> Option<Theme> {
+        if !self.settings_open {
+            return None;
+        }
+        match byte {
+            b'1' => Some(Theme::Default),
+            b'2' => Some(Theme::Contrast),
+            _ => None,
+        }
+    }
+
+    fn settings_bounds(&self) -> Rect {
+        let bar = self.taskbar();
+        let gap = bar.height / 6;
+        let width = (bar.width - 2 * gap).min(bar.height * 10);
+        let height = bar.height * 4 + 2 * gap;
+        Rect::new(bar.width - width - gap, bar.y - height, width, height)
+    }
+
+    pub fn theme_choice(&self, theme: Theme) -> Rect {
+        self.settings_row(1 + theme as usize)
+    }
+
+    fn settings_row(&self, row: usize) -> Rect {
+        let panel = self.settings_bounds();
+        let height = self.taskbar().height;
+        let gap = height / 6;
+        Rect::new(
+            panel.x + gap,
+            panel.y + gap + row * height,
+            panel.width - 2 * gap,
+            height,
+        )
+    }
+
+    pub fn dismiss_settings(&mut self) -> Update {
+        self.set_settings(false)
+    }
+
+    fn set_settings(&mut self, open: bool) -> Update {
+        self.settings_open = open;
+        self.armed = None;
+        Update {
+            damage: self.settings_bounds().union(self.settings_button()),
+            event: Some(Event::Settings { open }),
+        }
+    }
+
     fn has_task_button(&self, index: usize) -> bool {
         index < PINNED || !self.closed(index)
     }
@@ -470,7 +577,11 @@ impl Desktop {
         let gap = bar.height / 6;
         let launcher = self.launcher_button();
         let start = launcher.x + launcher.width + gap;
-        let width = ((bar.width - start - WINDOWS * gap) / WINDOWS).min(bar.height * 5);
+        let available = self
+            .settings_button()
+            .x
+            .saturating_sub(start + WINDOWS * gap);
+        let width = (available / WINDOWS).min(bar.height * 5);
         Rect::new(
             start + index * (width + gap),
             bar.y + gap,
@@ -524,11 +635,23 @@ impl Desktop {
         if self.launcher_button().contains(x, y) {
             return Target::Launcher;
         }
+        if self.settings_button().contains(x, y) {
+            return Target::Settings;
+        }
         if self.launcher_open {
             return self
                 .applications()
                 .find(|&app| self.launcher_item(app).contains(x, y))
                 .map_or(Target::DismissLauncher, Target::Launch);
+        }
+        if self.settings_open {
+            if !self.settings_bounds().contains(x, y) {
+                return Target::DismissSettings;
+            }
+            return Theme::ALL
+                .into_iter()
+                .find(|&theme| self.theme_choice(theme).contains(x, y))
+                .map_or(Target::SettingsPanel, Target::ChooseTheme);
         }
         if self.taskbar().contains(x, y) {
             return (0..WINDOWS)
@@ -604,6 +727,8 @@ impl Desktop {
                     Target::Taskbar(index) => damage = damage.union(self.task_button(index)),
                     Target::Launcher => damage = damage.union(self.launcher_button()),
                     Target::Launch(app) => damage = damage.union(self.launcher_item(app)),
+                    Target::Settings => damage = damage.union(self.settings_button()),
+                    Target::ChooseTheme(theme) => damage = damage.union(self.theme_choice(theme)),
                     _ => {}
                 }
             }
@@ -616,6 +741,9 @@ impl Desktop {
                     | Target::Launcher
                     | Target::Launch(_)
                     | Target::DismissLauncher
+                    | Target::Settings
+                    | Target::ChooseTheme(_)
+                    | Target::DismissSettings
             ) {
                 self.armed = Some(target);
             }
@@ -729,8 +857,28 @@ impl Desktop {
 
     fn click(&mut self, target: Target) -> Option<Update> {
         match target {
-            Target::Launcher => return Some(self.set_launcher(!self.launcher_open)),
+            Target::Launcher => {
+                let mut update = self.set_launcher(!self.launcher_open);
+                if self.settings_open {
+                    update.damage = update.damage.union(self.dismiss_settings().damage);
+                }
+                return Some(update);
+            }
             Target::DismissLauncher => return Some(self.dismiss_launcher()),
+            Target::Settings => {
+                let mut update = self.set_settings(!self.settings_open);
+                if self.launcher_open {
+                    update.damage = update.damage.union(self.dismiss_launcher().damage);
+                }
+                return Some(update);
+            }
+            Target::DismissSettings => return Some(self.dismiss_settings()),
+            Target::ChooseTheme(theme) => {
+                return Some(Update {
+                    damage: self.theme_choice(theme),
+                    event: Some(Event::ChooseTheme(theme)),
+                });
+            }
             _ => {}
         }
         let (index, action, damage) = match target {
@@ -865,6 +1013,17 @@ pub mod colors {
     pub const UNFOCUSED: u32 = 0xad_be_d2;
     pub const LABEL: u32 = 0x10_18_24;
     pub const CURSOR: u32 = 0xff_ff_ff;
+    pub const CONTRAST_DESK: u32 = 0;
+    pub const CONTRAST_FOCUSED: u32 = 0xff_e8_52;
+}
+
+fn title_color(theme: Theme, focused: bool) -> u32 {
+    match (theme, focused) {
+        (Theme::Default, true) => colors::FOCUSED,
+        (Theme::Default, false) => colors::UNFOCUSED,
+        (Theme::Contrast, true) => colors::CONTRAST_FOCUSED,
+        (Theme::Contrast, false) => 0xea_ea_ea,
+    }
 }
 
 /// Cursor rows, eight cells wide: `#` outline, `o` fill, `.` transparent.
@@ -1069,7 +1228,11 @@ pub fn render_with(
         return;
     }
     let mut canvas = Clip::new(canvas, area);
-    canvas.fill_rect(area.x, area.y, area.width, area.height, colors::DESK);
+    let backdrop = match desktop.theme() {
+        Theme::Default => colors::DESK,
+        Theme::Contrast => colors::CONTRAST_DESK,
+    };
+    canvas.fill_rect(area.x, area.y, area.width, area.height, backdrop);
     for index in desktop.order() {
         if desktop.visible(index) && !desktop.window(index).frame.intersect(area).is_empty() {
             render_window(&mut canvas, desktop, index, scale, surfaces[index], area);
@@ -1080,6 +1243,9 @@ pub fn render_with(
     }
     if desktop.launcher_open() && !desktop.launcher_bounds().intersect(area).is_empty() {
         render_launcher(&mut canvas, desktop, scale);
+    }
+    if desktop.settings_open() && !desktop.settings_bounds().intersect(area).is_empty() {
+        render_settings(&mut canvas, desktop, scale);
     }
     let (x, y) = desktop.cursor();
     for (row, cells) in CURSOR.iter().enumerate() {
@@ -1112,11 +1278,7 @@ fn render_window(
     let title = desktop.geometry().title;
     let border = scale;
     canvas.fill_rect(x, y, width, height, colors::BORDER);
-    let color = if desktop.focus() == Some(index) {
-        colors::FOCUSED
-    } else {
-        colors::UNFOCUSED
-    };
+    let color = title_color(desktop.theme(), desktop.focus() == Some(index));
     canvas.fill_rect(
         x + border,
         y + border,
@@ -1254,6 +1416,20 @@ fn render_taskbar(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
         fill,
     );
     draw_button_label(canvas, launcher, scale, colors::CURSOR, b"APPS");
+    let settings = desktop.settings_button();
+    let fill = match (desktop.settings_open(), hover == Target::Settings) {
+        (_, true) => 0x50_69_7f,
+        (true, false) => 0x2b_53_59,
+        _ => 0x32_44_58,
+    };
+    canvas.fill_rect(
+        settings.x,
+        settings.y,
+        settings.width,
+        settings.height,
+        fill,
+    );
+    draw_button_label(canvas, settings, scale, colors::CURSOR, b"SETTINGS");
     for index in (0..WINDOWS).filter(|&index| desktop.has_task_button(index)) {
         let button = desktop.task_button(index);
         let target = Target::Taskbar(index);
@@ -1276,7 +1452,7 @@ fn render_taskbar(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
                 button.y + button.height - scale,
                 button.width,
                 scale,
-                colors::FOCUSED,
+                title_color(desktop.theme(), true),
             );
         }
         let ink = if desktop.windows[index].visibility == Visibility::Closed {
@@ -1339,6 +1515,46 @@ fn render_launcher(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
         row.y += row.height;
         draw_button_label(canvas, row, scale, colors::UNFOCUSED, b"ALL WINDOWS IN USE");
     }
+}
+
+fn render_settings(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
+    let panel = desktop.settings_bounds();
+    canvas.fill_rect(panel.x, panel.y, panel.width, panel.height, colors::BORDER);
+    draw_button_label(
+        canvas,
+        desktop.settings_row(0),
+        scale,
+        colors::CURSOR,
+        b"APPEARANCE",
+    );
+    let hover = desktop.hit(desktop.cursor.0, desktop.cursor.1);
+    for theme in Theme::ALL {
+        let row = desktop.theme_choice(theme);
+        let target = Target::ChooseTheme(theme);
+        let (fill, ink) = match (desktop.theme() == theme, hover == target) {
+            (true, _) => (title_color(theme, true), colors::LABEL),
+            (false, true) => (0x50_69_7f, colors::CURSOR),
+            _ => (0x32_44_58, colors::CURSOR),
+        };
+        let label: &[u8] = match theme {
+            Theme::Default => b"1 DEFAULT",
+            Theme::Contrast => b"2 CONTRAST",
+        };
+        canvas.fill_rect(row.x, row.y, row.width, row.height, fill);
+        draw_button_label(canvas, row, scale, ink, label);
+    }
+    let status: &[u8] = match desktop.theme_status() {
+        ThemeStatus::Default => b"DEFAULT IN USE",
+        ThemeStatus::Saved => b"SAVED TO DISK",
+        ThemeStatus::SessionOnly => b"SESSION ONLY",
+    };
+    draw_button_label(
+        canvas,
+        desktop.settings_row(3),
+        scale,
+        colors::CURSOR,
+        status,
+    );
 }
 
 /// Draw a surface with its corner at `left`, `top`, merging runs of equal

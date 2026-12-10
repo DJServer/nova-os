@@ -30,7 +30,7 @@ mod desktop;
 mod domains;
 mod tenants;
 
-pub use desktop::{test as test_desktop, test_files};
+pub use desktop::{test as test_desktop, test_files, test_settings};
 pub use domains::test as test_domains;
 pub use tenants::test as test_tenants;
 

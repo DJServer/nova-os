@@ -1,7 +1,9 @@
 use nova_abi::{
     desktop::{
-        App, Control, Desktop, Event, Geometry, Rect, TEXT, Target, Visibility, WindowAction,
+        App, Control, Desktop, Event, Geometry, Rect, TEXT, Target, ThemeStatus, Visibility,
+        WindowAction,
     },
+    desktop_settings::Theme,
     pointer::{LEFT, Packet, PacketDecoder, RIGHT},
 };
 
@@ -481,6 +483,39 @@ fn launcher_dismisses_over_a_window_without_starting_a_client_gesture() {
     );
     assert_eq!(desktop.focus(), Some(1));
     assert_eq!(desktop.hit(body.x, body.y), Target::Body(0));
+}
+
+#[test]
+fn appearance_panel_requests_theme_without_changing_client_focus() {
+    let mut desktop = desktop();
+    let apps = desktop.launcher_button();
+    let settings = desktop.settings_button();
+    let contrast = desktop.theme_choice(Theme::Contrast);
+    assert_eq!(desktop.settings_key(b'2'), None);
+    assert_eq!(click(&mut desktop, apps), Event::Launcher { open: true });
+    assert_eq!(
+        click(&mut desktop, settings),
+        Event::Settings { open: true }
+    );
+    assert!(!desktop.launcher_open());
+    assert_eq!(desktop.settings_key(b'2'), Some(Theme::Contrast));
+    assert_eq!(desktop.settings_key(b'a'), None);
+    assert_eq!(
+        click(&mut desktop, contrast),
+        Event::ChooseTheme(Theme::Contrast)
+    );
+    assert_eq!(desktop.theme(), Theme::Default);
+    assert_eq!(
+        desktop.set_theme(Theme::Contrast, ThemeStatus::Saved),
+        Rect::new(0, 0, 800, 600),
+    );
+    assert_eq!(desktop.theme_status(), ThemeStatus::Saved);
+    assert_eq!(
+        click(&mut desktop, Rect::new(100, 200, 1, 1)),
+        Event::Settings { open: false }
+    );
+    assert_eq!(desktop.focus(), Some(1));
+    assert_eq!(desktop.theme(), Theme::Contrast);
 }
 
 #[test]

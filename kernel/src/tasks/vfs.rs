@@ -5,6 +5,7 @@ use super::{
 };
 use crate::storage::{VolumeDisk, data_status, with_writable_disk};
 use nova_abi::{
+    desktop_settings::{self, Theme},
     storage::{
         data::{self, Kind, Volume},
         vfs_packages::SYSTEM,
@@ -14,6 +15,35 @@ use nova_abi::{
 };
 
 type TaskHandles = Handles<'static, TASK_COUNT>;
+
+pub(super) fn desktop_theme(
+    owner: usize,
+    caller_root: u64,
+    action: u64,
+    value: u64,
+) -> Result<u64, u64> {
+    if !with_runtime(|runtime| runtime.display_owner == Some(owner)) {
+        return Err(TASK_DENIED);
+    }
+    let theme = match (action, value) {
+        (DESKTOP_THEME_LOAD, 0) => None,
+        (DESKTOP_THEME_SAVE, code) => Some(Theme::from_code(code).ok_or(TASK_BAD_ARGUMENT)?),
+        _ => return Err(TASK_BAD_ARGUMENT),
+    };
+    enter_bootstrap_root();
+    let result = with_runtime_mut(|runtime| {
+        with_data(&mut runtime.vfs, |_, volume| match theme {
+            Some(theme) => desktop_settings::save(volume, theme)
+                .map(|()| 0)
+                .map_err(data_status),
+            None => desktop_settings::load(volume)
+                .map(|theme| theme as u64)
+                .map_err(data_status),
+        })
+    });
+    switch_tracked_root(caller_root);
+    result
+}
 
 pub(super) fn control(
     owner: usize,

@@ -1,8 +1,10 @@
+use nova_abi::desktop_settings::{self, THEME_FILE, Theme};
 use nova_abi::storage::{
     SECTOR_BYTES, Sector,
     block::{BlockDevice, Error as BlockError},
     cache::SectorCache,
     data::{Error, HEADER_SECTORS, IMAGE_BYTES, Kind, MAX_FILE_BYTES, Volume},
+    vfs_packages::SYSTEM,
 };
 
 #[derive(Clone)]
@@ -47,6 +49,55 @@ impl BlockDevice for &mut Disk {
         } else {
             Ok(())
         }
+    }
+}
+
+#[test]
+fn desktop_theme_initializes_and_preserves_unknown_records() {
+    let mut disk = Disk::new();
+    let mut volume = Volume::format(&mut disk).unwrap();
+    assert_eq!(desktop_settings::load(&mut volume), Err(Error::NotFound));
+    let system = volume.create(0, SYSTEM, Kind::Directory).unwrap();
+    let file = volume.create(system, THEME_FILE, Kind::File).unwrap();
+    assert_eq!(desktop_settings::load(&mut volume), Err(Error::NotFound));
+    desktop_settings::save(&mut volume, Theme::Contrast).unwrap();
+    let mut volume = Volume::open(&mut disk).unwrap();
+    assert_eq!(desktop_settings::load(&mut volume), Ok(Theme::Contrast));
+    let future_record = b"NOVATH\x02\x01";
+    volume.write_at(file, 0, future_record).unwrap();
+    assert_eq!(desktop_settings::load(&mut volume), Err(Error::Invalid));
+    assert_eq!(
+        desktop_settings::save(&mut volume, Theme::Default),
+        Err(Error::Invalid)
+    );
+    let mut actual = [0; 8];
+    assert_eq!(volume.read_at(file, 0, &mut actual), Ok(8));
+    assert_eq!(&actual, future_record);
+}
+
+#[test]
+fn interrupted_desktop_theme_update_keeps_the_previous_selection() {
+    let mut baseline = Disk::new();
+    let mut volume = Volume::format(&mut baseline).unwrap();
+    volume.create(0, SYSTEM, Kind::Directory).unwrap();
+    desktop_settings::save(&mut volume, Theme::Default).unwrap();
+    let mut success = baseline.clone();
+    desktop_settings::save(&mut Volume::open(&mut success).unwrap(), Theme::Contrast).unwrap();
+    let writes = success.writes - baseline.writes;
+    for step in 0..writes {
+        let mut disk = baseline.clone();
+        disk.fail_at = Some(disk.writes + step);
+        let mut volume = Volume::open(&mut disk).unwrap();
+        assert_eq!(
+            desktop_settings::save(&mut volume, Theme::Contrast),
+            Err(Error::Block(BlockError::Device)),
+        );
+        let mut reopened = Volume::open(&mut disk).unwrap();
+        assert_eq!(desktop_settings::load(&mut reopened), Ok(Theme::Default));
+        disk.fail_at = None;
+        let mut reopened = Volume::open(&mut disk).unwrap();
+        desktop_settings::save(&mut reopened, Theme::Contrast).unwrap();
+        assert_eq!(desktop_settings::load(&mut reopened), Ok(Theme::Contrast));
     }
 }
 

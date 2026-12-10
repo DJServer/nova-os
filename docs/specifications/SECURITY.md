@@ -22,6 +22,8 @@ The Desktop parent can start a dedicated Terminal child with permission to read 
 
 The Desktop parent gives the built-in Files child explicit metadata authority to create entries and rename them within one directory under `/data`. The VFS still protects the system subtree and checks the mount and parent before committing a change. Write handles and removal require the shell-writer grant. [Files](../adr/gui-file-manager.md)
 
+The exclusive display holder can load and save the theme through a typed operation targeting the single reserved `/data/system/desktop-theme` entry. The operation accepts two theme values and grants no VFS handle or caller-selected path. Desktop clients have no authority to use it, and generic VFS mutations still reject the system subtree. [Desktop Settings](../adr/gui-desktop-settings.md)
+
 Each console run starts with fresh IPC connection state and user contexts after every previous task and wait has retired. A new run may reuse a physical root or a numeric handle. Its authority belongs to the newly initialized task.
 
 The active workload grants the standalone task byte-write authority and grants the demo tasks service operations and mailbox IPC. The byte gate validates the complete register value and accepts printable ASCII and the kernel's newline sequence. The shell alone can echo Backspace. The gate never dereferences application buffers.
