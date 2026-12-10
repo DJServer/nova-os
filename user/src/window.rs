@@ -4,11 +4,16 @@
 //! surface buffer with the header and the first events already written (ADR
 //! 0086, ADR 0087). An application implements [`Application`] and hands it
 //! to [`run`], which waits for the surface, paints the first frame and then
-//! repaints and presents after every batch of events that changes the
-//! picture. See ADR 0091.
+//! repaints after each batch of events that changes the picture. It can
+//! prepare a frame privately while the server still owns the shared frame.
+//! See ADR 0091 and the desktop back-buffer decision.
 
-use crate::display;
-use core::sync::atomic::AtomicU32;
+use crate::{display, heap::HeapAllocator};
+use core::{
+    alloc::{GlobalAlloc, Layout as Allocation},
+    cell::OnceCell,
+    sync::atomic::AtomicU32,
+};
 use nova_abi::{
     buffers,
     surface::{self, Layout, Surface},
@@ -98,15 +103,45 @@ pub fn run(application: &mut impl Application) -> u64 {
         Err(error) => return error.code(),
     };
     application.resize(layout.extent());
-    // Take the already queued events so the first frame shows initial focus.
-    take_events(&surface, application, &mut layout);
-    present(&surface, application, layout);
+    let buffer = OnceCell::new();
+    let mut dirty = true;
+    let mut pending = None;
     loop {
-        if surface.may_draw() && take_events(&surface, application, &mut layout) {
-            present(&surface, application, layout);
-        } else {
-            display::yield_now();
+        // Take initial focus before the first frame, and keep draining the
+        // event ring even while the server has a presentation in flight.
+        dirty |= take_events(&surface, application, &mut layout);
+        if dirty {
+            pending = None;
+            if surface.may_draw() {
+                present(&surface, application, layout);
+                dirty = false;
+            } else if let Some(words) = *buffer.get_or_init(allocate_back_buffer) {
+                let mut canvas = SurfaceCanvas::buffered(words, layout);
+                application.paint(&mut canvas);
+                pending = Some(canvas);
+                dirty = false;
+            }
         }
+        if let Some(canvas) = &pending
+            && surface.try_present_buffered(canvas).is_some()
+        {
+            pending = None;
+        }
+        display::yield_now();
+    }
+}
+
+fn allocate_back_buffer() -> Option<&'static [AtomicU32; surface::PAYLOAD_WORDS]> {
+    type Words = [AtomicU32; surface::PAYLOAD_WORDS];
+    // SAFETY: HeapAllocator owns the task heap. The nonzero layout has the
+    // array's alignment and zero is valid for every AtomicU32. On success the
+    // buffer belongs to run's event loop until task exit reclaims the heap.
+    // Allocation failure leaves the loop free to draw after acknowledgement.
+    unsafe {
+        HeapAllocator
+            .alloc_zeroed(Allocation::new::<Words>())
+            .cast::<Words>()
+            .as_ref()
     }
 }
 
@@ -116,7 +151,10 @@ fn take_events(
     layout: &mut Layout,
 ) -> bool {
     let mut changed = false;
-    while let Some(event) = surface.next_event() {
+    for _ in 0..surface::EVENTS {
+        let Some(event) = surface.next_event() else {
+            break;
+        };
         match event {
             Some(Event::Resize(extent)) if matches!(layout, Layout::Commands(_)) => {
                 *layout = Layout::Commands(extent);

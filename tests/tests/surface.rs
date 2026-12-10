@@ -6,7 +6,7 @@ use nova_abi::{
     paint::{Canvas, draw_text},
     surface::{
         self, ACKNOWLEDGED, EVENT_HEAD, EVENT_TAIL, EVENTS, Event, Extent, HEIGHT, Image, Layout,
-        PRESENTED, PROTOCOL_WORD, RASTER_EXTENT, SIZE_WORD, Surface, WIDTH, WORDS,
+        PRESENTED, PROTOCOL_WORD, RASTER_EXTENT, SIZE_WORD, Surface, SurfaceCanvas, WIDTH, WORDS,
     },
 };
 
@@ -42,6 +42,62 @@ fn presentation_waits_for_the_acknowledgement() {
     // Frame numbers wrap.
     words[PRESENTED].store(u32::MAX, Ordering::Relaxed);
     assert_eq!(client.present(client.canvas(Layout::Raster)), 0);
+}
+
+#[test]
+fn buffered_raster_keeps_the_in_flight_frame_and_publishes_the_latest_paint() {
+    let words = words();
+    let shared = Surface::new(&words).unwrap();
+    let private = [const { AtomicU32::new(0) }; surface::PAYLOAD_WORDS];
+    let copy = [const { AtomicU32::new(0) }; surface::PAYLOAD_WORDS];
+    let mut front = shared.canvas(Layout::Raster);
+    front.fill_rect(0, 0, 2, 1, 7);
+    assert_eq!(shared.present(front), 1);
+
+    let mut buffered = SurfaceCanvas::buffered(&private, Layout::Raster);
+    buffered.fill_rect(1, 0, 1, 1, 8);
+    assert_eq!(shared.try_present_buffered(&buffered), None);
+    let mut latest = SurfaceCanvas::buffered(&private, Layout::Raster);
+    latest.fill_rect(0, 0, 1, 1, 9);
+    assert_eq!(shared.try_present_buffered(&latest), None);
+    assert_eq!(shared.presented(), 1);
+    assert!(shared.copy_frame(Layout::Raster, &copy).is_some());
+    assert_eq!([copy.pixel(0, 0), copy.pixel(1, 0)], [7, 7]);
+
+    shared.acknowledge(1);
+    assert_eq!(shared.try_present_buffered(&latest), Some(2));
+    assert!(shared.copy_frame(Layout::Raster, &copy).is_some());
+    assert_eq!([copy.pixel(0, 0), copy.pixel(1, 0)], [9, 0]);
+}
+
+#[test]
+fn buffered_commands_publish_the_latest_extent_and_command_count_together() {
+    let words = words();
+    let shared = Surface::new(&words).unwrap();
+    let private = [const { AtomicU32::new(0) }; surface::PAYLOAD_WORDS];
+    let copy = [const { AtomicU32::new(0) }; surface::PAYLOAD_WORDS];
+    let small = Layout::Commands(Extent::new(10, 10).unwrap());
+    let wide = Layout::Commands(Extent::new(20, 10).unwrap());
+    let mut first = shared.canvas(small);
+    first.fill_rect(0, 0, 10, 10, 1);
+    first.text(1, 1, 2, b"X");
+    assert_eq!(shared.present(first), 1);
+
+    let mut pending = SurfaceCanvas::buffered(&private, wide);
+    pending.fill_rect(10, 0, 10, 10, 3);
+    assert_eq!(shared.try_present_buffered(&pending), None);
+    assert!(shared.copy_frame(wide, &copy).is_none());
+    assert!(shared.copy_frame(small, &copy).is_some());
+    assert_eq!(copy[0].load(Ordering::Relaxed), 2);
+
+    shared.acknowledge(1);
+    assert_eq!(shared.try_present_buffered(&pending), Some(2));
+    assert!(shared.copy_frame(small, &copy).is_none());
+    let frame = shared.copy_frame(wide, &copy).unwrap();
+    assert_eq!(frame.extent(), wide.extent());
+    assert_eq!(copy[0].load(Ordering::Relaxed), 1);
+    assert_eq!(copy[1].load(Ordering::Relaxed), 10);
+    assert_eq!(copy[3].load(Ordering::Relaxed), 3);
 }
 
 fn key(byte: u8) -> Option<Option<Event>> {

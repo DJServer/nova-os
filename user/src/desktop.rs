@@ -336,6 +336,10 @@ fn run_server(session: &mut Session) -> u64 {
     // The client surface that a press holds the pointer for.
     let mut grab = None;
     let mut hover = None;
+    #[cfg(feature = "desktop-fault-probe")]
+    let mut hold_first_ack = false;
+    #[cfg(not(feature = "desktop-fault-probe"))]
+    let hold_first_ack = false;
     if let Some(clients) = clients.as_mut() {
         update_hover(clients, &mut hover, model, scale);
     }
@@ -376,6 +380,18 @@ fn run_server(session: &mut Session) -> u64 {
             }
             #[cfg(feature = "desktop-fault-probe")]
             Some(InputEvent::Key(b'~')) => return DESKTOP_EXIT_RETRY,
+            // The QEMU probe can hold the first client's acknowledgement
+            // while continuing to composite and route events normally.
+            #[cfg(feature = "desktop-fault-probe")]
+            Some(InputEvent::Key(b'#'))
+                if let Some(client) = clients.as_ref().and_then(|clients| clients[0].as_ref()) =>
+            {
+                hold_first_ack = !hold_first_ack;
+                if !hold_first_ack {
+                    client.surface().acknowledge(client.sequence);
+                }
+                continue;
+            }
             Some(InputEvent::Key(byte)) => match clients.as_mut() {
                 Some(clients) => {
                     if let Some(focus) = model.focus()
@@ -415,7 +431,9 @@ fn run_server(session: &mut Session) -> u64 {
                         client.flush_hover();
                     }
                 }
-                let presented = clients.as_mut().map_or([None; WINDOWS], collect_frames);
+                let presented = clients.as_mut().map_or([None; WINDOWS], |clients| {
+                    collect_frames(clients, hold_first_ack)
+                });
                 if let Some(clients) = clients.as_mut() {
                     match collect_finished_apps(model, clients, &mut grab) {
                         Ok(update) => damage = damage.union(update),
@@ -768,7 +786,7 @@ fn route(
 
 /// Copy each newly presented frame and release its client to draw again.
 /// Return the windows that changed with their frame numbers.
-fn collect_frames(clients: &mut Clients) -> [Option<(usize, u32)>; WINDOWS] {
+fn collect_frames(clients: &mut Clients, hold_first_ack: bool) -> [Option<(usize, u32)>; WINDOWS] {
     let mut presented = [None; WINDOWS];
     for (index, client) in clients.iter_mut().enumerate() {
         let Some(client) = client else { continue };
@@ -778,7 +796,9 @@ fn collect_frames(clients: &mut Clients) -> [Option<(usize, u32)>; WINDOWS] {
             continue;
         }
         let copy = surface.copy_frame(client.sent, &FRAMES[index]);
-        surface.acknowledge(sequence);
+        if index != 0 || !hold_first_ack {
+            surface.acknowledge(sequence);
+        }
         client.sequence = sequence;
         if let Some(frame) = copy {
             if client
@@ -1097,6 +1117,18 @@ impl Application for TestClient {
         // the canvas.
         for (x, y) in self.mark.into_iter().chain(self.release) {
             canvas.fill_rect(x.saturating_sub(1), y.saturating_sub(1), 3, 3, foreground);
+        }
+        #[cfg(feature = "desktop-fault-probe")]
+        if self.index == 0 {
+            match &self.text[..self.length] {
+                b"ab" => {
+                    let _ = writeln!(Console, "Desktop probe: client prepared ab");
+                }
+                b"abc" => {
+                    let _ = writeln!(Console, "Desktop probe: client prepared abc");
+                }
+                _ => {}
+            }
         }
     }
 }

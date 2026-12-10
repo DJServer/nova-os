@@ -194,6 +194,8 @@ pub fn test(disk: &Path) -> Result<()> {
     test_responsive_notes(&mut guest, disk)?;
     guest.deadline = std::time::Instant::now() + Duration::from_secs(85);
     test_terminal(&mut guest, disk)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(45);
+    test_back_buffer(&mut guest, disk)?;
     type_line(&mut guest, "halt")?;
     guest.exit(59)?;
     check_clients(&clients, &isolated, &layout)?;
@@ -295,6 +297,66 @@ fn parse_layout(trace: &str) -> Result<Layout> {
 const CLIENT_BACKGROUNDS: [[u8; 3]; 2] = [[0x30, 0x50, 0xa0], [0x80, 0x30, 0x50]];
 const NOTES_HOVER: [u8; 3] = [0xa0, 0x42, 0x65];
 const CLIENT_TEXT: [[u8; 3]; 2] = [[0xff, 0xff, 0xff], [0xff, 0xe0, 0x80]];
+
+fn test_back_buffer(guest: &mut Guest, disk: &Path) -> Result<()> {
+    type_line(guest, "run desktop")?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 12)?;
+    let layout = parse_layout(
+        trace
+            .rsplit_once("Starting desktop.")
+            .ok_or("the desktop did not start for the back-buffer probe")?
+            .1,
+    )?;
+    wait_for(guest, "Desktop: window 1 frame 1\r\n")?;
+    let (left, top) = layout.first;
+    let mut cursor = layout.cursor;
+    click_at(guest, &mut cursor, (left + layout.size.0 / 3, top + 6))?;
+    wait_for(guest, "Desktop: window 1 frame 2\r\n")?;
+    guest.keys(&["shift-3", "a"])?;
+    wait_for(guest, "Desktop: window 1 frame 3\r\n")?;
+    guest.keys(&["b"])?;
+    wait_for(guest, "Desktop probe: client prepared ab\r\n")?;
+    guest.keys(&["c"])?;
+    wait_for(guest, "Desktop probe: client prepared abc\r\n")?;
+
+    let scale = layout.title / 12;
+    let start = (left + 5 * scale, top + layout.title + 16 * scale);
+    let held = disk.with_extension("desktop-back-buffer-held.ppm");
+    capture(guest, &held)?;
+    check_gui_text(
+        &held,
+        start,
+        scale,
+        b"a  ",
+        CLIENT_TEXT[0],
+        CLIENT_BACKGROUNDS[0],
+    )?;
+
+    guest.keys(&["shift-3"])?;
+    wait_for(guest, "Desktop: window 1 frame 4\r\n")?;
+    let latest = disk.with_extension("desktop-back-buffer-latest.ppm");
+    capture(guest, &latest)?;
+    check_gui_text(
+        &latest,
+        start,
+        scale,
+        b"abc",
+        CLIENT_TEXT[0],
+        CLIENT_BACKGROUNDS[0],
+    )?;
+    guest.keys(&["esc"])?;
+    let trace = guest.prompt(10)?;
+    let closed = trace
+        .rsplit_once("Starting desktop.")
+        .ok_or("missing back-buffer probe trace")?
+        .1;
+    if closed.contains("Desktop: window 1 frame 5") || !closed.contains("Desktop closed.") {
+        return Err(
+            "the desktop published more than the latest buffered frame or failed to close".into(),
+        );
+    }
+    Ok(())
+}
 
 /// Milestones 086 and 087: run the desktop server with two clients from the
 /// boot console. Type into the second client, focus the first, make it

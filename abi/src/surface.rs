@@ -13,6 +13,8 @@
 //!   The server sees the new value with acquire ordering, copies the payload
 //!   and stores the value in `ACKNOWLEDGED` with release ordering. A copied
 //!   frame is therefore never torn by a well-behaved client.
+//!   A client may prepare a separate private frame while waiting for that
+//!   acknowledgement.
 //! - **Events.** The server writes encoded [`Event`]s into a ring and
 //!   advances `EVENT_HEAD`. The client consumes them in order and advances
 //!   `EVENT_TAIL`. The server drops an event when the ring is full.
@@ -241,11 +243,7 @@ impl<'a> Surface<'a> {
 
     /// A canvas over this frame's payload, for the client.
     pub fn canvas(&self, layout: Layout) -> SurfaceCanvas<'a> {
-        SurfaceCanvas {
-            words: self.payload(),
-            layout,
-            commands: 0,
-        }
+        SurfaceCanvas::new(self.payload(), layout)
     }
 
     /// Server: write the protocol and initial layout before the grant.
@@ -304,6 +302,29 @@ impl<'a> Surface<'a> {
     /// Client: publish the pixels drawn since the last frame and return the
     /// new frame number.
     pub fn present(&self, canvas: SurfaceCanvas<'_>) -> u32 {
+        self.publish(&canvas)
+    }
+
+    /// Copy a private frame into the shared surface and publish it if the
+    /// previous frame has been acknowledged. Leave the surface intact if busy.
+    pub fn try_present_buffered(&self, canvas: &SurfaceCanvas<'_>) -> Option<u32> {
+        if !self.may_draw() {
+            return None;
+        }
+        let range = match canvas.layout {
+            Layout::Raster => 0..PAYLOAD_WORDS,
+            Layout::Commands(_) => 1..1 + canvas.commands * 3,
+        };
+        for (target, source) in self.payload()[range.clone()]
+            .iter()
+            .zip(&canvas.words[range])
+        {
+            target.store(source.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        Some(self.publish(canvas))
+    }
+
+    fn publish(&self, canvas: &SurfaceCanvas<'_>) -> u32 {
         if matches!(canvas.layout, Layout::Commands(_)) {
             self.payload()[0].store(canvas.commands as u32, Ordering::Relaxed);
         }
@@ -437,7 +458,25 @@ pub struct SurfaceCanvas<'a> {
     commands: usize,
 }
 
-impl SurfaceCanvas<'_> {
+impl<'a> SurfaceCanvas<'a> {
+    fn new(words: &'a [AtomicU32], layout: Layout) -> Self {
+        Self {
+            words,
+            layout,
+            commands: 0,
+        }
+    }
+
+    /// Start a frame on caller-owned, private storage.
+    pub fn buffered(words: &'a [AtomicU32; PAYLOAD_WORDS], layout: Layout) -> Self {
+        if layout == Layout::Raster {
+            for word in words {
+                word.store(0, Ordering::Relaxed);
+            }
+        }
+        Self::new(words, layout)
+    }
+
     /// Draw fixed-size text. Command surfaces store up to four glyphs per word.
     pub fn text(&mut self, x: usize, y: usize, rgb: u32, text: &[u8]) {
         if self.layout == Layout::Raster {
