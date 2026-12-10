@@ -20,3 +20,5 @@
 
 - All 79 focused host tests passed. Clippy passed for the affected host crates and the freestanding Desktop and Notes binaries.
 - The regular console guest captured the selected keyboard row after Alt+Space, minimized SDK window 3 with Enter, and opened its taskbar menu with the right button. The capture verified Restore and Close. Desktop then closed the still-minimized window, the SDK callback observed counter 2, and QEMU returned 0.
+- `cargo xtask test-desktop` passed all nine guests. Eight probe runs returned their expected QEMU status 59 and the regular SDK guest returned 0.
+- The original SDK package passed the same menu path with immediate closure and QEMU status 0. `cargo xtask test-shell` returned its expected status 59, and `cargo xtask image` rebuilt `target/genesis/novaos.img`.
