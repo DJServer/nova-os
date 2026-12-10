@@ -13,7 +13,7 @@ pub struct Stats {
 
 /// A fixed-size, write-through cache for one exclusive block device view.
 pub struct SectorCache<const N: usize> {
-    tags: [Option<u32>; N],
+    tags: [Option<u64>; N],
     blocks: [Sector; N],
     stats: Stats,
 }
@@ -43,7 +43,7 @@ impl<const N: usize> SectorCache<N> {
         Cached { disk, cache: self }
     }
 
-    fn store(&mut self, index: usize, sector: u32, bytes: Sector) {
+    fn store(&mut self, index: usize, sector: u64, bytes: Sector) {
         self.blocks[index] = bytes;
         self.tags[index] = Some(sector);
     }
@@ -66,8 +66,8 @@ pub struct Cached<'a, D, const N: usize> {
 }
 
 impl<D: BlockDevice, const N: usize> BlockDevice for Cached<'_, D, N> {
-    fn read(&mut self, sector: u32) -> Result<Sector, Error> {
-        let index = sector as usize % N;
+    fn read(&mut self, sector: u64) -> Result<Sector, Error> {
+        let index = (sector % N as u64) as usize;
         if self.cache.tags[index] == Some(sector) {
             self.cache.stats.hits = self.cache.stats.hits.saturating_add(1);
             return Ok(self.cache.blocks[index]);
@@ -80,14 +80,15 @@ impl<D: BlockDevice, const N: usize> BlockDevice for Cached<'_, D, N> {
         Ok(bytes)
     }
 
-    fn write(&mut self, sector: u32, bytes: &Sector) -> Result<(), Error> {
+    fn write(&mut self, sector: u64, bytes: &Sector) -> Result<(), Error> {
         self.cache.stats.writes = self.cache.stats.writes.saturating_add(1);
         // The backend acknowledges both the write and flush before publishing
         // the bytes to readers. A failure can leave physical state ambiguous.
         self.disk.write(sector, bytes).inspect_err(|_| {
             self.cache.device_failed();
         })?;
-        self.cache.store(sector as usize % N, sector, *bytes);
+        self.cache
+            .store((sector % N as u64) as usize, sector, *bytes);
         Ok(())
     }
 }

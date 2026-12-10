@@ -82,7 +82,11 @@ fn encodes_distinct_direction_chains_and_a_data_free_flush() {
         Request::new(Operation::Write(0), 0, dma),
         Err(Error::Device)
     ));
-    assert!(Request::new(Operation::Write(u32::MAX), 1 << 32, dma).is_ok());
+    assert!(Request::new(Operation::Write(u64::from(u32::MAX)), 1 << 32, dma).is_ok());
+    // Sectors beyond 32 bits reach the device's 64-bit request field.
+    let request = Request::new(Operation::Read((1 << 33) + 5), 1 << 34, dma).unwrap();
+    assert_eq!(request.header[8..], ((1_u64 << 33) + 5).to_le_bytes());
+    assert!(Request::new(Operation::Read(1 << 34), 1 << 34, dma).is_err());
 }
 
 #[test]

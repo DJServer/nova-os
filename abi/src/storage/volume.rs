@@ -65,7 +65,7 @@ impl<D: BlockDevice> Volume<D> {
             None => (0, 1),
         };
         let bytes = encode(generation, text).map_err(|_| Error::InvalidNote)?;
-        Ok(self.disk.write(RECORD_SECTORS[slot], &bytes)?)
+        Ok(self.disk.write(u64::from(RECORD_SECTORS[slot]), &bytes)?)
     }
 
     pub fn read_directory(&mut self) -> Result<SavedDirectory, Error> {
@@ -144,7 +144,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut payload = [[0; SECTOR_BYTES]; PAYLOAD_SECTORS];
         let sectors = catalog.payload_len.div_ceil(SECTOR_BYTES);
         for (index, bytes) in payload[..sectors].iter_mut().enumerate() {
-            *bytes = self.disk.read(payload_sector(slot, index))?;
+            *bytes = self.disk.read(u64::from(payload_sector(slot, index)))?;
         }
         Ok(catalog.fill(&payload))
     }
@@ -163,18 +163,22 @@ impl<D: BlockDevice> Volume<D> {
         let (catalog, length) = super::catalog::encode(directory, generation, &mut payload);
 
         // Invalidate the alternate catalog before reusing any of its payload.
-        self.disk.write(CATALOG_SECTORS[slot], &[0; SECTOR_BYTES])?;
+        self.disk
+            .write(u64::from(CATALOG_SECTORS[slot]), &[0; SECTOR_BYTES])?;
         let sectors = length.div_ceil(SECTOR_BYTES);
         for (index, bytes) in payload[..sectors].iter().enumerate() {
-            self.disk.write(payload_sector(slot, index), bytes)?;
+            self.disk
+                .write(u64::from(payload_sector(slot, index)), bytes)?;
         }
-        Ok(self.disk.write(CATALOG_SECTORS[slot], &catalog)?)
+        Ok(self
+            .disk
+            .write(u64::from(CATALOG_SECTORS[slot]), &catalog)?)
     }
 
     fn read_sectors<const N: usize>(&mut self, sectors: [u32; N]) -> Result<[Sector; N], Error> {
         let mut data = [[0; SECTOR_BYTES]; N];
         for (sector, bytes) in sectors.into_iter().zip(&mut data) {
-            *bytes = self.disk.read(sector)?;
+            *bytes = self.disk.read(u64::from(sector))?;
         }
         Ok(data)
     }

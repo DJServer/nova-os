@@ -25,14 +25,14 @@ impl Disk {
 }
 
 impl BlockDevice for &mut Disk {
-    fn read(&mut self, sector: u32) -> Result<Sector, BlockError> {
+    fn read(&mut self, sector: u64) -> Result<Sector, BlockError> {
         self.sectors
             .get(sector as usize)
             .copied()
             .ok_or(BlockError::Device)
     }
 
-    fn write(&mut self, sector: u32, data: &Sector) -> Result<(), BlockError> {
+    fn write(&mut self, sector: u64, data: &Sector) -> Result<(), BlockError> {
         if let Some(left) = &mut self.writes_left {
             *left = left.checked_sub(1).ok_or(BlockError::Device)?;
         }
@@ -340,7 +340,7 @@ struct Changing {
 }
 
 impl BlockDevice for &mut Changing {
-    fn read(&mut self, sector: u32) -> Result<Sector, BlockError> {
+    fn read(&mut self, sector: u64) -> Result<Sector, BlockError> {
         let mut bytes = *self
             .sectors
             .get(sector as usize)
@@ -354,7 +354,7 @@ impl BlockDevice for &mut Changing {
         Ok(bytes)
     }
 
-    fn write(&mut self, _: u32, _: &Sector) -> Result<(), BlockError> {
+    fn write(&mut self, _: u64, _: &Sector) -> Result<(), BlockError> {
         Err(BlockError::Device)
     }
 }

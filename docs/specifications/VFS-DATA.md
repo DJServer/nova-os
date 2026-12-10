@@ -25,7 +25,7 @@ The running kernel caches up to 128 logical sectors of the selected extent. Each
 
 ## Version 2
 
-Volume format version 2 ([ADR 0126](../adr/0126-volume-format-v2.md)) is a library, `nova_abi::storage::v2`, that the kernel and tools do not mount yet. It uses 4 KiB blocks with 64-bit addresses, up to 64 TiB per volume and files of up to 2^62 bytes.
+Volume format version 2 ([ADR 0126](../adr/0126-volume-format-v2.md)) uses 4 KiB blocks with 64-bit addresses, up to 64 TiB per volume and files of up to 2^62 bytes. Create one with `cargo xtask vfs-create VOLUME.img --v2 [--size BYTES] [--gpt]`, 64 MiB by default, or copy a version-1 volume into a new one with `cargo xtask vfs-migrate V1.img V2.img [--size BYTES] [--gpt]`, which compares every path and file before publishing the image. The kernel and the tools recognize either format from the volume's first sector. A version-2 volume fills the raw disk or the GPT partition, and the kernel logs `VFS volume: format F, sectors A-B.` ([ADR 0127](../adr/0127-volume-v2-mount.md)). Block devices use 64-bit sector numbers; the ATA driver still refuses sectors beyond 2^28.
 
 | Block | Layout |
 | --- | --- |
@@ -34,7 +34,7 @@ Volume format version 2 ([ADR 0126](../adr/0126-volume-format-v2.md)) is a libra
 | 3 to 3 + 2R − 1 | Two bitmap regions, one per superblock slot. Each block has 4080 bytes of bits for 32,640 data blocks, its index at bytes 4080–4087 and its seal. |
 | 3 + 2R onward | Tree nodes and file data. |
 
-A tree node starts with `N2`, its level, its item count and the generation that wrote it, and is sealed. A leaf's items are 17-byte keys (identity, kind, offset) with the offset and length of a value of up to 256 bytes packed from the block's end. An internal node holds up to 163 keys with 64-bit child addresses. Items are inodes (kind 1), directory entries (2) keyed by a 56-bit name hash, file chunks (3) of up to 16 blocks as extents with a CRC-32C per block, owners' quota records (4) and orphans (5). A transaction writes only free blocks, then its changed bitmap blocks to the alternate region, then the alternate superblock, which it zeroed when it began. `v2::migrate` copies a version-1 volume into a new version-2 volume, owned by the system.
+A tree node starts with `N2`, its level, its item count and the generation that wrote it, and is sealed. A leaf's items are 17-byte keys (identity, kind, offset) with the offset and length of a value of up to 256 bytes packed from the block's end. An internal node holds up to 163 keys with 64-bit child addresses. Items are inodes (kind 1), directory entries (2) keyed by a 56-bit name hash, file chunks (3) of up to 16 blocks as extents with a CRC-32C per block, owners' quota records (4) and orphans (5). A transaction writes only free blocks, then its changed bitmap blocks to the alternate region, then the alternate superblock, which it zeroed when it began. A VFS write of up to 512 bytes is one transaction. A package registry update writes the registry and removes displaced sources in one transaction. New records are owned by the system until tenant namespaces. `v2::migrate` copies a version-1 volume into a new version-2 volume, owned by the system.
 
 ## Package state
 

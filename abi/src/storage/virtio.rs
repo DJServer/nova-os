@@ -72,8 +72,8 @@ impl DmaAddress {
 
 #[derive(Clone, Copy)]
 pub enum Operation {
-    Read(u32),
-    Write(u32),
+    Read(u64),
+    Write(u64),
     Flush,
 }
 
@@ -109,8 +109,8 @@ pub struct Request {
 impl Request {
     pub fn new(operation: Operation, capacity: u64, dma: DmaAddress) -> Result<Self, Error> {
         let (command, sector) = match operation {
-            Operation::Read(sector) => (0_u32, u64::from(sector)),
-            Operation::Write(sector) => (1, u64::from(sector)),
+            Operation::Read(sector) => (0_u32, sector),
+            Operation::Write(sector) => (1, sector),
             Operation::Flush => (4, 0),
         };
         if !matches!(operation, Operation::Flush) && sector >= capacity {

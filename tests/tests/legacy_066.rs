@@ -14,11 +14,11 @@ mod package_fixture;
 struct SourceDisk(Vec<Sector>);
 
 impl BlockDevice for &SourceDisk {
-    fn read(&mut self, sector: u32) -> Result<Sector, Error> {
+    fn read(&mut self, sector: u64) -> Result<Sector, Error> {
         self.0.get(sector as usize).copied().ok_or(Error::Device)
     }
 
-    fn write(&mut self, _: u32, _: &Sector) -> Result<(), Error> {
+    fn write(&mut self, _: u64, _: &Sector) -> Result<(), Error> {
         panic!("reading the legacy source must never write to it");
     }
 }

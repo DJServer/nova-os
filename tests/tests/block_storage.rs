@@ -9,7 +9,7 @@ use nova_abi::storage::{
 
 struct Disk {
     sectors: [Sector; (CATALOG_SECTORS[1] + 13) as usize],
-    fail_read: Option<u32>,
+    fail_read: Option<u64>,
     writes_before_failure: Option<usize>,
 }
 
@@ -26,14 +26,14 @@ impl Disk {
 }
 
 impl BlockDevice for &mut Disk {
-    fn read(&mut self, sector: u32) -> Result<Sector, BlockError> {
+    fn read(&mut self, sector: u64) -> Result<Sector, BlockError> {
         if self.fail_read == Some(sector) {
             return Err(BlockError::Timeout);
         }
         Ok(self.sectors[sector as usize])
     }
 
-    fn write(&mut self, sector: u32, data: &Sector) -> Result<(), BlockError> {
+    fn write(&mut self, sector: u64, data: &Sector) -> Result<(), BlockError> {
         if let Some(remaining) = &mut self.writes_before_failure {
             if *remaining == 0 {
                 return Err(BlockError::Device);
@@ -49,7 +49,7 @@ impl BlockDevice for &mut Disk {
 fn read_failure_cannot_start_a_directory_write() {
     let mut disk = Disk::new();
     let before = disk.sectors;
-    disk.fail_read = Some(DIRECTORY_SECTORS[1][DIRECTORY_SLOT_SECTORS - 1]);
+    disk.fail_read = Some(u64::from(DIRECTORY_SECTORS[1][DIRECTORY_SLOT_SECTORS - 1]));
     let mut volume = Volume::open(&mut disk).unwrap();
     assert_eq!(
         volume.update_directory(|_| panic!("a failed read must skip the mutation")),

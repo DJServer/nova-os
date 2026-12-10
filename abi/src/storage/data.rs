@@ -87,8 +87,8 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Initialize an empty device. The caller owns an unpublished image.
     pub fn format(mut disk: D) -> Result<Self, Error> {
-        let _ = disk.read(u32::from(SECTORS) - 1)?;
-        disk.write(HEADER_SECTORS[1], &[0; SECTOR_BYTES])?;
+        let _ = disk.read(u64::from(u32::from(SECTORS) - 1))?;
+        disk.write(u64::from(HEADER_SECTORS[1]), &[0; SECTOR_BYTES])?;
         let current = Catalog::empty();
         publish(&mut disk, 0, 1, &current)?;
         disk.write(0, &volume_header())?;
@@ -104,7 +104,10 @@ impl<D: BlockDevice> Volume<D> {
         if !Self::probe(&mut disk)? {
             return Err(Error::Unformatted);
         }
-        let headers = [disk.read(HEADER_SECTORS[0])?, disk.read(HEADER_SECTORS[1])?];
+        let headers = [
+            disk.read(u64::from(HEADER_SECTORS[0]))?,
+            disk.read(u64::from(HEADER_SECTORS[1]))?,
+        ];
         let generations = headers
             .each_ref()
             .map(|header| record_generation(header, ROOT_MAGIC));
@@ -153,6 +156,10 @@ impl<D: BlockDevice> Volume<D> {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn into_disk(self) -> D {
+        self.disk
     }
 
     /// The node with identity `id`; zero is the root directory.
@@ -310,7 +317,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Publish a range write and removal of other files under the same root.
     /// Allocate the new data only from the still-live catalog's free space.
-    pub(super) fn write_and_remove(
+    pub(crate) fn write_and_remove(
         &mut self,
         id: u64,
         offset: u64,
@@ -368,7 +375,7 @@ impl<D: BlockDevice> Volume<D> {
                     bytes[begin - block_start..end - block_start]
                         .copy_from_slice(&input[begin - start..end - start]);
                     let sector = free.next().expect("preflighted free data sector");
-                    self.disk.write(u32::from(sector), &bytes)?;
+                    self.disk.write(u64::from(u32::from(sector)), &bytes)?;
                     if old.sector != 0 {
                         updated.used.set(old.sector, false);
                     }
@@ -379,8 +386,10 @@ impl<D: BlockDevice> Volume<D> {
                     };
                 }
                 let sector = free.next().expect("preflighted free map sector");
-                self.disk
-                    .write(u32::from(sector), &encode_map(entry.id, group, &map))?;
+                self.disk.write(
+                    u64::from(u32::from(sector)),
+                    &encode_map(entry.id, group, &map),
+                )?;
                 let previous = entry.maps[group];
                 if previous != 0 {
                     updated.used.set(previous, false);
@@ -443,7 +452,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let generation = core::mem::take(&mut self.generation) + 1;
         self.disk
-            .write(HEADER_SECTORS[1 - self.slot], &[0; SECTOR_BYTES])?;
+            .write(u64::from(HEADER_SECTORS[1 - self.slot]), &[0; SECTOR_BYTES])?;
         Ok(generation)
     }
 
@@ -478,12 +487,12 @@ fn publish<D: BlockDevice>(
     for index in 0..SECTORS_PER_CATALOG {
         let sector = catalog.encode_sector(index);
         hash = checksum_extend(hash, &sector);
-        disk.write(start + 1 + index as u32, &sector)?;
+        disk.write(u64::from(start + 1 + index as u32), &sector)?;
     }
     let mut header = record_sector(ROOT_MAGIC, generation);
     header[16..24].copy_from_slice(&catalog.next_id.to_le_bytes());
     header[24..28].copy_from_slice(&hash.to_le_bytes());
-    Ok(disk.write(start, &seal(header))?)
+    Ok(disk.write(u64::from(start), &seal(header))?)
 }
 
 fn read_catalog<D: BlockDevice>(
@@ -495,7 +504,7 @@ fn read_catalog<D: BlockDevice>(
     catalog.next_id = u64::from_le_bytes(header[16..24].try_into().unwrap());
     let mut hash = checksum(&[]);
     for index in 0..SECTORS_PER_CATALOG {
-        let sector = disk.read(HEADER_SECTORS[slot] + 1 + index as u32)?;
+        let sector = disk.read(u64::from(HEADER_SECTORS[slot] + 1 + index as u32))?;
         hash = checksum_extend(hash, &sector);
         catalog.decode_sector(index, sector)?;
     }
@@ -547,7 +556,7 @@ fn read_map<D: BlockDevice>(
     if count == 0 {
         return Ok(map);
     }
-    let sector = disk.read(u32::from(entry.maps[group]))?;
+    let sector = disk.read(u64::from(u32::from(entry.maps[group])))?;
     if record_generation(&sector, MAP_MAGIC) != Some(entry.id) || usize::from(sector[16]) != group {
         return Err(Error::Invalid);
     }
@@ -570,7 +579,7 @@ fn read_map<D: BlockDevice>(
 }
 
 fn read_block<D: BlockDevice>(disk: &mut D, block: Block) -> Result<Sector, Error> {
-    let sector = disk.read(u32::from(block.sector))?;
+    let sector = disk.read(u64::from(u32::from(block.sector)))?;
     if checksum(&sector) != block.hash {
         return Err(Error::Invalid);
     }

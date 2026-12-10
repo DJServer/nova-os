@@ -57,10 +57,10 @@ A transaction holds at most 32 changed bitmap blocks. A write of up to 64 KiB ne
 
 ## Limits
 
-- **Volume.** 2^64 blocks are addressable. The 64 TiB ceiling needs 2^34. Allocation scans bitmap blocks from a hint, so on a large, nearly full volume it may read many; a summary of free blocks per region is left for when measurements need it. `Sectors` adapts a 512-byte-sector `BlockDevice` with 32-bit sector addresses, up to 2 TiB, until Milestone 127 widens the interface.
+- **Volume.** 2^64 blocks are addressable. The 64 TiB ceiling needs 2^34. Allocation scans bitmap blocks from a hint, so on a large, nearly full volume it may read many; a summary of free blocks per region is left for when measurements need it. `Sectors` adapts a 512-byte-sector `BlockDevice`. Its sector addresses were 32-bit, up to 2 TiB, until [ADR 0127](0127-volume-v2-mount.md) widened the interface.
 - **Files.** Up to 2^62 bytes, written without gaps: a write starts at most at the file's end.
 - **Identities.** 2^64 − 2. The tests create thousands of files, not 2^32: the limit follows from the key and value sizes.
-- **Names.** Those of the version-1 VFS. Up to 256 names in one directory may share a 56-bit hash.
+- **Names.** Those of the version-1 VFS. Up to 255 names in one directory may share a 56-bit hash; [ADR 0127](0127-volume-v2-mount.md) reserved the last offset of each hash so that a directory cursor never overflows.
 - **Memory.** A volume keeps a path of eight nodes and up to 32 bitmap blocks in place, about 300 KiB, and no heap.
 
 ## Alternatives

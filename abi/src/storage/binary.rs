@@ -108,7 +108,7 @@ impl<D: BlockDevice> BinaryFile<'_, D> {
             let count = (SECTOR_BYTES - within).min(length - copied);
             let sector = self
                 .disk
-                .read(self.start + (position / SECTOR_BYTES) as u32)?;
+                .read(u64::from(self.start + (position / SECTOR_BYTES) as u32))?;
             output[copied..copied + count].copy_from_slice(&sector[within..within + count]);
             copied += count;
         }
@@ -139,8 +139,8 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::Invalid);
         }
         let sectors = [
-            self.disk.read(header_sector(slot, 0))?,
-            self.disk.read(header_sector(slot, 1))?,
+            self.disk.read(u64::from(header_sector(slot, 0)))?,
+            self.disk.read(u64::from(header_sector(slot, 1)))?,
         ];
         let headers = sectors.each_ref().map(Header::decode);
         if let [Some(first), Some(second)] = &headers
@@ -196,14 +196,15 @@ impl<D: BlockDevice> Volume<D> {
         let start = payload_sector(slot, bank);
         let header_sector = header_sector(slot, bank);
         // Invalidate the alternate record before reusing its extent.
-        self.disk.write(header_sector, &[0; SECTOR_BYTES])?;
+        self.disk
+            .write(u64::from(header_sector), &[0; SECTOR_BYTES])?;
         for (index, chunk) in bytes.chunks(SECTOR_BYTES).enumerate() {
             let mut sector = [0; SECTOR_BYTES];
             sector[..chunk.len()].copy_from_slice(chunk);
-            self.disk.write(start + index as u32, &sector)?;
+            self.disk.write(u64::from(start + index as u32), &sector)?;
         }
         self.disk.write(
-            header_sector,
+            u64::from(header_sector),
             &Header {
                 generation,
                 name,
@@ -217,8 +218,8 @@ impl<D: BlockDevice> Volume<D> {
     pub(super) fn vacant_binary_slots(&mut self) -> Result<usize, Error> {
         let mut count = 0;
         for slot in 0..MAX_BINARY_FILES {
-            let first = self.disk.read(header_sector(slot, 0))?;
-            let second = self.disk.read(header_sector(slot, 1))?;
+            let first = self.disk.read(u64::from(header_sector(slot, 0)))?;
+            let second = self.disk.read(u64::from(header_sector(slot, 1)))?;
             count += usize::from(first == [0; SECTOR_BYTES] && second == [0; SECTOR_BYTES]);
         }
         Ok(count)
@@ -232,8 +233,8 @@ impl<D: BlockDevice> Volume<D> {
         let mut found = None;
         for slot in 0..MAX_BINARY_FILES {
             let sectors = [
-                self.disk.read(header_sector(slot, 0))?,
-                self.disk.read(header_sector(slot, 1))?,
+                self.disk.read(u64::from(header_sector(slot, 0)))?,
+                self.disk.read(u64::from(header_sector(slot, 1)))?,
             ];
             let headers = sectors.each_ref().map(Header::decode);
             if let [Some(first), Some(second)] = &headers
@@ -287,7 +288,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut remaining = info.bytes;
         let mut digest = checksum(&[]);
         for index in 0..remaining.div_ceil(SECTOR_BYTES) {
-            let sector = self.disk.read(start + index as u32)?;
+            let sector = self.disk.read(u64::from(start + index as u32))?;
             let used = remaining.min(SECTOR_BYTES);
             digest = checksum_extend(digest, &sector[..used]);
             remaining -= used;

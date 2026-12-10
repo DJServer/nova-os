@@ -3,13 +3,10 @@ use super::{
     children::{Access, check_file_access, desktop_vfs_access},
     enter_bootstrap_root, switch_tracked_root, with_runtime, with_runtime_mut,
 };
-use crate::storage::{VolumeDisk, data_status, with_writable_disk};
+use crate::storage::{VolumeDisk, data_status, with_data_volume, with_writable_disk};
 use nova_abi::{
     desktop_settings::{self, Theme},
-    storage::{
-        data::{self, Kind, Volume},
-        vfs_packages::SYSTEM,
-    },
+    storage::{data::Kind, data_volume::DataVolume, v2, vfs_packages::SYSTEM},
     user::*,
     vfs::{self, DATA, Error, Handles, MAX_NAME, MAX_PATH, MAX_READ, MAX_WRITE, Path},
 };
@@ -236,7 +233,8 @@ fn seek(handles: &mut TaskHandles, owner: usize, id: u64, offset: u64) -> Result
     if handle.node.kind == Kind::Directory {
         return Err(TASK_VFS_IS_DIRECTORY);
     }
-    if offset > data::MAX_FILE_BYTES as u64 {
+    // Either format's own limit applies when the handle reads or writes.
+    if offset > v2::MAX_FILE_BYTES {
         return Err(TASK_INVALID_FILE_OFFSET);
     }
     *handle.cursor = offset;
@@ -325,22 +323,22 @@ fn remove(handles: &mut TaskHandles, path: Path<'_>) -> Result<u64, u64> {
 fn data_present() -> bool {
     // SAFETY: The VFS gate runs on the BSP with interrupts masked.
     unsafe {
-        with_writable_disk(|disk| disk.is_ok_and(|mut disk| Volume::probe(&mut disk) == Ok(true)))
+        with_writable_disk(|disk| {
+            disk.is_ok_and(|mut disk| matches!(DataVolume::probe(&mut disk), Ok(Some(_))))
+        })
     }
 }
 
 fn with_data<T>(
     handles: &mut TaskHandles,
-    operation: impl FnOnce(&mut TaskHandles, &mut Volume<VolumeDisk<'_>>) -> Result<T, u64>,
+    operation: impl FnOnce(&mut TaskHandles, &mut DataVolume<'_, VolumeDisk<'_>>) -> Result<T, u64>,
 ) -> Result<T, u64> {
     // SAFETY: The BSP exclusively owns this controller for the duration of
     // the task gate. The caller drops the volume before returning to user space.
     unsafe {
-        with_writable_disk(|disk| {
-            let disk = disk?;
-            let mut volume = Volume::open(disk).map_err(data_status)?;
+        with_data_volume(|volume| {
             handles.observe_data_generation(volume.generation());
-            operation(handles, &mut volume)
+            operation(handles, volume)
         })
     }
 }

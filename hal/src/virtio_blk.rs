@@ -271,7 +271,7 @@ impl Disk {
 }
 
 impl BlockDevice for Disk {
-    fn read(&mut self, sector: u32) -> Result<Sector, Error> {
+    fn read(&mut self, sector: u64) -> Result<Sector, Error> {
         self.submit(Operation::Read(sector), None)?;
         let mut bytes = [0; SECTOR_BYTES];
         // SAFETY: A valid completion returned the whole bounce buffer to the
@@ -286,7 +286,7 @@ impl BlockDevice for Disk {
         Ok(bytes)
     }
 
-    fn write(&mut self, sector: u32, data: &Sector) -> Result<(), Error> {
+    fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error> {
         if self.read_only {
             return Err(Error::Device);
         }

@@ -6,8 +6,8 @@ use nova_abi::storage::{
 
 struct Disk {
     sectors: [[u8; SECTOR_BYTES]; 4],
-    reads: Vec<u32>,
-    writes: Vec<u32>,
+    reads: Vec<u64>,
+    writes: Vec<u64>,
     fail_read: bool,
     fail_flush: bool,
 }
@@ -25,7 +25,7 @@ impl Default for Disk {
 }
 
 impl BlockDevice for &mut Disk {
-    fn read(&mut self, sector: u32) -> Result<Sector, Error> {
+    fn read(&mut self, sector: u64) -> Result<Sector, Error> {
         self.reads.push(sector);
         if self.fail_read {
             return Err(Error::Timeout);
@@ -33,7 +33,7 @@ impl BlockDevice for &mut Disk {
         Ok(self.sectors[sector as usize])
     }
 
-    fn write(&mut self, sector: u32, bytes: &Sector) -> Result<(), Error> {
+    fn write(&mut self, sector: u64, bytes: &Sector) -> Result<(), Error> {
         self.writes.push(sector);
         self.sectors[sector as usize] = *bytes;
         if self.fail_flush {

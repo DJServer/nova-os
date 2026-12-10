@@ -104,12 +104,12 @@ impl DataDisk {
 }
 
 impl BlockDevice for DataDisk {
-    fn read(&mut self, sector: u32) -> Result<Sector, Error> {
+    fn read(&mut self, sector: u64) -> Result<Sector, Error> {
         self.transfer(sector, READ_SECTOR)?;
         self.receive_sector()
     }
 
-    fn write(&mut self, sector: u32, data: &Sector) -> Result<(), Error> {
+    fn write(&mut self, sector: u64, data: &Sector) -> Result<(), Error> {
         self.transfer(sector, WRITE_SECTOR)?;
         for &bytes in data.as_chunks::<2>().0 {
             let word = u16::from_le_bytes(bytes);
@@ -128,8 +128,8 @@ impl BlockDevice for DataDisk {
 }
 
 impl DataDisk {
-    fn transfer(&mut self, sector: u32, command: u8) -> Result<(), Error> {
-        if u64::from(sector) >= LBA28_SECTORS {
+    fn transfer(&mut self, sector: u64, command: u8) -> Result<(), Error> {
+        if sector >= LBA28_SECTORS {
             return Err(Error::Device);
         }
         self.wait(READY, false)?;

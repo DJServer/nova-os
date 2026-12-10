@@ -3,6 +3,7 @@ pub mod block;
 pub mod cache;
 mod catalog;
 pub mod data;
+pub mod data_volume;
 pub mod files;
 pub mod gpt;
 pub mod installed;

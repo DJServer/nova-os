@@ -61,6 +61,9 @@ pub const MAX_FILE_BYTES: u64 = 1 << 62;
 /// The smallest volume: the header, the slots, two regions and room for the
 /// tree and the reserve.
 pub const MIN_BLOCKS: u64 = 256;
+/// The longest path below the volume's root, as for version 1: the VFS path
+/// limit less the `/data` mount point.
+pub const MAX_PATH_BYTES: usize = crate::vfs::MAX_PATH - "/data".len();
 
 /// The system owner of records, such as the root directory.
 pub const SYSTEM_OWNER: u64 = 0;
@@ -76,8 +79,7 @@ const INODE_BYTES: usize = 56;
 const QUOTA_BYTES: usize = 32;
 const ROOT: u64 = 0;
 
-/// A 512-byte-sector device as 4 KiB blocks. Blocks beyond the device's
-/// 32-bit sector addresses fail.
+/// A 512-byte-sector device as 4 KiB blocks of eight sectors each.
 pub struct Sectors<D> {
     disk: D,
     blocks: u64,
@@ -95,6 +97,12 @@ impl<D> Sectors<D> {
     pub fn into_inner(self) -> D {
         self.disk
     }
+}
+
+/// Whether the first sector of a volume starts a version-2 header. The
+/// header's seal covers its whole block, which [`Volume::open`] checks.
+pub fn is_header(sector: &[u8; SECTOR_BYTES]) -> bool {
+    sector.starts_with(VOLUME_MAGIC) && le64(sector, 8) == VERSION
 }
 
 /// Fixed-size blocks with 64-bit addresses. A write returns once the block
@@ -130,11 +138,10 @@ impl<D: BlockDevice> Store for Sectors<D> {
     }
 }
 
-fn sector_address(block: u64, index: usize) -> Result<u32, BlockError> {
+fn sector_address(block: u64, index: usize) -> Result<u64, BlockError> {
     block
         .checked_mul(SECTORS_PER_BLOCK)
         .and_then(|first| first.checked_add(index as u64))
-        .and_then(|sector| u32::try_from(sector).ok())
         .ok_or(BlockError::Device)
 }
 
@@ -521,7 +528,8 @@ impl Chunk {
 }
 
 /// The directory-entry bucket of a name: its 56-bit hash, with eight low
-/// bits for colliding names.
+/// bits for up to 255 colliding names. An entry's offset is thus below
+/// 2^64 − 1, so a cursor of the offset plus one never overflows.
 fn bucket(name: &str) -> u64 {
     let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
@@ -563,8 +571,46 @@ enum Up {
     Emptied,
 }
 
+/// The working memory of an open volume, about 300 KiB: the caller keeps it
+/// where it fits, such as kernel data, and lends it to one volume at a time.
+pub struct Buffers {
+    /// The nodes from the root to a leaf.
+    path: [Block; MAX_HEIGHT],
+    /// Nodes being split or built.
+    scratch: [Block; 2],
+    /// File data on its way to or from the store.
+    data: Block,
+    /// A bitmap block that allocation looks through.
+    bits: Block,
+    /// The bitmap blocks changed in the open transaction.
+    dirty: [Dirty; MAX_DIRTY],
+}
+
+impl Buffers {
+    pub const fn new() -> Self {
+        const DIRTY: Dirty = Dirty {
+            index: 0,
+            base: [0; BLOCK_BYTES],
+            new: [0; BLOCK_BYTES],
+        };
+        Self {
+            path: [[0; BLOCK_BYTES]; MAX_HEIGHT],
+            scratch: [[0; BLOCK_BYTES]; 2],
+            data: [0; BLOCK_BYTES],
+            bits: [0; BLOCK_BYTES],
+            dirty: [DIRTY; MAX_DIRTY],
+        }
+    }
+}
+
+impl Default for Buffers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// An opened single-writer volume of format version 2.
-pub struct Volume<S> {
+pub struct Volume<'b, S> {
     store: S,
     layout: Layout,
     /// The committed state and the slot that holds it.
@@ -583,21 +629,15 @@ pub struct Volume<S> {
     free_now: u64,
     /// Whether the transaction may use the reserve.
     privileged: bool,
-    dirty: [Dirty; MAX_DIRTY],
     dirty_len: usize,
     /// Whether orphans may wait to be reaped.
     orphans: bool,
-    path: [Block; MAX_HEIGHT],
     addresses: [u64; MAX_HEIGHT],
     slots: [usize; MAX_HEIGHT],
-    scratch: [Block; 2],
-    /// File data on its way to or from the store.
-    data: Block,
-    /// A bitmap block that allocation looks through.
-    bits: Block,
+    buffers: &'b mut Buffers,
 }
 
-impl<S: Store> Volume<S> {
+impl<'b, S: Store> Volume<'b, S> {
     /// Whether the store holds a version-2 volume header.
     pub fn probe(store: &mut S) -> Result<bool, Error> {
         let mut block = [0; BLOCK_BYTES];
@@ -607,7 +647,7 @@ impl<S: Store> Volume<S> {
 
     /// Format the whole store as an empty volume. The header goes last, so
     /// an interrupted format leaves no volume.
-    pub fn format(mut store: S) -> Result<Self, Error> {
+    pub fn format(mut store: S, buffers: &'b mut Buffers) -> Result<Self, Error> {
         let layout = Layout::new(store.blocks()).ok_or(Error::TooLong)?;
         let zero = [0; BLOCK_BYTES];
         store.write(0, &zero)?;
@@ -628,7 +668,7 @@ impl<S: Store> Volume<S> {
             dirty: [0; MAX_DIRTY],
             dirty_len: 0,
         };
-        let mut volume = Self::with(store, layout, empty, 1);
+        let mut volume = Self::with(store, buffers, layout, empty, 1);
         volume.transaction(|volume| {
             let root = Inode {
                 kind: Kind::Directory,
@@ -647,7 +687,7 @@ impl<S: Store> Volume<S> {
     }
 
     /// Open the volume at the valid superblock with the highest generation.
-    pub fn open(mut store: S) -> Result<Self, Error> {
+    pub fn open(mut store: S, mut buffers: &'b mut Buffers) -> Result<Self, Error> {
         let mut block = [0; BLOCK_BYTES];
         store.read(0, &mut block)?;
         let layout = Layout::parse(&block)
@@ -666,20 +706,26 @@ impl<S: Store> Volume<S> {
             let Some(committed) = supers[slot] else {
                 continue;
             };
-            let mut volume = Self::with(store, layout, committed, slot);
+            let mut volume = Self::with(store, buffers, layout, committed, slot);
             if volume.height == 0 {
                 return Err(Error::Invalid);
             }
             match volume.read_node(committed.root, committed.height - 1, 0) {
                 Ok(()) => return Ok(volume),
-                Err(Error::Invalid) => store = volume.store,
+                Err(Error::Invalid) => (store, buffers) = (volume.store, volume.buffers),
                 Err(other) => return Err(other),
             }
         }
         Err(Error::Invalid)
     }
 
-    fn with(store: S, layout: Layout, committed: Super, slot: usize) -> Self {
+    fn with(
+        store: S,
+        buffers: &'b mut Buffers,
+        layout: Layout,
+        committed: Super,
+        slot: usize,
+    ) -> Self {
         Self {
             store,
             layout,
@@ -695,19 +741,11 @@ impl<S: Store> Volume<S> {
             in_transaction: false,
             free_now: 0,
             privileged: false,
-            dirty: core::array::from_fn(|_| Dirty {
-                index: 0,
-                base: [0; BLOCK_BYTES],
-                new: [0; BLOCK_BYTES],
-            }),
             dirty_len: 0,
             orphans: true,
-            path: [[0; BLOCK_BYTES]; MAX_HEIGHT],
             addresses: [0; MAX_HEIGHT],
             slots: [0; MAX_HEIGHT],
-            scratch: [[0; BLOCK_BYTES]; 2],
-            data: [0; BLOCK_BYTES],
-            bits: [0; BLOCK_BYTES],
+            buffers,
         }
     }
 
@@ -776,7 +814,7 @@ impl<S: Store> Volume<S> {
         let slot = 1 - self.slot;
         let region = self.layout.region(slot);
         for index in 0..self.dirty_len {
-            let dirty = &mut self.dirty[index];
+            let dirty = &mut self.buffers.dirty[index];
             put64(&mut dirty.new, BITMAP_BYTES, dirty.index);
             node::seal(&mut dirty.new);
             self.store.write(region + dirty.index, &dirty.new)?;
@@ -784,15 +822,17 @@ impl<S: Store> Volume<S> {
         // The other slot's region still holds the state before the
         // committed one: bring over what the committed transaction changed.
         for &index in &self.committed.dirty[..self.committed.dirty_len] {
-            if self.dirty[..self.dirty_len]
+            if self.buffers.dirty[..self.dirty_len]
                 .iter()
                 .any(|dirty| dirty.index == index)
             {
                 continue;
             }
-            self.store
-                .read(self.layout.region(self.slot) + index, &mut self.data)?;
-            self.store.write(region + index, &self.data)?;
+            self.store.read(
+                self.layout.region(self.slot) + index,
+                &mut self.buffers.data,
+            )?;
+            self.store.write(region + index, &self.buffers.data)?;
         }
         let mut committed = Super {
             generation: self.generation,
@@ -808,7 +848,7 @@ impl<S: Store> Volume<S> {
         for (slot, dirty) in committed
             .dirty
             .iter_mut()
-            .zip(&self.dirty[..self.dirty_len])
+            .zip(&self.buffers.dirty[..self.dirty_len])
         {
             *slot = dirty.index;
         }
@@ -836,7 +876,7 @@ impl<S: Store> Volume<S> {
 
     /// The dirty entry of bitmap block `index`, loading it if needed.
     fn load_bitmap(&mut self, index: u64) -> Result<usize, Error> {
-        if let Some(position) = self.dirty[..self.dirty_len]
+        if let Some(position) = self.buffers.dirty[..self.dirty_len]
             .iter()
             .position(|dirty| dirty.index == index)
         {
@@ -847,7 +887,7 @@ impl<S: Store> Volume<S> {
         }
         let position = self.dirty_len;
         let address = self.layout.region(self.slot) + index;
-        let dirty = &mut self.dirty[position];
+        let dirty = &mut self.buffers.dirty[position];
         self.store.read(address, &mut dirty.base)?;
         if dirty.base != [0; BLOCK_BYTES]
             && (!node::sealed(&dirty.base) || le64(&dirty.base, BITMAP_BYTES) != index)
@@ -878,15 +918,19 @@ impl<S: Store> Volume<S> {
         for step in 0..regions {
             let index = (self.hint + step) % regions;
             // A clean bitmap block is read only to look for a free bit.
-            let free = match self.dirty[..self.dirty_len]
+            let free = match self.buffers.dirty[..self.dirty_len]
                 .iter()
                 .position(|dirty| dirty.index == index)
             {
                 Some(position) => self.free_bit(position),
                 None => {
-                    self.store
-                        .read(self.layout.region(self.slot) + index, &mut self.bits)?;
-                    if first_clear(&self.bits, &self.bits, self.bits_in(index)).is_none() {
+                    self.store.read(
+                        self.layout.region(self.slot) + index,
+                        &mut self.buffers.bits,
+                    )?;
+                    if first_clear(&self.buffers.bits, &self.buffers.bits, self.bits_in(index))
+                        .is_none()
+                    {
                         continue;
                     }
                     let position = self.load_bitmap(index)?;
@@ -896,7 +940,7 @@ impl<S: Store> Volume<S> {
             let Some((position, bit)) = free else {
                 continue;
             };
-            self.dirty[position].new[bit / 8] |= 1 << (bit % 8);
+            self.buffers.dirty[position].new[bit / 8] |= 1 << (bit % 8);
             self.free_now -= 1;
             self.used += 1;
             self.hint = index;
@@ -910,7 +954,7 @@ impl<S: Store> Volume<S> {
     }
 
     fn free_bit(&self, position: usize) -> Option<(usize, usize)> {
-        let dirty = &self.dirty[position];
+        let dirty = &self.buffers.dirty[position];
         first_clear(&dirty.base, &dirty.new, self.bits_in(dirty.index)).map(|bit| (position, bit))
     }
 
@@ -919,7 +963,7 @@ impl<S: Store> Volume<S> {
     fn release(&mut self, block: u64) -> Result<(), Error> {
         let (index, bit) = self.bit_of(block)?;
         let position = self.load_bitmap(index)?;
-        let dirty = &mut self.dirty[position];
+        let dirty = &mut self.buffers.dirty[position];
         let mask = 1 << (bit % 8);
         if dirty.new[bit / 8] & mask == 0 {
             return Err(Error::Invalid);
@@ -939,7 +983,7 @@ impl<S: Store> Volume<S> {
             return false;
         };
         let mask = 1 << (bit % 8);
-        self.dirty[..self.dirty_len].iter().any(|dirty| {
+        self.buffers.dirty[..self.dirty_len].iter().any(|dirty| {
             dirty.index == index
                 && dirty.base[bit / 8] & mask == 0
                 && dirty.new[bit / 8] & mask != 0
@@ -952,7 +996,7 @@ impl<S: Store> Volume<S> {
         if address < self.layout.data_start || address >= self.layout.blocks {
             return Err(Error::Invalid);
         }
-        let buffer = &mut self.path[into];
+        let buffer = &mut self.buffers.path[into];
         self.store.read(address, buffer)?;
         node::verify(buffer, level as u8)
     }
@@ -961,7 +1005,7 @@ impl<S: Store> Volume<S> {
     /// `key`.
     fn descend(&mut self, key: Key) -> Result<(), Error> {
         if self.height == 0 {
-            node::empty(&mut self.path[0], 0);
+            node::empty(&mut self.buffers.path[0], 0);
             self.addresses[0] = 0;
             return Ok(());
         }
@@ -970,9 +1014,9 @@ impl<S: Store> Volume<S> {
             self.read_node(address, level, level)?;
             self.addresses[level] = address;
             if level > 0 {
-                let index = node::child_index(&self.path[level], key);
+                let index = node::child_index(&self.buffers.path[level], key);
                 self.slots[level] = index;
-                address = node::child(&self.path[level], index);
+                address = node::child(&self.buffers.path[level], index);
             }
         }
         Ok(())
@@ -989,31 +1033,31 @@ impl<S: Store> Volume<S> {
         if self.height == 0 {
             return Ok(None);
         }
-        let mut index = match node::leaf_find(&self.path[0], key) {
+        let mut index = match node::leaf_find(&self.buffers.path[0], key) {
             Ok(index) | Err(index) => index,
         };
-        if index == node::count(&self.path[0]) {
+        if index == node::count(&self.buffers.path[0]) {
             // Step to the next leaf through the lowest ancestor with a
             // further child.
             let Some(level) = (1..self.height)
-                .find(|&level| self.slots[level] + 1 < node::count(&self.path[level]))
+                .find(|&level| self.slots[level] + 1 < node::count(&self.buffers.path[level]))
             else {
                 return Ok(None);
             };
             self.slots[level] += 1;
-            let mut address = node::child(&self.path[level], self.slots[level]);
+            let mut address = node::child(&self.buffers.path[level], self.slots[level]);
             for below in (0..level).rev() {
                 self.read_node(address, below, below)?;
                 self.addresses[below] = address;
                 if below > 0 {
                     self.slots[below] = 0;
-                    address = node::child(&self.path[below], 0);
+                    address = node::child(&self.buffers.path[below], 0);
                 }
             }
             index = 0;
         }
-        let found = node::leaf_key(&self.path[0], index);
-        let value = node::leaf_value(&self.path[0], index);
+        let found = node::leaf_key(&self.buffers.path[0], index);
+        let value = node::leaf_value(&self.buffers.path[0], index);
         output[..value.len()].copy_from_slice(value);
         Ok(Some((found, value.len())))
     }
@@ -1041,13 +1085,13 @@ impl<S: Store> Volume<S> {
         if self.height == 0 {
             self.height = 1;
         }
-        let found = node::leaf_find(&self.path[0], key).is_ok();
+        let found = node::leaf_find(&self.buffers.path[0], key).is_ok();
         if matches!(change, Change::Delete(_)) && !found {
             return Err(Error::NotFound);
         }
-        let [left, right] = &mut self.scratch;
-        let (items, split) = node::rebuild_leaf(&self.path[0], change, left, right);
-        self.path[0] = self.scratch[0];
+        let [left, right] = &mut self.buffers.scratch;
+        let (items, split) = node::rebuild_leaf(&self.buffers.path[0], change, left, right);
+        self.buffers.path[0] = self.buffers.scratch[0];
         let up = match split {
             Some(separator) => {
                 let address = self.write_new(1)?;
@@ -1064,8 +1108,8 @@ impl<S: Store> Volume<S> {
     /// allocated its block, to a new block otherwise. Return its address.
     fn write_path(&mut self, level: usize) -> Result<u64, Error> {
         let old = self.addresses[level];
-        node::set_generation(&mut self.path[level], self.generation);
-        node::seal(&mut self.path[level]);
+        node::set_generation(&mut self.buffers.path[level], self.generation);
+        node::seal(&mut self.buffers.path[level]);
         let address = if old != 0 && self.fresh(old) {
             old
         } else {
@@ -1075,7 +1119,7 @@ impl<S: Store> Volume<S> {
             }
             address
         };
-        self.store.write(address, &self.path[level])?;
+        self.store.write(address, &self.buffers.path[level])?;
         self.addresses[level] = address;
         Ok(address)
     }
@@ -1083,9 +1127,9 @@ impl<S: Store> Volume<S> {
     /// Write `scratch[which]` to a new block.
     fn write_new(&mut self, which: usize) -> Result<u64, Error> {
         let address = self.allocate()?;
-        node::set_generation(&mut self.scratch[which], self.generation);
-        node::seal(&mut self.scratch[which]);
-        self.store.write(address, &self.scratch[which])?;
+        node::set_generation(&mut self.buffers.scratch[which], self.generation);
+        node::seal(&mut self.buffers.scratch[which]);
+        self.store.write(address, &self.buffers.scratch[which])?;
         Ok(address)
     }
 
@@ -1104,7 +1148,7 @@ impl<S: Store> Volume<S> {
                         self.height = 0;
                         return Ok(());
                     }
-                    let parent = &mut self.path[level + 1];
+                    let parent = &mut self.buffers.path[level + 1];
                     node::remove_child(parent, self.slots[level + 1]);
                     up = if node::count(parent) == 0 {
                         Up::Emptied
@@ -1122,7 +1166,11 @@ impl<S: Store> Volume<S> {
                     if address == old {
                         return Ok(());
                     }
-                    node::set_child(&mut self.path[level + 1], self.slots[level + 1], address);
+                    node::set_child(
+                        &mut self.buffers.path[level + 1],
+                        self.slots[level + 1],
+                        address,
+                    );
                     up = Up::Changed;
                 }
                 Up::Split(separator, right) => {
@@ -1131,9 +1179,9 @@ impl<S: Store> Volume<S> {
                         if self.height == MAX_HEIGHT {
                             return Err(Error::TooLarge);
                         }
-                        let first = node::first_key(&self.path[level]);
+                        let first = node::first_key(&self.buffers.path[level]);
                         node::write_internal(
-                            &mut self.scratch[0],
+                            &mut self.buffers.scratch[0],
                             level as u8 + 1,
                             &[(first, left), (separator, right)],
                         );
@@ -1142,7 +1190,7 @@ impl<S: Store> Volume<S> {
                         return Ok(());
                     }
                     let index = self.slots[level + 1];
-                    let parent = &mut self.path[level + 1];
+                    let parent = &mut self.buffers.path[level + 1];
                     node::set_child(parent, index, left);
                     if node::count(parent) < MAX_CHILDREN {
                         node::insert_child(parent, index + 1, separator, right);
@@ -1150,7 +1198,7 @@ impl<S: Store> Volume<S> {
                     } else {
                         let first = node::split_internal(
                             parent,
-                            &mut self.scratch[1],
+                            &mut self.buffers.scratch[1],
                             index + 1,
                             separator,
                             right,
@@ -1168,10 +1216,10 @@ impl<S: Store> Volume<S> {
     fn collapse(&mut self) -> Result<(), Error> {
         while self.height > 1 {
             self.read_node(self.root, self.height - 1, 0)?;
-            if node::count(&self.path[0]) != 1 {
+            if node::count(&self.buffers.path[0]) != 1 {
                 break;
             }
-            let child = node::child(&self.path[0], 0);
+            let child = node::child(&self.buffers.path[0], 0);
             let old = self.root;
             self.release(old)?;
             self.root = child;
@@ -1222,13 +1270,60 @@ impl<S: Store> Volume<S> {
             if found.id != parent || found.kind != ENTRY || found.offset != candidate {
                 break;
             }
-            if candidate == first | 0xff {
+            if candidate == first | 0xfe {
                 return Err(Error::Full);
             }
             candidate += 1;
             key = Key::new(parent, ENTRY, candidate);
         }
         Ok(candidate)
+    }
+
+    /// The bytes of the path of `id` below the root, separators included.
+    fn path_len(&mut self, mut id: u64) -> Result<usize, Error> {
+        let mut length = 0;
+        let mut value = [0; MAX_VALUE];
+        for _ in 0..=MAX_PATH_BYTES {
+            if id == ROOT {
+                return Ok(length);
+            }
+            let inode = self.inode(id)?;
+            let entry = self
+                .get(Key::new(inode.parent, ENTRY, inode.entry), &mut value)?
+                .ok_or(Error::Invalid)?;
+            length += 1 + decode_entry(&value[..entry])?.2.len();
+            id = inode.parent;
+        }
+        Err(Error::Invalid)
+    }
+
+    /// The longest path below directory `id`, relative to it.
+    fn deepest_below(&mut self, id: u64) -> Result<usize, Error> {
+        // Each level: a directory, the cursor of its last entry and the
+        // length of its path relative to `id`.
+        let mut stack = [(0_u64, None::<u64>, 0_usize); MAX_PATH_BYTES / 2 + 1];
+        stack[0] = (id, None, 0);
+        let mut depth = 1;
+        let mut deepest = 0;
+        let mut name = [0; MAX_NAME];
+        while depth > 0 {
+            let (directory, cursor, length) = stack[depth - 1];
+            let Some((next, child, bytes)) = self.next(directory, cursor, &mut name)? else {
+                depth -= 1;
+                continue;
+            };
+            stack[depth - 1].1 = Some(next);
+            let below = length + 1 + bytes;
+            deepest = deepest.max(below);
+            if self.inode(child)?.kind == Kind::Directory {
+                if depth == stack.len() {
+                    return Err(Error::Invalid);
+                }
+                stack[depth] = (child, None, below);
+                depth += 1;
+            }
+        }
+        Ok(deepest)
     }
 
     fn has_children(&mut self, id: u64) -> Result<bool, Error> {
@@ -1366,6 +1461,9 @@ impl<S: Store> Volume<S> {
             if volume.find(parent, name)?.is_some() {
                 return Err(Error::Exists);
             }
+            if volume.path_len(parent)? + 1 + name.len() > MAX_PATH_BYTES {
+                return Err(Error::InvalidName);
+            }
             let id = volume.next_id;
             volume.next_id = id
                 .checked_add(1)
@@ -1421,6 +1519,14 @@ impl<S: Store> Volume<S> {
                 }
                 ancestor = volume.inode(ancestor)?.parent;
             }
+            // Every path below the moved node stays within the limit.
+            let mut total = volume.path_len(parent)? + 1 + name.len();
+            if inode.kind == Kind::Directory {
+                total += volume.deepest_below(id)?;
+            }
+            if total > MAX_PATH_BYTES {
+                return Err(Error::InvalidName);
+            }
             volume.delete(Key::new(inode.parent, ENTRY, inode.entry))?;
             let entry = volume.free_entry(parent, name)?;
             let mut value = [0; MAX_VALUE];
@@ -1442,27 +1548,66 @@ impl<S: Store> Volume<S> {
         }
         self.mutate(|volume| {
             volume.privileged = true;
-            let mut inode = volume.inode(id)?;
-            if inode.parent == ORPHANS {
-                return Err(Error::NotFound);
-            }
-            if inode.kind == Kind::Directory && volume.has_children(id)? {
-                return Err(Error::NotEmpty);
-            }
-            volume.delete(Key::new(inode.parent, ENTRY, inode.entry))?;
-            if inode.charged == 0 {
-                volume.delete(Key::new(id, INODE, 0))?;
-                volume.inodes -= 1;
-                return Ok(());
-            }
-            inode.parent = ORPHANS;
-            inode.entry = 0;
-            volume.set_inode(id, &inode)?;
-            volume.put(Key::new(ORPHANS, ORPHAN, id), &[])?;
-            volume.orphans = true;
-            Ok(())
+            volume.unlink(id)
         })?;
         self.reap()
+    }
+
+    /// Remove the name of `id` in the open transaction, and its inode, or
+    /// make it an orphan if it holds data.
+    fn unlink(&mut self, id: u64) -> Result<(), Error> {
+        if id == ROOT {
+            return Err(Error::InvalidName);
+        }
+        let mut inode = self.inode(id)?;
+        if inode.parent == ORPHANS {
+            return Err(Error::NotFound);
+        }
+        if inode.kind == Kind::Directory && self.has_children(id)? {
+            return Err(Error::NotEmpty);
+        }
+        self.delete(Key::new(inode.parent, ENTRY, inode.entry))?;
+        if inode.charged == 0 {
+            self.delete(Key::new(id, INODE, 0))?;
+            self.inodes -= 1;
+            return Ok(());
+        }
+        inode.parent = ORPHANS;
+        inode.entry = 0;
+        self.set_inode(id, &inode)?;
+        self.put(Key::new(ORPHANS, ORPHAN, id), &[])?;
+        self.orphans = true;
+        Ok(())
+    }
+
+    /// Write to file `id` and remove the files `removed` in one
+    /// transaction. Their data is freed afterwards, as by [`Self::remove`].
+    pub fn write_and_remove(
+        &mut self,
+        id: u64,
+        offset: u64,
+        input: &[u8],
+        removed: &[u64],
+    ) -> Result<usize, Error> {
+        if input.len() > MAX_WRITE {
+            return Err(Error::TooLong);
+        }
+        if removed.contains(&id) || (input.is_empty() && !removed.is_empty()) {
+            return Err(Error::Invalid);
+        }
+        if input.is_empty() {
+            self.file(id)?;
+            return Ok(0);
+        }
+        let written = self.mutate(|volume| {
+            for &file in removed {
+                volume.file(file)?;
+                volume.unlink(file)?;
+            }
+            volume.write_in(id, offset, input)
+        })?;
+        self.reap()?;
+        Ok(written)
     }
 
     /// Free the data of orphaned files and drop their inodes.
@@ -1542,8 +1687,8 @@ impl<S: Store> Volume<S> {
     }
 
     fn read_data(&mut self, block: u64, sum: u32) -> Result<(), Error> {
-        self.store.read(block, &mut self.data)?;
-        if crc32c(&self.data) != sum {
+        self.store.read(block, &mut self.buffers.data)?;
+        if crc32c(&self.buffers.data) != sum {
             return Err(Error::Invalid);
         }
         Ok(())
@@ -1571,7 +1716,8 @@ impl<S: Store> Volume<S> {
             self.read_data(chunk.blocks[block], chunk.sums[block])?;
             let start = within % BLOCK_BYTES;
             let count = (BLOCK_BYTES - start).min(length - copied);
-            output[copied..copied + count].copy_from_slice(&self.data[start..start + count]);
+            output[copied..copied + count]
+                .copy_from_slice(&self.buffers.data[start..start + count]);
             copied += count;
         }
         Ok(length)
@@ -1588,62 +1734,65 @@ impl<S: Store> Volume<S> {
             self.file(id)?;
             return Ok(0);
         }
-        self.mutate(|volume| {
-            let mut inode = volume.file(id)?;
-            if offset > inode.len {
-                return Err(Error::InvalidOffset);
-            }
-            let end = offset
-                .checked_add(input.len() as u64)
-                .filter(|&end| end <= MAX_FILE_BYTES)
-                .ok_or(Error::TooLong)?;
-            let length = inode.len.max(end);
-            let total_blocks = length.div_ceil(BLOCK_BYTES as u64);
-            let mut added = 0_i64;
-            for index in offset / CHUNK_BYTES..=(end - 1) / CHUNK_BYTES {
-                let old = volume.chunk(id, index)?;
-                let mut chunk = old;
-                let first_block = index * CHUNK_BLOCKS as u64;
-                chunk.count = (total_blocks - first_block).min(CHUNK_BLOCKS as u64) as usize;
-                for block in 0..chunk.count {
-                    let start = (first_block + block as u64) * BLOCK_BYTES as u64;
-                    let stop = start + BLOCK_BYTES as u64;
-                    let (from, to) = (offset.max(start), end.min(stop));
-                    if from >= to {
-                        continue;
-                    }
-                    let existing = block < old.count;
-                    if existing && (from > start || to < stop) {
-                        volume.read_data(old.blocks[block], old.sums[block])?;
-                    } else {
-                        volume.data = [0; BLOCK_BYTES];
-                    }
-                    let source = (from - offset) as usize..(to - offset) as usize;
-                    volume.data[(from - start) as usize..(to - start) as usize]
-                        .copy_from_slice(&input[source]);
-                    let address = volume.allocate()?;
-                    volume.store.write(address, &volume.data)?;
-                    if existing {
-                        volume.release(old.blocks[block])?;
-                    } else {
-                        added += 1;
-                    }
-                    chunk.blocks[block] = address;
-                    chunk.sums[block] = crc32c(&volume.data);
+        self.mutate(|volume| volume.write_in(id, offset, input))
+    }
+
+    /// Write within the open transaction.
+    fn write_in(&mut self, id: u64, offset: u64, input: &[u8]) -> Result<usize, Error> {
+        let mut inode = self.file(id)?;
+        if offset > inode.len {
+            return Err(Error::InvalidOffset);
+        }
+        let end = offset
+            .checked_add(input.len() as u64)
+            .filter(|&end| end <= MAX_FILE_BYTES)
+            .ok_or(Error::TooLong)?;
+        let length = inode.len.max(end);
+        let total_blocks = length.div_ceil(BLOCK_BYTES as u64);
+        let mut added = 0_i64;
+        for index in offset / CHUNK_BYTES..=(end - 1) / CHUNK_BYTES {
+            let old = self.chunk(id, index)?;
+            let mut chunk = old;
+            let first_block = index * CHUNK_BLOCKS as u64;
+            chunk.count = (total_blocks - first_block).min(CHUNK_BLOCKS as u64) as usize;
+            for block in 0..chunk.count {
+                let start = (first_block + block as u64) * BLOCK_BYTES as u64;
+                let stop = start + BLOCK_BYTES as u64;
+                let (from, to) = (offset.max(start), end.min(stop));
+                if from >= to {
+                    continue;
                 }
-                let mut value = [0; MAX_VALUE];
-                let length = chunk.encode(&mut value);
-                volume.put(Key::new(id, CHUNK, index), &value[..length])?;
+                let existing = block < old.count;
+                if existing && (from > start || to < stop) {
+                    self.read_data(old.blocks[block], old.sums[block])?;
+                } else {
+                    self.buffers.data = [0; BLOCK_BYTES];
+                }
+                let source = (from - offset) as usize..(to - offset) as usize;
+                self.buffers.data[(from - start) as usize..(to - start) as usize]
+                    .copy_from_slice(&input[source]);
+                let address = self.allocate()?;
+                self.store.write(address, &self.buffers.data)?;
+                if existing {
+                    self.release(old.blocks[block])?;
+                } else {
+                    added += 1;
+                }
+                chunk.blocks[block] = address;
+                chunk.sums[block] = crc32c(&self.buffers.data);
             }
-            inode.len = length;
-            inode.charged = inode
-                .charged
-                .checked_add_signed(added)
-                .ok_or(Error::Invalid)?;
-            volume.charge(inode.owner, added)?;
-            volume.set_inode(id, &inode)?;
-            Ok(input.len())
-        })
+            let mut value = [0; MAX_VALUE];
+            let length = chunk.encode(&mut value);
+            self.put(Key::new(id, CHUNK, index), &value[..length])?;
+        }
+        inode.len = length;
+        inode.charged = inode
+            .charged
+            .checked_add_signed(added)
+            .ok_or(Error::Invalid)?;
+        self.charge(inode.owner, added)?;
+        self.set_inode(id, &inode)?;
+        Ok(input.len())
     }
 
     // ---- Checking ----
@@ -1733,18 +1882,23 @@ impl<S: Store> Volume<S> {
         // `visit` the caller checks that they are the same blocks.
         let mut marked = 0;
         for index in 0..self.layout.regions {
-            self.store
-                .read(self.layout.region(self.slot) + index, &mut self.data)?;
-            if self.data != [0; BLOCK_BYTES]
-                && (!node::sealed(&self.data) || le64(&self.data, BITMAP_BYTES) != index)
+            self.store.read(
+                self.layout.region(self.slot) + index,
+                &mut self.buffers.data,
+            )?;
+            if self.buffers.data != [0; BLOCK_BYTES]
+                && (!node::sealed(&self.buffers.data)
+                    || le64(&self.buffers.data, BITMAP_BYTES) != index)
             {
                 return Err(Error::Invalid);
             }
             let bits = self.bits_in(index);
             marked += (0..bits)
-                .filter(|&bit| self.data[bit / 8] & (1 << (bit % 8)) != 0)
+                .filter(|&bit| self.buffers.data[bit / 8] & (1 << (bit % 8)) != 0)
                 .count() as u64;
-            if (bits..BITMAP_BYTES * 8).any(|bit| self.data[bit / 8] & (1 << (bit % 8)) != 0) {
+            if (bits..BITMAP_BYTES * 8)
+                .any(|bit| self.buffers.data[bit / 8] & (1 << (bit % 8)) != 0)
+            {
                 return Err(Error::Invalid);
             }
         }
@@ -1757,9 +1911,11 @@ impl<S: Store> Volume<S> {
     /// Whether the committed bitmap marks `block` used.
     pub fn is_used(&mut self, block: u64) -> Result<bool, Error> {
         let (index, bit) = self.bit_of(block)?;
-        self.store
-            .read(self.layout.region(self.slot) + index, &mut self.data)?;
-        Ok(self.data[bit / 8] & (1 << (bit % 8)) != 0)
+        self.store.read(
+            self.layout.region(self.slot) + index,
+            &mut self.buffers.data,
+        )?;
+        Ok(self.buffers.data[bit / 8] & (1 << (bit % 8)) != 0)
     }
 
     fn visit_nodes(
@@ -1774,11 +1930,11 @@ impl<S: Store> Volume<S> {
         stats.nodes += 1;
         let mut count = 1;
         if level > 0 {
-            for index in 0..node::count(&self.path[level]) {
+            for index in 0..node::count(&self.buffers.path[level]) {
                 // The child's subtree reuses the lower buffers, so read the
                 // node again for each child.
                 self.read_node(address, level, level)?;
-                let child = node::child(&self.path[level], index);
+                let child = node::child(&self.buffers.path[level], index);
                 count += self.visit_nodes(child, level - 1, visit, stats)?;
             }
         }

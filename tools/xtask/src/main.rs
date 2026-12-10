@@ -1257,6 +1257,11 @@ fn test_vfs_data() -> Result<()> {
     console::test_virtio_blk_errors(&image)
 }
 
+fn test_volume_v2() -> Result<()> {
+    let (image, _) = vfs_probe_image()?;
+    console::test_volume_v2(&image)
+}
+
 fn test_gpt() -> Result<()> {
     let (image, app_bytes) = vfs_probe_image()?;
     console::test_gpt(&image, app_bytes, &artifact("nova-echo", None))
@@ -1320,6 +1325,7 @@ fn main() -> Result<()> {
             ),
             "test-vfs-data" => test_vfs_data(),
             "test-gpt" => test_gpt(),
+            "test-volume-v2" => test_volume_v2(),
             "test-block-cache" => test_block_cache(),
             "test-package-reclamation" => test_package_reclamation(),
             "test-cpu-scale" => console::test_cpu_scale(&image(Some("serial-console-probe"))?),
@@ -1439,6 +1445,7 @@ fn main() -> Result<()> {
                 console::test_cpu_scale(&console_image)?;
                 test_vfs()?;
                 test_vfs_data()?;
+                test_volume_v2()?;
                 test_gpt()?;
                 test_block_cache()?;
                 test_package_reclamation()?;
@@ -1484,7 +1491,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-cpu-isolation, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, release, package or package-info".into()),
+            _ => Err("expected build, image, run, console, console-image, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-cpu-isolation, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
         },
         [task, path] if task == "sdk-init" => {
             let destination = invoked_from.join(path);
@@ -1530,9 +1537,16 @@ fn main() -> Result<()> {
             name,
             &invoked_from.join(input),
         ),
-        [task, path] if task == "vfs-create" => vfs_disk::create(&invoked_from.join(path), vfs_disk::Format::Raw),
-        [task, path, option] if task == "vfs-create" && option == "--gpt" => {
-            vfs_disk::create(&invoked_from.join(path), vfs_disk::Format::Gpt)
+        [task, path, options @ ..] if task == "vfs-create" => {
+            let (format, version) = volume_options(options)?;
+            vfs_disk::create_version(&invoked_from.join(path), format, version)
+        }
+        [task, source, target, options @ ..] if task == "vfs-migrate" => {
+            let (format, version) = volume_options(options)?;
+            let vfs_disk::Version::V2(bytes) = version else {
+                return Err("vfs-migrate creates a version-2 volume".into());
+            };
+            vfs_disk::migrate(&invoked_from.join(source), &invoked_from.join(target), format, bytes)
         }
         [task, path, name] if task == "binary-remove" => vfs_disk::remove_binary(&invoked_from.join(path), name),
         [task, source, target] if task == "vfs-import" => {
@@ -1594,7 +1608,7 @@ fn main() -> Result<()> {
                 image_with_apps(Some("serial-console"), &apps).map(|_| ())
             }
         }
-        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net|--net-host] [--disk PATH] [--volume PATH|--volume-ata PATH] [APP ...]|console-image [APP ...]|sdk-init DIR|test-desktop-sdk [PACKAGE]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|https-client ROOT.der OUTPUT.elf|repo-client ROOT.der PUBLIC.pem OUTPUT.elf|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|binary-remove VOLUME NAME|vfs-create PATH [--gpt]|vfs-import SOURCE TARGET [--gpt]|check|test|release>".into()),
+        _ => Err("usage: cargo xtask <build|image|run [--display]|console [--display] [--net|--net-host] [--disk PATH] [--volume PATH|--volume-ata PATH] [APP ...]|console-image [APP ...]|sdk-init DIR|test-desktop-sdk [PACKAGE]|package NAME VERSION ELF OUTPUT.npkg [--requires NAME=VERSION]...|package-info PATH|https-client ROOT.der OUTPUT.elf|repo-client ROOT.der PUBLIC.pem OUTPUT.elf|repo-build DIR PRIVATE_KEY [--validity FROM UNTIL] NPKG...|repo-stage DIR PUBLIC_KEY DISK NAME VERSION DEST.npkg|repo-fetch HTTPS_URL PUBLIC_KEY DISK NAME VERSION DEST.npkg|binary-put DISK NAME INPUT|binary-remove VOLUME NAME|vfs-create PATH [--gpt] [--v2] [--size BYTES]|vfs-migrate V1.img V2.img [--gpt] [--size BYTES]|vfs-import SOURCE TARGET [--gpt]|check|test|release>".into()),
     }
 }
 
@@ -1655,4 +1669,30 @@ pub(crate) fn fixture_line(stdout: ChildStdout) -> Result<String> {
         Ok(Err(error)) => Err(error.into()),
         Err(_) => Err(format!("test fixture did not report within {} s", LIMIT.as_secs()).into()),
     }
+}
+
+/// The options of `vfs-create` and `vfs-migrate`: `--gpt`, `--v2` and
+/// `--size BYTES`, which implies version 2.
+fn volume_options(options: &[String]) -> Result<(vfs_disk::Format, vfs_disk::Version)> {
+    let mut format = vfs_disk::Format::Raw;
+    let mut v2 = false;
+    let mut bytes = vfs_disk::V2_BYTES;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match option.as_str() {
+            "--gpt" => format = vfs_disk::Format::Gpt,
+            "--v2" => v2 = true,
+            "--size" => {
+                bytes = options.next().ok_or("--size needs a byte count")?.parse()?;
+                v2 = true;
+            }
+            other => return Err(format!("unknown volume option {other}").into()),
+        }
+    }
+    let version = if v2 {
+        vfs_disk::Version::V2(bytes)
+    } else {
+        vfs_disk::Version::V1
+    };
+    Ok((format, version))
 }

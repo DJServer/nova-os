@@ -7,7 +7,8 @@ use super::{
     binary::{BinaryInfo, MAX_BINARY_BYTES, MAX_BINARY_FILES},
     block::BlockDevice,
     checksum, checksum_extend,
-    data::{self, Kind, Node, Volume},
+    data::{self, Kind, Node},
+    data_volume::DataVolume,
     files::FileError,
     installed::{DEPENDENCIES_SIZE, RECORD_SIZE, Registration, Registry, RepositoryPackage},
     volume,
@@ -60,7 +61,7 @@ pub fn expand(legacy: &Registry) -> Installed {
     registry
 }
 
-pub fn initialize<D: BlockDevice>(volume: &mut Volume<D>) -> Result<(), Error> {
+pub fn initialize<D: BlockDevice>(volume: &mut DataVolume<'_, D>) -> Result<(), Error> {
     let system = volume.create(0, SYSTEM, Kind::Directory)?;
     volume.create(system, SOURCES, Kind::Directory)?;
     let registry = volume.create(system, REGISTRY, Kind::File)?;
@@ -68,8 +69,8 @@ pub fn initialize<D: BlockDevice>(volume: &mut Volume<D>) -> Result<(), Error> {
     Ok(())
 }
 
-pub struct Packages<'a, D> {
-    volume: &'a mut Volume<D>,
+pub struct Packages<'a, 'b, D> {
+    volume: &'a mut DataVolume<'b, D>,
     registry: u64,
     sources: u64,
     source_open: &'a dyn Fn(u64) -> bool,
@@ -89,8 +90,8 @@ enum Stage {
     Resume(u64),
 }
 
-impl<'a, D: BlockDevice> Packages<'a, D> {
-    pub fn open(volume: &'a mut Volume<D>) -> Result<Self, Error> {
+impl<'a, 'b, D: BlockDevice> Packages<'a, 'b, D> {
+    pub fn open(volume: &'a mut DataVolume<'b, D>) -> Result<Self, Error> {
         let registry = volume.lookup([SYSTEM, REGISTRY])?;
         let sources = volume.lookup([SYSTEM, SOURCES])?;
         if registry.kind != Kind::File
@@ -225,7 +226,7 @@ impl<'a, D: BlockDevice> Packages<'a, D> {
         let mut names = [""; MAX_BINARY_FILES];
         let mut free_nodes = 0;
         // A registry slot update writes four sectors and its sector map.
-        let mut blocks = Volume::<D>::blocks_for_file(SLOT_BYTES);
+        let mut blocks = self.volume.blocks_for_file(SLOT_BYTES);
         for (index, package) in packages.iter().enumerate() {
             let manifest = Package::parse(package.bytes).map_err(|_| volume::Error::Invalid)?;
             if names[..index].contains(&manifest.name())
@@ -253,7 +254,7 @@ impl<'a, D: BlockDevice> Packages<'a, D> {
             }
             stages[index] = self.stage_destination(package.source, package.bytes)?;
             if !matches!(stages[index], Stage::Reuse) {
-                blocks += Volume::<D>::blocks_for_file(package.bytes.len());
+                blocks += self.volume.blocks_for_file(package.bytes.len());
                 free_nodes += usize::from(matches!(stages[index], Stage::Create));
             }
         }
@@ -267,7 +268,7 @@ impl<'a, D: BlockDevice> Packages<'a, D> {
         self.publish(publication, &registry)
     }
 
-    fn source(&self, name: &str) -> Result<Node, Error> {
+    fn source(&mut self, name: &str) -> Result<Node, Error> {
         let node = self.named_source(name)?;
         if node.len == 0 {
             return Err(FileError::Missing.into());
@@ -275,7 +276,7 @@ impl<'a, D: BlockDevice> Packages<'a, D> {
         Ok(node)
     }
 
-    fn named_source(&self, name: &str) -> Result<Node, Error> {
+    fn named_source(&mut self, name: &str) -> Result<Node, Error> {
         if !valid_name(name) {
             return Err(FileError::InvalidName.into());
         }

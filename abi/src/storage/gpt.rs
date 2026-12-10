@@ -16,8 +16,8 @@ const HEADER_BYTES: usize = 92;
 const ENTRY_BYTES: usize = 128;
 const ENTRIES: usize = 128;
 const ENTRIES_PER_SECTOR: usize = SECTOR_BYTES / ENTRY_BYTES;
-const TABLE_SECTORS: u32 = (ENTRY_BYTES * ENTRIES / SECTOR_BYTES) as u32;
-const FIRST_USABLE: u32 = 2 + TABLE_SECTORS;
+const TABLE_SECTORS: u64 = (ENTRY_BYTES * ENTRIES / SECTOR_BYTES) as u64;
+const FIRST_USABLE: u64 = 2 + TABLE_SECTORS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -67,7 +67,7 @@ enum Side {
 struct Header {
     usable: Extent,
     disk_id: Guid,
-    table: u32,
+    table: u64,
     count: usize,
     checksum: u32,
 }
@@ -116,7 +116,7 @@ pub fn has_protective_entry(mbr: &Sector) -> bool {
         .any(|entry| entry[4] == 0xee)
 }
 
-fn valid_protective_mbr(mbr: &Sector, last: u32) -> bool {
+fn valid_protective_mbr(mbr: &Sector, last: u64) -> bool {
     if mbr[510..] != [0x55, 0xaa] {
         return false;
     }
@@ -129,7 +129,7 @@ fn valid_protective_mbr(mbr: &Sector, last: u32) -> bool {
             || entry[0] != 0
             || entry[4] != 0xee
             || le32(entry, 8) != 1
-            || le32(entry, 12) != last
+            || le32(entry, 12) != mbr_sectors(last)
         {
             return false;
         }
@@ -138,10 +138,15 @@ fn valid_protective_mbr(mbr: &Sector, last: u32) -> bool {
     found
 }
 
-fn last_lba(capacity: u64) -> Result<u32, Error> {
+/// The protective MBR's sector count: the disk's sectors after the MBR,
+/// saturated at 32 bits as the specification requires for larger disks.
+fn mbr_sectors(last: u64) -> u32 {
+    u32::try_from(last).unwrap_or(u32::MAX)
+}
+
+fn last_lba(capacity: u64) -> Result<u64, Error> {
     capacity
         .checked_sub(1)
-        .and_then(|last| u32::try_from(last).ok())
         .filter(|&last| last > FIRST_USABLE + TABLE_SECTORS)
         .ok_or(Error::Capacity)
 }
@@ -149,7 +154,7 @@ fn last_lba(capacity: u64) -> Result<u32, Error> {
 fn read_copy(
     disk: &mut impl BlockDevice,
     side: Side,
-    last: u32,
+    last: u64,
 ) -> Result<Option<Validated>, Error> {
     let current = match side {
         Side::Primary => 1,
@@ -166,7 +171,7 @@ fn read_copy(
     }
 }
 
-fn decode_header(mut sector: Sector, side: Side, last: u32) -> Option<Header> {
+fn decode_header(mut sector: Sector, side: Side, last: u64) -> Option<Header> {
     let size = le32(&sector, 12) as usize;
     if !sector.starts_with(SIGNATURE)
         || le32(&sector, 8) != REVISION
@@ -185,16 +190,16 @@ fn decode_header(mut sector: Sector, side: Side, last: u32) -> Option<Header> {
         Side::Primary => (1, last),
         Side::Backup => (last, 1),
     };
-    if le64(&sector, 24) != u64::from(current) || le64(&sector, 32) != u64::from(alternate) {
+    if le64(&sector, 24) != current || le64(&sector, 32) != alternate {
         return None;
     }
-    let capacity = u64::from(last) + 1;
+    let capacity = last + 1;
     let usable = Extent::new(le64(&sector, 40), le64(&sector, 48), capacity)?;
-    if usable.first() < FIRST_USABLE || usable.last() >= last - TABLE_SECTORS {
+    if usable.first() < FIRST_USABLE || usable.last() >= (last - TABLE_SECTORS) {
         return None;
     }
     let disk_id = sector[56..72].try_into().unwrap();
-    let table = u32::try_from(le64(&sector, 72)).ok()?;
+    let table = le64(&sector, 72);
     let count = le32(&sector, 80) as usize;
     if disk_id == [0; 16]
         || !(1..=ENTRIES).contains(&count)
@@ -228,7 +233,7 @@ fn validate_entries(
         .chunks_mut(ENTRIES_PER_SECTOR)
         .enumerate()
     {
-        let sector = disk.read(header.table + index as u32)?;
+        let sector = disk.read(header.table + index as u64)?;
         let declared = &sector[..group.len() * ENTRY_BYTES];
         checksum = crc_extend(checksum, declared);
         for (output, bytes) in group.iter_mut().zip(declared.as_chunks::<ENTRY_BYTES>().0) {
@@ -237,12 +242,8 @@ fn validate_entries(
                 continue;
             }
             let id: Guid = bytes[16..32].try_into().unwrap();
-            let extent = Extent::new(
-                le64(bytes, 32),
-                le64(bytes, 40),
-                u64::from(header.usable.last()) + 1,
-            )
-            .ok_or(Error::InvalidTable)?;
+            let extent = Extent::new(le64(bytes, 32), le64(bytes, 40), header.usable.last() + 1)
+                .ok_or(Error::InvalidTable)?;
             if id == [0; 16] || extent.first() < header.usable.first() {
                 return Err(Error::InvalidTable);
             }
@@ -287,8 +288,8 @@ fn agree(disk: &mut impl BlockDevice, primary: Header, backup: Header) -> Result
     let length = primary.count * ENTRY_BYTES;
     for index in 0..length.div_ceil(SECTOR_BYTES) {
         let count = (length - index * SECTOR_BYTES).min(SECTOR_BYTES);
-        if disk.read(primary.table + index as u32)?[..count]
-            != disk.read(backup.table + index as u32)?[..count]
+        if disk.read(primary.table + index as u64)?[..count]
+            != disk.read(backup.table + index as u64)?[..count]
         {
             return Ok(false);
         }
@@ -305,12 +306,8 @@ pub fn format(
     partitions: &[Partition],
 ) -> Result<(), Error> {
     let last = last_lba(capacity)?;
-    let usable = Extent::new(
-        u64::from(FIRST_USABLE),
-        u64::from(last - TABLE_SECTORS - 1),
-        capacity,
-    )
-    .ok_or(Error::Capacity)?;
+    let usable =
+        Extent::new(FIRST_USABLE, last - TABLE_SECTORS - 1, capacity).ok_or(Error::Capacity)?;
     if disk_id == [0; 16]
         || partitions.len() > ENTRIES
         || partitions.iter().enumerate().any(|(index, entry)| {
@@ -338,8 +335,8 @@ pub fn format(
         {
             bytes[..16].copy_from_slice(&entry.kind);
             bytes[16..32].copy_from_slice(&entry.id);
-            bytes[32..40].copy_from_slice(&u64::from(entry.extent.first()).to_le_bytes());
-            bytes[40..48].copy_from_slice(&u64::from(entry.extent.last()).to_le_bytes());
+            bytes[32..40].copy_from_slice(&entry.extent.first().to_le_bytes());
+            bytes[40..48].copy_from_slice(&entry.extent.last().to_le_bytes());
             if entry.kind == DATA_TYPE {
                 for (unit, output) in "NovaOS Data"
                     .encode_utf16()
@@ -379,22 +376,22 @@ pub fn format(
         entry[7] = cylinder as u8;
     }
     entry[8..12].copy_from_slice(&1_u32.to_le_bytes());
-    entry[12..16].copy_from_slice(&last.to_le_bytes());
+    entry[12..16].copy_from_slice(&mbr_sectors(last).to_le_bytes());
     mbr[510..].copy_from_slice(&[0x55, 0xaa]);
     Ok(disk.write(0, &mbr)?)
 }
 
-fn encode_header(header: Header, current: u32, alternate: u32) -> Sector {
+fn encode_header(header: Header, current: u64, alternate: u64) -> Sector {
     let mut sector = [0; SECTOR_BYTES];
     sector[..8].copy_from_slice(SIGNATURE);
     sector[8..12].copy_from_slice(&REVISION.to_le_bytes());
     sector[12..16].copy_from_slice(&(HEADER_BYTES as u32).to_le_bytes());
-    sector[24..32].copy_from_slice(&u64::from(current).to_le_bytes());
-    sector[32..40].copy_from_slice(&u64::from(alternate).to_le_bytes());
-    sector[40..48].copy_from_slice(&u64::from(header.usable.first()).to_le_bytes());
-    sector[48..56].copy_from_slice(&u64::from(header.usable.last()).to_le_bytes());
+    sector[24..32].copy_from_slice(&current.to_le_bytes());
+    sector[32..40].copy_from_slice(&alternate.to_le_bytes());
+    sector[40..48].copy_from_slice(&header.usable.first().to_le_bytes());
+    sector[48..56].copy_from_slice(&header.usable.last().to_le_bytes());
     sector[56..72].copy_from_slice(&header.disk_id);
-    sector[72..80].copy_from_slice(&u64::from(header.table).to_le_bytes());
+    sector[72..80].copy_from_slice(&header.table.to_le_bytes());
     sector[80..84].copy_from_slice(&(header.count as u32).to_le_bytes());
     sector[84..88].copy_from_slice(&(ENTRY_BYTES as u32).to_le_bytes());
     sector[88..92].copy_from_slice(&header.checksum.to_le_bytes());

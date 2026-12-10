@@ -2,7 +2,8 @@
 
 use crate::storage::{
     block::BlockDevice,
-    data::{Error, Kind, Volume},
+    data::{Error, Kind},
+    data_volume::DataVolume,
     vfs_packages::SYSTEM,
 };
 
@@ -37,7 +38,7 @@ impl Theme {
     }
 }
 
-pub fn load<D: BlockDevice>(volume: &mut Volume<D>) -> Result<Theme, Error> {
+pub fn load<D: BlockDevice>(volume: &mut DataVolume<'_, D>) -> Result<Theme, Error> {
     let node = volume.lookup([SYSTEM, THEME_FILE])?;
     // First-time creation can leave an empty entry if power is interrupted.
     if node.kind == Kind::File && node.len == 0 {
@@ -53,7 +54,7 @@ pub fn load<D: BlockDevice>(volume: &mut Volume<D>) -> Result<Theme, Error> {
     Theme::from_code(u64::from(bytes[VERSION.len()])).ok_or(Error::Invalid)
 }
 
-pub fn save<D: BlockDevice>(volume: &mut Volume<D>, theme: Theme) -> Result<(), Error> {
+pub fn save<D: BlockDevice>(volume: &mut DataVolume<'_, D>, theme: Theme) -> Result<(), Error> {
     let id = match volume.lookup([SYSTEM, THEME_FILE]) {
         Ok(node) if node.kind == Kind::File && node.len == 0 => node.id,
         Ok(node) if node.kind == Kind::File && node.len == RECORD_BYTES => {

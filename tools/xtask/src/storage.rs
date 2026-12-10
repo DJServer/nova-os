@@ -97,18 +97,18 @@ pub fn lock_disk(path: &Path) -> Result<File> {
 pub struct DiskFile(pub File);
 
 impl BlockDevice for DiskFile {
-    fn read(&mut self, sector: u32) -> std::result::Result<Sector, BlockError> {
+    fn read(&mut self, sector: u64) -> std::result::Result<Sector, BlockError> {
         let mut bytes = [0; SECTOR_BYTES];
         self.0
-            .seek(SeekFrom::Start(u64::from(sector) * SECTOR_BYTES as u64))
+            .seek(SeekFrom::Start(sector * SECTOR_BYTES as u64))
             .and_then(|_| self.0.read_exact(&mut bytes))
             .map_err(|_| BlockError::Device)?;
         Ok(bytes)
     }
 
-    fn write(&mut self, sector: u32, data: &Sector) -> std::result::Result<(), BlockError> {
+    fn write(&mut self, sector: u64, data: &Sector) -> std::result::Result<(), BlockError> {
         self.0
-            .seek(SeekFrom::Start(u64::from(sector) * SECTOR_BYTES as u64))
+            .seek(SeekFrom::Start(sector * SECTOR_BYTES as u64))
             .and_then(|_| self.0.write_all(data))
             .and_then(|()| self.0.sync_data())
             .map_err(|_| BlockError::Device)

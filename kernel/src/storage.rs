@@ -14,10 +14,11 @@ use nova_abi::{
         block::{BlockDevice, Error as BlockError, Extent, Slice},
         cache::{Cached, SectorCache, Stats},
         data,
+        data_volume::{DataVolume, Format},
         files::{FileError, MAX_SAVED_FILE_TEXT, SavedDirectory},
         gpt::Tables,
         installed::{Registration, RepositoryPackage},
-        media, printable,
+        media, printable, v2,
         vfs_packages::{self, Installed, Packages},
         volume::{Error, Volume},
     },
@@ -50,6 +51,9 @@ const CACHE_SECTORS: usize = 128;
 // The BSP owns the cache alongside the controller, for its one selected extent.
 // Keep the cache in kernel data so servicing a request does not use stack space for it.
 static mut VFS_CACHE: SectorCache<CACHE_SECTORS> = SectorCache::new();
+// The BSP owns a version-2 volume's working memory alongside the cache, and
+// lends it to the one volume that a storage callback opens.
+static mut VFS_BUFFERS: v2::Buffers = v2::Buffers::new();
 
 pub fn dma_physical(kernel: &Range<u64>) -> Option<u64> {
     crate::paging::kernel_data_physical(
@@ -114,6 +118,17 @@ fn discover_volume(
 ) -> Result<Extent, u64> {
     let layout =
         media::discover(disk, capacity).map_err(|error| report_media_error(serial, error))?;
+    writeln!(
+        serial,
+        "VFS volume: format {}, sectors {}-{}.",
+        match layout.format {
+            Format::V1 => 1,
+            Format::V2 => 2,
+        },
+        layout.extent.first(),
+        layout.extent.last(),
+    )
+    .unwrap();
     if let Some(tables) = layout.tables {
         let source = match tables {
             Tables::Both => "both tables",
@@ -147,14 +162,14 @@ pub enum WritableDisk<'a> {
 }
 
 impl BlockDevice for WritableDisk<'_> {
-    fn read(&mut self, sector: u32) -> Result<Sector, BlockError> {
+    fn read(&mut self, sector: u64) -> Result<Sector, BlockError> {
         match self {
             Self::Ata(disk) => disk.read(sector),
             Self::Virtio(disk) => disk.read(sector),
         }
     }
 
-    fn write(&mut self, sector: u32, bytes: &Sector) -> Result<(), BlockError> {
+    fn write(&mut self, sector: u64, bytes: &Sector) -> Result<(), BlockError> {
         match self {
             Self::Ata(disk) => disk.write(sector, bytes),
             Self::Virtio(disk) => disk.write(sector, bytes),
@@ -178,6 +193,41 @@ pub unsafe fn with_writable_disk<T>(operation: impl FnOnce(Result<VolumeDisk<'_>
         VfsController::Failed(status) => return operation(Err(*status)),
     };
     operation(Ok(cache.bind(Slice::new(disk, extent))))
+}
+
+/// Open the writable data volume, in either format, for one synchronous
+/// operation.
+///
+/// # Safety
+/// As for [`with_writable_disk`]: the BSP owns the controller, the cache and
+/// the version-2 buffers, and the callback cannot reenter storage.
+pub unsafe fn with_data_volume<T>(
+    operation: impl FnOnce(&mut DataVolume<'_, VolumeDisk<'_>>) -> Result<T, u64>,
+) -> Result<T, u64> {
+    let buffers = &raw mut VFS_BUFFERS;
+    // SAFETY: The caller's ownership covers the buffers too, and the volume
+    // that borrows them is dropped before this returns.
+    unsafe {
+        with_writable_disk(|disk| {
+            let disk = disk?;
+            let sectors = extent_sectors();
+            let mut volume = DataVolume::open(disk, sectors, &mut *buffers).map_err(data_status)?;
+            operation(&mut volume)
+        })
+    }
+}
+
+/// The sectors of the selected volume's extent.
+///
+/// # Safety
+/// Call on the BSP while it owns the controller.
+unsafe fn extent_sectors() -> u64 {
+    let controller = &raw const VFS_CONTROLLER;
+    // SAFETY: The controller and its extent are fixed after boot.
+    match unsafe { &*controller } {
+        VfsController::Virtio(_, extent) | VfsController::Ata(_, extent) => extent.sectors(),
+        VfsController::Absent | VfsController::Failed(_) => 0,
+    }
 }
 
 /// # Safety
@@ -498,7 +548,7 @@ pub unsafe fn with_binary_executable<T>(
 }
 
 fn launch_binary<T>(
-    mut volume: PackageVolume<'_, '_>,
+    mut volume: PackageVolume<'_, '_, '_>,
     name: &str,
     installed: bool,
     scratch: &mut [u8; MAX_BINARY_BYTES],
@@ -647,12 +697,12 @@ pub unsafe fn list_packages(output: &mut [u8]) -> Result<usize, u64> {
     Ok(listing.length)
 }
 
-enum PackageVolume<'a, 'disk> {
+enum PackageVolume<'a, 'b, 'disk> {
     Legacy(&'a mut Volume<DataDisk>),
-    Writable(&'a mut data::Volume<VolumeDisk<'disk>>),
+    Writable(&'a mut DataVolume<'b, VolumeDisk<'disk>>),
 }
 
-impl PackageVolume<'_, '_> {
+impl PackageVolume<'_, '_, '_> {
     fn installed(&mut self) -> Result<Installed, u64> {
         match self {
             Self::Legacy(volume) => volume
@@ -683,21 +733,24 @@ impl PackageVolume<'_, '_> {
 }
 
 unsafe fn with_package_volume<T>(
-    operation: impl FnOnce(PackageVolume<'_, '_>) -> Result<T, u64>,
+    operation: impl FnOnce(PackageVolume<'_, '_, '_>) -> Result<T, u64>,
 ) -> Result<T, u64> {
     // SAFETY: The caller owns both polled disk controllers on the BSP.
     unsafe {
-        with_writable_disk(|disk| match disk {
-            Ok(disk) => {
-                let mut volume = data::Volume::open(disk).map_err(data_status)?;
-                operation(PackageVolume::Writable(&mut volume))
-            }
-            Err(TASK_NOT_FOUND) => {
+        let mut operation = Some(operation);
+        let writable = with_data_volume(|volume| {
+            let operation = operation.take().expect("one writable operation");
+            Ok(operation(PackageVolume::Writable(volume)))
+        });
+        match (writable, operation) {
+            (Ok(result), _) => result,
+            // Without a writable volume, the legacy disk holds packages.
+            (Err(TASK_NOT_FOUND), Some(operation)) => {
                 let mut volume = open_volume()?;
                 operation(PackageVolume::Legacy(&mut volume))
             }
-            Err(status) => Err(status),
-        })
+            (Err(status), _) => Err(status),
+        }
     }
 }
 

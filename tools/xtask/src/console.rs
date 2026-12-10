@@ -3170,6 +3170,195 @@ pub fn test_vfs_data(disk: &Path, app_bytes: u64) -> Result<()> {
     Ok(())
 }
 
+/// Bytes of the large file of the version-2 guests: beyond version 1's
+/// 504 KiB files.
+const V2_FILE_BYTES: usize = 600 * 1024;
+/// Files in one directory: beyond version 1's 64 catalog records.
+const V2_FILES: usize = 100;
+
+/// Mount a version-2 volume migrated from version 1 in the kernel, use it
+/// beyond version 1's limits, reboot over Virtio-blk and ATA, check it on
+/// the host, and recover the previous generation after damage.
+pub fn test_volume_v2(disk: &Path) -> Result<()> {
+    use crate::vfs_disk::{self, Format};
+    use nova_abi::storage::{data_volume::DataVolume, v2};
+
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let v1 = disk.with_extension(format!("vfs-v1-{nonce}.img"));
+    let _v1_scratch = Scratch::new(&v1);
+    let backing = disk.with_extension(format!("vfs-v2-{nonce}.img"));
+    let _scratch = Scratch::new(&backing);
+    let legacy_path = disk.with_extension(format!("vfs-v2-legacy-{nonce}.img"));
+    let _legacy_scratch = Scratch::new(&legacy_path);
+    let legacy = storage::prepare(&legacy_path)?;
+    // A version-1 volume with a file, migrated to 64 MiB.
+    vfs_disk::create(&v1, Format::Raw)?;
+    let mut guest = start_data_shell(disk, "volume-v1-source", &legacy, &v1, false)?;
+    vfs_commands(
+        &mut guest,
+        &[(
+            b"run-write fs.elf vfs-fill /data/kept 5000\r",
+            "VFS operation completed.\r\n",
+        )],
+    )?;
+    halt_storage_shell(guest)?;
+    vfs_disk::migrate(&v1, &backing, Format::Raw, vfs_disk::V2_BYTES)?;
+    let sectors = vfs_disk::V2_BYTES / SECTOR_BYTES as u64;
+    let transport = format!("{sectors} sectors, flush enabled.");
+    let format_line = format!("VFS volume: format 2, sectors 0-{}.", sectors - 1);
+
+    let mut guest = start_v2_shell(disk, "volume-v2-write", &legacy, &backing, Some(&transport))?;
+    check_v2_mount(&guest, &format_line)?;
+    let big = format!("run-write fs.elf vfs-fill /data/big {V2_FILE_BYTES}\r");
+    let many = format!("run-write fs.elf vfs-many /data/many {V2_FILES}\r");
+    let count = format!("{V2_FILES} entries\r\n");
+    let checked = format!("Checked {V2_FILE_BYTES} bytes.\r\n");
+    let check_big = format!("run fs.elf vfs-check /data/big {V2_FILE_BYTES}\r");
+    vfs_commands(
+        &mut guest,
+        &[
+            (
+                b"run fs.elf vfs-check /data/kept 5000\r",
+                "Checked 5000 bytes.\r\n",
+            ),
+            (
+                b"run-write fs.elf vfs-mkdir /data/many\r",
+                "VFS operation completed.\r\n",
+            ),
+            (many.as_bytes(), "VFS operation completed.\r\n"),
+            (b"run fs.elf vfs-count /data/many\r", &count),
+            (big.as_bytes(), "VFS operation completed.\r\n"),
+            (check_big.as_bytes(), &checked),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+
+    let mut guest = start_v2_shell(disk, "volume-v2-ata", &legacy, &backing, None)?;
+    check_v2_mount(&guest, &format_line)?;
+    vfs_commands(
+        &mut guest,
+        &[
+            (check_big.as_bytes(), &checked),
+            (b"run fs.elf vfs-count /data/many\r", &count),
+            (
+                b"run-write fs.elf vfs-rm /data/big\r",
+                "VFS operation completed.\r\n",
+            ),
+            (
+                b"run fs.elf vfs-size /data/big\r",
+                "VFS operation failed: NotFound\r\n",
+            ),
+            // One transaction, the last.
+            (
+                b"run-write fs.elf vfs-mkdir /data/last\r",
+                "VFS operation completed.\r\n",
+            ),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+
+    // The host checks the whole volume, then damages the newest superblock.
+    let generation = {
+        let mut volume = vfs_disk::open(&backing)?;
+        let DataVolume::V2(volume) = &mut volume else {
+            return Err("the migrated volume is not version 2".into());
+        };
+        let stats = volume
+            .check(|_, _| {})
+            .map_err(|error| format!("the guest left an invalid volume: {error:?}"))?;
+        // The kept file, the registry and the many files; the root, the
+        // system, sources, many and last directories.
+        if stats.files != V2_FILES as u64 + 2 || stats.directories != 5 || stats.orphans != 0 {
+            return Err(format!("unexpected volume contents: {stats:?}").into());
+        }
+        volume.generation()
+    };
+    let mut file = fs::File::open(&backing)?;
+    let mut newest = (0, 0);
+    for slot in [1_u64, 2] {
+        file.seek(SeekFrom::Start(slot * v2::BLOCK_BYTES as u64 + 8))?;
+        let mut bytes = [0; 8];
+        file.read_exact(&mut bytes)?;
+        newest = newest.max((u64::from_le_bytes(bytes), slot));
+    }
+    drop(file);
+    if newest.0 != generation {
+        return Err("the newest superblock is not the checked generation".into());
+    }
+    write_test_sector(&backing, (newest.1 * 8) as u32, &[0; SECTOR_BYTES])?;
+    let mut guest = start_v2_shell(
+        disk,
+        "volume-v2-recovery",
+        &legacy,
+        &backing,
+        Some(&transport),
+    )?;
+    check_v2_mount(&guest, &format_line)?;
+    // The previous generation precedes the last directory, which is then
+    // created again; the other files are intact.
+    vfs_commands(
+        &mut guest,
+        &[
+            (
+                b"run fs.elf vfs-count /data/last\r",
+                "VFS operation failed: NotFound\r\n",
+            ),
+            (
+                b"run fs.elf vfs-check /data/kept 5000\r",
+                "Checked 5000 bytes.\r\n",
+            ),
+            (b"run fs.elf vfs-count /data/many\r", &count),
+            (
+                b"run-write fs.elf vfs-mkdir /data/last\r",
+                "VFS operation completed.\r\n",
+            ),
+        ],
+    )?;
+    halt_storage_shell(guest)?;
+    let mut volume = vfs_disk::open(&backing)?;
+    let DataVolume::V2(volume) = &mut volume else {
+        return Err("the recovered volume is not version 2".into());
+    };
+    let stats = volume
+        .check(|_, _| {})
+        .map_err(|error| format!("the recovered volume is invalid: {error:?}"))?;
+    if stats.directories != 5 || volume.generation() != generation {
+        return Err(format!("unexpected recovered volume: {stats:?}").into());
+    }
+    println!(
+        "Volume v2: {V2_FILES} files in one directory and a {V2_FILE_BYTES}-byte file over Virtio-blk and ATA; recovered generation {} after damage to {generation}.",
+        generation - 1
+    );
+    Ok(())
+}
+
+fn start_v2_shell(
+    disk: &Path,
+    case: &str,
+    legacy: &Path,
+    backing: &Path,
+    virtio: Option<&str>,
+) -> Result<Guest> {
+    let mut command = qemu(disk, 128)?;
+    storage::attach(&mut command, legacy)?;
+    if virtio.is_some() {
+        storage::attach_vfs(&mut command, backing)?;
+    } else {
+        storage::attach_vfs_ata(&mut command, backing)?;
+    }
+    start_vfs_shell(disk, case, command, virtio)
+}
+
+fn check_v2_mount(guest: &Guest, line: &str) -> Result<()> {
+    let log = fs::read_to_string(&guest.log)?;
+    if !log.lines().any(|candidate| candidate == line) {
+        return Err(format!("missing {line:?}. See {}", guest.log.display()).into());
+    }
+    Ok(())
+}
+
 pub fn test_gpt(disk: &Path, app_bytes: u64, echo: &Path) -> Result<()> {
     use crate::vfs_disk::{self, GPT_SECTORS, GPT_START};
     use nova_abi::storage::{
@@ -3213,10 +3402,10 @@ pub fn test_gpt(disk: &Path, app_bytes: u64, echo: &Path) -> Result<()> {
     gpt::format(&mut device, GPT_SECTORS, [5; 16], &entries)
         .map_err(|error| format!("GPT fixture: {error:?}"))?;
     device
-        .write((GPT_START - 1) as u32, &[0x33; SECTOR_BYTES])
+        .write(GPT_START - 1, &[0x33; SECTOR_BYTES])
         .map_err(|error| format!("{error:?}"))?;
     device
-        .write((last + 1) as u32, &[0x55; SECTOR_BYTES])
+        .write(last + 1, &[0x55; SECTOR_BYTES])
         .map_err(|error| format!("{error:?}"))?;
     drop(device);
 
@@ -3375,16 +3564,46 @@ fn start_data_shell(
     } else {
         storage::attach_vfs(&mut command, backing)?;
     }
-    start_vfs_shell(disk, case, command, (!ata).then_some("flush enabled."))
+    start_vfs_shell(
+        disk,
+        case,
+        command,
+        (!ata).then_some("32768 sectors, flush enabled."),
+    )
 }
 
 pub fn test_package_reclamation(disk: &Path, echo: &Path) -> Result<()> {
+    use crate::vfs_disk::{V2_BYTES, Version};
+    reclamation(disk, echo, Version::V1)?;
+    reclamation(disk, echo, Version::V2(V2_BYTES))
+}
+
+/// The data blocks that a full check of a version-2 volume finds.
+fn v2_data_blocks(volume: &mut crate::vfs_disk::HostVolume) -> Result<u64> {
+    let nova_abi::storage::data_volume::DataVolume::V2(volume) = volume else {
+        return Err("expected a version-2 volume".into());
+    };
+    let stats = volume
+        .check(|_, _| {})
+        .map_err(|error| format!("invalid version-2 volume: {error:?}"))?;
+    Ok(stats.data_blocks)
+}
+
+fn reclamation(disk: &Path, echo: &Path, version: crate::vfs_disk::Version) -> Result<()> {
+    use crate::vfs_disk::Version;
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_nanos();
     let backing = disk.with_extension(format!("reclaim-{nonce}.img"));
     let _scratch = Scratch::new(&backing);
-    crate::vfs_disk::create(&backing, crate::vfs_disk::Format::Raw)?;
+    crate::vfs_disk::create_version(&backing, crate::vfs_disk::Format::Raw, version)?;
+    let (transport, suffix) = match version {
+        Version::V1 => ("32768 sectors, flush enabled.".to_string(), ""),
+        Version::V2(bytes) => (
+            format!("{} sectors, flush enabled.", bytes / SECTOR_BYTES as u64),
+            "-v2",
+        ),
+    };
     let mut sizes = [0; 3];
     for ((source, version), size) in [
         ("old.npkg", "1.0.0"),
@@ -3400,15 +3619,24 @@ pub fn test_package_reclamation(disk: &Path, echo: &Path) -> Result<()> {
     }
     let [old_bytes, current_bytes, _] = sizes;
     storage::store_binary(&backing, "spare.elf", &fs::read(echo)?)?;
-    let before = crate::vfs_disk::open(&backing)?;
+    let mut before = crate::vfs_disk::open(&backing)?;
     let (blocks, nodes) = (before.free_blocks(), before.free_nodes());
+    let data_before = match version {
+        Version::V1 => 0,
+        Version::V2(_) => v2_data_blocks(&mut before)?,
+    };
     drop(before);
     let old_size = format!("{old_bytes} bytes\r\n");
     let retained_size = format!("{current_bytes} bytes\r\n");
 
     let mut command = qemu(disk, 128)?;
     storage::attach_vfs(&mut command, &backing)?;
-    let mut guest = start_vfs_shell(disk, "reclaim-live", command, Some("flush enabled."))?;
+    let mut guest = start_vfs_shell(
+        disk,
+        &format!("reclaim-live{suffix}"),
+        command,
+        Some(&transport),
+    )?;
     vfs_commands(
         &mut guest,
         &[
@@ -3427,18 +3655,41 @@ pub fn test_package_reclamation(disk: &Path, echo: &Path) -> Result<()> {
     )?;
     halt_storage_shell(guest)?;
 
-    let after = crate::vfs_disk::open(&backing)?;
-    let expected_blocks =
-        nova_abi::storage::data::Volume::<storage::DiskFile>::blocks_for_file(old_bytes);
-    if after.free_blocks() != blocks + expected_blocks || after.free_nodes() != nodes + 1 {
-        return Err("unexpected free capacity after package reclamation".into());
+    let mut after = crate::vfs_disk::open(&backing)?;
+    match version {
+        Version::V1 => {
+            let expected_blocks =
+                nova_abi::storage::data::Volume::<storage::DiskFile>::blocks_for_file(old_bytes);
+            if after.free_blocks() != blocks + expected_blocks || after.free_nodes() != nodes + 1 {
+                return Err("unexpected free capacity after package reclamation".into());
+            }
+            println!("Package reclamation: {expected_blocks} blocks, 1 inode.");
+        }
+        Version::V2(_) => {
+            // Every source was stored before the guest ran; it reclaimed old.
+            let expected = data_before - old_bytes.div_ceil(4096) as u64;
+            let data_after = v2_data_blocks(&mut after)?;
+            if data_after != expected {
+                return Err(format!(
+                    "version-2 data blocks after reclamation: {data_after}, expected {expected}"
+                )
+                .into());
+            }
+            println!(
+                "Package reclamation on version 2: {data_before} to {data_after} data blocks."
+            );
+        }
     }
-    println!("Package reclamation: {expected_blocks} blocks, 1 inode.");
     drop(after);
 
     let mut command = qemu(disk, 128)?;
     storage::attach_vfs(&mut command, &backing)?;
-    let mut guest = start_vfs_shell(disk, "reclaim-reboot", command, Some("flush enabled."))?;
+    let mut guest = start_vfs_shell(
+        disk,
+        &format!("reclaim-reboot{suffix}"),
+        command,
+        Some(&transport),
+    )?;
     let spare_size = format!("{} bytes\r\n", fs::metadata(echo)?.len());
     vfs_commands(
         &mut guest,
@@ -3571,7 +3822,7 @@ once = \"on\"\n",
         disk,
         "virtio-blk-flush-error",
         command,
-        Some("flush enabled."),
+        Some("32768 sectors, flush enabled."),
     )?;
     vfs_commands(
         &mut guest,
@@ -3606,7 +3857,12 @@ once = \"on\"\n",
     let before = fs::read(&backing)?;
     let mut command = qemu(disk, 128)?;
     storage::attach_readonly_vfs(&mut command, &backing)?;
-    let mut guest = start_vfs_shell(disk, "virtio-blk-read-only", command, Some("read-only."))?;
+    let mut guest = start_vfs_shell(
+        disk,
+        "virtio-blk-read-only",
+        command,
+        Some("32768 sectors, read-only."),
+    )?;
     vfs_commands(
         &mut guest,
         &[
@@ -3638,7 +3894,7 @@ fn start_vfs_shell(
         .lines()
         .find(|line| line.starts_with("VFS disk: Virtio-blk PCI "));
     match (virtio_mode, marker) {
-        (Some(mode), Some(line)) if line.ends_with(&format!("32768 sectors, {mode}")) => {}
+        (Some(mode), Some(line)) if line.ends_with(mode) => {}
         (None, None) => {}
         _ => {
             return Err(format!(

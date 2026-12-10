@@ -402,15 +402,17 @@ impl<D: BlockDevice> Volume<D> {
             Some((index, generation)) => (1 - index, next_generation(generation)?),
             None => (0, 1),
         };
-        self.disk
-            .write(REGISTRY_SECTORS[target], &registry.encode(generation))?;
+        self.disk.write(
+            u64::from(REGISTRY_SECTORS[target]),
+            &registry.encode(generation),
+        )?;
         Ok(())
     }
 
     fn read_registry_sectors(&mut self) -> Result<[Sector; 2], Error> {
         Ok([
-            self.disk.read(REGISTRY_SECTORS[0])?,
-            self.disk.read(REGISTRY_SECTORS[1])?,
+            self.disk.read(u64::from(REGISTRY_SECTORS[0]))?,
+            self.disk.read(u64::from(REGISTRY_SECTORS[1]))?,
         ])
     }
 

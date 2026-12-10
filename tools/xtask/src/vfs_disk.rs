@@ -13,10 +13,12 @@ use nova_abi::{
         DISK_BYTES, LEGACY_DISK_BYTES, MAX_TEXT, SECTOR_BYTES, Sector,
         binary::{BinaryInfo, MAX_BINARY_FILES},
         block::{BlockDevice, Error as BlockError, Extent, Slice},
-        data::{self, IMAGE_BYTES, Kind, Volume},
+        data::{Kind, Volume},
+        data_volume::{self, DataVolume},
         gpt::{self, Guid, Partition},
         installed::Registry,
         media::{self, VOLUME_SECTORS},
+        v2,
         vfs_packages::{self, Packages},
         volume::{self, Volume as LegacyVolume},
     },
@@ -40,21 +42,127 @@ pub enum Format {
     Gpt,
 }
 
+/// A volume's format version, and for version 2 its size in bytes: the
+/// whole raw image or the GPT data partition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Version {
+    V1,
+    V2(u64),
+}
+
+/// The default size of a version-2 volume.
+pub const V2_BYTES: u64 = 64 * 1024 * 1024;
+
 pub const GPT_SECTORS: u64 = 20 * 1024 * 1024 / SECTOR_BYTES as u64;
 pub const GPT_START: u64 = 2048;
 type HostDisk = Slice<DiskFile>;
+pub type HostVolume = DataVolume<'static, HostDisk>;
 
 pub fn create(path: &Path, format: Format) -> Result<()> {
+    create_version(path, format, Version::V1)
+}
+
+pub fn create_version(path: &Path, format: Format, version: Version) -> Result<()> {
     let path = storage::disk_path(path)?;
     let _lock = storage::lock_disk(&path)?;
-    build(&path, format, |_| Ok(()), |_| Ok(()))?;
-    println!("Created VFS volume {}", path.display());
+    build(&path, format, version, true, |_| Ok(()), |_| Ok(()))?;
+    println!("Created VFS volume {} ({version:?})", path.display());
     Ok(())
 }
 
-pub fn open(path: &Path) -> Result<Volume<HostDisk>> {
-    let (disk, _) = image(File::open(path)?)?;
-    storage_result(Volume::open(disk))
+/// Copy a version-1 volume into a new version-2 volume of `bytes` bytes.
+pub fn migrate(source: &Path, target: &Path, format: Format, bytes: u64) -> Result<()> {
+    let source = storage::disk_path(source)?;
+    let target = storage::disk_path(target)?;
+    if source == target {
+        return Err("source and destination must be separate volume images".into());
+    }
+    let _source_lock = storage::lock_disk(&source)?;
+    let _target_lock = storage::lock_disk(&target)?;
+    if target.try_exists()? {
+        return Err("the destination volume already exists".into());
+    }
+    let (disk, layout) = image(File::open(&source)?)?;
+    if layout.format != data_volume::Format::V1 {
+        return Err("the source is not a version-1 volume".into());
+    }
+    let mut source: HostVolume = storage_result(Volume::open(disk))?.into();
+    let expected = tree(&mut source)?;
+    let DataVolume::V1(mut from) = source else {
+        unreachable!("a version-1 source");
+    };
+    let copied = std::cell::Cell::new(0);
+    build(
+        &target,
+        format,
+        Version::V2(bytes),
+        false,
+        |volume| {
+            let DataVolume::V2(to) = volume else {
+                unreachable!("a version-2 build");
+            };
+            copied.set(storage_result(v2::migrate(&mut from, to))?);
+            Ok(())
+        },
+        |volume| {
+            if tree(volume)? != expected {
+                return Err("the migrated volume differs from its source".into());
+            }
+            Ok(())
+        },
+    )?;
+    println!(
+        "Migrated and verified {} nodes at {}",
+        copied.get(),
+        target.display()
+    );
+    Ok(())
+}
+
+/// Every path of a volume with its contents, or none for a directory.
+pub fn tree<D: BlockDevice>(
+    volume: &mut DataVolume<'_, D>,
+) -> Result<Vec<(String, Option<Vec<u8>>)>> {
+    let mut found = Vec::new();
+    let mut pending = vec![(0_u64, String::new())];
+    while let Some((directory, prefix)) = pending.pop() {
+        let mut cursor = 0;
+        let mut name = [0; MAX_NAME];
+        while let Some((next, child, length)) =
+            storage_result(volume.next_child(directory, cursor, &mut name))?
+        {
+            cursor = next;
+            let path = format!("{prefix}/{}", std::str::from_utf8(&name[..length])?);
+            let node = storage_result(volume.node(child))?;
+            match node.kind {
+                Kind::Directory => {
+                    found.push((path.clone(), None));
+                    pending.push((child, path));
+                }
+                Kind::File => {
+                    let mut bytes = vec![0; node.len];
+                    storage_result(volume.read_at(child, 0, &mut bytes))?;
+                    found.push((path, Some(bytes)));
+                }
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Working memory for one open version-2 volume of the tool.
+fn buffers() -> &'static mut v2::Buffers {
+    Box::leak(Box::new(v2::Buffers::new()))
+}
+
+pub fn open(path: &Path) -> Result<HostVolume> {
+    let (disk, layout) = image(File::open(path)?)?;
+    open_disk(disk, layout)
+}
+
+fn open_disk(disk: HostDisk, layout: media::Layout) -> Result<HostVolume> {
+    storage_result(DataVolume::open(disk, layout.extent.sectors(), buffers()))
 }
 
 pub fn recognized_image(path: &Path) -> Result<bool> {
@@ -64,7 +172,7 @@ pub fn recognized_image(path: &Path) -> Result<bool> {
         Err(error) => return Err(error.into()),
     };
     let first = storage_result(DiskFile(file).read(0))?;
-    Ok(data::is_header(&first) || gpt::has_protective_entry(&first))
+    Ok(data_volume::format_of(&first).is_some() || gpt::has_protective_entry(&first))
 }
 
 fn image(file: File) -> Result<(HostDisk, media::Layout)> {
@@ -92,8 +200,8 @@ pub fn remove_binary(path: &Path, name: &str) -> Result<()> {
 
 pub fn damage_package_snapshot(path: &Path) -> Result<()> {
     let file = OpenOptions::new().read(true).write(true).open(path)?;
-    let (disk, _) = image(file)?;
-    let mut volume = storage_result(Volume::open(disk))?;
+    let (disk, layout) = image(file)?;
+    let mut volume = open_disk(disk, layout)?;
     let file = storage_result(volume.lookup([vfs_packages::SYSTEM, "registry"]))?;
     let slot_length = (file.len / 2) as u64;
     let mut latest = (0, 0);
@@ -111,13 +219,13 @@ pub fn damage_package_snapshot(path: &Path) -> Result<()> {
 
 fn with_packages<T>(
     path: &Path,
-    operation: impl FnOnce(&mut Packages<'_, HostDisk>) -> Result<T>,
+    operation: impl FnOnce(&mut Packages<'_, 'static, HostDisk>) -> Result<T>,
 ) -> Result<T> {
     let path = storage::disk_path(path)?;
     let _lock = storage::lock_disk(&path)?;
     let file = OpenOptions::new().read(true).write(true).open(path)?;
-    let (disk, _) = image(file)?;
-    let mut volume = storage_result(Volume::open(disk))?;
+    let (disk, layout) = image(file)?;
+    let mut volume = open_disk(disk, layout)?;
     operation(&mut storage_result(Packages::open(&mut volume))?)
 }
 
@@ -139,13 +247,15 @@ pub fn import_legacy(source: &Path, target: &Path, format: Format) -> Result<()>
         if matches!(format, Format::Gpt) != layout.tables.is_some() {
             return Err("the existing import uses a different disk layout".into());
         }
-        verify(&mut storage_result(Volume::open(disk))?, &inventory.files)?;
+        verify(&mut open_disk(disk, layout)?, &inventory.files)?;
         println!("Existing import verified at {}", target.display());
         return Ok(());
     }
     build(
         &target,
         format,
+        Version::V1,
+        true,
         |volume| {
             for path in DIRECTORIES {
                 let (parent, name) = destination(volume, path)?;
@@ -199,9 +309,16 @@ pub fn import_legacy(source: &Path, target: &Path, format: Format) -> Result<()>
 fn build(
     target: &Path,
     format: Format,
-    populate: impl FnOnce(&mut Volume<HostDisk>) -> Result<()>,
-    verify: impl FnOnce(&mut Volume<HostDisk>) -> Result<()>,
+    version: Version,
+    initialize: bool,
+    populate: impl FnOnce(&mut HostVolume) -> Result<()>,
+    verify: impl FnOnce(&mut HostVolume) -> Result<()>,
 ) -> Result<()> {
+    let volume_sectors = match version {
+        Version::V1 => VOLUME_SECTORS,
+        Version::V2(bytes) if bytes % SECTOR_BYTES as u64 == 0 => bytes / SECTOR_BYTES as u64,
+        Version::V2(_) => return Err("a volume's size must be whole sectors".into()),
+    };
     let parent = target.parent().ok_or("expected a volume directory")?;
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let temporary = parent.join(format!(".nova-volume-{}-{nonce}.img", std::process::id()));
@@ -214,14 +331,15 @@ fn build(
     let mut disk = DiskFile(file.try_clone()?);
     let extent = match format {
         Format::Raw => {
-            file.set_len(IMAGE_BYTES)?;
-            Extent::new(0, VOLUME_SECTORS - 1, VOLUME_SECTORS)
-                .expect("the raw volume is addressable")
+            file.set_len(volume_sectors * SECTOR_BYTES as u64)?;
+            Extent::new(0, volume_sectors - 1, volume_sectors).ok_or("an empty volume")?
         }
         Format::Gpt => {
-            file.set_len(GPT_SECTORS * SECTOR_BYTES as u64)?;
-            let extent = Extent::new(GPT_START, GPT_START + VOLUME_SECTORS - 1, GPT_SECTORS)
-                .expect("the GPT volume is addressable");
+            // The partition and both tables, at least the 20 MiB of version 1.
+            let sectors = (GPT_START + volume_sectors + 64).max(GPT_SECTORS);
+            file.set_len(sectors * SECTOR_BYTES as u64)?;
+            let extent = Extent::new(GPT_START, GPT_START + volume_sectors - 1, sectors)
+                .ok_or("an empty volume")?;
             let mut random = File::open("/dev/urandom")?;
             let disk_id = guid(&mut random)?;
             let partition = Partition {
@@ -229,12 +347,22 @@ fn build(
                 kind: gpt::DATA_TYPE,
                 extent,
             };
-            storage_result(gpt::format(&mut disk, GPT_SECTORS, disk_id, &[partition]))?;
+            storage_result(gpt::format(&mut disk, sectors, disk_id, &[partition]))?;
             extent
         }
     };
-    let mut volume = storage_result(Volume::format(Slice::new(disk, extent)))?;
-    storage_result(vfs_packages::initialize(&mut volume))?;
+    let disk = Slice::new(disk, extent);
+    let mut volume: HostVolume = match version {
+        Version::V1 => storage_result(Volume::format(disk))?.into(),
+        Version::V2(_) => storage_result(v2::Volume::format(
+            v2::Sectors::new(disk, extent.sectors()),
+            buffers(),
+        ))?
+        .into(),
+    };
+    if initialize {
+        storage_result(vfs_packages::initialize(&mut volume))?;
+    }
     populate(&mut volume)?;
     drop(volume);
     file.sync_all()?;
@@ -262,7 +390,10 @@ impl Drop for Staging {
     }
 }
 
-fn destination<'a, D: BlockDevice>(volume: &Volume<D>, path: &'a str) -> Result<(u64, &'a str)> {
+fn destination<'a, D: BlockDevice>(
+    volume: &mut DataVolume<'_, D>,
+    path: &'a str,
+) -> Result<(u64, &'a str)> {
     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
     let node = storage_result(volume.lookup(parent.split('/').filter(|part| !part.is_empty())))?;
     Ok((node.id, name))
@@ -372,7 +503,7 @@ fn registry(registry: &Registry, binaries: &[(String, BinaryInfo, Vec<u8>)]) -> 
     Ok(manifest.into_bytes())
 }
 
-fn verify<D: BlockDevice>(volume: &mut Volume<D>, inventory: &Files) -> Result<()> {
+fn verify<D: BlockDevice>(volume: &mut DataVolume<'_, D>, inventory: &Files) -> Result<()> {
     for path in DIRECTORIES {
         if storage_result(volume.lookup(path.split('/')))?.kind != Kind::Directory {
             return Err(format!("imported path {path} is not a directory").into());
@@ -396,7 +527,7 @@ fn verify<D: BlockDevice>(volume: &mut Volume<D>, inventory: &Files) -> Result<(
 struct Source<'a>(&'a [u8]);
 
 impl BlockDevice for Source<'_> {
-    fn read(&mut self, sector: u32) -> std::result::Result<Sector, BlockError> {
+    fn read(&mut self, sector: u64) -> std::result::Result<Sector, BlockError> {
         let start = sector as usize * SECTOR_BYTES;
         self.0
             .get(start..start + SECTOR_BYTES)
@@ -404,7 +535,7 @@ impl BlockDevice for Source<'_> {
             .ok_or(BlockError::Device)
     }
 
-    fn write(&mut self, _: u32, _: &Sector) -> std::result::Result<(), BlockError> {
+    fn write(&mut self, _: u64, _: &Sector) -> std::result::Result<(), BlockError> {
         Err(BlockError::Device)
     }
 }
@@ -454,6 +585,33 @@ mod tests {
     }
 
     #[test]
+    fn migrates_a_version_one_volume_to_version_two() -> Result<()> {
+        let work = repository::Scratch::new()?;
+        let legacy = work.write("legacy.img", &load_066::sectors().into_flattened())?;
+        let v1 = legacy.with_file_name("v1.img");
+        import_legacy(&legacy, &v1, Format::Raw)?;
+        let expected = tree(&mut open(&v1)?)?;
+        for (name, format) in [("v2.img", Format::Raw), ("v2-gpt.img", Format::Gpt)] {
+            let v2 = legacy.with_file_name(name);
+            migrate(&v1, &v2, format, 8 * 1024 * 1024)?;
+            let mut volume = open(&v2)?;
+            assert_eq!(volume.format(), data_volume::Format::V2);
+            assert_eq!(tree(&mut volume)?, expected);
+            let mut packages = storage_result(Packages::open(&mut volume))?;
+            let registry = storage_result(packages.installed())?;
+            assert_eq!(registry.find("base").unwrap().version.to_string(), "2.0.0");
+            assert!(migrate(&v1, &v2, format, 8 * 1024 * 1024).is_err());
+        }
+        let blank = legacy.with_file_name("blank.img");
+        create_version(&blank, Format::Gpt, Version::V2(4 * 1024 * 1024))?;
+        let (_, layout) = image(File::open(&blank)?)?;
+        assert_eq!(layout.format, data_volume::Format::V2);
+        assert_eq!(layout.extent.sectors(), 8192);
+        assert_eq!(tree(&mut open(&blank)?)?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_damaged_sources_and_preserves_an_existing_destination() -> Result<()> {
         let work = repository::Scratch::new()?;
         let mut bytes = load_066::sectors().into_flattened();
@@ -485,9 +643,9 @@ mod tests {
         assert_eq!(source_bytes, fs::read(&source)?);
         assert_eq!(published, fs::read(&target)?);
         let (disk, layout) = image(File::open(&target)?)?;
-        assert_eq!(layout.extent.first(), GPT_START as u32);
+        assert_eq!(layout.extent.first(), GPT_START);
         assert_eq!(layout.tables, Some(gpt::Tables::Both));
-        let mut volume = storage_result(Volume::open(disk))?;
+        let mut volume = open_disk(disk, layout)?;
         let mut packages = storage_result(Packages::open(&mut volume))?;
         let registry = storage_result(packages.installed())?;
         let app = registry.find("app").unwrap();

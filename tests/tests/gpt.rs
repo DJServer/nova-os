@@ -9,19 +9,19 @@ use nova_abi::storage::{
 };
 
 const SECTORS: u64 = 40_960;
-const LAST: u32 = SECTORS as u32 - 1;
-const BACKUP_ARRAY: u32 = LAST - 32;
-const START: u32 = 2048;
-const END: u32 = START + VOLUME_SECTORS as u32 - 1;
+const LAST: u64 = SECTORS - 1;
+const BACKUP_ARRAY: u64 = LAST - 32;
+const START: u64 = 2048;
+const END: u64 = START + VOLUME_SECTORS - 1;
 const ESP: [u8; 16] = [
     0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
 ];
 
 struct Disk {
-    sectors: BTreeMap<u32, Sector>,
+    sectors: BTreeMap<u64, Sector>,
     capacity: u64,
-    accessed: Vec<u32>,
-    failed_read: Option<u32>,
+    accessed: Vec<u64>,
+    failed_read: Option<u64>,
 }
 
 impl Disk {
@@ -55,8 +55,8 @@ impl Disk {
 }
 
 impl BlockDevice for &mut Disk {
-    fn read(&mut self, sector: u32) -> Result<Sector, BlockError> {
-        assert!(u64::from(sector) < self.capacity);
+    fn read(&mut self, sector: u64) -> Result<Sector, BlockError> {
+        assert!(sector < self.capacity);
         self.accessed.push(sector);
         if self.failed_read == Some(sector) {
             return Err(BlockError::Timeout);
@@ -68,19 +68,19 @@ impl BlockDevice for &mut Disk {
             .unwrap_or([0; SECTOR_BYTES]))
     }
 
-    fn write(&mut self, sector: u32, bytes: &Sector) -> Result<(), BlockError> {
-        assert!(u64::from(sector) < self.capacity);
+    fn write(&mut self, sector: u64, bytes: &Sector) -> Result<(), BlockError> {
+        assert!(sector < self.capacity);
         self.accessed.push(sector);
         self.sectors.insert(sector, *bytes);
         Ok(())
     }
 }
 
-fn partition(kind: [u8; 16], id: u8, first: u32, last: u32) -> Partition {
+fn partition(kind: [u8; 16], id: u8, first: u64, last: u64) -> Partition {
     Partition {
         kind,
         id: [id; 16],
-        extent: Extent::new(u64::from(first), u64::from(last), SECTORS).unwrap(),
+        extent: Extent::new(first, last, u64::MAX).unwrap(),
     }
 }
 
@@ -91,7 +91,7 @@ fn seal_header(sector: &mut Sector) {
     sector[16..20].copy_from_slice(&checksum.to_le_bytes());
 }
 
-fn seal_entries(disk: &mut Disk, header: u32, entries: u32) {
+fn seal_entries(disk: &mut Disk, header: u64, entries: u64) {
     let bytes: Vec<_> = (entries..entries + 32)
         .flat_map(|sector| disk.sectors[&sector])
         .collect();
@@ -110,7 +110,7 @@ fn selects_by_type_and_confines_all_io_to_the_validated_slice() {
     assert_eq!(selected.partition.first(), START);
     assert_eq!(selected.partition.last(), END);
     assert_eq!(disk.sectors, before);
-    let count = selected.partition.sectors() as u32;
+    let count = selected.partition.sectors();
     disk.accessed.clear();
     disk.sectors.insert(START - 1, [3; SECTOR_BYTES]);
     disk.sectors.insert(END + 1, [4; SECTOR_BYTES]);
@@ -119,7 +119,7 @@ fn selects_by_type_and_confines_all_io_to_the_validated_slice() {
     slice.write(count - 1, &[6; SECTOR_BYTES]).unwrap();
     assert_eq!(slice.read(count), Err(BlockError::Device));
     assert_eq!(
-        slice.write(u32::MAX, &[9; SECTOR_BYTES]),
+        slice.write(u64::MAX, &[9; SECTOR_BYTES]),
         Err(BlockError::Device)
     );
     assert_eq!(disk.accessed, [START, END]);
@@ -157,13 +157,13 @@ fn refuses_hybrid_mbr_and_conflicting_valid_mirrors() {
 #[test]
 fn rejects_resealed_overlaps_reversed_and_out_of_bounds_partitions() {
     for (first, last) in [
-        (0, u64::from(END)),
-        (u64::from(START - 1), u64::from(END)),
-        (u64::from(START), u64::from(END + 1)),
-        (u64::from(START), u64::from(START - 1)),
-        (u64::from(START), u64::from(BACKUP_ARRAY)),
-        (u64::from(START), SECTORS),
-        (u64::from(START), u64::MAX),
+        (0, END),
+        ((START - 1), END),
+        (START, (END + 1)),
+        (START, (START - 1)),
+        (START, BACKUP_ARRAY),
+        (START, SECTORS),
+        (START, u64::MAX),
     ] {
         let mut disk = Disk::fixture();
         for (header, entries) in [(1, 2), (LAST, BACKUP_ARRAY)] {
@@ -184,7 +184,7 @@ fn checks_header_locations_and_table_sizes_before_reading_untrusted_lbas() {
         (32, 3),
         (40, 1),
         (72, u64::MAX),
-        (72, u64::from(START)),
+        (72, START),
         (80, u64::MAX),
     ] {
         let mut disk = Disk::fixture();
@@ -202,12 +202,38 @@ fn checks_header_locations_and_table_sizes_before_reading_untrusted_lbas() {
     seal_header(header);
     assert_eq!(disk.select().unwrap().tables, Tables::Backup);
 
-    let mut disk = Disk::new((1 << 32) + 1);
+    let mut disk = Disk::new(FIRST_USABLE_TEST);
     assert_eq!(
-        gpt::discover(&mut &mut disk, (1 << 32) + 1, &[0; 512]),
+        gpt::discover(&mut &mut disk, FIRST_USABLE_TEST, &[0; 512]),
         Err(Error::Capacity)
     );
     assert!(disk.accessed.is_empty());
+}
+
+const FIRST_USABLE_TEST: u64 = 66;
+
+#[test]
+fn finds_a_partition_beyond_32_bit_sector_addresses() {
+    // A disk of just over 4 TiB, whose last LBA's low 32 bits are not all
+    // ones, with the data partition above sector 2^32.
+    let sectors = (1 << 33) + 4096;
+    let first = (1 << 32) + 2048;
+    let last = first + (1 << 31);
+    let mut disk = Disk::new(sectors);
+    gpt::format(
+        &mut &mut disk,
+        sectors,
+        [5; 16],
+        &[partition(DATA_TYPE, 2, first, last)],
+    )
+    .unwrap();
+    // The protective MBR's size saturates at 32 bits.
+    let mbr = disk.sectors[&0];
+    assert_eq!(&mbr[458..462], &u32::MAX.to_le_bytes());
+    let selected = gpt::discover(&mut &mut disk, sectors, &mbr).unwrap();
+    assert_eq!(selected.partition.first(), first);
+    assert_eq!(selected.partition.last(), last);
+    assert_eq!(selected.tables, Tables::Both);
 }
 
 #[test]
@@ -249,6 +275,14 @@ fn refuses_missing_duplicate_and_undersized_novaos_partitions() {
         &[partition(DATA_TYPE, 1, START, END - 1)],
     )
     .unwrap();
+    assert_eq!(
+        media::discover(&mut &mut disk, SECTORS),
+        Err(media::Error::Unformatted)
+    );
+    // A version-1 header in a partition shorter than the format is refused.
+    let mut raw = Disk::new(VOLUME_SECTORS);
+    data::Volume::format(&mut raw).unwrap();
+    disk.sectors.insert(START, raw.sectors[&0]);
     assert_eq!(
         media::discover(&mut &mut disk, SECTORS),
         Err(media::Error::TooSmall)
