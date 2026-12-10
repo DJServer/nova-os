@@ -48,7 +48,7 @@ The shell, its children and the Terminal and Files desktop clients can open the 
 
 Errors include denied (1), missing path (2), invalid stack packet (12), invalid path (15), short directory buffer (17), read-only mount (31), invalid or foreign handle (32), not a directory (33), is a directory (34) and handle limit (35). Ranges outside the private stack and invalid lengths are rejected before the kernel changes a handle or copies any output. File and directory cursors are per handle and all handles are reclaimed on task retirement. See [ADR 0067](../adr/0067-boot-vfs.md) for path and mount rules.
 
-The following operations extend VFS for `/data`. A live shell writer grant permits mutations and open with write rights. Files may create files and directories and rename within a directory under `/data`. Shell tasks can open read and traversal handles directly. Desktop clients require the Terminal or Files grant for those opens. The kernel reserves the system subtree for package management and the desktop preference.
+The following operations extend VFS for `/data`. A live shell writer grant permits mutations and open with write rights. Files may create files and directories, open files with write rights, write and remove entries, and rename within a directory under `/data` ([text editor decision](../adr/gui-text-editor.md)). Shell tasks can open read and traversal handles directly. Desktop clients require the Terminal or Files grant for those opens. The kernel reserves the system subtree for package management and the desktop preference.
 
 | Operation | Registers | Successful RDX result |
 | --- | --- | --- |

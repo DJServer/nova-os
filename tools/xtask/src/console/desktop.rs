@@ -1972,7 +1972,7 @@ fn open_files_window(
     for marker in [
         "Desktop: window 3 opened\r\n",
         "Task spawn: id=4 executable=0 ",
-        "Files: write, remove and cross-directory rename denied.\r\n",
+        "Files: package store writes and cross-directory rename denied.\r\n",
         "Desktop: window 3 frame 1\r\n",
     ] {
         wait_after(guest, "Escape closes.", run, marker)?;
@@ -2025,6 +2025,7 @@ fn exercise_files(guest: &mut Guest, disk: &Path) -> Result<()> {
     scene.path(&folder, b"/data/work")?;
     scene.check_row(&folder, 0, b"new.txt", FILE_SELECTION)?;
     scene.footer(&folder, b"File created")?;
+    exercise_text_editor(guest, disk, &mut scene)?;
 
     scene.action(guest, Action::Up)?;
     scene.row(guest, 0)?;
@@ -2089,6 +2090,63 @@ fn exercise_files(guest: &mut Guest, disk: &Path) -> Result<()> {
 
     guest.keys(&["esc"])?;
     guest.prompt(2)?;
+    Ok(())
+}
+
+/// Open the new empty file, edit two lines, save them and return to the
+/// folder. The reboot phase reads the saved bytes from the volume.
+fn exercise_text_editor(guest: &mut Guest, disk: &Path, scene: &mut FilesScene) -> Result<()> {
+    scene.action(guest, Action::Open)?;
+    scene.click(guest, scene.layout.edit)?;
+    guest.keys(&["h", "e", "l", "l", "o", "ret", "w", "o", "r", "l", "d"])?;
+    guest.keys(&["home"])?;
+    move_to(guest, &mut scene.cursor, (20, 20))?;
+    settle(guest)?;
+    let edited = disk.with_extension("desktop-editor-typed.ppm");
+    capture(guest, &edited)?;
+    scene.path(&edited, b"/data/work/new.txt")?;
+    let area = scene.layout.list;
+    for (row, text) in [b"hello".as_slice(), b"world"].into_iter().enumerate() {
+        scene.text(
+            &edited,
+            (area.x + 1, area.y + row * ROW_HEIGHT + 2),
+            text,
+            BODY,
+            FILE_PANEL,
+        )?;
+    }
+    scene.footer(&edited, b"Ln 2, Col 1  Modified")?;
+    check(
+        &edited,
+        &[(
+            scene.point(area.x, area.y + ROW_HEIGHT + 4),
+            ACCENT,
+            "the editor caret at the start of the second line",
+        )],
+    )?;
+
+    // Closing with unsaved changes asks for a second Close.
+    scene.click(guest, scene.layout.close_text)?;
+    let guarded = disk.with_extension("desktop-editor-unsaved.ppm");
+    capture(guest, &guarded)?;
+    scene.footer(&guarded, b"Unsaved. Close again to discard")?;
+
+    scene.click(guest, scene.layout.save_text)?;
+    move_to(guest, &mut scene.cursor, (20, 20))?;
+    settle(guest)?;
+    let saved = disk.with_extension("desktop-editor-saved.ppm");
+    capture(guest, &saved)?;
+    scene.footer(&saved, b"Saved")?;
+
+    scene.click(guest, scene.layout.close_text)?;
+    move_to(guest, &mut scene.cursor, (20, 20))?;
+    settle(guest)?;
+    let preview = disk.with_extension("desktop-editor-preview.ppm");
+    capture(guest, &preview)?;
+    scene.check_row(&preview, 0, b"hello", CONSOLE)?;
+    scene.check_row(&preview, 1, b"world", CONSOLE)?;
+    scene.click(guest, scene.layout.back)?;
+    println!("Desktop editor: typing, caret, unsaved-close guard, save and reopen verified.");
     Ok(())
 }
 
@@ -2174,11 +2232,19 @@ fn test_files_reboot(disk: &Path, backing: &Path) -> Result<()> {
     let expected = b"mounted file\nsecond row\n";
     let mut actual = [0; 64];
     let count = volume.read_at(renamed.id, 0, &mut actual).map_err(read)?;
-    if created.kind != Kind::File || created.len != 0 || &actual[..count] != expected {
+    let mut edited = [0; 64];
+    let edited_count = volume.read_at(created.id, 0, &mut edited).map_err(read)?;
+    if created.kind != Kind::File || &actual[..count] != expected {
         return Err("the Files mutations did not preserve the expected volume contents".into());
     }
+    if &edited[..edited_count] != b"hello\nworld"
+        || volume.lookup(["work", "new.txt.saving"])
+            != Err(nova_abi::storage::data::Error::NotFound)
+    {
+        return Err("the editor did not replace new.txt with the saved text".into());
+    }
     println!(
-        "Desktop Files: create, rename, collision, preview and persistence verified after reboot."
+        "Desktop Files: create, rename, collision, preview, edit and persistence verified after reboot."
     );
     Ok(())
 }

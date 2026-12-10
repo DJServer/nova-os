@@ -39,6 +39,11 @@ impl Action {
 pub struct Layout {
     buttons: [Rect; ACTIONS.len()],
     pub back: Rect,
+    /// Edit, beside Back in a file preview.
+    pub edit: Rect,
+    /// Save and Close in the text editor, in place of Back and Edit.
+    pub save_text: Rect,
+    pub close_text: Rect,
     pub list: Rect,
     pub footer: Rect,
     pub field: Rect,
@@ -77,9 +82,18 @@ impl Layout {
                 Rect::new(PADDING + save_width + GAP, 43, cancel_width, BUTTON_HEIGHT),
             )
         };
+        let toolbar = |x: usize, label: usize| {
+            let width = (label * CELL_WIDTH + 7).min((PADDING + interior).saturating_sub(x));
+            Rect::new(x, 16, width, BUTTON_HEIGHT)
+        };
+        let back = toolbar(PADDING, 4);
+        let save_text = back;
         Self {
             buttons,
-            back: Rect::new(PADDING, 16, interior.min(31), BUTTON_HEIGHT),
+            back,
+            edit: toolbar(back.x + back.width + GAP, 4),
+            save_text,
+            close_text: toolbar(save_text.x + save_text.width + GAP, 5),
             list: Rect::new(PADDING, list_y, interior, bottom.saturating_sub(list_y)),
             footer: Rect::new(PADDING, bottom, interior, height.saturating_sub(bottom)),
             field: Rect::new(PADDING, 28, interior, 13),
@@ -97,6 +111,18 @@ impl Layout {
 
     pub fn rows(&self) -> usize {
         self.list.height / ROW_HEIGHT
+    }
+
+    /// Text columns that fit the list area.
+    pub fn columns(&self) -> usize {
+        self.list.width / CELL_WIDTH
+    }
+
+    /// The text cell under a point in the list area, rounding to the nearer
+    /// caret position between characters.
+    pub fn cell_at(&self, x: usize, y: usize) -> Option<(usize, usize)> {
+        let row = self.row_at(x, y)?;
+        Some((row, (x - self.list.x + CELL_WIDTH / 2) / CELL_WIDTH))
     }
 
     pub fn row_at(&self, x: usize, y: usize) -> Option<usize> {

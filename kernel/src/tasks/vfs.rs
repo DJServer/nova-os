@@ -38,6 +38,9 @@ const _: () = assert!(nova_abi::domains::SYSTEM_OWNER == v2::SYSTEM_OWNER);
 #[derive(Clone, Copy)]
 enum View {
     /// The whole volume, as the shell and the desktop clients see it.
+    /// `metadata` marks Desktop Files: it may create, write and remove
+    /// outside the package store, but rename only within one directory
+    /// (ADR gui-file-manager, ADR gui-text-editor).
     Whole { can_write: bool, metadata: bool },
     /// One tenant's namespace (ADR 0128).
     Tenant(Namespace),
@@ -198,7 +201,7 @@ pub(super) fn control(
             operation,
             TASK_VFS_CREATE | TASK_VFS_WRITE | TASK_VFS_RENAME | TASK_VFS_REMOVE
         )
-        && !(can_write || (metadata && matches!(operation, TASK_VFS_CREATE | TASK_VFS_RENAME)))
+        && !(can_write || metadata)
     {
         return Err(TASK_DENIED);
     }
@@ -488,7 +491,10 @@ fn may_change(volume: &mut DataVolume<'_, VolumeDisk<'_>>, view: View, id: u64) 
 fn open_data(gate: &mut Gate<'_>, view: View, relative: &str, rights: u64) -> Result<u64, u64> {
     if rights & vfs::WRITE != 0 {
         match view {
-            View::Whole { can_write, .. } if !can_write || protected(relative) => {
+            View::Whole {
+                can_write,
+                metadata,
+            } if !(can_write || metadata) || protected(relative) => {
                 return Err(TASK_DENIED);
             }
             _ => {}

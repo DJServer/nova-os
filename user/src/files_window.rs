@@ -9,11 +9,12 @@ use nova_abi::{
     storage::{data::MAX_ENTRIES, vfs_packages::SYSTEM},
     surface::{Event, Extent, MAX_COMMANDS, RASTER_EXTENT, SurfaceCanvas},
     terminal::{COLUMNS, Input, Transcript},
+    text_editor::TextEditor,
     vfs::{AbsolutePath, DATA, Path},
     widgets::{self, ButtonColors, ButtonState, CELL_WIDTH, FieldColors, Pointer, TextField},
 };
 use nova_user::{
-    vfs::{self, Error, Handle, MAX_NAME, MAX_READ, READ, TRAVERSE},
+    vfs::{self, Error, Handle, MAX_NAME, MAX_READ, MAX_WRITE, READ, TRAVERSE, WRITE},
     window::{self, Application},
 };
 
@@ -39,6 +40,14 @@ const FIELD_COLORS: FieldColors = FieldColors {
 const PREVIEW_BYTES: usize = 2048;
 const PREVIEW_ROWS: usize = 40;
 const _: () = assert!(PREVIEW_ROWS * COLUMNS.div_ceil(4) + 80 < MAX_COMMANDS);
+/// The largest file the editor opens.
+const EDITOR_BYTES: usize = 8192;
+/// Rows and columns the editor paints, within the surface's command budget.
+const EDITOR_ROWS: usize = 32;
+const EDITOR_COLUMNS: usize = 120;
+const _: () = assert!(EDITOR_ROWS * EDITOR_COLUMNS.div_ceil(4) + 80 < MAX_COMMANDS);
+/// Suffix of the sibling file a save writes before replacing the original.
+const SAVE_SUFFIX: &str = ".saving";
 
 #[inline(never)]
 pub fn run() -> u64 {
@@ -47,10 +56,14 @@ pub fn run() -> u64 {
         return 2;
     }
     let mut buffer = Vec::new();
-    if buffer.try_reserve_exact(PREVIEW_BYTES).is_err() {
+    let mut text = Vec::new();
+    if buffer.try_reserve_exact(PREVIEW_BYTES).is_err()
+        || text.try_reserve_exact(EDITOR_BYTES).is_err()
+    {
         return 1;
     }
     buffer.resize(PREVIEW_BYTES, 0);
+    text.resize(EDITOR_BYTES, 0);
     let mut files = Files {
         path: AbsolutePath::default(),
         entries: Vec::new(),
@@ -61,6 +74,8 @@ pub fn run() -> u64 {
         preview: Transcript::new(&mut buffer),
         preview_path: AbsolutePath::default(),
         preview_first: 0,
+        editor: TextEditor::new(&mut text),
+        discard_armed: false,
         extent: RASTER_EXTENT,
         pointer: Pointer::default(),
         focused: false,
@@ -80,17 +95,29 @@ fn verify_vfs_scope() -> bool {
     use core::fmt::Write;
 
     // These paths are absent on the disposable test volume. Even an
-    // unexpectedly admitted operation leaves its contents intact.
+    // unexpectedly admitted operation leaves its contents intact. Files may
+    // write and remove outside the package store, so an absent path there
+    // is not found rather than denied.
     const ABSENT: &str = "/data/files-permission-probe";
+    const STORE: &str = "/data/system/files-permission-probe";
     let results = [
+        Handle::open(STORE, vfs::WRITE).map(drop),
+        vfs::remove(STORE),
+        vfs::rename(ABSENT, "/data/missing-folder/probe"),
         Handle::open(ABSENT, vfs::WRITE).map(drop),
         vfs::remove(ABSENT),
-        vfs::rename(ABSENT, "/data/missing-folder/probe"),
     ];
-    if results == [Err(Error::Denied); 3] {
+    let expected = [
+        Err(Error::Denied),
+        Err(Error::Denied),
+        Err(Error::Denied),
+        Err(Error::NotFound),
+        Err(Error::NotFound),
+    ];
+    if results == expected {
         let _ = writeln!(
             nova_user::console::Console,
-            "Files: write, remove and cross-directory rename denied."
+            "Files: package store writes and cross-directory rename denied."
         );
         true
     } else {
@@ -145,6 +172,8 @@ enum View {
     Directory,
     Preview,
     Edit(Action),
+    /// The text editor for the previewed file.
+    Text,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -154,6 +183,10 @@ enum Click {
     Field,
     Save,
     Cancel,
+    EditText,
+    SaveText,
+    CloseText,
+    TextArea,
 }
 
 struct Files<'a> {
@@ -166,6 +199,9 @@ struct Files<'a> {
     preview: Transcript<'a>,
     preview_path: AbsolutePath,
     preview_first: usize,
+    editor: TextEditor<'a>,
+    /// Close was pressed once with unsaved changes.
+    discard_armed: bool,
     extent: Extent,
     pointer: Pointer<Click>,
     focused: bool,
@@ -227,15 +263,108 @@ impl Files<'_> {
     }
 
     fn is_writable(&self) -> bool {
-        Path::parse(self.path.text())
-            .ok()
-            .and_then(|path| path.relative_to(DATA))
-            .is_some_and(|relative| relative.split('/').next() != Some(SYSTEM))
+        writable(&self.path)
+    }
+
+    #[inline(never)]
+    fn open_editor(&mut self) -> Result<(), Error> {
+        let mut handle = Handle::open(self.preview_path.text(), READ)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(EDITOR_BYTES + 1)
+            .map_err(|_| Error::Full)?;
+        let mut block = [0; MAX_READ];
+        loop {
+            let count = handle.read(&mut block)?;
+            if count == 0 {
+                break;
+            }
+            if bytes.len() + count > EDITOR_BYTES {
+                self.status = b"File too large to edit (8 KiB limit)";
+                return Ok(());
+            }
+            bytes.extend_from_slice(&block[..count]);
+        }
+        let report = self.editor.load(&bytes);
+        self.status = if report.converted {
+            b"Converted tabs and unsupported characters"
+        } else {
+            b""
+        };
+        self.discard_armed = false;
+        self.view = View::Text;
+        self.sync_viewport();
+        Ok(())
+    }
+
+    fn sync_viewport(&mut self) {
+        let layout = Layout::new(self.extent);
+        self.editor.set_viewport(
+            layout.rows().min(EDITOR_ROWS),
+            layout.columns().min(EDITOR_COLUMNS),
+        );
+    }
+
+    /// Write the text to a sibling file, then replace the original with it,
+    /// so an interrupted save leaves the original or the sibling intact.
+    #[inline(never)]
+    fn save_text(&mut self) -> Result<(), Error> {
+        let target = self.preview_path.clone();
+        let name = target.text().rsplit('/').next().unwrap_or("");
+        let mut sibling = [0; MAX_NAME];
+        let length = name.len() + SAVE_SUFFIX.len();
+        if length > MAX_NAME {
+            return Err(Error::TooLong);
+        }
+        sibling[..name.len()].copy_from_slice(name.as_bytes());
+        sibling[name.len()..length].copy_from_slice(SAVE_SUFFIX.as_bytes());
+        let sibling = core::str::from_utf8(&sibling[..length]).expect("ASCII name");
+        let temporary = target
+            .resolve("..")
+            .and_then(|parent| parent.child(sibling))
+            .ok_or(Error::InvalidPath)?;
+        match vfs::remove(temporary.text()) {
+            Ok(()) | Err(Error::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        vfs::create_file(temporary.text())?;
+        let written = (|| {
+            let mut handle = Handle::open(temporary.text(), WRITE)?;
+            let mut rest = self.editor.text();
+            while !rest.is_empty() {
+                let count = handle.write(&rest[..rest.len().min(MAX_WRITE)])?;
+                if count == 0 {
+                    return Err(Error::Full);
+                }
+                rest = &rest[count..];
+            }
+            Ok(())
+        })();
+        if let Err(error) = written.and_then(|()| vfs::remove(target.text())) {
+            let _ = vfs::remove(temporary.text());
+            return Err(error);
+        }
+        vfs::rename(temporary.text(), target.text())?;
+        self.editor.mark_saved();
+        self.discard_armed = false;
+        self.status = b"Saved";
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn close_editor(&mut self) -> Result<(), Error> {
+        if self.editor.is_modified() && !self.discard_armed {
+            self.discard_armed = true;
+            self.status = b"Unsaved. Close again to discard";
+            return Ok(());
+        }
+        let path = self.preview_path.clone();
+        self.open_preview(path)
     }
 
     fn enabled(&self, action: Action) -> bool {
         match (self.view, action) {
-            (View::Preview, Action::Up) => true,
+            (View::Preview | View::Text, Action::Up) => true,
             (View::Directory, Action::Up) => self.path.text() != "/",
             (View::Directory, Action::Open) => self.selected().is_some(),
             (View::Directory, Action::NewFile | Action::NewFolder) => self.is_writable(),
@@ -330,7 +459,19 @@ impl Files<'_> {
             }
             return layout.cancel.contains(x, y).then_some(Click::Cancel);
         }
+        if self.view == View::Text {
+            if layout.save_text.contains(x, y) {
+                return Some(Click::SaveText);
+            }
+            if layout.close_text.contains(x, y) {
+                return Some(Click::CloseText);
+            }
+            return layout.list.contains(x, y).then_some(Click::TextArea);
+        }
         if self.view == View::Preview {
+            if writable(&self.preview_path) && layout.edit.contains(x, y) {
+                return Some(Click::EditText);
+            }
             return layout
                 .back
                 .contains(x, y)
@@ -372,6 +513,10 @@ impl Files<'_> {
                 self.status = b"";
                 Ok(())
             }
+            Click::EditText => self.open_editor(),
+            Click::SaveText => self.save_text(),
+            Click::CloseText => self.close_editor(),
+            Click::TextArea => Ok(()),
             Click::Entry(index) => {
                 self.selection
                     .choose(index, self.entries.len(), Layout::new(self.extent).rows());
@@ -403,6 +548,13 @@ impl Files<'_> {
         if matches!(self.view, View::Edit(_)) {
             return self.draft.navigate(key);
         }
+        if self.view == View::Text {
+            let changed = self.editor.navigation_key(key);
+            if changed {
+                self.after_edit();
+            }
+            return changed;
+        }
         let layout = Layout::new(self.extent);
         if self.view == View::Preview {
             let maximum = self
@@ -430,6 +582,61 @@ impl Files<'_> {
         self.selection
             .choose(next, self.entries.len(), layout.rows());
         self.selection.index != selected
+    }
+
+    fn after_edit(&mut self) {
+        self.discard_armed = false;
+        self.status = b"";
+    }
+
+    fn paint_text(&self, canvas: &mut SurfaceCanvas<'_>, layout: &Layout) {
+        self.paint_button(canvas, layout.save_text, b"SAVE", Click::SaveText, true);
+        self.paint_button(canvas, layout.close_text, b"CLOSE", Click::CloseText, true);
+        let area = layout.list;
+        canvas.fill_rect(area.x, area.y, area.width, area.height, PANEL);
+        for (index, row) in self.editor.visible_rows().enumerate() {
+            canvas.text(area.x + 1, area.y + index * ROW_HEIGHT + 2, TEXT, row);
+        }
+        if self.focused
+            && let Some((row, column)) = self.editor.caret_in_view()
+        {
+            canvas.fill_rect(
+                area.x + column * CELL_WIDTH,
+                area.y + row * ROW_HEIGHT + 1,
+                1,
+                ROW_HEIGHT - 1,
+                ACCENT,
+            );
+        }
+    }
+
+    /// The footer text of the editor: a message, or the caret position.
+    fn text_status<'b>(&self, buffer: &'b mut [u8; 48]) -> &'b [u8] {
+        use core::fmt::Write;
+        struct Cursor<'c>(&'c mut [u8], usize);
+        impl Write for Cursor<'_> {
+            fn write_str(&mut self, text: &str) -> core::fmt::Result {
+                let end = (self.1 + text.len()).min(self.0.len());
+                self.0[self.1..end].copy_from_slice(&text.as_bytes()[..end - self.1]);
+                self.1 = end;
+                Ok(())
+            }
+        }
+        let (line, column) = self.editor.caret();
+        let mut cursor = Cursor(buffer, 0);
+        let _ = write!(
+            cursor,
+            "Ln {}, Col {}{}",
+            line + 1,
+            column + 1,
+            if self.editor.is_modified() {
+                "  Modified"
+            } else {
+                ""
+            }
+        );
+        let length = cursor.1;
+        &buffer[..length]
     }
 
     fn paint_list(&self, canvas: &mut SurfaceCanvas<'_>, layout: &Layout) {
@@ -490,6 +697,27 @@ impl Application for Files<'_> {
                 let updated = core::mem::replace(&mut self.focused, focused) != focused;
                 return updated | self.pointer.event(event, |_, _| None).changed;
             }
+            Event::Press { x, y } if self.view == View::Text => {
+                let layout = Layout::new(self.extent);
+                let mut pointer = self.pointer;
+                let update = pointer.event(event, |x, y| self.hit(x, y));
+                self.pointer = pointer;
+                if let Some((row, column)) = layout.cell_at(x.into(), y.into()) {
+                    self.editor.place(row, column);
+                    return true;
+                }
+                return update.changed;
+            }
+            Event::Key(byte) if self.view == View::Text => {
+                let changed = self.editor.key(byte);
+                if changed {
+                    self.after_edit();
+                } else if self.editor.text().len() == self.editor.capacity() {
+                    self.status = b"The editor is full (8 KiB limit)";
+                    return true;
+                }
+                return changed;
+            }
             Event::Hover { .. }
             | Event::Leave
             | Event::Move { .. }
@@ -507,6 +735,7 @@ impl Application for Files<'_> {
                 View::Directory => self.action(Action::Open),
                 View::Preview => self.action(Action::Up),
                 View::Edit(action) => self.save(action),
+                View::Text => unreachable!("the editor takes Enter"),
             },
             Event::Key(byte) if matches!(self.view, View::Edit(_)) => {
                 if (b' '..=b'~').contains(&byte) && self.draft.text().len() >= MAX_NAME {
@@ -537,13 +766,14 @@ impl Application for Files<'_> {
         self.preview_first = 0;
         self.selection
             .reveal(self.entries.len(), Layout::new(extent).rows());
+        self.sync_viewport();
     }
 
     fn paint(&self, canvas: &mut SurfaceCanvas<'_>) {
         let layout = Layout::new(self.extent);
         let (width, height) = self.extent.size();
         canvas.fill_rect(0, 0, width, height, BACKGROUND);
-        let path = if self.view == View::Preview {
+        let path = if matches!(self.view, View::Preview | View::Text) {
             &self.preview_path
         } else {
             &self.path
@@ -568,6 +798,7 @@ impl Application for Files<'_> {
                 }
                 self.paint_list(canvas, &layout);
             }
+            View::Text => self.paint_text(canvas, &layout),
             View::Preview => {
                 self.paint_button(
                     canvas,
@@ -576,6 +807,9 @@ impl Application for Files<'_> {
                     Click::Action(Action::Up),
                     true,
                 );
+                if writable(&self.preview_path) {
+                    self.paint_button(canvas, layout.edit, b"EDIT", Click::EditText, true);
+                }
                 for (index, row) in self
                     .preview
                     .rows(columns(layout.list))
@@ -592,7 +826,13 @@ impl Application for Files<'_> {
                 }
             }
         }
-        if !self.status.is_empty() {
+        let mut position = [0; 48];
+        let status = if self.view == View::Text && self.status.is_empty() {
+            self.text_status(&mut position)
+        } else {
+            self.status
+        };
+        if !status.is_empty() {
             let footer = layout.footer;
             canvas.fill_rect(footer.x, footer.y, footer.width, footer.height, PANEL);
             widgets::label(
@@ -604,10 +844,19 @@ impl Application for Files<'_> {
                     7,
                 ),
                 TEXT,
-                self.status,
+                status,
             );
         }
     }
+}
+
+/// Whether Files may change entries at `path`: below `/data`, outside the
+/// package store.
+fn writable(path: &AbsolutePath) -> bool {
+    Path::parse(path.text())
+        .ok()
+        .and_then(|path| path.relative_to(DATA))
+        .is_some_and(|relative| relative.split('/').next() != Some(SYSTEM))
 }
 
 fn columns(rect: Rect) -> usize {
@@ -623,6 +872,8 @@ fn message(error: Error) -> &'static [u8] {
         Error::IsDirectory => b"File required",
         Error::Denied | Error::ReadOnly => b"This location is read only",
         Error::Full => b"No room for another entry",
+        Error::TooLong => b"Name too long to save safely",
+        Error::OverQuota => b"Disk quota exceeded",
         _ => b"VFS operation failed",
     }
 }
