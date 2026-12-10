@@ -199,6 +199,8 @@ pub fn test(disk: &Path) -> Result<()> {
     test_back_buffer(&mut guest, disk)?;
     guest.deadline = std::time::Instant::now() + Duration::from_secs(45);
     test_force_close(&mut guest, disk)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(55);
+    test_window_snap(&mut guest, disk)?;
     type_line(&mut guest, "halt")?;
     guest.exit(59)?;
     check_clients(&clients, &isolated, &layout)?;
@@ -410,6 +412,188 @@ fn test_force_close(guest: &mut Guest, disk: &Path) -> Result<()> {
     wait_for(guest, "Desktop: window 1 opened\r\n")?;
     guest.keys(&["esc"])?;
     guest.prompt(11)?;
+    Ok(())
+}
+
+fn test_window_snap(guest: &mut Guest, disk: &Path) -> Result<()> {
+    type_line(guest, "run desktop")?;
+    let trace = guest.prompt_text("Escape closes.\r\n", 14)?;
+    let layout = parse_layout(
+        trace
+            .rsplit_once("Starting desktop.")
+            .ok_or("the desktop did not start for the window placement probe")?
+            .1,
+    )?;
+    wait_for(guest, "Desktop: window 2 frame 1\r\n")?;
+    guest.keys(&["s", "n", "a", "p"])?;
+
+    let (width, height) = layout.screen;
+    let scale = layout.title / 12;
+    let half = width / 2;
+    let side = layout.size.0 / 4;
+    let title_y = 3 * scale;
+    let mut cursor = layout.cursor;
+    let drag = |guest: &mut Guest, cursor: &mut (i64, i64), (x, y), end| -> Result<()> {
+        move_to(guest, cursor, (x, y))?;
+        guest.send(b"mouse_button 1\n")?;
+        wait_for(
+            guest,
+            &format!("Desktop: press at {x},{y} on window 2 title; focus window 2\r\n"),
+        )?;
+        move_to(guest, cursor, end)
+    };
+    let note_at = |path: &Path, left, top| {
+        check_gui_text(
+            path,
+            (left + 5 * scale, top + layout.title + 16 * scale),
+            scale,
+            b"snap",
+            CLIENT_TEXT[1],
+            CLIENT_BACKGROUNDS[1],
+        )
+    };
+    drag(
+        guest,
+        &mut cursor,
+        (layout.second.0 + side, layout.second.1 + title_y),
+        (2, height / 3),
+    )?;
+    settle(guest)?;
+    let preview = disk.with_extension("desktop-snap-preview.ppm");
+    capture(guest, &preview)?;
+    check(
+        &preview,
+        &[
+            ((100, 0), [0xff; 3], "the top edge of the placement outline"),
+            (
+                (half - 1, 100),
+                [0xff; 3],
+                "the right edge of the placement outline",
+            ),
+            (
+                (80, 40),
+                DESK,
+                "the work area inside the outline before release",
+            ),
+        ],
+    )?;
+    guest.send(b"mouse_button 0\n")?;
+    wait_for(guest, "Desktop: window 2 snapped left\r\n")?;
+    let height_in_cells = (height - 2 * layout.title) / scale - 1;
+    let extent = format!(
+        "Desktop: window 2 surface {}x{height_in_cells}\r\n",
+        half / scale - 2
+    );
+    wait_after(guest, &extent, 1, "Desktop: window 2 frame ")?;
+    let left = disk.with_extension("desktop-snap-left.ppm");
+    capture(guest, &left)?;
+    note_at(&left, 0, 0)?;
+    check(
+        &left,
+        &[
+            (
+                (half - 2 * scale, scale),
+                ACCENT,
+                "the left title fills the half-window",
+            ),
+            (
+                (half + 20 * scale, scale),
+                DESK,
+                "the other half stays clear",
+            ),
+        ],
+    )?;
+
+    drag(
+        guest,
+        &mut cursor,
+        (half / 4, title_y),
+        (width - 2, height / 3),
+    )?;
+    guest.send(b"mouse_button 0\n")?;
+    wait_for(guest, "Desktop: window 2 snapped right\r\n")?;
+    settle(guest)?;
+    let right = disk.with_extension("desktop-snap-right.ppm");
+    capture(guest, &right)?;
+    note_at(&right, half, 0)?;
+    check(
+        &right,
+        &[((100, 1), DESK, "the left edge is clear after re-tiling")],
+    )?;
+
+    let offset = (width - half) / 4;
+    let destination = (width * 3 / 8, height / 2);
+    drag(guest, &mut cursor, (half + offset, title_y), destination)?;
+    guest.send(b"mouse_button 0\n")?;
+    let detached_left = destination.0 - offset * layout.size.0 / (width - half);
+    let detached_top = destination.1 - title_y;
+    wait_for(
+        guest,
+        &format!(
+            "Desktop: release at {},{}; window 2 moved to {detached_left},{detached_top}\r\n",
+            destination.0, destination.1,
+        ),
+    )?;
+    settle(guest)?;
+    let detached = disk.with_extension("desktop-snap-detached.ppm");
+    capture(guest, &detached)?;
+    note_at(&detached, detached_left, detached_top)?;
+    check(
+        &detached,
+        &[
+            (
+                (
+                    detached_left + layout.size.0 - 2 * scale,
+                    detached_top + scale,
+                ),
+                ACCENT,
+                "the restored title width",
+            ),
+            (
+                (
+                    detached_left + layout.size.0 + 3 * scale,
+                    detached_top + scale,
+                ),
+                DESK,
+                "just beyond the restored title",
+            ),
+            ((width - 30 * scale, 80), DESK, "the vacated right tile"),
+        ],
+    )?;
+
+    drag(
+        guest,
+        &mut cursor,
+        (detached_left + side, detached_top + title_y),
+        (half, 2),
+    )?;
+    guest.send(b"mouse_button 0\n")?;
+    wait_for(guest, "Desktop: window 2 maximized\r\n")?;
+    let full = format!(
+        "Desktop: window 2 surface {}x{height_in_cells}\r\n",
+        width / scale - 2
+    );
+    wait_after(guest, &full, 1, "Desktop: window 2 frame ")?;
+    let maximized = disk.with_extension("desktop-snap-top.ppm");
+    capture(guest, &maximized)?;
+    note_at(&maximized, 0, 0)?;
+    check(
+        &maximized,
+        &[
+            (
+                (width - 6 * scale, scale),
+                ACCENT,
+                "the title spans the work area",
+            ),
+            (
+                (width - 2 * scale, height - 2 * scale),
+                CONSOLE,
+                "the taskbar remains below the window",
+            ),
+        ],
+    )?;
+    guest.keys(&["esc"])?;
+    guest.prompt(12)?;
     Ok(())
 }
 

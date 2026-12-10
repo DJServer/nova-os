@@ -423,6 +423,86 @@ fn preferred_initial_size_obeys_work_area_and_user_geometry() {
     assert_eq!(desktop.window(1).frame, full);
 }
 
+#[test]
+fn title_drag_previews_and_places_windows_without_losing_the_floating_frame() {
+    let mut desktop = Desktop::new(desktop::geometry(801, 601, 1)).unwrap();
+    let original = desktop.window(1).frame;
+    let work_height = desktop.taskbar().y;
+    let left = Rect::new(0, 0, 400, work_height);
+    let right = Rect::new(400, 0, 401, work_height);
+    let full = left.union(right);
+    desktop.key(b'n');
+
+    aim(
+        &mut desktop,
+        Rect::new(original.x + 30, original.y + 4, 1, 1),
+    );
+    desktop.pointer(step(0, 0, LEFT));
+    assert_eq!(desktop.snap_preview(), None);
+    let (x, _) = desktop.cursor();
+    let update = desktop.pointer(step(-(x as i16), 0, LEFT));
+    assert_eq!(desktop.snap_preview(), Some(left));
+    assert_eq!(update.damage.intersect(left), left);
+    assert_eq!(desktop.window(1).frame.width, original.width);
+
+    let update = desktop.pointer(step(800, 0, LEFT));
+    assert_eq!(desktop.snap_preview(), Some(right));
+    assert_eq!(update.damage.intersect(full), full);
+    assert_eq!(
+        desktop.pointer(step(0, 0, 0)).event,
+        Some(Event::Window {
+            window: 1,
+            action: WindowAction::SnappedRight
+        }),
+    );
+    assert_eq!(desktop.snap_preview(), None);
+    assert_eq!(desktop.window(1).frame, right);
+    assert!(!desktop.window(1).maximized());
+    assert_ne!(
+        desktop.hit(right.x + right.width - 1, right.height - 1),
+        Target::Resize(1)
+    );
+
+    let restore = desktop.control(1, Control::Maximize);
+    assert_action(&mut desktop, restore, WindowAction::Restored);
+    assert_eq!(desktop.window(1).frame, original);
+    assert_eq!(desktop.window(1).text(), b"n");
+}
+
+#[test]
+fn moving_away_or_closing_clears_a_pending_placement() {
+    let mut desktop = desktop();
+    let frame = desktop.window(1).frame;
+    aim(&mut desktop, Rect::new(frame.x + 40, frame.y + 4, 1, 1));
+    desktop.pointer(step(0, 0, LEFT));
+    let (_, y) = desktop.cursor();
+    let update = desktop.pointer(step(0, -(y as i16), LEFT));
+    let preview = desktop.snap_preview().unwrap();
+    assert_eq!(update.damage.intersect(preview), preview);
+    assert_eq!(preview, Rect::new(0, 0, 800, desktop.taskbar().y));
+    let update = desktop.pointer(step(0, 30, LEFT));
+    assert_eq!(desktop.snap_preview(), None);
+    assert_eq!(update.damage.intersect(preview), preview);
+    assert!(matches!(
+        desktop.pointer(step(0, 0, 0)).event,
+        Some(Event::Release { .. })
+    ));
+    assert_eq!(desktop.window(1).frame.width, frame.width);
+
+    let frame = desktop.window(1).frame;
+    aim(&mut desktop, Rect::new(frame.x + 40, frame.y + 4, 1, 1));
+    desktop.pointer(step(0, 0, LEFT));
+    let (_, y) = desktop.cursor();
+    desktop.pointer(step(0, -(y as i16), LEFT));
+    assert_eq!(desktop.snap_preview(), Some(preview));
+    assert_eq!(desktop.close_window(1).intersect(preview), preview);
+    assert_eq!(desktop.snap_preview(), None);
+    assert!(matches!(
+        desktop.pointer(step(0, 0, 0)).event,
+        Some(Event::Release { moved: None, .. })
+    ));
+}
+
 fn aim(desktop: &mut Desktop, target: Rect) {
     let (x, y) = desktop.cursor();
     desktop.pointer(step(

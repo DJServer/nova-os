@@ -96,7 +96,7 @@ pub struct Window {
     length: usize,
     visibility: Visibility,
     application: App,
-    restore: Option<Rect>,
+    restore: Option<RestoreFrame>,
     close: CloseMode,
     title: Option<WindowTitle>,
     geometry_chosen: bool,
@@ -112,11 +112,35 @@ impl Window {
     }
 
     pub fn maximized(&self) -> bool {
-        self.restore.is_some()
+        self.restore
+            .is_some_and(|restore| restore.placement == Placement::Maximized)
     }
 
     pub fn text(&self) -> &[u8] {
         &self.text[..self.length]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RestoreFrame {
+    frame: Rect,
+    placement: Placement,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Placement {
+    Left,
+    Right,
+    Maximized,
+}
+
+impl Placement {
+    fn action(self) -> WindowAction {
+        match self {
+            Self::Left => WindowAction::SnappedLeft,
+            Self::Right => WindowAction::SnappedRight,
+            Self::Maximized => WindowAction::Maximized,
+        }
     }
 }
 
@@ -156,6 +180,8 @@ const CONTROLS: [Control; 3] = [Control::Minimize, Control::Maximize, Control::C
 pub enum WindowAction {
     Minimized,
     Maximized,
+    SnappedLeft,
+    SnappedRight,
     Restored,
     Closing,
     Closed,
@@ -168,6 +194,8 @@ impl WindowAction {
         match self {
             Self::Minimized => "minimized",
             Self::Maximized => "maximized",
+            Self::SnappedLeft => "snapped left",
+            Self::SnappedRight => "snapped right",
             Self::Restored => "restored",
             Self::Closing => "closing",
             Self::Closed => "closed",
@@ -185,8 +213,13 @@ struct Drag {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DragAction {
-    /// Cursor distance from the upper-left corner when the drag began.
-    Move { offset: (usize, usize) },
+    Move {
+        /// Cursor distance from the upper-left corner of the floating frame.
+        offset: (usize, usize),
+        /// The frame to restore if this drag ends in an edge placement.
+        floating: Rect,
+        moved: bool,
+    },
     /// Cursor distance from the lower-right edge when the drag began.
     Resize { inset: (usize, usize) },
 }
@@ -805,7 +838,7 @@ impl Desktop {
                 }
                 return Target::Title(index);
             }
-            if !self.windows[index].maximized() && self.resize_grip(index).contains(x, y) {
+            if self.windows[index].restore.is_none() && self.resize_grip(index).contains(x, y) {
                 return Target::Resize(index);
             }
             if self.windows[index].frame.contains(x, y) {
@@ -835,6 +868,7 @@ impl Desktop {
     /// left button, then report the result of a move or resize.
     pub fn pointer(&mut self, packet: Packet) -> Update {
         let before = self.cursor_box();
+        let old_preview = self.snap_preview();
         let old_target = self.hit(self.cursor.0, self.cursor.1);
         let (width, height) = (self.geometry.width, self.geometry.height);
         self.cursor = (
@@ -847,8 +881,12 @@ impl Desktop {
         let released = packet.buttons & LEFT == 0 && self.buttons & LEFT != 0;
         self.buttons = packet.buttons;
         let mut event = None;
-        if let Some(drag) = self.drag {
-            damage = damage.union(self.drag_window(drag));
+        if let Some(mut drag) = self.drag {
+            if let DragAction::Move { moved, .. } = &mut drag.action {
+                *moved |= (before.x, before.y) != self.cursor;
+            }
+            damage = damage.union(self.drag_window(&mut drag));
+            self.drag = Some(drag);
         }
         let target = self.hit(x, y);
         for chrome in [old_target, target] {
@@ -890,10 +928,13 @@ impl Desktop {
                 if self.focus() != Some(index) {
                     damage = damage.union(self.activate(index));
                 }
-                let frame = self.windows[index].frame;
+                let window = &self.windows[index];
+                let frame = window.frame;
                 let action = match target {
                     Target::Title(_) => Some(DragAction::Move {
                         offset: (x - frame.x, y - frame.y),
+                        floating: window.restore.map_or(frame, |restore| restore.frame),
+                        moved: false,
                     }),
                     Target::Resize(_) => Some(DragAction::Resize {
                         inset: (frame.x + frame.width - x, frame.y + frame.height - y),
@@ -913,6 +954,7 @@ impl Desktop {
             } else {
                 None
             };
+            let placement = self.snap_target();
             event = Some(match (action, self.drag.take()) {
                 (Some(action), _) => {
                     damage = damage.union(action.damage);
@@ -921,11 +963,25 @@ impl Desktop {
                 (None, Some(drag)) => {
                     let frame = self.windows[drag.window].frame;
                     match drag.action {
-                        DragAction::Move { .. } => Event::Release {
-                            x,
-                            y,
-                            moved: Some((drag.window, frame.x, frame.y)),
-                        },
+                        DragAction::Move { floating, .. } => {
+                            if let Some(placement) = placement {
+                                damage = damage.union(self.place_window(
+                                    drag.window,
+                                    placement,
+                                    floating,
+                                ));
+                                Event::Window {
+                                    window: drag.window,
+                                    action: placement.action(),
+                                }
+                            } else {
+                                Event::Release {
+                                    x,
+                                    y,
+                                    moved: Some((drag.window, frame.x, frame.y)),
+                                }
+                            }
+                        }
                         DragAction::Resize { .. } => Event::Resized {
                             window: drag.window,
                             width: frame.width,
@@ -936,7 +992,65 @@ impl Desktop {
                 (None, None) => Event::Release { x, y, moved: None },
             });
         }
+        let preview = self.snap_preview();
+        if old_preview != preview {
+            damage = damage
+                .union(old_preview.unwrap_or_default())
+                .union(preview.unwrap_or_default());
+        }
         Update { damage, event }
+    }
+
+    fn snap_target(&self) -> Option<Placement> {
+        if !self
+            .drag
+            .is_some_and(|drag| matches!(drag.action, DragAction::Move { moved: true, .. }))
+        {
+            return None;
+        }
+        let (x, y) = self.cursor;
+        let edge = (self.geometry.title / 3).max(1);
+        if y >= self.taskbar().y {
+            None
+        } else if x < edge {
+            Some(Placement::Left)
+        } else if x >= self.geometry.width - edge {
+            Some(Placement::Right)
+        } else if y < edge {
+            Some(Placement::Maximized)
+        } else {
+            None
+        }
+    }
+
+    /// The proposed placement shown while the pointer is dragging a title.
+    pub fn snap_preview(&self) -> Option<Rect> {
+        self.snap_target()
+            .map(|placement| self.placement_frame(placement))
+    }
+
+    fn placement_frame(&self, placement: Placement) -> Rect {
+        let width = self.geometry.width;
+        let height = self.taskbar().y;
+        let half = width / 2;
+        match placement {
+            Placement::Left => Rect::new(0, 0, half, height),
+            Placement::Right => Rect::new(half, 0, width - half, height),
+            Placement::Maximized => Rect::new(0, 0, width, height),
+        }
+    }
+
+    fn place_window(&mut self, index: usize, placement: Placement, floating: Rect) -> Rect {
+        let frame = self.placement_frame(placement);
+        let window = &mut self.windows[index];
+        let old = window.frame;
+        window.frame = frame;
+        window.restore = Some(RestoreFrame {
+            frame: floating,
+            placement,
+        });
+        window.geometry_chosen = true;
+        old.union(frame)
     }
 
     /// Append a typed byte to the focused window. Backspace removes the last
@@ -1020,11 +1134,16 @@ impl Desktop {
 
     /// Remove a window after its client exits or when forcing it to close.
     pub fn close_window(&mut self, index: usize) -> Rect {
+        let mut damage = self.windows[index].frame;
+        if self.drag.is_some_and(|drag| drag.window == index) {
+            damage = damage.union(self.snap_preview().unwrap_or_default());
+            self.drag = None;
+        }
         let window = &mut self.windows[index];
-        let frame = window.frame;
         window.visibility = Visibility::Closed;
         window.close = CloseMode::Immediate;
-        self.with_focus_damage(frame)
+        window.restore = None;
+        self.with_focus_damage(damage)
     }
 
     pub fn set_window_status(&mut self, index: usize, text: &[u8]) -> Rect {
@@ -1106,16 +1225,13 @@ impl Desktop {
                 )
             }
             Target::Control(index, Control::Maximize) => {
-                let work_area = Rect::new(0, 0, self.geometry.width, self.taskbar().y);
                 let window = &mut self.windows[index];
                 let old = window.frame;
-                window.geometry_chosen = true;
                 let action = if let Some(restore) = window.restore.take() {
-                    window.frame = restore;
+                    window.frame = restore.frame;
                     WindowAction::Restored
                 } else {
-                    window.restore = Some(old);
-                    window.frame = work_area;
+                    self.place_window(index, Placement::Maximized, old);
                     WindowAction::Maximized
                 };
                 (index, action, old.union(self.activate(index)))
@@ -1175,7 +1291,7 @@ impl Desktop {
     }
 
     /// Move or resize from the grabbed edge and repaint both affected frames.
-    fn drag_window(&mut self, drag: Drag) -> Rect {
+    fn drag_window(&mut self, drag: &mut Drag) -> Rect {
         let width = self.geometry.width;
         let title = self.geometry.title;
         let bottom = self.taskbar().y;
@@ -1183,19 +1299,15 @@ impl Desktop {
         let frame = &mut window.frame;
         let before = *frame;
         let (x, y) = self.cursor;
-        match drag.action {
-            DragAction::Move { mut offset } => {
+        match &mut drag.action {
+            DragAction::Move { offset, .. } => {
                 if let Some(restore) = window.restore {
                     if (x, y) == (frame.x + offset.0, frame.y + offset.1) {
                         return Rect::default();
                     }
                     window.restore = None;
-                    offset.0 = offset.0 * restore.width / frame.width;
-                    *frame = restore;
-                    self.drag = Some(Drag {
-                        action: DragAction::Move { offset },
-                        ..drag
-                    });
+                    offset.0 = offset.0 * restore.frame.width / frame.width;
+                    *frame = restore.frame;
                 }
                 frame.x = x.saturating_sub(offset.0).min(width - frame.width);
                 frame.y = y.saturating_sub(offset.1).min(bottom - title);
@@ -1459,6 +1571,9 @@ pub fn render_with(
             render_window(&mut canvas, desktop, index, scale, surfaces[index], area);
         }
     }
+    if let Some(preview) = desktop.snap_preview() {
+        render_snap_preview(&mut canvas, preview, scale);
+    }
     if !desktop.taskbar().intersect(area).is_empty() {
         render_taskbar(&mut canvas, desktop, scale);
     }
@@ -1479,6 +1594,20 @@ pub fn render_with(
             canvas.fill_rect(x + column * scale, y + row * scale, scale, scale, color);
         }
     }
+}
+
+fn render_snap_preview(canvas: &mut impl Canvas, frame: Rect, scale: usize) {
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = frame;
+    let ink = colors::CURSOR;
+    canvas.fill_rect(x, y, width, scale, ink);
+    canvas.fill_rect(x, y + height - scale, width, scale, ink);
+    canvas.fill_rect(x, y, scale, height, ink);
+    canvas.fill_rect(x + width - scale, y, scale, height, ink);
 }
 
 // Keep the large window and panel paint frames separate on the desktop's
@@ -1561,7 +1690,7 @@ fn render_window(
             );
         }
     }
-    if window.maximized() {
+    if window.restore.is_some() {
         return;
     }
     let grip = desktop.resize_grip(index);
@@ -1604,7 +1733,7 @@ fn render_control(
     );
     let glyph = match control {
         Control::Minimize => [0, 0, 0, 0, 0b11111],
-        Control::Maximize if desktop.windows[index].maximized() => {
+        Control::Maximize if desktop.windows[index].restore.is_some() => {
             [0b01111, 0b01001, 0b11111, 0b10100, 0b11100]
         }
         Control::Maximize => [0b11111, 0b10001, 0b10001, 0b10001, 0b11111],
