@@ -90,6 +90,10 @@ pub enum Program {
     /// `cpu` (ADR 0123).
     #[cfg(feature = "serial-console")]
     Cpu,
+    /// The same supervisor in its namespace scenario, with the argument
+    /// `namespaces` (ADR 0128).
+    #[cfg(feature = "serial-console")]
+    Namespaces,
 }
 
 impl Program {
@@ -107,7 +111,8 @@ impl Program {
             | Self::Desktop
             | Self::Domains
             | Self::Tenants
-            | Self::Cpu => false,
+            | Self::Cpu
+            | Self::Namespaces => false,
         }
     }
 
@@ -125,13 +130,17 @@ impl Program {
             Self::Domains => "Domains",
             Self::Tenants => "Tenants",
             Self::Cpu => "CPU",
+            Self::Namespaces => "Namespaces",
         }
     }
 
     /// Programs run by the resource-domain supervisor.
     #[cfg(feature = "serial-console")]
     pub(crate) fn supervises_domains(self) -> bool {
-        matches!(self, Self::Domains | Self::Tenants | Self::Cpu)
+        matches!(
+            self,
+            Self::Domains | Self::Tenants | Self::Cpu | Self::Namespaces
+        )
     }
 
     /// Programs whose parent may share buffers with its children.
@@ -233,7 +242,7 @@ struct Runtime {
     #[cfg(feature = "serial-console")]
     storage: crate::storage::Storage,
     #[cfg(feature = "serial-console")]
-    vfs: nova_abi::vfs::Handles<'static, TASK_COUNT>,
+    vfs: nova_abi::vfs::Handles,
     #[cfg(feature = "serial-console")]
     domains: domains::State,
     tasks: slots::Tasks,
@@ -525,7 +534,7 @@ pub unsafe fn start(
                 .expect("missing desktop ELF")
         }
         #[cfg(feature = "serial-console")]
-        Program::Domains | Program::Tenants | Program::Cpu => {
+        Program::Domains | Program::Tenants | Program::Cpu | Program::Namespaces => {
             assert_eq!(count, 1);
             programs
                 .ramfs
@@ -794,6 +803,7 @@ pub(crate) fn serve_lent_call(
                 | Program::Domains
                 | Program::Tenants
                 | Program::Cpu
+                | Program::Namespaces
         ) {
             return None;
         }
@@ -1040,7 +1050,8 @@ fn console_allowed(program: Program, index: usize) -> bool {
         | Program::Desktop
         | Program::Domains
         | Program::Tenants
-        | Program::Cpu => true,
+        | Program::Cpu
+        | Program::Namespaces => true,
     }
 }
 
@@ -1270,6 +1281,7 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
                 | Program::Domains
                 | Program::Tenants
                 | Program::Cpu
+                | Program::Namespaces
         ) && operation == nova_abi::user::TASK_YIELD
         {
             children::yield_task(context, index);
@@ -1415,6 +1427,7 @@ fn startup_stack(program: Program) -> Option<nova_abi::args::InitialStack> {
     match program {
         Program::Tenants => nova_abi::args::InitialStack::build("domains", b"tenants"),
         Program::Cpu => nova_abi::args::InitialStack::build("domains", b"cpu"),
+        Program::Namespaces => nova_abi::args::InitialStack::build("domains", b"namespaces"),
         _ => None,
     }
 }
@@ -1460,7 +1473,7 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
         (0, Program::Desktop | Program::Domains) => context.with_startup_argument(0, 0),
         // The scale and CPU scenarios' supervisor starts with its argument
         // vector on its stack (ADR 0105).
-        (0, program @ (Program::Tenants | Program::Cpu)) => {
+        (0, program @ (Program::Tenants | Program::Cpu | Program::Namespaces)) => {
             let stack = startup_stack(program).expect("the scenario has arguments");
             x86::UserContext::initial(entry, stack.pointer(), 1, 0)
                 .with_startup_argument(0, stack.argv())
@@ -1816,9 +1829,7 @@ fn retire(runtime: &mut Runtime, serial: &mut Serial, cpu: usize, index: usize, 
     let record = runtime.tasks.task_mut(index);
     let task = record.space.take().expect("task already retired");
     #[cfg(feature = "serial-console")]
-    if index < TASK_COUNT {
-        runtime.vfs.retire(index);
-    }
+    record.vfs.clear();
     if let Some(wait) = runtime.waiting_ipc.get_mut(index).and_then(Option::take) {
         writeln!(
             serial,
@@ -1926,7 +1937,12 @@ pub fn terminal_trap(
     #[cfg(feature = "serial-console")]
     let shell = matches!(
         program,
-        Program::Shell | Program::Desktop | Program::Domains | Program::Tenants | Program::Cpu
+        Program::Shell
+            | Program::Desktop
+            | Program::Domains
+            | Program::Tenants
+            | Program::Cpu
+            | Program::Namespaces
     );
     #[cfg(not(feature = "serial-console"))]
     let shell = false;

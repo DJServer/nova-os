@@ -29,6 +29,7 @@ use crate::{
 mod cpu;
 mod desktop;
 mod domains;
+mod namespaces;
 mod tenants;
 
 pub use cpu::test as test_cpu_isolation;
@@ -37,6 +38,7 @@ pub use desktop::{
     test_recovery as test_desktop_recovery, test_sdk as test_desktop_sdk, test_settings,
 };
 pub use domains::test as test_domains;
+pub use namespaces::test as test_namespaces;
 pub use tenants::test as test_tenants;
 
 const PROMPT: &str = "nova> ";

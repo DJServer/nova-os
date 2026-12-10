@@ -22,6 +22,10 @@
 //! what its member capability allows, and `compute` works out a checksum
 //! without a system call, so that its time runs on whichever CPU runs it
 //! (ADR 0112).
+//!
+//! With the argument `namespaces`, it binds tenants to directories of the
+//! data volume, and its tasks `alpha`, `beta`, `inner` and `outsider`
+//! check what each tenant reaches (ADR 0128).
 
 #![no_std]
 #![no_main]
@@ -40,6 +44,7 @@ use nova_user::{
     console::Console,
     domain::{self, Memory, Quotas, Usage},
     process::{self, Args},
+    vfs::{self, Handle},
 };
 
 nova_user::entry!(main);
@@ -69,6 +74,13 @@ fn main(args: Args<'_>) -> u64 {
         ["work"] => work(),
         ["cpu"] => cpu(),
         ["relay", request, reply] => relay(request, reply),
+        ["namespaces"] => namespaces(),
+        ["alpha"] => alpha(),
+        ["beta"] => beta(),
+        ["inner"] => inner(),
+        ["outsider"] => outsider(),
+        ["holder"] => holder(),
+        ["remover"] => remover(),
         [] => supervise(),
         _ => Err("unknown role"),
     };
@@ -2062,4 +2074,336 @@ fn tenant() -> Result<(), &'static str> {
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     process::exit(101)
+}
+
+/// The volume owners of the namespace scenario's tenants (ADR 0128).
+const OWNER_A: u64 = 101;
+const OWNER_B: u64 = 102;
+/// An owner that no namespace uses.
+const OWNER_C: u64 = 103;
+
+/// Bind tenants A, its subdomain A1, and B to their own directories, and
+/// leave C without one. Each binding that would reach above a namespace,
+/// reuse an owner or take another owner's directory is refused.
+fn namespaces() -> Result<(), &'static str> {
+    let (a, _) = expect(domain::create(ROOT), "create tenant A")?;
+    let (b, _) = expect(domain::create(ROOT), "create tenant B")?;
+    let (c, _) = expect(domain::create(ROOT), "create tenant C")?;
+    let (a1, _) = expect(domain::create(a), "create A1")?;
+    let refusals = [
+        (ROOT, "/data/root", OWNER_A, "the root was bound"),
+        (a, "/data/tenants/a", 0, "a tenant took the system's owner"),
+        (
+            a,
+            "/data/system/a",
+            OWNER_A,
+            "a tenant was bound in the package store",
+        ),
+        (
+            a,
+            "/data",
+            OWNER_A,
+            "a tenant was bound to the whole volume",
+        ),
+        (a, "/boot", OWNER_A, "a tenant was bound outside the volume"),
+    ];
+    for (slot, path, owner, what) in refusals {
+        refused(domain::namespace(slot, path, owner), TASK_DENIED, what)?;
+    }
+    let root_a = expect(domain::namespace(a, "/data/tenants/a", OWNER_A), "bind A")?;
+    refused(
+        domain::namespace(a, "/data/tenants/other", OWNER_A),
+        TASK_BUSY,
+        "a tenant was bound twice",
+    )?;
+    refused(
+        domain::namespace(b, "/data/tenants/b", OWNER_A),
+        TASK_DENIED,
+        "B took A's owner",
+    )?;
+    refused(
+        domain::namespace(b, "/data/tenants/a", OWNER_B),
+        TASK_DENIED,
+        "B took A's directory",
+    )?;
+    let root_b = expect(domain::namespace(b, "/data/tenants/b", OWNER_B), "bind B")?;
+    // A1's path is in A's namespace, and it keeps A's owner.
+    for (owner, what) in [
+        (OWNER_B, "A1 took B's owner"),
+        (OWNER_C, "A1 took a new owner"),
+    ] {
+        refused(
+            domain::namespace(a1, "/data/inner", owner),
+            TASK_DENIED,
+            what,
+        )?;
+    }
+    let root_a1 = expect(domain::namespace(a1, "/data/inner", OWNER_A), "bind A1")?;
+    for (slot, role) in [(a, "alpha"), (b, "beta"), (a1, "inner"), (c, "outsider")] {
+        let task = expect(domain::spawn(slot, role), "spawn a namespace task")?;
+        if expect(domain::wait(task), "wait for a namespace task")? != TASK_EXITED {
+            return Err("a namespace task failed");
+        }
+    }
+    // One task of A1 keeps a file open while another tries to remove it.
+    let holder = expect(domain::spawn(a1, "holder"), "spawn the holder")?;
+    let remover = expect(domain::spawn(a1, "remover"), "spawn the remover")?;
+    for task in [remover, holder] {
+        if expect(domain::wait(task), "wait for an open-file task")? != TASK_EXITED {
+            return Err("an open-file task failed");
+        }
+    }
+    writeln!(
+        Console,
+        "Namespaces: A at {root_a}, A1 at {root_a1}, B at {root_b}; 10 bindings refused."
+    )
+    .map_err(|_| "console")
+}
+
+fn vfs_expect<T>(result: Result<T, vfs::Error>, what: &'static str) -> Result<T, &'static str> {
+    result.map_err(|_| what)
+}
+
+fn vfs_refused<T>(
+    result: Result<T, vfs::Error>,
+    error: vfs::Error,
+    what: &'static str,
+) -> Result<(), &'static str> {
+    match result {
+        Err(actual) if actual == error => Ok(()),
+        _ => Err(what),
+    }
+}
+
+/// Write `text` to the new file at `path`.
+fn put(path: &str, text: &str) -> Result<(), &'static str> {
+    vfs_expect(vfs::create_file(path), "create a file")?;
+    let mut file = vfs_expect(Handle::open(path, vfs::WRITE), "open a file to write")?;
+    if vfs_expect(file.write(text.as_bytes()), "write a file")? != text.len() {
+        return Err("a short write");
+    }
+    Ok(())
+}
+
+/// Whether the file at `path` holds exactly `text`.
+fn holds(path: &str, text: &str) -> Result<bool, &'static str> {
+    let mut file = vfs_expect(Handle::open(path, vfs::READ), "open a file to read")?;
+    let mut bytes = [0; 64];
+    let count = vfs_expect(file.read(&mut bytes), "read a file")?;
+    Ok(&bytes[..count] == text.as_bytes())
+}
+
+/// The names in directory `path`, joined by spaces, and their count.
+fn names(path: &str, out: &mut [u8; 128]) -> Result<(usize, usize), &'static str> {
+    let mut directory = vfs_expect(Handle::open(path, vfs::TRAVERSE), "open a directory")?;
+    let (mut length, mut count) = (0, 0);
+    let mut name = [0; vfs::MAX_NAME];
+    while let Some(next) = vfs_expect(directory.next(&mut name), "list a directory")? {
+        let end = length + usize::from(count > 0) + next.len();
+        if end > out.len() {
+            return Err("a long listing");
+        }
+        if count > 0 {
+            out[length] = b' ';
+            length += 1;
+        }
+        out[length..end].copy_from_slice(next.as_bytes());
+        length = end;
+        count += 1;
+    }
+    Ok((length, count))
+}
+
+/// Paths outside a namespace that its tasks must not reach.
+fn escapes() -> Result<usize, &'static str> {
+    let hidden = [
+        "/data/tenants",
+        "/data/tenants/b",
+        "/data/system",
+        "/data/a",
+    ];
+    for path in hidden {
+        vfs_refused(
+            Handle::open(path, vfs::TRAVERSE),
+            vfs::Error::NotFound,
+            "a task reached above its namespace",
+        )?;
+    }
+    vfs_refused(
+        Handle::open("/data/../tenants", vfs::TRAVERSE),
+        vfs::Error::InvalidPath,
+        "a task walked above its namespace",
+    )?;
+    vfs_refused(
+        vfs::remove("/data"),
+        vfs::Error::Denied,
+        "a task removed its namespace",
+    )?;
+    vfs_refused(
+        vfs::rename("/data", "/data/moved"),
+        vfs::Error::Denied,
+        "a task moved its namespace",
+    )?;
+    Ok(hidden.len() + 3)
+}
+
+/// Tenant A: on the first boot it writes and renames a note; on the next
+/// it reads it back and finds the system's records in its namespace, which
+/// it may read but not change.
+fn alpha() -> Result<(), &'static str> {
+    let again = Handle::open("/data/policy", vfs::READ).is_ok();
+    if again {
+        if !holds("/data/notes/b.txt", "alpha")? {
+            return Err("A's note was lost");
+        }
+        if !holds("/data/policy", "system")? {
+            return Err("A read the policy wrongly");
+        }
+        vfs_refused(
+            Handle::open("/data/policy", vfs::WRITE),
+            vfs::Error::Denied,
+            "A opened the system's file to write",
+        )?;
+        vfs_refused(
+            vfs::remove("/data/policy"),
+            vfs::Error::Denied,
+            "A removed the system's file",
+        )?;
+        vfs_refused(
+            vfs::rename("/data/policy", "/data/notes/policy"),
+            vfs::Error::Denied,
+            "A moved the system's file",
+        )?;
+        vfs_refused(
+            vfs::create_file("/data/locked/file"),
+            vfs::Error::Denied,
+            "A created a file in the system's directory",
+        )?;
+    } else {
+        vfs_expect(vfs::create_directory("/data/notes"), "create A's notes")?;
+        put("/data/notes/a.txt", "alpha")?;
+        vfs_expect(
+            vfs::rename("/data/notes/a.txt", "/data/notes/b.txt"),
+            "rename A's note",
+        )?;
+    }
+    let refused = escapes()?;
+    let mut listing = [0; 128];
+    let (length, _) = names("/data", &mut listing)?;
+    let listing = core::str::from_utf8(&listing[..length]).map_err(|_| "a listing")?;
+    writeln!(
+        Console,
+        "Namespace A: /data holds {listing}; {refused} escapes refused{}.",
+        if again {
+            "; the system's records are read-only"
+        } else {
+            ""
+        }
+    )
+    .map_err(|_| "console")
+}
+
+/// Tenant B: A's note is not in its namespace, and its own is.
+fn beta() -> Result<(), &'static str> {
+    vfs_refused(
+        Handle::open("/data/notes/b.txt", vfs::READ),
+        vfs::Error::NotFound,
+        "B reached A's note",
+    )?;
+    match vfs::create_directory("/data/notes") {
+        Ok(()) => put("/data/notes/beta.txt", "beta")?,
+        Err(vfs::Error::Exists) => {}
+        Err(_) => return Err("create B's notes"),
+    }
+    vfs_refused(
+        Handle::open("/data/notes/a.txt", vfs::READ),
+        vfs::Error::NotFound,
+        "B reached A's old note",
+    )?;
+    let refused = escapes()?;
+    let mut listing = [0; 128];
+    let (length, _) = names("/data", &mut listing)?;
+    let listing = core::str::from_utf8(&listing[..length]).map_err(|_| "a listing")?;
+    if !holds("/data/notes/beta.txt", "beta")? {
+        return Err("B's note differs");
+    }
+    writeln!(
+        Console,
+        "Namespace B: /data holds {listing}; {refused} escapes refused."
+    )
+    .map_err(|_| "console")
+}
+
+/// A1, below A: only its own directory inside A's namespace.
+fn inner() -> Result<(), &'static str> {
+    vfs_refused(
+        Handle::open("/data/notes", vfs::TRAVERSE),
+        vfs::Error::NotFound,
+        "A1 reached A's notes",
+    )?;
+    if Handle::open("/data/inner.txt", vfs::READ).is_err() {
+        put("/data/inner.txt", "inner")?;
+    }
+    if !holds("/data/inner.txt", "inner")? {
+        return Err("A1's file differs");
+    }
+    let refused = escapes()?;
+    let mut listing = [0; 128];
+    let (length, _) = names("/data", &mut listing)?;
+    let listing = core::str::from_utf8(&listing[..length]).map_err(|_| "a listing")?;
+    writeln!(
+        Console,
+        "Namespace A1: /data holds {listing}; {refused} escapes refused."
+    )
+    .map_err(|_| "console")
+}
+
+/// Whether `path` names a file.
+fn exists(path: &str) -> bool {
+    Handle::open(path, vfs::READ).is_ok()
+}
+
+/// Keep A1's file open until the remover is done, signalled by `ready`.
+fn holder() -> Result<(), &'static str> {
+    let _open = vfs_expect(Handle::open("/data/inner.txt", vfs::READ), "hold the file")?;
+    vfs_expect(vfs::create_file("/data/ready"), "signal the remover")?;
+    while exists("/data/ready") {
+        domain::yield_now();
+    }
+    Ok(())
+}
+
+/// Another task's handle keeps A1's file from removal.
+fn remover() -> Result<(), &'static str> {
+    while !exists("/data/ready") {
+        domain::yield_now();
+    }
+    vfs_refused(
+        vfs::remove("/data/inner.txt"),
+        vfs::Error::Busy,
+        "a file another task holds open was removed",
+    )?;
+    vfs_expect(vfs::remove("/data/ready"), "release the holder")?;
+    writeln!(Console, "Namespace A1: an open file stayed.").map_err(|_| "console")
+}
+
+/// Tenant C has no namespace, so no file at all.
+fn outsider() -> Result<(), &'static str> {
+    for (path, rights) in [
+        ("/", vfs::TRAVERSE),
+        ("/data", vfs::TRAVERSE),
+        ("/boot", vfs::TRAVERSE),
+    ] {
+        vfs_refused(
+            Handle::open(path, rights),
+            vfs::Error::Denied,
+            "a tenant without a namespace opened a path",
+        )?;
+    }
+    vfs_refused(
+        vfs::create_file("/data/c"),
+        vfs::Error::Denied,
+        "a tenant without a namespace created a file",
+    )?;
+    writeln!(Console, "Namespace C: every path refused.").map_err(|_| "console")
 }

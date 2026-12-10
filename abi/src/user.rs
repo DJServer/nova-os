@@ -197,6 +197,15 @@ pub const TASK_DOMAIN_CPU_WEIGHT: u64 = 75;
 /// must cover one period per logical CPU. Setting follows the rules of
 /// TASK_DOMAIN_CPU. See ADR 0125.
 pub const TASK_DOMAIN_CPU_SET: u64 = 76;
+/// Bind the domain in capability slot RDI bits 7–0 to a directory of the
+/// data volume, which becomes `/data` for the domain's tasks and those
+/// below it. The path, of RDI bits 15–8 bytes at RSI, is a `/data/...`
+/// path in the namespace the domain has in effect: the whole volume, or
+/// the one it inherits. Missing directories are created, owned by RDX; the
+/// last must be owned by RDX. Return the directory's identity. Needs the
+/// configure right, a version-2 volume and an owner that no other tenant's
+/// namespace uses. See ADR 0128.
+pub const TASK_DOMAIN_NAMESPACE: u64 = 77;
 /// Exit status requesting a fresh session from the boot-console desktop supervisor.
 pub const DESKTOP_EXIT_RETRY: u64 = 2;
 /// Mailbox send right (ADR 0104).

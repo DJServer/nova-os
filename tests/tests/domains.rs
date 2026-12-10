@@ -1,7 +1,7 @@
 use nova_abi::domains::{
     Capabilities, Capability, CapabilityError, DEFAULT_CPU_WEIGHT, Domains, Error, Id,
-    MAX_CPU_WEIGHT, MAX_DEPTH, MAX_DOMAINS, QuotaError, RESOURCES, ROOT, Record, Resource, SLOTS,
-    SYSTEM, Store, rights,
+    MAX_CPU_WEIGHT, MAX_DEPTH, MAX_DOMAINS, Namespace, NamespaceError, QuotaError, RESOURCES, ROOT,
+    Record, Resource, SLOTS, SYSTEM, Store, rights,
 };
 
 /// Records in a vector, as the kernel keeps them in pages.
@@ -778,4 +778,58 @@ fn exclusive_cpu_sets_are_part_of_the_guarantee() {
         .configure_cpu(tenant.index(), 100_000, 800_000)
         .unwrap();
     assert_eq!(domains.cpu_quota(tenant.index()).dedicated, 0);
+}
+
+#[test]
+fn namespaces_narrow_below_their_domain_and_keep_owners_apart() {
+    let mut domains = tree();
+    let a = create(&mut domains, ROOT);
+    let b = create(&mut domains, ROOT);
+    let a1 = create(&mut domains, a.index());
+    let a2 = create(&mut domains, a.index());
+    let bound = |root, owner| Namespace { root, owner };
+    for permanent in [ROOT, SYSTEM] {
+        assert_eq!(
+            domains.bind(permanent, bound(5, 101)),
+            Err(NamespaceError::Permanent)
+        );
+    }
+    assert_eq!(
+        domains.bind(a.index(), bound(5, 0)),
+        Err(NamespaceError::Owner)
+    );
+    // A domain below another cannot be bound first.
+    domains.bind(a2.index(), bound(9, 103)).unwrap();
+    assert_eq!(
+        domains.bind(a.index(), bound(5, 101)),
+        Err(NamespaceError::Bound)
+    );
+    remove(&mut domains, a2);
+    domains.bind(a.index(), bound(5, 101)).unwrap();
+    assert_eq!(
+        domains.bind(a.index(), bound(6, 101)),
+        Err(NamespaceError::Bound)
+    );
+    // Below a bound domain, the owner stays the tenant's.
+    assert_eq!(domains.namespace(a1.index()), Some(bound(5, 101)));
+    assert_eq!(
+        domains.bind(a1.index(), bound(7, 102)),
+        Err(NamespaceError::Owner)
+    );
+    domains.bind(a1.index(), bound(7, 101)).unwrap();
+    assert_eq!(domains.namespace(a1.index()), Some(bound(7, 101)));
+    assert_eq!(domains.namespace(a.index()), Some(bound(5, 101)));
+    // Another tenant cannot take the owner.
+    assert_eq!(
+        domains.bind(b.index(), bound(8, 101)),
+        Err(NamespaceError::Owner)
+    );
+    assert_eq!(domains.namespace(b.index()), None);
+    assert_eq!(domains.namespace(SYSTEM), None);
+    domains.bind(b.index(), bound(8, 102)).unwrap();
+    // A destroyed tenant's owner is free again.
+    remove(&mut domains, a);
+    assert_eq!(domains.namespace(a1.index()), None);
+    let c = create(&mut domains, ROOT);
+    domains.bind(c.index(), bound(5, 101)).unwrap();
 }

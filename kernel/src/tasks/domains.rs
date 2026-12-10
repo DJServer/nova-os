@@ -22,17 +22,17 @@ use core::{fmt::Write, ptr};
 use nova_abi::{
     PhysicalFrame,
     domains::{
-        Capabilities, Capability, CapabilityError, Domains, Error, Id, MAX_DOMAINS, QuotaError,
-        RESOURCES, ROOT, Record, Resource, SYSTEM, Store, rights,
+        Capabilities, Capability, CapabilityError, Domains, Error, Id, MAX_DOMAINS, Namespace,
+        NamespaceError, QuotaError, RESOURCES, ROOT, Record, Resource, SYSTEM, Store, rights,
     },
     objects::{self, Filled, MAX_BUFFERS, MAX_MAILBOXES, MAX_TASKS},
     smp::CpuMask,
     user::{
         TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CPU,
         TASK_DOMAIN_CPU_QUOTAS, TASK_DOMAIN_CPU_SET, TASK_DOMAIN_CPU_WEIGHT, TASK_DOMAIN_CREATE,
-        TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS,
-        TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN, TASK_DOMAIN_TIME, TASK_NO_MEMORY, TASK_NOT_FOUND,
-        TASK_OK, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
+        TASK_DOMAIN_DESTROY, TASK_DOMAIN_MEMORY, TASK_DOMAIN_NAMESPACE, TASK_DOMAIN_QUERY,
+        TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN, TASK_DOMAIN_TIME,
+        TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
     },
 };
 use nova_hal::{Serial, x86};
@@ -345,6 +345,49 @@ impl State {
 
     /// Whether domain slot `domain` holds a domain that a destroy removed
     /// and that is not yet freed.
+    /// The namespace of task `slot`'s domain (ADR 0128).
+    pub(super) fn namespace(&self, tasks: &Tasks, slot: usize) -> Option<Namespace> {
+        self.tree.namespace(domain_of(tasks, slot))
+    }
+
+    /// The namespace that domain `domain` has in effect.
+    pub(super) fn namespace_of(&self, domain: usize) -> Option<Namespace> {
+        self.tree.namespace(domain)
+    }
+
+    /// The domain in task `slot`'s capability slot `capability`, if the
+    /// task may bind it to a namespace of `owner`: it holds the configure
+    /// right and is outside the domain, and the tree's rules allow it.
+    pub(super) fn bindable(
+        &self,
+        tasks: &Tasks,
+        slot: usize,
+        capability: u64,
+        owner: u64,
+    ) -> Result<usize, u64> {
+        let domain = self
+            .capabilities(slot)
+            .check(&self.tree, capability, rights::CONFIGURE)
+            .map_err(status)?
+            .domain
+            .index();
+        if self.tree.within(domain_of(tasks, slot), domain) {
+            return Err(TASK_DENIED);
+        }
+        self.tree
+            .check_bind(domain, owner)
+            .map_err(super::vfs::namespace_status)?;
+        Ok(domain)
+    }
+
+    pub(super) fn bind(
+        &mut self,
+        domain: usize,
+        namespace: Namespace,
+    ) -> Result<(), NamespaceError> {
+        self.tree.bind(domain, namespace)
+    }
+
     pub(super) fn removed(&self, domain: usize) -> bool {
         self.tree.removed(domain)
     }
@@ -785,6 +828,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             | TASK_DOMAIN_CPU_QUOTAS
             | TASK_DOMAIN_CPU_WEIGHT
             | TASK_DOMAIN_CPU_SET
+            | TASK_DOMAIN_NAMESPACE
     ) {
         return false;
     }
@@ -806,6 +850,9 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             TASK_DOMAIN_CPU_QUOTAS => with_runtime(|runtime| cpu_quotas_in(runtime, index, slot)),
             TASK_DOMAIN_CPU_WEIGHT => cpu_weight(&mut serial, index, slot, argument),
             TASK_DOMAIN_CPU_SET => cpu_set(&mut serial, index, slot, argument),
+            TASK_DOMAIN_NAMESPACE => {
+                namespace(&mut serial, index, slot, argument, length, caller_root)
+            }
             _ => match Resource::decode(slot) {
                 None => Err(TASK_BAD_ARGUMENT),
                 Some((resource, slot)) => match operation {
@@ -1290,6 +1337,30 @@ fn configure_cpu(
 /// in `slot`.
 /// Set the CPU weight of the domain in `slot` to `weight`, or only read it
 /// if `weight` is zero, and return the weight in effect (ADR 0124).
+/// Bind a domain to a namespace (ADR 0128). RDI holds the capability slot
+/// in bits 7–0 and the path's length in bits 15–8.
+fn namespace(
+    serial: &mut Serial,
+    index: usize,
+    slot: u64,
+    packet: u64,
+    owner: u64,
+    caller_root: u64,
+) -> Result<(u64, u64), u64> {
+    if slot >> 16 != 0 {
+        return Err(TASK_BAD_ARGUMENT);
+    }
+    let (domain, namespace) =
+        super::vfs::bind(index, caller_root, slot & 0xff, packet, slot >> 8, owner)?;
+    writeln!(
+        serial,
+        "Domain namespace: id={domain} directory={} owner={}",
+        namespace.root, namespace.owner
+    )
+    .unwrap();
+    Ok((namespace.root, 0))
+}
+
 fn cpu_weight(
     serial: &mut Serial,
     index: usize,

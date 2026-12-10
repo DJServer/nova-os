@@ -182,92 +182,49 @@ pub struct DataHandle<'a> {
     pub rights: u64,
 }
 
-/// Separate handle rows belong to trusted task slots. IDs increase across all
-/// rows and are never reused within the lifetime of this table.
-pub struct Handles<'a, const OWNERS: usize> {
-    entries: [[Option<Open<'a>>; MAX_HANDLES]; OWNERS],
-    last_id: u64,
-    data_generation: u64,
+/// One task's open handles. The kernel keeps each task's row in its task
+/// record, so a task's handles cost what its record does (ADR 0128).
+pub struct Row<'a> {
+    entries: [Option<Open<'a>>; MAX_HANDLES],
 }
 
-impl<'a, const OWNERS: usize> Handles<'a, OWNERS> {
+impl<'a> Row<'a> {
     pub const fn new() -> Self {
         Self {
-            entries: [const { [const { None }; MAX_HANDLES] }; OWNERS],
-            last_id: 0,
-            data_generation: 0,
+            entries: [const { None }; MAX_HANDLES],
         }
     }
 
-    pub fn open(
-        &mut self,
-        owner: usize,
-        mount: &'a BootMount<'a>,
-        path: Path<'_>,
-        rights: u64,
-    ) -> Result<u64, Error> {
-        let node = mount.resolve(path)?;
-        self.insert(owner, node, rights)
+    pub fn is_empty(&self) -> bool {
+        self.entries.iter().all(Option::is_none)
     }
 
-    pub fn open_root(&mut self, owner: usize, has_data: bool, rights: u64) -> Result<u64, Error> {
-        self.insert(owner, Node::Root { data: has_data }, rights)
+    /// Close every handle, as when the task retires.
+    pub fn clear(&mut self) {
+        self.entries.fill_with(|| None);
     }
 
-    pub fn open_data(&mut self, owner: usize, node: data::Node, rights: u64) -> Result<u64, Error> {
-        self.insert(owner, Node::Data(node), rights)
+    pub fn keeps_data_node(&self, id: u64) -> bool {
+        self.entries
+            .iter()
+            .flatten()
+            .any(|entry| matches!(entry.node, Node::Data(node) if node.id == id))
     }
 
-    /// A recovered on-disk snapshot can reuse identities allocated by its
-    /// lost successor. Revoke the mount's handles before exposing the older tree.
-    pub fn observe_data_generation(&mut self, generation: u64) {
-        if generation < self.data_generation {
-            for entry in self.entries.iter_mut().flatten() {
-                if entry
-                    .as_ref()
-                    .is_some_and(|entry| matches!(entry.node, Node::Data(_)))
-                {
-                    *entry = None;
-                }
+    /// Close the handles of the data mount.
+    pub fn revoke_data(&mut self) {
+        for entry in &mut self.entries {
+            if entry
+                .as_ref()
+                .is_some_and(|entry| matches!(entry.node, Node::Data(_)))
+            {
+                *entry = None;
             }
         }
-        self.data_generation = generation;
     }
 
-    fn insert(&mut self, owner: usize, node: Node<'a>, rights: u64) -> Result<u64, Error> {
-        if rights == 0 || rights & !(READ | TRAVERSE | WRITE) != 0 {
-            return Err(Error::Denied);
-        }
-        if rights & WRITE != 0 && !matches!(node, Node::Data(_)) {
-            return Err(Error::ReadOnly);
-        }
-        let directory = match node {
-            Node::Root { .. } | Node::Boot(_) => true,
-            Node::Data(node) => node.kind == data::Kind::Directory,
-            Node::File(_) => false,
-        };
-        if directory && rights != TRAVERSE {
-            return Err(Error::IsDirectory);
-        }
-        if !directory && rights & TRAVERSE != 0 {
-            return Err(Error::NotDirectory);
-        }
-        let entry = self.entries[owner]
-            .iter_mut()
-            .find(|entry| entry.is_none())
-            .ok_or(Error::HandlesFull)?;
-        self.last_id = self.last_id.checked_add(1).ok_or(Error::HandlesFull)?;
-        *entry = Some(Open {
-            id: self.last_id,
-            node,
-            offset: 0,
-            rights,
-        });
-        Ok(self.last_id)
-    }
-
-    pub fn read(&mut self, owner: usize, id: u64, output: &mut [u8]) -> Result<usize, Error> {
-        let entry = self.entry(owner, id)?.as_mut().unwrap();
+    pub fn read(&mut self, id: u64, output: &mut [u8]) -> Result<usize, Error> {
+        let entry = self.entry(id)?.as_mut().unwrap();
         let Node::File(bytes) = entry.node else {
             return Err(Error::IsDirectory);
         };
@@ -280,8 +237,8 @@ impl<'a, const OWNERS: usize> Handles<'a, OWNERS> {
 
     /// Return the next name, or zero at the end. A short buffer leaves the
     /// cursor and the caller's buffer unchanged.
-    pub fn next(&mut self, owner: usize, id: u64, output: &mut [u8]) -> Result<usize, Error> {
-        let entry = self.entry(owner, id)?.as_mut().unwrap();
+    pub fn next(&mut self, id: u64, output: &mut [u8]) -> Result<usize, Error> {
+        let entry = self.entry(id)?.as_mut().unwrap();
         let name = match entry.node {
             Node::Root { data } => match entry.offset {
                 0 => Some(BOOT),
@@ -302,13 +259,13 @@ impl<'a, const OWNERS: usize> Handles<'a, OWNERS> {
         Ok(name.len())
     }
 
-    pub fn close(&mut self, owner: usize, id: u64) -> Result<(), Error> {
-        *self.entry(owner, id)? = None;
+    pub fn close(&mut self, id: u64) -> Result<(), Error> {
+        *self.entry(id)? = None;
         Ok(())
     }
 
-    pub fn data(&mut self, owner: usize, id: u64) -> Result<Option<DataHandle<'_>>, Error> {
-        let entry = self.entry(owner, id)?.as_mut().unwrap();
+    pub fn data(&mut self, id: u64) -> Result<Option<DataHandle<'_>>, Error> {
+        let entry = self.entry(id)?.as_mut().unwrap();
         Ok(match entry.node {
             Node::Data(node) => Some(DataHandle {
                 node,
@@ -319,27 +276,111 @@ impl<'a, const OWNERS: usize> Handles<'a, OWNERS> {
         })
     }
 
-    pub fn keeps_data_node(&self, id: u64) -> bool {
+    fn entry(&mut self, id: u64) -> Result<&mut Option<Open<'a>>, Error> {
         self.entries
-            .iter()
-            .flatten()
-            .flatten()
-            .any(|entry| matches!(entry.node, Node::Data(node) if node.id == id))
-    }
-
-    pub fn retire(&mut self, owner: usize) {
-        self.entries[owner].fill_with(|| None);
-    }
-
-    fn entry(&mut self, owner: usize, id: u64) -> Result<&mut Option<Open<'a>>, Error> {
-        self.entries[owner]
             .iter_mut()
             .find(|entry| entry.as_ref().is_some_and(|entry| entry.id == id))
             .ok_or(Error::BadHandle)
     }
 }
 
-impl<const OWNERS: usize> Default for Handles<'_, OWNERS> {
+impl Default for Row<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The handle identities and the data mount's generation, shared by every
+/// row. IDs increase across all rows and are never reused within the
+/// lifetime of this state.
+pub struct Handles {
+    last_id: u64,
+    data_generation: u64,
+}
+
+impl Handles {
+    pub const fn new() -> Self {
+        Self {
+            last_id: 0,
+            data_generation: 0,
+        }
+    }
+
+    pub fn open<'a>(
+        &mut self,
+        row: &mut Row<'a>,
+        mount: &'a BootMount<'a>,
+        path: Path<'_>,
+        rights: u64,
+    ) -> Result<u64, Error> {
+        let node = mount.resolve(path)?;
+        self.insert(row, node, rights)
+    }
+
+    pub fn open_root(
+        &mut self,
+        row: &mut Row<'_>,
+        has_data: bool,
+        rights: u64,
+    ) -> Result<u64, Error> {
+        self.insert(row, Node::Root { data: has_data }, rights)
+    }
+
+    pub fn open_data(
+        &mut self,
+        row: &mut Row<'_>,
+        node: data::Node,
+        rights: u64,
+    ) -> Result<u64, Error> {
+        self.insert(row, Node::Data(node), rights)
+    }
+
+    /// A recovered on-disk snapshot can reuse identities allocated by its
+    /// lost successor. Return whether `generation` is older than the last
+    /// one seen, in which case the caller must revoke every row's data
+    /// handles before exposing the older tree.
+    #[must_use]
+    pub fn observe_data_generation(&mut self, generation: u64) -> bool {
+        let older = generation < self.data_generation;
+        self.data_generation = generation;
+        older
+    }
+
+    fn insert<'a>(&mut self, row: &mut Row<'a>, node: Node<'a>, rights: u64) -> Result<u64, Error> {
+        if rights == 0 || rights & !(READ | TRAVERSE | WRITE) != 0 {
+            return Err(Error::Denied);
+        }
+        if rights & WRITE != 0 && !matches!(node, Node::Data(_)) {
+            return Err(Error::ReadOnly);
+        }
+        let directory = match node {
+            Node::Root { .. } | Node::Boot(_) => true,
+            Node::Data(node) => node.kind == data::Kind::Directory,
+            Node::File(_) => false,
+        };
+        if directory && rights != TRAVERSE {
+            return Err(Error::IsDirectory);
+        }
+        if !directory && rights & TRAVERSE != 0 {
+            return Err(Error::NotDirectory);
+        }
+        let entry = row
+            .entries
+            .iter_mut()
+            .find(|entry| entry.is_none())
+            .ok_or(Error::HandlesFull)?;
+        self.last_id = self.last_id.checked_add(1).ok_or(Error::HandlesFull)?;
+        *entry = Some(Open {
+            id: self.last_id,
+            node,
+            offset: 0,
+            rights,
+        });
+        Ok(self.last_id)
+    }
+}
+
+impl Default for Handles {
     fn default() -> Self {
         Self::new()
     }

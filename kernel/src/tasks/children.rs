@@ -725,7 +725,7 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
                     page.read_bytes(offset, name).map_err(|_| TASK_BAD_ARGUMENT)
                 })?;
                 let name = validated_file_name(name)?;
-                let source_open = |id| runtime.vfs.keeps_data_node(id);
+                let source_open = |id| runtime.tasks.keeps_data_node(id);
                 // SAFETY: The shell is alone on the BSP and the gate masks interrupts.
                 unsafe {
                     if operation == PACKAGE_REMOVE {
@@ -809,7 +809,7 @@ fn spawn(
             Program::Shell => !desktop_mode,
             Program::Desktop => arguments || desktop_package || (desktop_mode && executable == 0),
             // The domain supervisor starts tenants from its own image.
-            Program::Domains | Program::Tenants | Program::Cpu => arguments,
+            Program::Domains | Program::Tenants | Program::Cpu | Program::Namespaces => arguments,
             _ => matches!(payload, SpawnPayload::Legacy(_)),
         };
         if !allowed {
@@ -847,7 +847,7 @@ fn spawn(
                     .expect("validated catalog executable");
                 (DESKTOP_CHILDREN, None, Some((template, name)))
             }
-            (Program::Domains | Program::Tenants | Program::Cpu, 0) => {
+            (Program::Domains | Program::Tenants | Program::Cpu | Program::Namespaces, 0) => {
                 // The domain supervisor's children use paged slots.
                 let fs = runtime
                     .programs
@@ -1475,7 +1475,11 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
         runtime.tasks.set_runnable(current, *context);
         let quiet = matches!(
             runtime.program,
-            Program::Desktop | Program::Domains | Program::Tenants | Program::Cpu
+            Program::Desktop
+                | Program::Domains
+                | Program::Tenants
+                | Program::Cpu
+                | Program::Namespaces
         );
         // A yield also offers runnable tasks to idle APs (ADR 0112).
         Some((task_id, root, next, quiet, runtime.tasks.lend()))

@@ -538,3 +538,52 @@ fn damaged_source_of_the_only_registry_generation_is_reported() {
         Err(vfs_packages::Error::Data(Error::Invalid))
     );
 }
+
+#[test]
+fn namespaces_resolve_below_a_directory_and_record_owners() {
+    use nova_abi::storage::{data_volume::ROOT, v2};
+    let mut disk = Disk::new();
+    let sectors = disk.bytes.len() as u64;
+    let mut buffers = Box::new(v2::Buffers::new());
+    let mut volume = DataVolume::from(
+        v2::Volume::format(v2::Sectors::new(&mut disk, sectors), &mut buffers).unwrap(),
+    );
+    assert!(volume.records_owners());
+    let tenant = volume
+        .create_owned(ROOT, "tenant", Kind::Directory, 101)
+        .unwrap();
+    let file = volume
+        .create_owned(tenant, "file", Kind::File, 101)
+        .unwrap();
+    let system = volume.create(ROOT, "shared", Kind::File).unwrap();
+    assert_eq!(volume.lookup_from(tenant, ["file"]).unwrap().id, file);
+    // Names resolve below the base only.
+    assert_eq!(
+        volume.lookup_from(tenant, ["tenant"]).map(|node| node.id),
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        volume.lookup_from(tenant, ["shared"]).map(|node| node.id),
+        Err(Error::NotFound)
+    );
+    assert_eq!(volume.lookup_from(tenant, []).unwrap().id, tenant);
+    assert_eq!(volume.owner(tenant), Ok(101));
+    assert_eq!(volume.owner(file), Ok(101));
+    assert_eq!(volume.owner(system), Ok(v2::SYSTEM_OWNER));
+
+    // Version 1 records no owners.
+    let mut disk = Disk::new();
+    let mut volume = DataVolume::from(Volume::format(&mut disk).unwrap());
+    assert!(!volume.records_owners());
+    assert_eq!(
+        volume.create_owned(ROOT, "tenant", Kind::Directory, 101),
+        Err(Error::Invalid)
+    );
+    let directory = volume.create(ROOT, "tenant", Kind::Directory).unwrap();
+    assert_eq!(volume.owner(directory), Ok(v2::SYSTEM_OWNER));
+    assert_eq!(volume.lookup_from(ROOT, ["tenant"]).unwrap().id, directory);
+    assert_eq!(
+        volume.lookup_from(directory, []).map(|node| node.id),
+        Err(Error::NotFound)
+    );
+}

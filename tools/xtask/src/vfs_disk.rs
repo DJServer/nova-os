@@ -151,6 +151,36 @@ pub fn tree<D: BlockDevice>(
     Ok(found)
 }
 
+/// Every path of a volume with its owner, sorted. Version 1 records none,
+/// so all its nodes are the system's (ADR 0128).
+pub fn owners<D: BlockDevice>(volume: &mut DataVolume<'_, D>) -> Result<Vec<(String, u64)>> {
+    let mut found = Vec::new();
+    let mut pending = vec![(0_u64, String::new())];
+    while let Some((directory, prefix)) = pending.pop() {
+        let mut cursor = 0;
+        let mut name = [0; MAX_NAME];
+        while let Some((next, child, length)) =
+            storage_result(volume.next_child(directory, cursor, &mut name))?
+        {
+            cursor = next;
+            let path = format!("{prefix}/{}", std::str::from_utf8(&name[..length])?);
+            found.push((path.clone(), storage_result(volume.owner(child))?));
+            if storage_result(volume.node(child))?.kind == Kind::Directory {
+                pending.push((child, path));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Open a volume image to change it.
+pub fn open_writable(path: &Path) -> Result<HostVolume> {
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let (disk, layout) = image(file)?;
+    open_disk(disk, layout)
+}
+
 /// Working memory for one open version-2 volume of the tool.
 fn buffers() -> &'static mut v2::Buffers {
     Box::leak(Box::new(v2::Buffers::new()))

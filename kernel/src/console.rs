@@ -293,6 +293,8 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         (Program::Tenants, false) => "Tenants finished with errors.",
         (Program::Cpu, true) => "CPU isolation completed.",
         (Program::Cpu, false) => "CPU isolation finished with errors.",
+        (Program::Namespaces, true) => "Namespaces completed.",
+        (Program::Namespaces, false) => "Namespaces finished with errors.",
     };
     write!(Terminal(&mut serial), "\r\n{status}\r\n").expect("serial console output failed");
     read_and_start(&mut serial, programs)
@@ -327,7 +329,8 @@ fn start(serial: &mut Serial, programs: Programs, program: Program) -> ! {
         | Program::Desktop
         | Program::Domains
         | Program::Tenants
-        | Program::Cpu => 1,
+        | Program::Cpu
+        | Program::Namespaces => 1,
         Program::Increment(_) => 2,
     };
     // SAFETY: The console only runs under the bootstrap root, with the TSS
@@ -503,6 +506,11 @@ fn read_commands(
                 return Ok(Program::Cpu);
             }
             "run cpu" => terminal.write_str("Domain programs are unavailable.\r\n")?,
+            "run namespaces" if has_domains => {
+                terminal.write_str("Starting namespaces.\r\n")?;
+                return Ok(Program::Namespaces);
+            }
+            "run namespaces" => terminal.write_str("Domain programs are unavailable.\r\n")?,
             command if command == "increment" || command.starts_with("increment ") => {
                 let argument = command["increment".len()..].trim_matches(' ');
                 if let Ok(value) = argument.parse::<u64>() {

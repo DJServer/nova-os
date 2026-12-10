@@ -96,6 +96,9 @@ pub(super) struct Task {
     /// What the task's domain is charged for it.
     #[cfg(feature = "serial-console")]
     pub(super) charge: super::domains::Charge,
+    /// The task's open VFS handles (ADR 0128).
+    #[cfg(feature = "serial-console")]
+    pub(super) vfs: nova_abi::vfs::Row<'static>,
 }
 
 impl Task {
@@ -114,6 +117,8 @@ impl Task {
             child: super::children::State::Empty,
             #[cfg(feature = "serial-console")]
             charge: super::domains::Charge::new(),
+            #[cfg(feature = "serial-console")]
+            vfs: nova_abi::vfs::Row::new(),
         }
     }
 
@@ -149,6 +154,7 @@ impl Task {
             && !self.throttled
             && matches!(self.child, super::children::State::Empty)
             && self.charge.is_empty()
+            && self.vfs.is_empty()
     }
 }
 
@@ -279,6 +285,41 @@ impl Tasks {
 
     pub(super) fn task_mut(&mut self, slot: usize) -> &mut Task {
         self.get_mut(slot).expect("missing task record")
+    }
+
+    /// Take task `slot`'s VFS handles out of its record for one call.
+    #[cfg(feature = "serial-console")]
+    pub(super) fn take_vfs_row(&mut self, slot: usize) -> nova_abi::vfs::Row<'static> {
+        core::mem::take(&mut self.task_mut(slot).vfs)
+    }
+
+    /// Return task `slot`'s VFS handles to its record, after closing every
+    /// task's data handles if `revoke`.
+    #[cfg(feature = "serial-console")]
+    pub(super) fn put_vfs_row(
+        &mut self,
+        slot: usize,
+        mut row: nova_abi::vfs::Row<'static>,
+        revoke: bool,
+    ) {
+        if revoke {
+            row.revoke_data();
+            for other in 0..MAX_TASKS {
+                if let Some(task) = self.get_mut(other) {
+                    task.vfs.revoke_data();
+                }
+            }
+        }
+        self.task_mut(slot).vfs = row;
+    }
+
+    /// Whether any task holds a handle to data node `id`.
+    #[cfg(feature = "serial-console")]
+    pub(super) fn keeps_data_node(&self, id: u64) -> bool {
+        self.slots().any(|slot| {
+            self.get(slot)
+                .is_some_and(|task| task.vfs.keeps_data_node(id))
+        })
     }
 
     /// The address space of slot `slot`, if the slot has a live task.

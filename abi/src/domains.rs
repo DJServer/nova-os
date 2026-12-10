@@ -139,6 +139,31 @@ pub enum QuotaError {
     Overcommit,
 }
 
+/// The directory that a domain's tasks see as `/data`, and the owner of
+/// the records they create there (ADR 0128).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Namespace {
+    /// The directory's identity on the data volume.
+    pub root: u64,
+    /// The volume owner recorded in every record the domain creates.
+    pub owner: u64,
+}
+
+/// The volume owner of the system, which no namespace may use.
+pub const SYSTEM_OWNER: u64 = 0;
+
+/// Why a namespace binding was refused (ADR 0128).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NamespaceError {
+    /// The root and the system domain see the whole volume.
+    Permanent,
+    /// The domain, or a domain below it, already has a namespace.
+    Bound,
+    /// The owner is the system's, differs from the namespace the domain
+    /// inherits, or belongs to another tenant's namespace.
+    Owner,
+}
+
 const NONE: u16 = u16::MAX;
 
 /// One domain's account of one resource.
@@ -190,6 +215,8 @@ pub struct Record {
     time: u64,
     /// CPU time quotas per period (ADR 0122).
     cpu: CpuQuota,
+    /// The domain's own namespace, if it was given one (ADR 0128).
+    namespace: Option<Namespace>,
 }
 
 /// The CPU weight of a domain that was never given one (ADR 0124).
@@ -393,6 +420,68 @@ impl<S: Store> Domains<S> {
             current = usize::from(record.parent);
         }
         false
+    }
+
+    /// The namespace in effect for live slot `index`: its own, or the
+    /// nearest one above it. The root and the system domain have none.
+    pub fn namespace(&self, index: usize) -> Option<Namespace> {
+        let mut current = index;
+        for _ in 0..=MAX_DEPTH {
+            let record = self.store.get(current).filter(|record| record.live)?;
+            if let Some(namespace) = record.namespace {
+                return Some(namespace);
+            }
+            if current == ROOT {
+                return None;
+            }
+            current = usize::from(record.parent);
+        }
+        None
+    }
+
+    /// Check that live slot `index` may be bound to a namespace of `owner`,
+    /// before the caller resolves or creates its directory. A domain is
+    /// bound at most once and before any domain below it. Below a bound
+    /// domain, a namespace narrows the one above it and keeps its owner.
+    /// Elsewhere, the owner must be no other namespace's.
+    pub fn check_bind(&self, index: usize, owner: u64) -> Result<(), NamespaceError> {
+        if matches!(index, ROOT | SYSTEM) {
+            return Err(NamespaceError::Permanent);
+        }
+        if owner == SYSTEM_OWNER {
+            return Err(NamespaceError::Owner);
+        }
+        let mut inherited = None;
+        for other in 0..MAX_DOMAINS {
+            let Some(namespace) = self
+                .store
+                .get(other)
+                .filter(|record| record.live)
+                .and_then(|record| record.namespace)
+            else {
+                continue;
+            };
+            if self.within(other, index) {
+                return Err(NamespaceError::Bound);
+            }
+            if self.within(index, other) {
+                inherited = Some(namespace.owner);
+            } else if namespace.owner == owner {
+                return Err(NamespaceError::Owner);
+            }
+        }
+        if inherited.is_some_and(|inherited| inherited != owner) {
+            return Err(NamespaceError::Owner);
+        }
+        Ok(())
+    }
+
+    /// Bind live slot `index` to `namespace`, under the rules of
+    /// [`Self::check_bind`].
+    pub fn bind(&mut self, index: usize, namespace: Namespace) -> Result<(), NamespaceError> {
+        self.check_bind(index, namespace.owner)?;
+        self.record_mut(index).namespace = Some(namespace);
+        Ok(())
     }
 
     /// The live children of slot `parent`.
@@ -868,6 +957,7 @@ impl Record {
             accounts: [Account::default(); RESOURCES],
             time: 0,
             cpu: CpuQuota::default(),
+            namespace: None,
         }
     }
 }

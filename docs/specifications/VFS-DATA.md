@@ -27,6 +27,8 @@ The running kernel caches up to 128 logical sectors of the selected extent. Each
 
 Volume format version 2 ([ADR 0126](../adr/0126-volume-format-v2.md)) uses 4 KiB blocks with 64-bit addresses, up to 64 TiB per volume and files of up to 2^62 bytes. Create one with `cargo xtask vfs-create VOLUME.img --v2 [--size BYTES] [--gpt]`, 64 MiB by default, or copy a version-1 volume into a new one with `cargo xtask vfs-migrate V1.img V2.img [--size BYTES] [--gpt]`, which compares every path and file before publishing the image. The kernel and the tools recognize either format from the volume's first sector. A version-2 volume fills the raw disk or the GPT partition, and the kernel logs `VFS volume: format F, sectors A-B.` ([ADR 0127](../adr/0127-volume-v2-mount.md)). Block devices use 64-bit sector numbers; the ATA driver still refuses sectors beyond 2^28.
 
+A tenant namespace ([ADR 0128](../adr/0128-tenant-namespaces.md)) is a directory of a version-2 volume and an owner, bound to a domain by `TASK_DOMAIN_NAMESPACE` with a `/data/...` path in the namespace the domain has in effect. Missing directories are created: the last owned by the new owner, those above by the namespace in effect. The domain's tasks see the directory as `/data`. They may read any record there, but change only records of the owner, and every record they create is the owner's. A version-1 volume refuses bindings.
+
 | Block | Layout |
 | --- | --- |
 | 0 | Header sealed with CRC-32C at bytes 4092–4095. Bytes 0–7 are `NOVA-V02`, then the version 2, the volume's blocks, the blocks R per bitmap region and the block size 4096, as 64-bit integers. |

@@ -77,7 +77,8 @@ const ORPHAN: u8 = 5;
 const ORPHANS: u64 = u64::MAX;
 const INODE_BYTES: usize = 56;
 const QUOTA_BYTES: usize = 32;
-const ROOT: u64 = 0;
+/// The root directory's identity.
+pub const ROOT: u64 = 0;
 
 /// A 512-byte-sector device as 4 KiB blocks of eight sectors each.
 pub struct Sectors<D> {
@@ -1409,7 +1410,16 @@ impl<'b, S: Store> Volume<'b, S> {
     }
 
     pub fn lookup<'a>(&mut self, parts: impl IntoIterator<Item = &'a str>) -> Result<Node, Error> {
-        let mut id = ROOT;
+        self.lookup_from(ROOT, parts)
+    }
+
+    /// Resolve `parts` below directory `base`.
+    pub fn lookup_from<'a>(
+        &mut self,
+        base: u64,
+        parts: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Node, Error> {
+        let mut id = base;
         for name in parts {
             self.directory(id)?;
             id = self.find(id, name)?.ok_or(Error::NotFound)?.1;

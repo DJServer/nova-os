@@ -33,6 +33,9 @@ pub fn format_of(sector: &Sector) -> Option<Format> {
     }
 }
 
+/// The root directory's identity in either format.
+pub const ROOT: u64 = 0;
+
 /// An open data volume. A version-2 volume borrows its working memory.
 // A version-1 volume keeps its catalog inline, as it did before this
 // wrapper; boxing it would need an allocator the kernel does not have here.
@@ -149,6 +152,34 @@ impl<'b, D: BlockDevice> DataVolume<'b, D> {
         }
     }
 
+    /// Resolve `parts` below directory `base`. A version-1 volume has only
+    /// its root as a base.
+    pub fn lookup_from<'a>(
+        &mut self,
+        base: u64,
+        parts: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Node, Error> {
+        match self {
+            Self::V1(volume) if base == ROOT => volume.lookup(parts),
+            Self::V1(_) => Err(Error::NotFound),
+            Self::V2(volume) => node(volume.lookup_from(base, parts).map_err(error)?),
+        }
+    }
+
+    /// The owner recorded for node `id`. Version 1 records no owners, so
+    /// all its nodes are the system's.
+    pub fn owner(&mut self, id: u64) -> Result<u64, Error> {
+        match self {
+            Self::V1(volume) => volume.node(id).map(|_| v2::SYSTEM_OWNER),
+            Self::V2(volume) => Ok(volume.node(id).map_err(error)?.owner),
+        }
+    }
+
+    /// Whether the volume records owners: only version 2 does.
+    pub fn records_owners(&self) -> bool {
+        matches!(self, Self::V2(_))
+    }
+
     pub fn node(&mut self, id: u64) -> Result<Node, Error> {
         match self {
             Self::V1(volume) => volume.node(id),
@@ -195,13 +226,25 @@ impl<'b, D: BlockDevice> DataVolume<'b, D> {
         }
     }
 
-    /// Create a node owned by the system. Owners of tenants' records come
-    /// with tenant namespaces.
+    /// Create a node owned by the system.
     pub fn create(&mut self, parent: u64, name: &str, kind: Kind) -> Result<u64, Error> {
+        self.create_owned(parent, name, kind, v2::SYSTEM_OWNER)
+    }
+
+    /// Create a node owned by `owner`. Version 1 records no owners and
+    /// accepts only the system's.
+    pub fn create_owned(
+        &mut self,
+        parent: u64,
+        name: &str,
+        kind: Kind,
+        owner: u64,
+    ) -> Result<u64, Error> {
         match self {
-            Self::V1(volume) => volume.create(parent, name, kind),
+            Self::V1(volume) if owner == v2::SYSTEM_OWNER => volume.create(parent, name, kind),
+            Self::V1(_) => Err(Error::Invalid),
             Self::V2(volume) => volume
-                .create(parent, name, kind_v2(kind), v2::SYSTEM_OWNER)
+                .create(parent, name, kind_v2(kind), owner)
                 .map_err(error),
         }
     }

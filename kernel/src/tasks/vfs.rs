@@ -1,17 +1,105 @@
+//! The VFS gate (ADR 0080 onwards) and tenant namespaces (ADR 0128).
+//!
+//! Each task's open handles live in its task record. A task of the shell
+//! or a desktop client sees the whole data volume, with the rights its
+//! spawn gave it. A task of the domain supervisor's program sees, as
+//! `/data`, only the namespace of its domain: a directory that a
+//! supervisor bound to the domain, or to a domain above it. It may change
+//! only records of its namespace's owner, and every record it creates is
+//! recorded with that owner.
+
 use super::{
     Program, TASK_COUNT,
     children::{Access, check_file_access, desktop_vfs_access},
-    enter_bootstrap_root, switch_tracked_root, with_runtime, with_runtime_mut,
+    enter_bootstrap_root,
+    slots::Tasks,
+    switch_tracked_root, with_runtime, with_runtime_mut,
 };
 use crate::storage::{VolumeDisk, data_status, with_data_volume, with_writable_disk};
 use nova_abi::{
     desktop_settings::{self, Theme},
-    storage::{data::Kind, data_volume::DataVolume, v2, vfs_packages::SYSTEM},
+    domains::{Namespace, NamespaceError},
+    storage::{
+        data::{self, Kind},
+        data_volume::{self, DataVolume},
+        v2,
+        vfs_packages::SYSTEM,
+    },
     user::*,
-    vfs::{self, DATA, Error, Handles, MAX_NAME, MAX_PATH, MAX_READ, MAX_WRITE, Path},
+    vfs::{self, DATA, Error, Handles, MAX_NAME, MAX_PATH, MAX_READ, MAX_WRITE, Path, Row},
 };
 
-type TaskHandles = Handles<'static, TASK_COUNT>;
+const _: () = assert!(nova_abi::domains::SYSTEM_OWNER == v2::SYSTEM_OWNER);
+
+/// What a task's paths below `/data` name.
+#[derive(Clone, Copy)]
+enum View {
+    /// The whole volume, as the shell and the desktop clients see it.
+    Whole { can_write: bool, metadata: bool },
+    /// One tenant's namespace (ADR 0128).
+    Tenant(Namespace),
+}
+
+/// The handle state and the calling task's row, which is out of its task
+/// record for the call, with every other row in `tasks`.
+struct Gate<'r> {
+    handles: &'r mut Handles,
+    row: &'r mut Row<'static>,
+    tasks: &'r Tasks,
+    /// The data mount went back to an older generation during the call:
+    /// every other row's data handles must go when the call ends.
+    revoke: bool,
+}
+
+impl Gate<'_> {
+    fn keeps_data_node(&self, id: u64) -> bool {
+        self.row.keeps_data_node(id) || self.tasks.keeps_data_node(id)
+    }
+}
+
+/// Run `operation` with task `owner`'s row taken out of its record, and put
+/// the row back, closing every row's data handles if the call found an
+/// older generation.
+fn with_gate<T>(
+    runtime: &mut super::Runtime,
+    owner: usize,
+    operation: impl FnOnce(&mut Gate<'_>) -> T,
+) -> T {
+    let mut row = runtime.tasks.take_vfs_row(owner);
+    let mut gate = Gate {
+        handles: &mut runtime.vfs,
+        row: &mut row,
+        tasks: &runtime.tasks,
+        revoke: false,
+    };
+    let result = operation(&mut gate);
+    let revoke = gate.revoke;
+    runtime.tasks.put_vfs_row(owner, row, revoke);
+    result
+}
+
+/// Copy `buffer.len()` bytes at `offset` in task `owner`'s stack page into
+/// `buffer`, or with `write`, the other way.
+fn stack_bytes(
+    runtime: &mut super::Runtime,
+    owner: usize,
+    offset: usize,
+    buffer: &mut [u8],
+    write: bool,
+) -> Result<(), u64> {
+    let task = runtime
+        .tasks
+        .space_mut(owner)
+        .expect("VFS caller must be live");
+    task.with_stack(&mut runtime.programs.window, |page| {
+        if write {
+            page.write_bytes(offset, buffer)
+        } else {
+            page.read_bytes(offset, buffer)
+        }
+        .map_err(|_| TASK_BAD_ARGUMENT)
+    })
+}
 
 pub(super) fn desktop_theme(
     owner: usize,
@@ -29,13 +117,15 @@ pub(super) fn desktop_theme(
     };
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
-        with_data(&mut runtime.vfs, |_, volume| match theme {
-            Some(theme) => desktop_settings::save(volume, theme)
-                .map(|()| 0)
-                .map_err(data_status),
-            None => desktop_settings::load(volume)
-                .map(|theme| theme as u64)
-                .map_err(data_status),
+        with_gate(runtime, owner, |gate| {
+            with_data(gate, |_, volume| match theme {
+                Some(theme) => desktop_settings::save(volume, theme)
+                    .map(|()| 0)
+                    .map_err(data_status),
+                None => desktop_settings::load(volume)
+                    .map(|theme| theme as u64)
+                    .map_err(data_status),
+            })
         })
     });
     switch_tracked_root(caller_root);
@@ -50,39 +140,62 @@ pub(super) fn control(
     length: u64,
     value: u64,
 ) -> Result<u64, u64> {
-    // File handles exist only for fixed task slots (ADR 0103).
-    if owner >= TASK_COUNT {
-        return Err(TASK_DENIED);
-    }
-    let (boot, desktop_metadata) = with_runtime(|runtime| {
-        let desktop = desktop_vfs_access(runtime, owner);
-        if runtime.program != Program::Shell && desktop.is_none() {
-            return Err(TASK_DENIED);
-        }
+    // This takes the runtime itself, so it comes first.
+    let can_write = check_file_access(owner, true).is_ok();
+    let (boot, view) = with_runtime(|runtime| {
+        let view = if runtime.program.supervises_domains() {
+            View::Tenant(
+                runtime
+                    .domains
+                    .namespace(&runtime.tasks, owner)
+                    .ok_or(TASK_DENIED)?,
+            )
+        } else {
+            // Other programs' handles exist only for fixed task slots
+            // (ADR 0103).
+            if owner >= TASK_COUNT {
+                return Err(TASK_DENIED);
+            }
+            let desktop = desktop_vfs_access(runtime, owner);
+            if runtime.program != Program::Shell && desktop.is_none() {
+                return Err(TASK_DENIED);
+            }
+            View::Whole {
+                can_write,
+                metadata: desktop == Some(Access::DesktopFiles),
+            }
+        };
         let boot = runtime
             .programs
             .ramfs
             .map(|ramfs| ramfs.mount())
             .ok_or(TASK_NOT_FOUND)?;
-        Ok((boot, desktop == Some(Access::DesktopFiles)))
+        Ok((boot, view))
     })?;
     match operation {
         TASK_VFS_CLOSE => {
-            return with_runtime_mut(|runtime| runtime.vfs.close(owner, value))
-                .map(|()| 0)
-                .map_err(status);
+            return with_runtime_mut(|runtime| {
+                with_gate(runtime, owner, |gate| gate.row.close(value))
+            })
+            .map(|()| 0)
+            .map_err(status);
         }
         TASK_VFS_SEEK => {
-            return with_runtime_mut(|runtime| seek(&mut runtime.vfs, owner, value, packet));
+            return with_runtime_mut(|runtime| {
+                with_gate(runtime, owner, |gate| seek(gate.row, value, packet))
+            });
         }
         _ => {}
     }
-    let can_write = check_file_access(owner, true).is_ok();
-    if matches!(
-        operation,
-        TASK_VFS_CREATE | TASK_VFS_WRITE | TASK_VFS_RENAME | TASK_VFS_REMOVE
-    ) && !(can_write
-        || (desktop_metadata && matches!(operation, TASK_VFS_CREATE | TASK_VFS_RENAME)))
+    if let View::Whole {
+        can_write,
+        metadata,
+    } = view
+        && matches!(
+            operation,
+            TASK_VFS_CREATE | TASK_VFS_WRITE | TASK_VFS_RENAME | TASK_VFS_REMOVE
+        )
+        && !(can_write || (metadata && matches!(operation, TASK_VFS_CREATE | TASK_VFS_RENAME)))
     {
         return Err(TASK_DENIED);
     }
@@ -118,76 +231,218 @@ pub(super) fn control(
     let offset = stack_offset(packet, byte_count).ok_or(TASK_BAD_ARGUMENT)?;
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
-        let task = runtime
-            .tasks
-            .space_mut(owner)
-            .expect("VFS caller must be live");
-        let handles = &mut runtime.vfs;
-        task.with_stack(&mut runtime.programs.window, |page| {
-            let mut buffer = [0; MAX_WRITE];
-            let buffer = &mut buffer[..byte_count];
-            if input {
-                page.read_bytes(offset, buffer)
-                    .map_err(|_| TASK_BAD_ARGUMENT)?;
-            }
+        let mut buffer = [0; MAX_WRITE];
+        let buffer = &mut buffer[..byte_count];
+        if input {
+            stack_bytes(runtime, owner, offset, buffer, false)?;
+        }
+        let count = with_gate(runtime, owner, |gate| {
             if path_input {
                 let (first, second) = buffer.split_at(length as usize);
                 let path = packet_path(first)?;
                 return match operation {
-                    TASK_VFS_OPEN if path.is_root() => handles
-                        .open_root(owner, data_present(), value)
+                    TASK_VFS_OPEN if path.is_root() => gate
+                        .handles
+                        .open_root(gate.row, data_present(), value)
                         .map_err(status),
                     TASK_VFS_OPEN => {
                         if let Some(relative) = path.relative_to(DATA) {
-                            if value & vfs::WRITE != 0 && (!can_write || protected(relative)) {
-                                return Err(TASK_DENIED);
-                            }
-                            let node = with_data(handles, |_, volume| {
-                                volume.lookup(components(relative)).map_err(data_status)
-                            })?;
-                            handles.open_data(owner, node, value).map_err(status)
+                            open_data(gate, view, relative, value)
                         } else {
-                            handles.open(owner, boot, path, value).map_err(status)
+                            gate.handles
+                                .open(gate.row, boot, path, value)
+                                .map_err(status)
                         }
                     }
-                    TASK_VFS_RENAME => {
-                        rename(handles, path, packet_path(second)?, desktop_metadata)
-                    }
-                    TASK_VFS_CREATE => create(handles, path, value),
-                    TASK_VFS_REMOVE => remove(handles, path),
+                    TASK_VFS_RENAME => rename(gate, view, path, packet_path(second)?),
+                    TASK_VFS_CREATE => create(gate, view, path, value),
+                    TASK_VFS_REMOVE => remove(gate, view, path),
                     _ => unreachable!("dispatched VFS path"),
                 };
             }
-            let count = transfer(handles, owner, value, operation, buffer)?;
-            if !input {
-                page.write_bytes(offset, &buffer[..count])
-                    .expect("stack packet validated before advancing the cursor");
-            }
-            Ok(count as u64)
-        })
+            transfer(gate, value, operation, buffer).map(|count| count as u64)
+        })?;
+        if !input {
+            stack_bytes(runtime, owner, offset, &mut buffer[..count as usize], true)
+                .expect("stack packet validated before advancing the cursor");
+        }
+        Ok(count)
     });
     switch_tracked_root(caller_root);
     result
 }
 
-fn transfer(
-    handles: &mut TaskHandles,
-    owner: usize,
-    id: u64,
-    operation: u64,
-    output: &mut [u8],
-) -> Result<usize, u64> {
-    if handles.data(owner, id).map_err(status)?.is_none() {
+/// Bind the domain in the caller's capability slot `slot` to the directory
+/// at the path in the caller's stack packet, which the domain's namespace
+/// in effect names: the whole volume, or the namespace it inherits. Create
+/// every missing directory of the path: the last owned by `owner`, those
+/// above it by the namespace in effect. The last must be owned by `owner`.
+/// Only a version-2 volume records owners (ADR 0128).
+pub(super) fn bind(
+    index: usize,
+    caller_root: u64,
+    slot: u64,
+    packet: u64,
+    length: u64,
+    owner: u64,
+) -> Result<(usize, Namespace), u64> {
+    if !(1..=MAX_PATH as u64).contains(&length) {
+        return Err(TASK_INVALID_FILE_NAME);
+    }
+    let offset = stack_offset(packet, length as usize).ok_or(TASK_BAD_ARGUMENT)?;
+    enter_bootstrap_root();
+    let result = with_runtime_mut(|runtime| {
+        let domain = runtime
+            .domains
+            .bindable(&runtime.tasks, index, slot, owner)?;
+        let inherited = runtime.domains.namespace_of(domain);
+        let mut buffer = [0; MAX_PATH];
+        let buffer = &mut buffer[..length as usize];
+        stack_bytes(runtime, index, offset, buffer, false)?;
+        let text = core::str::from_utf8(buffer).map_err(|_| TASK_INVALID_FILE_NAME)?;
+        // The packet names a directory below the namespace in effect, as
+        // `/data/...` does for the domain's tasks.
+        let relative = Path::parse(text)
+            .map_err(status)?
+            .relative_to(DATA)
+            .ok_or(TASK_DENIED)?;
+        if relative.is_empty() || (inherited.is_none() && protected(relative)) {
+            return Err(TASK_DENIED);
+        }
+        let root = with_gate(runtime, index, |gate| {
+            with_data(gate, |_, volume| {
+                if !volume.records_owners() {
+                    return Err(TASK_INVALID_OPERATION);
+                }
+                let mut parent = base(volume, inherited)?;
+                // Directories above the namespace belong to the namespace in
+                // effect; the system's on the whole volume.
+                let above = inherited.map_or(v2::SYSTEM_OWNER, |namespace| namespace.owner);
+                let mut names = components(relative).peekable();
+                while let Some(name) = names.next() {
+                    let creator = if names.peek().is_some() { above } else { owner };
+                    parent = match volume.lookup_from(parent, [name]) {
+                        Ok(node) if node.kind != Kind::Directory => {
+                            return Err(TASK_VFS_NOT_DIRECTORY);
+                        }
+                        Ok(node) => node.id,
+                        Err(data::Error::NotFound) => volume
+                            .create_owned(parent, name, Kind::Directory, creator)
+                            .map_err(data_status)?,
+                        Err(error) => return Err(data_status(error)),
+                    };
+                }
+                if volume.owner(parent).map_err(data_status)? != owner {
+                    return Err(TASK_DENIED);
+                }
+                Ok(parent)
+            })
+        })?;
+        let namespace = Namespace { root, owner };
+        runtime
+            .domains
+            .bind(domain, namespace)
+            .map_err(namespace_status)?;
+        Ok((domain, namespace))
+    });
+    switch_tracked_root(caller_root);
+    result
+}
+
+pub(super) fn namespace_status(error: NamespaceError) -> u64 {
+    match error {
+        NamespaceError::Permanent | NamespaceError::Owner => TASK_DENIED,
+        NamespaceError::Bound => TASK_BUSY,
+    }
+}
+
+/// The directory that `/data` names in `view`: the volume's root, or a
+/// tenant's namespace if it is still a directory of the tenant's owner.
+fn base(
+    volume: &mut DataVolume<'_, VolumeDisk<'_>>,
+    namespace: Option<Namespace>,
+) -> Result<u64, u64> {
+    let Some(namespace) = namespace else {
+        return Ok(data_volume::ROOT);
+    };
+    // A volume recovered to an older generation, or a supervisor's change,
+    // may have removed the directory. Its identity is checked each time,
+    // so a namespace never names a record of another owner.
+    let node = volume.node(namespace.root).map_err(|_| TASK_NOT_FOUND)?;
+    if node.kind != Kind::Directory || volume.owner(namespace.root) != Ok(namespace.owner) {
+        return Err(TASK_NOT_FOUND);
+    }
+    Ok(namespace.root)
+}
+
+fn view_namespace(view: View) -> Option<Namespace> {
+    match view {
+        View::Whole { .. } => None,
+        View::Tenant(namespace) => Some(namespace),
+    }
+}
+
+/// Resolve `relative` below `/data` in `view`.
+fn resolve(
+    volume: &mut DataVolume<'_, VolumeDisk<'_>>,
+    view: View,
+    relative: &str,
+) -> Result<data::Node, u64> {
+    let base = base(volume, view_namespace(view))?;
+    volume
+        .lookup_from(base, components(relative))
+        .map_err(data_status)
+}
+
+/// Whether `view` may change node `id`: a tenant changes only its own
+/// owner's records.
+fn may_change(volume: &mut DataVolume<'_, VolumeDisk<'_>>, view: View, id: u64) -> Result<(), u64> {
+    match view {
+        View::Whole { .. } => Ok(()),
+        View::Tenant(namespace) => {
+            if volume.owner(id).map_err(data_status)? == namespace.owner {
+                Ok(())
+            } else {
+                Err(TASK_DENIED)
+            }
+        }
+    }
+}
+
+fn open_data(gate: &mut Gate<'_>, view: View, relative: &str, rights: u64) -> Result<u64, u64> {
+    if rights & vfs::WRITE != 0 {
+        match view {
+            View::Whole { can_write, .. } if !can_write || protected(relative) => {
+                return Err(TASK_DENIED);
+            }
+            _ => {}
+        }
+    }
+    let node = with_data(gate, |_, volume| {
+        let node = resolve(volume, view, relative)?;
+        if rights & vfs::WRITE != 0 {
+            may_change(volume, view, node.id)?;
+        }
+        Ok(node)
+    })?;
+    gate.handles
+        .open_data(gate.row, node, rights)
+        .map_err(status)
+}
+
+fn transfer(gate: &mut Gate<'_>, id: u64, operation: u64, output: &mut [u8]) -> Result<usize, u64> {
+    if gate.row.data(id).map_err(status)?.is_none() {
         return match operation {
-            TASK_VFS_READ => handles.read(owner, id, output).map_err(status),
-            TASK_VFS_NEXT => handles.next(owner, id, output).map_err(status),
+            TASK_VFS_READ => gate.row.read(id, output).map_err(status),
+            TASK_VFS_NEXT => gate.row.next(id, output).map_err(status),
             TASK_VFS_WRITE => Err(TASK_VFS_READ_ONLY),
             _ => unreachable!("dispatched VFS transfer"),
         };
     }
-    with_data(handles, |handles, volume| {
-        let handle = handles
-            .data(owner, id)
+    with_data(gate, |gate, volume| {
+        let handle = gate
+            .row
+            .data(id)
             .map_err(status)?
             .expect("checked data handle");
         let directory = handle.node.kind == Kind::Directory;
@@ -225,9 +480,9 @@ fn transfer(
     })
 }
 
-fn seek(handles: &mut TaskHandles, owner: usize, id: u64, offset: u64) -> Result<u64, u64> {
-    let handle = handles
-        .data(owner, id)
+fn seek(row: &mut Row<'static>, id: u64, offset: u64) -> Result<u64, u64> {
+    let handle = row
+        .data(id)
         .map_err(status)?
         .ok_or(TASK_INVALID_OPERATION)?;
     if handle.node.kind == Kind::Directory {
@@ -249,15 +504,17 @@ fn protected(relative: &str) -> bool {
     components(relative).next() == Some(SYSTEM)
 }
 
-fn writable_path(relative: &str) -> Result<&str, u64> {
-    if relative.is_empty() || protected(relative) {
+/// A path below `/data` that `view` may change: never the namespace's
+/// root, nor, on the whole volume, the package store.
+fn writable_path(view: View, relative: &str) -> Result<&str, u64> {
+    if relative.is_empty() || (matches!(view, View::Whole { .. }) && protected(relative)) {
         return Err(TASK_DENIED);
     }
     Ok(relative)
 }
 
-fn split_parent(relative: &str) -> Result<(&str, &str), u64> {
-    let relative = writable_path(relative)?;
+fn split_parent(view: View, relative: &str) -> Result<(&str, &str), u64> {
+    let relative = writable_path(view, relative)?;
     Ok(relative.rsplit_once('/').unwrap_or(("", relative)))
 }
 
@@ -266,41 +523,47 @@ fn packet_path(packet: &[u8]) -> Result<Path<'_>, u64> {
     Path::parse(name).map_err(status)
 }
 
-fn create(handles: &mut TaskHandles, path: Path<'_>, kind: u64) -> Result<u64, u64> {
+fn create(gate: &mut Gate<'_>, view: View, path: Path<'_>, kind: u64) -> Result<u64, u64> {
     let kind = match kind {
         TASK_VFS_CREATE_FILE => Kind::File,
         TASK_VFS_CREATE_DIRECTORY => Kind::Directory,
         _ => return Err(TASK_BAD_ARGUMENT),
     };
-    let (parent, name) = split_parent(path.relative_to(DATA).ok_or(TASK_VFS_READ_ONLY)?)?;
-    with_data(handles, |_, volume| {
-        let parent = volume.lookup(components(parent)).map_err(data_status)?;
+    let (parent, name) = split_parent(view, path.relative_to(DATA).ok_or(TASK_VFS_READ_ONLY)?)?;
+    with_data(gate, |_, volume| {
+        let parent = resolve(volume, view, parent)?;
+        may_change(volume, view, parent.id)?;
+        let owner = view_namespace(view).map_or(v2::SYSTEM_OWNER, |namespace| namespace.owner);
         volume
-            .create(parent.id, name, kind)
+            .create_owned(parent.id, name, kind, owner)
             .map(|_| 0)
             .map_err(data_status)
     })
 }
 
-fn rename(
-    handles: &mut TaskHandles,
-    source: Path<'_>,
-    target: Path<'_>,
-    same_directory: bool,
-) -> Result<u64, u64> {
+fn rename(gate: &mut Gate<'_>, view: View, source: Path<'_>, target: Path<'_>) -> Result<u64, u64> {
     let (source, target) = match (source.relative_to(DATA), target.relative_to(DATA)) {
         (Some(source), Some(target)) => (source, target),
         (None, None) => return Err(TASK_VFS_READ_ONLY),
         _ => return Err(TASK_VFS_CROSS_MOUNT),
     };
-    let (source_parent, _) = split_parent(source)?;
-    let (parent, name) = split_parent(target)?;
+    let (source_parent, _) = split_parent(view, source)?;
+    let (parent, name) = split_parent(view, target)?;
+    let same_directory = matches!(
+        view,
+        View::Whole {
+            can_write: false,
+            metadata: true
+        }
+    );
     if same_directory && source_parent != parent {
         return Err(TASK_DENIED);
     }
-    with_data(handles, |_, volume| {
-        let source = volume.lookup(components(source)).map_err(data_status)?;
-        let parent = volume.lookup(components(parent)).map_err(data_status)?;
+    with_data(gate, |_, volume| {
+        let source = resolve(volume, view, source)?;
+        let parent = resolve(volume, view, parent)?;
+        may_change(volume, view, source.id)?;
+        may_change(volume, view, parent.id)?;
         volume
             .rename(source.id, parent.id, name)
             .map(|()| 0)
@@ -308,12 +571,13 @@ fn rename(
     })
 }
 
-fn remove(handles: &mut TaskHandles, path: Path<'_>) -> Result<u64, u64> {
+fn remove(gate: &mut Gate<'_>, view: View, path: Path<'_>) -> Result<u64, u64> {
     let relative = path.relative_to(DATA).ok_or(TASK_VFS_READ_ONLY)?;
-    writable_path(relative)?;
-    with_data(handles, |handles, volume| {
-        let node = volume.lookup(components(relative)).map_err(data_status)?;
-        if handles.keeps_data_node(node.id) {
+    writable_path(view, relative)?;
+    with_data(gate, |gate, volume| {
+        let node = resolve(volume, view, relative)?;
+        may_change(volume, view, node.id)?;
+        if gate.keeps_data_node(node.id) {
             return Err(TASK_BUSY);
         }
         volume.remove(node.id).map(|()| 0).map_err(data_status)
@@ -329,16 +593,22 @@ fn data_present() -> bool {
     }
 }
 
+/// Run `operation` on the open data volume. If the volume went back to an
+/// older generation, close the caller's data handles first and have the
+/// others closed when the call ends.
 fn with_data<T>(
-    handles: &mut TaskHandles,
-    operation: impl FnOnce(&mut TaskHandles, &mut DataVolume<'_, VolumeDisk<'_>>) -> Result<T, u64>,
+    gate: &mut Gate<'_>,
+    operation: impl FnOnce(&mut Gate<'_>, &mut DataVolume<'_, VolumeDisk<'_>>) -> Result<T, u64>,
 ) -> Result<T, u64> {
     // SAFETY: The BSP exclusively owns this controller for the duration of
     // the task gate. The caller drops the volume before returning to user space.
     unsafe {
         with_data_volume(|volume| {
-            handles.observe_data_generation(volume.generation());
-            operation(handles, volume)
+            if gate.handles.observe_data_generation(volume.generation()) {
+                gate.row.revoke_data();
+                gate.revoke = true;
+            }
+            operation(gate, volume)
         })
     }
 }

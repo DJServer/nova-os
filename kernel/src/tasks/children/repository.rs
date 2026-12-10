@@ -262,7 +262,7 @@ fn publish(slot: usize, operation: u64) -> Result<u64, u64> {
             };
         }
         with_runtime(|runtime| {
-            let source_open = |id| runtime.vfs.keeps_data_node(id);
+            let source_open = |id| runtime.tasks.keeps_data_node(id);
             // SAFETY: The gate masks interrupts and the BSP owns the disk and handle table.
             unsafe { crate::storage::install_repository(&items[..staging.count], &source_open) }
         })?;

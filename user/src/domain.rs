@@ -279,3 +279,26 @@ pub fn cpu_weight(slot: u64, weight: u64) -> Result<u64, u64> {
 pub fn cpu_set(slot: u64, cores: u64) -> Result<u64, u64> {
     result(control(user::TASK_DOMAIN_CPU_SET, slot, cores, 0)).map(|(value, _)| value)
 }
+
+/// Bind the tenant in `slot` to the directory at `path`, a `/data/...` path
+/// in the namespace the tenant has in effect, with records owned by
+/// `owner`. Return the directory's identity (ADR 0128).
+pub fn namespace(slot: u64, path: &str, owner: u64) -> Result<u64, u64> {
+    let mut packet = [0_u8; nova_abi::vfs::MAX_PATH];
+    let bytes = path.as_bytes();
+    let packet = packet
+        .get_mut(..bytes.len())
+        .ok_or(user::TASK_INVALID_FILE_NAME)?;
+    packet.copy_from_slice(bytes);
+    let selector = slot | (bytes.len() as u64) << 8;
+    let address = packet.as_ptr().addr() as u64;
+    let result = result(control(
+        user::TASK_DOMAIN_NAMESPACE,
+        selector,
+        address,
+        owner,
+    ));
+    // Keep the bytes alive until the kernel has copied them.
+    core::hint::black_box(packet);
+    result.map(|(id, _)| id)
+}
