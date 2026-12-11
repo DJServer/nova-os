@@ -1975,6 +1975,7 @@ fn open_files_window(
         "Files: package store writes and cross-directory rename denied.\r\n",
         "Files: heap buffer across a page read; code, guard and kernel buffers refused.\r\n",
         "Files: 48 KiB of stack in use.\r\n",
+        "Files: 16384 bytes written and read in one call each; a longer read refused.\r\n",
         "Desktop: window 3 frame 1\r\n",
     ] {
         wait_after(guest, "Escape closes.", run, marker)?;

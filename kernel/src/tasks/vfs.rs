@@ -34,6 +34,19 @@ use nova_abi::{
 
 const _: () = assert!(nova_abi::domains::SYSTEM_OWNER == v2::SYSTEM_OWNER);
 
+/// The bytes of one VFS packet in flight. They live outside the kernel's
+/// single 64 KiB stack, which has no guard page
+/// (docs/adr/kernel-vfs-transfer.md).
+struct Transfer(core::cell::UnsafeCell<[u8; MAX_WRITE]>);
+
+// SAFETY: Only `control` touches the buffer, and only inside
+// `with_runtime_mut`, whose lock admits one CPU at a time; nothing it calls
+// re-enters `control`.
+unsafe impl Sync for Transfer {}
+
+static TRANSFER: Transfer = Transfer(core::cell::UnsafeCell::new([0; MAX_WRITE]));
+const _: () = assert!(MAX_READ <= MAX_WRITE && MAX_NAME <= MAX_WRITE && 2 * MAX_PATH <= MAX_WRITE);
+
 /// What a task's paths below `/data` name.
 #[derive(Clone, Copy)]
 enum View {
@@ -223,8 +236,9 @@ pub(super) fn control(
     let range = UserRange::new(packet, byte_count).ok_or(TASK_BAD_ARGUMENT)?;
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
-        let mut buffer = [0; MAX_WRITE];
-        let buffer = &mut buffer[..byte_count];
+        // SAFETY: The runtime lock is held, so this is the only reference
+        // to the buffer until the closure returns (see `Transfer`).
+        let buffer = &mut unsafe { &mut *TRANSFER.0.get() }[..byte_count];
         if input {
             user_memory(runtime, owner).read(range, buffer)?;
         } else {

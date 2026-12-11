@@ -44,7 +44,7 @@ The shell, its children and the Terminal and Files desktop clients can open the 
 | Operation | Input in RDX | Successful RDX result |
 | --- | --- | --- |
 | VFS open (35) | Rights bits. Read is 1 for a file, traversal is 2 for a directory, and write is 4 for a writable file. Open takes 1–128 path bytes without NUL. | Task-local handle |
-| VFS read (36) | File handle, with output capacity 0–256 | Bytes copied and added to the file offset. Zero means EOF or an empty output buffer. |
+| VFS read (36) | File handle, with output capacity 0–16384 (0–256 before the [VFS transfer decision](../adr/kernel-vfs-transfer.md)) | Bytes copied and added to the file offset. Zero means EOF or an empty output buffer. |
 | VFS next (37) | Directory handle, with output capacity 0–24 | Basename bytes copied without a NUL. Zero means end of directory. |
 | VFS close (38) | File or directory handle | Zero |
 
@@ -55,7 +55,7 @@ The following operations extend VFS for `/data`. A live shell writer grant permi
 | Operation | Registers | Successful RDX result |
 | --- | --- | --- |
 | VFS create (39) | RDI points to path bytes. RSI is their count. RDX is 1 for file or 2 for directory. | Zero |
-| VFS write (40) | RDI points to up to 512 input bytes. RSI is their count. RDX is a write handle. | Bytes committed and added to the cursor |
+| VFS write (40) | RDI points to up to 16384 input bytes (512 before the [VFS transfer decision](../adr/kernel-vfs-transfer.md)). RSI is their count. RDX is a write handle. | Bytes committed and added to the cursor |
 | VFS seek (41) | RDI is the absolute byte offset, at most 516096. RDX is a `/data` file handle. | New byte offset |
 | VFS rename (42) | RDI points to the old and new paths consecutively. RSI and RDX are their respective lengths, each from 1 to 128. | Zero |
 | VFS remove (43) | RDI points to path bytes. RSI is their count. | Zero |

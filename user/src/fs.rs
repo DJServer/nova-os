@@ -58,6 +58,11 @@ fn inspect_vfs(
     }
 }
 
+/// The bytes of one read and one write. The program keeps its one-page
+/// stack, so it moves the pieces it used before VFS calls grew.
+const READ_PIECE: usize = 256;
+const WRITE_PIECE: usize = 512;
+
 fn list_vfs(mut directory: vfs::Handle) -> Result<(), vfs::Error> {
     let mut name = [0; vfs::MAX_NAME];
     while let Some(entry) = directory.next(&mut name)? {
@@ -67,7 +72,7 @@ fn list_vfs(mut directory: vfs::Handle) -> Result<(), vfs::Error> {
 }
 
 fn size_vfs(mut file: vfs::Handle) -> Result<(), vfs::Error> {
-    let mut buffer = [0; vfs::MAX_READ];
+    let mut buffer = [0; READ_PIECE];
     let mut size = 0;
     loop {
         let count = file.read(&mut buffer)?;
@@ -91,7 +96,7 @@ fn copy_vfs(source: &str, target: &str) -> Result<(), vfs::Error> {
     let mut source = vfs::Handle::open(source, vfs::READ)?;
     vfs::create_file(target)?;
     let mut target = vfs::Handle::open(target, vfs::WRITE)?;
-    let mut buffer = [0; vfs::MAX_READ];
+    let mut buffer = [0; READ_PIECE];
     loop {
         let count = source.read(&mut buffer)?;
         if count == 0 {
@@ -105,8 +110,8 @@ fn compare_vfs(source: &str, target: &str) -> u64 {
     let compare = || {
         let mut source = vfs::Handle::open(source, vfs::READ)?;
         let mut target = vfs::Handle::open(target, vfs::READ)?;
-        let mut left = [0; vfs::MAX_READ];
-        let mut right = [0; vfs::MAX_READ];
+        let mut left = [0; READ_PIECE];
+        let mut right = [0; READ_PIECE];
         let mut total = 0;
         loop {
             let a = source.read(&mut left)?;
@@ -142,14 +147,14 @@ fn count(text: &str) -> Option<usize> {
 /// The byte at `offset` of a filled file: a pattern that differs in every
 /// 512-byte write and repeats nowhere within a sector.
 fn pattern(offset: usize) -> u8 {
-    ((offset / vfs::MAX_WRITE).wrapping_mul(31) ^ offset.wrapping_mul(7)) as u8
+    ((offset / WRITE_PIECE).wrapping_mul(31) ^ offset.wrapping_mul(7)) as u8
 }
 
 /// Create `path` with `bytes` bytes of the fill pattern.
 fn fill_vfs(path: &str, bytes: usize) -> Result<(), vfs::Error> {
     vfs::create_file(path)?;
     let mut file = vfs::Handle::open(path, vfs::WRITE)?;
-    let mut buffer = [0; vfs::MAX_WRITE];
+    let mut buffer = [0; WRITE_PIECE];
     let mut written = 0;
     while written < bytes {
         let count = (bytes - written).min(buffer.len());
@@ -169,7 +174,7 @@ fn fill_vfs(path: &str, bytes: usize) -> Result<(), vfs::Error> {
 fn check_vfs(path: &str, bytes: usize) -> u64 {
     let check = || {
         let mut file = vfs::Handle::open(path, vfs::READ)?;
-        let mut buffer = [0; vfs::MAX_READ];
+        let mut buffer = [0; READ_PIECE];
         let mut total = 0;
         loop {
             let count = file.read(&mut buffer)?;

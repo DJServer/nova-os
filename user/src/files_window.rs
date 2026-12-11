@@ -14,7 +14,7 @@ use nova_abi::{
     widgets::{self, ButtonColors, ButtonState, CELL_WIDTH, FieldColors, Pointer, TextField},
 };
 use nova_user::{
-    vfs::{self, Error, Handle, MAX_NAME, MAX_READ, MAX_WRITE, READ, TRAVERSE, WRITE},
+    vfs::{self, Error, Handle, MAX_NAME, MAX_WRITE, READ, TRAVERSE, WRITE},
     window::{self, Application},
 };
 
@@ -54,7 +54,11 @@ const SAVE_SUFFIX: &str = ".saving";
 #[inline(never)]
 pub fn run() -> u64 {
     #[cfg(feature = "desktop-fault-probe")]
-    if !verify_vfs_scope() || !verify_user_buffers() || !verify_deep_stack() {
+    if !verify_vfs_scope()
+        || !verify_user_buffers()
+        || !verify_deep_stack()
+        || !verify_large_transfers()
+    {
         return 2;
     }
     let mut buffer = Vec::new();
@@ -144,6 +148,55 @@ fn verify_vfs_scope() -> bool {
         );
         false
     }
+}
+
+/// One call writes and reads back `MAX_WRITE` bytes, and the kernel refuses
+/// a read one byte longer than `MAX_READ` (docs/adr/kernel-vfs-transfer.md).
+#[cfg(feature = "desktop-fault-probe")]
+#[inline(never)]
+fn verify_large_transfers() -> bool {
+    use core::fmt::Write;
+    use nova_abi::{user::TASK_BAD_ARGUMENT, vfs::MAX_READ};
+
+    const PATH: &str = "/data/transfer-probe";
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(2 * MAX_WRITE + 1).is_err() {
+        return false;
+    }
+    bytes.extend((0..MAX_WRITE).map(|index| (index / 7) as u8 ^ index as u8));
+    bytes.resize(2 * MAX_WRITE + 1, 0);
+    let (written, back) = bytes.split_at_mut(MAX_WRITE);
+    let outcome = (|| {
+        vfs::create_file(PATH)?;
+        let stored = Handle::open(PATH, WRITE)?.write(written)?;
+        let mut file = Handle::open(PATH, READ)?;
+        let refused = file.read_raw(back.as_mut_ptr() as u64, MAX_READ + 1);
+        let read = file.read(back)?;
+        let end = file.read(back)?;
+        Ok::<_, Error>((stored, refused, read, end))
+    })();
+    let removed = vfs::remove(PATH);
+    let passed = outcome
+        == Ok((
+            MAX_WRITE,
+            Err(Error::Unexpected(TASK_BAD_ARGUMENT)),
+            MAX_READ,
+            0,
+        ))
+        && back[..MAX_READ] == written[..MAX_READ]
+        && removed.is_ok();
+    if passed {
+        let _ = writeln!(
+            nova_user::console::Console,
+            "Files: {MAX_WRITE} bytes written and read in one call each; a longer read refused."
+        );
+    } else {
+        let _ = writeln!(
+            nova_user::console::Console,
+            "Files large transfers: unexpected {outcome:?}, remove {removed:?}"
+        );
+    }
+    passed
 }
 
 /// The stack `nova_user::stack_size!` requests in `desktop.rs`.
@@ -339,11 +392,12 @@ impl Files<'_> {
     #[inline(never)]
     fn open_preview(&mut self, path: AbsolutePath) -> Result<(), Error> {
         let mut handle = Handle::open(path.text(), READ)?;
-        let mut bytes = [0; MAX_READ];
+        // One byte past the preview tells whether the file is longer.
+        let mut bytes = [0; PREVIEW_BYTES + 1];
         let mut remaining = PREVIEW_BYTES;
         self.preview.clear();
         while remaining != 0 {
-            let block = &mut bytes[..remaining.min(MAX_READ)];
+            let block = &mut bytes[..remaining];
             let count = handle.read(block)?;
             if count == 0 {
                 break;
@@ -377,22 +431,26 @@ impl Files<'_> {
     #[inline(never)]
     fn open_editor(&mut self) -> Result<(), Error> {
         let mut handle = Handle::open(self.preview_path.text(), READ)?;
+        // Read straight into the text, one byte past the limit to detect a
+        // longer file: a call moves up to MAX_READ bytes.
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(EDITOR_BYTES + 1)
             .map_err(|_| Error::Full)?;
-        let mut block = [0; MAX_READ];
+        bytes.resize(EDITOR_BYTES + 1, 0);
+        let mut length = 0;
         loop {
-            let count = handle.read(&mut block)?;
+            let count = handle.read(&mut bytes[length..])?;
             if count == 0 {
                 break;
             }
-            if bytes.len() + count > EDITOR_BYTES {
+            length += count;
+            if length > EDITOR_BYTES {
                 self.status = b"File too large to edit (8 KiB limit)";
                 return Ok(());
             }
-            bytes.extend_from_slice(&block[..count]);
         }
+        bytes.truncate(length);
         let report = self.editor.load(&bytes);
         self.status = if report.converted {
             b"Converted tabs and unsupported characters"

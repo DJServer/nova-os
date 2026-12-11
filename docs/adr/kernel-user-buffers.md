@@ -24,4 +24,4 @@ The walk reads only the caller's tables, and a frame is reached only through an 
 
 ## Consequences
 
-Programs may pass heap buffers, and later decisions can raise per-call limits such as `vfs::MAX_READ` and `MAX_WRITE`. Each limit remains part of its call's contract, and raising one is a separate change. Each copied page now costs up to five scratch mappings instead of one: four table reads and the data frame. This slice does not measure that cost. The per-call limits keep a copy to at most two pages today. `stack_offset` remains only for the initial argument stack that the kernel itself builds.
+Programs may pass heap buffers, and later decisions can raise per-call limits such as `vfs::MAX_READ` and `MAX_WRITE`. Each limit remains part of its call's contract, and raising one is a separate change. The [VFS transfer decision](kernel-vfs-transfer.md) raised the VFS ones. Each copied page now costs up to five scratch mappings instead of one: four table reads and the data frame. This slice does not measure that cost. The per-call limits keep a copy to at most two pages today. `stack_offset` remains only for the initial argument stack that the kernel itself builds.

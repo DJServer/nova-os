@@ -3,8 +3,10 @@ use crate::storage::data;
 
 pub const MAX_PATH: usize = 128;
 pub const MAX_NAME: usize = ramfs::MAX_NAME;
-pub const MAX_READ: usize = 256;
-pub const MAX_WRITE: usize = 512;
+/// The most bytes one read or write call moves (docs/adr/kernel-vfs-transfer.md).
+/// A caller may pass less; the kernel copies through one buffer of this size.
+pub const MAX_READ: usize = 16 * 1024;
+pub const MAX_WRITE: usize = 16 * 1024;
 pub const MAX_HANDLES: usize = 4;
 
 pub const READ: u64 = 1;

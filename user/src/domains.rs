@@ -2428,6 +2428,9 @@ const CAPPED_BLOCKS: u64 = 64;
 /// Records allowed to the capped tenant: its directory and three more.
 const CAPPED_RECORDS: u64 = 4;
 const BLOCK: usize = 4096;
+/// The bytes of one write. The program keeps its one-page stack, so it
+/// writes in the pieces it used before VFS calls grew.
+const PIECE: usize = 512;
 
 fn disk() -> Result<(), &'static str> {
     let (victim, _) = expect(domain::create(ROOT), "create the victim")?;
@@ -2582,13 +2585,13 @@ fn run_task(slot: u64, role: &str) -> Result<(), &'static str> {
 fn fill(path: &str, byte: u8, most: u64) -> Result<(u64, vfs::Error), &'static str> {
     vfs_expect(vfs::create_file(path), "create a file to fill")?;
     let mut file = vfs_expect(Handle::open(path, vfs::WRITE), "open a file to fill")?;
-    let chunk = [byte; vfs::MAX_WRITE];
+    let chunk = [byte; PIECE];
     let mut blocks = 0;
     loop {
         if blocks == most {
             return Err("a fill did not stop");
         }
-        for _ in 0..BLOCK / vfs::MAX_WRITE {
+        for _ in 0..BLOCK / PIECE {
             // Each write copies its block, so the volume may fill inside
             // one; a quota stops a write that would add a block.
             if let Err(error) = file.write(&chunk) {
@@ -2637,8 +2640,8 @@ fn claimer() -> Result<(), &'static str> {
         Handle::open("/data/claim", vfs::WRITE),
         "open the victim's file",
     )?;
-    let chunk = [3; vfs::MAX_WRITE];
-    for _ in 0..VICTIM_BLOCKS as usize * BLOCK / vfs::MAX_WRITE {
+    let chunk = [3; PIECE];
+    for _ in 0..VICTIM_BLOCKS as usize * BLOCK / PIECE {
         vfs_expect(
             file.write(&chunk),
             "the victim could not write its guarantee",
@@ -2916,7 +2919,7 @@ fn writer(path: &str, start: &str, end: &str) -> Result<(), &'static str> {
         Err(_) => return Err("create a writer's file"),
     }
     let mut file = vfs_expect(Handle::open(path, vfs::WRITE), "open a writer's file")?;
-    let block = [9_u8; vfs::MAX_WRITE];
+    let block = [9_u8; PIECE];
     while expect(domain::clock(), "read the clock")? < start {
         domain::yield_now();
     }

@@ -12,7 +12,7 @@ use nova_abi::{
     widgets::{self, CELL_WIDTH, GLYPH_HEIGHT},
 };
 use nova_user::{
-    vfs::{Error, Handle, MAX_NAME, MAX_READ, READ, TRAVERSE},
+    vfs::{Error, Handle, MAX_NAME, READ, TRAVERSE},
     window::{self, Application},
 };
 
@@ -141,11 +141,11 @@ impl Terminal<'_> {
     #[inline(never)]
     fn read(&mut self, path: &str) -> Result<(), Error> {
         let mut file = Handle::open(path, READ)?;
-        let mut bytes = [0; MAX_READ];
+        let mut bytes = [0; MAX_OUTPUT_BYTES];
         let mut remaining = MAX_OUTPUT_BYTES;
         let mut last = b'\n';
         while remaining > 0 {
-            let block = &mut bytes[..remaining.min(MAX_READ)];
+            let block = &mut bytes[..remaining];
             let count = file.read(block)?;
             if count == 0 {
                 break;
