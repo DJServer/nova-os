@@ -1778,12 +1778,13 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
     };
     let short = 60 * scale;
     resize(guest, &mut cursor, slot.height as i64, short)?;
-    guest.keys(&["up"])?;
+    // Page Up scrolls back by all visible rows but one.
+    guest.keys(&["pgup"])?;
     move_to(guest, &mut cursor, (20, 20))?;
     settle(guest)?;
     let scrolled = disk.with_extension("desktop-terminal-scrollback.ppm");
     capture(guest, &scrolled)?;
-    check_terminal_row(&scrolled, origin, scale, 0, b"readme.txt")?;
+    check_terminal_row(&scrolled, origin, scale, 0, b"system")?;
     resize(guest, &mut cursor, short, slot.height as i64)?;
 
     click_at(
@@ -1812,10 +1813,10 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
 
     // Closing the Terminal cancels the program it runs.
     type_line(guest, "notes")?;
-    wait_for(guest, "Task spawn: id=8 executable=3 ")?;
+    wait_for(guest, "Task spawn: id=9 executable=3 ")?;
     click_at(guest, &mut cursor, center(model.control(2, Control::Close)))?;
     wait_for(guest, "Desktop: window 3 closed\r\n")?;
-    wait_for(guest, "Task cancel: id=8\n")?;
+    wait_for(guest, "Task cancel: id=9\n")?;
     wait_for(guest, "Desktop client collected: id=4")?;
     guest.keys(&["esc"])?;
     guest.prompt(9)?;
@@ -1895,8 +1896,55 @@ fn verify_terminal_programs(
         check_terminal_row(&read, origin, scale, row as i64, text)?;
     }
 
+    // Terminal keys (docs/adr/gui-terminal-keys.md): Tab completes a
+    // command, Up recalls it, Ctrl+C drops a line and Ctrl+D ends a
+    // program's input after the typed text.
+    type_line(guest, "clear")?;
+    guest.keys(&["e", "c", "tab", "h", "i", "ret"])?;
+    guest.keys(&["up", "ret"])?;
+    guest.keys(&["x", "y", "z", "ctrl-c"])?;
+    type_line(guest, "hello read")?;
+    wait_for(guest, "Task spawn: id=8 executable=1 ")?;
+    guest.keys(&["a", "b", "ctrl-d"])?;
+    wait_for(guest, "Task output: id=8 bytes=13 waits=0 input=2\n")?;
+    guest.keys(&["l", "s"])?;
+    settle(guest)?;
+    let keys = disk.with_extension("desktop-terminal-keys.ppm");
+    capture(guest, &keys)?;
+    for (row, text) in [
+        b"nova> echo hi".as_slice(),
+        b"hi",
+        b"nova> echo hi",
+        b"hi",
+        b"nova> xyz^C",
+        b"nova> hello read",
+        b"abend of input",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        check_terminal_row(&keys, origin, scale, row as i64, text)?;
+    }
+    // The block cursor follows the typed text in the prompt's colour.
+    check(
+        &keys,
+        &[(
+            (
+                origin.0 + (4 + 8 * 6) * scale,
+                origin.1 + (4 + 7 * 9 + 7) * scale,
+            ),
+            ACCENT,
+            "the block cursor after the typed command",
+        )],
+    )?;
+    // Ctrl+U deletes the typed command, and Ctrl+L clears the window.
+    guest.keys(&["ctrl-u", "ctrl-l"])?;
+
     println!(
         "Desktop Terminal: hello printed 37 bytes, the flood 7100 bytes with {waits} waits, and a program read two typed lines."
+    );
+    println!(
+        "Desktop Terminal: Tab completion, history, Ctrl+C, Ctrl+D and the block cursor verified."
     );
     Ok(())
 }

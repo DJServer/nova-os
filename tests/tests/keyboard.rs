@@ -102,12 +102,12 @@ fn alt_window_shortcuts_track_both_modifiers_and_ignore_key_repeat() {
     use NavigationKey::{CloseWindow, NextWindow, PreviousWindow};
     let mut keyboard = Keyboard::default();
     let keys: Vec<_> = [
-        0x0f, 0x8f, 0x3e, 0xbe, // Plain Tab and F4.
+        0x0f, 0x8f, 0x3e, 0xbe, // Plain Tab types a tab; F4 gives nothing.
         0x38, 0x0f, 0x0f, 0x8f, // Left Alt, Tab, repeat, release.
         0x2a, 0x0f, 0x8f, 0xaa, // Shift reverses Tab.
         0x3e, 0x3e, 0xbe, // F4 and repeat.
         0xe0, 0x38, 0xb8, 0x0f, 0x8f, // Right Alt remains held after left Alt releases.
-        0xe0, 0xb8, 0x0f, 0x8f, 0x1e, // Releasing both restores ordinary input.
+        0xe0, 0xb8, 0x1e, // Releasing both restores ordinary input.
     ]
     .into_iter()
     .filter_map(|scan| keyboard.decode(scan))
@@ -115,6 +115,7 @@ fn alt_window_shortcuts_track_both_modifiers_and_ignore_key_repeat() {
     assert_eq!(
         keys,
         [
+            Key::Byte(b'\t'),
             Key::Navigation(NextWindow),
             Key::Navigation(PreviousWindow),
             Key::Navigation(CloseWindow),
@@ -137,6 +138,33 @@ fn alt_space_opens_the_window_menu_and_plain_space_still_repeats() {
             Key::Navigation(NavigationKey::WindowMenu),
             Key::Byte(b' '),
             Key::Byte(b' ')
+        ]
+    );
+}
+
+#[test]
+fn control_letters_give_control_bytes_and_tab_types_a_tab() {
+    let mut keyboard = Keyboard::default();
+    let keys: Vec<_> = [
+        0x1d, 0x2e, // Left Ctrl+C.
+        0x20, 0x02, // Ctrl+D, Ctrl with a digit gives nothing.
+        0x9d, 0x2e, // Released: c.
+        0xe0, 0x1d, 0x26, 0xe0, 0x9d, // Right Ctrl+L.
+        0x0f, 0x8f, // Tab.
+        0x38, 0x0f, 0x8f, 0xb8, // Alt+Tab stays a window switch.
+    ]
+    .into_iter()
+    .filter_map(|scan| keyboard.decode(scan))
+    .collect();
+    assert_eq!(
+        keys,
+        [
+            Key::Byte(3),
+            Key::Byte(4),
+            Key::Byte(b'c'),
+            Key::Byte(12),
+            Key::Byte(b'\t'),
+            Key::Navigation(NavigationKey::NextWindow),
         ]
     );
 }

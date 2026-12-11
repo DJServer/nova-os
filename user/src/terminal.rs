@@ -13,7 +13,7 @@ use nova_abi::{
     keyboard::NavigationKey,
     paint::Canvas,
     surface::{Event, Extent, MAX_COMMANDS, RASTER_EXTENT, SurfaceCanvas},
-    terminal::{COLUMNS, Input, LINE_BYTES, Transcript},
+    terminal::{COLUMNS, History, Input, LINE_BYTES, Transcript, common_prefix},
     vfs::AbsolutePath,
     widgets::{self, CELL_WIDTH, GLYPH_HEIGHT},
 };
@@ -26,6 +26,7 @@ use nova_user::{
 const BACKGROUND: u32 = 0x10_18_24;
 const TEXT: u32 = 0xe6_ec_f2;
 const PROMPT_COLOR: u32 = 0x64_e8_bc;
+const CURSOR: u32 = PROMPT_COLOR;
 const PROMPT: &[u8] = b"nova> ";
 const PADDING: usize = 4;
 const CELL_HEIGHT: usize = 9;
@@ -36,6 +37,16 @@ const MAX_OUTPUT_BYTES: usize = 4096;
 const OUTPUT_STEP: usize = 512;
 /// The Escape byte, which stops a running program.
 const ESCAPE: u8 = nova_abi::display::ESCAPE;
+/// Control bytes of Ctrl with a letter.
+const fn ctrl(letter: u8) -> u8 {
+    letter & 0x1f
+}
+/// The Terminal's own commands, for Tab completion.
+const BUILTINS: [&str; 9] = [
+    "cat", "cd", "clear", "echo", "help", "history", "ls", "pwd", "run",
+];
+/// The most completions Tab gathers or lists.
+const MAX_MATCHES: usize = 32;
 const _: () = assert!(MAX_ROWS * (COLUMNS.div_ceil(4) + 1) + 2 <= MAX_COMMANDS);
 
 #[inline(never)]
@@ -56,6 +67,8 @@ pub fn run() -> u64 {
         focused: false,
         running: None,
         to_program: Vec::new(),
+        history: History::default(),
+        closing: false,
     })
 }
 
@@ -70,6 +83,10 @@ struct Terminal<'a> {
     running: Option<u64>,
     /// Typed lines its standard input has had no room for yet.
     to_program: Vec<u8>,
+    /// Entered commands, for Up and Down.
+    history: History,
+    /// Ctrl+D ends the program's input once the typed bytes have gone.
+    closing: bool,
 }
 
 impl Write for Terminal<'_> {
@@ -92,6 +109,7 @@ impl Terminal<'_> {
         self.transcript.write(PROMPT);
         self.transcript.write(bytes);
         self.transcript.write(b"\n");
+        self.history.push(bytes);
         self.input.clear();
         self.back = 0;
         let line = line.trim();
@@ -108,9 +126,28 @@ impl Terminal<'_> {
     fn execute(&mut self, name: &str, argument: &str) -> Result<(), Error> {
         match (name, argument) {
             ("help", "") => self.transcript.write(
-                b"help  clear  echo TEXT\npwd  cd PATH  ls [PATH]  cat PATH\n\
-                  run NAME [ARGS], or NAME [ARGS]: run a program; Esc stops it\n",
+                b"help  clear  echo TEXT  history\npwd  cd PATH  ls [PATH]  cat PATH\n\
+                  run NAME [ARGS], or NAME [ARGS]: run a program\n\
+                  Keys: Up/Down history, Tab completes, PgUp/PgDn scroll,\n\
+                  Ctrl+C or Esc stops a program, Ctrl+D ends its input,\n\
+                  Ctrl+L clears, Ctrl+A/E start/end, Ctrl+U/K/W delete\n",
             ),
+            ("history", "") => {
+                for (index, line) in self.history.entries().enumerate() {
+                    let mut number = *b"    0  ";
+                    let mut value = index + 1;
+                    for slot in number[..5].iter_mut().rev() {
+                        if value == 0 {
+                            break;
+                        }
+                        *slot = b'0' + (value % 10) as u8;
+                        value /= 10;
+                    }
+                    self.transcript.write(&number);
+                    self.transcript.write(line);
+                    self.transcript.write(b"\n");
+                }
+            }
             ("run", "") => self.transcript.write(b"Program name required.\n"),
             ("run", line) => {
                 let (name, arguments) = line.split_once(' ').unwrap_or((line, ""));
@@ -203,13 +240,17 @@ impl Terminal<'_> {
     fn feed(&mut self) {
         let Some(id) = self.running else {
             self.to_program.clear();
+            self.closing = false;
             return;
         };
-        if self.to_program.is_empty() {
+        if self.to_program.is_empty() && !self.closing {
             return;
         }
         if let Ok(count) = display::write_input(id, &self.to_program) {
             self.to_program.drain(..count);
+        }
+        if self.to_program.is_empty() && core::mem::take(&mut self.closing) {
+            let _ = display::close_input(id);
         }
     }
 
@@ -234,6 +275,7 @@ impl Terminal<'_> {
         };
         self.running = None;
         self.to_program.clear();
+        self.closing = false;
         match (outcome, detail) {
             (TASK_EXITED, _) => {}
             (TASK_FAILED, status) => {
@@ -248,6 +290,142 @@ impl Terminal<'_> {
             }
         }
         true
+    }
+
+    /// Ctrl+C: stop the running program, or else drop the typed line.
+    fn interrupt(&mut self) -> bool {
+        self.transcript.write(self.prompt());
+        self.transcript.write(self.input.text());
+        self.transcript.write(b"^C\n");
+        self.input.clear();
+        if let Some(id) = self.running {
+            let _ = display::cancel(id);
+        }
+        true
+    }
+
+    /// Ctrl+D: pass the typed text, without a newline, to the running
+    /// program and end its standard input.
+    fn end_input(&mut self) -> bool {
+        let Some(id) = self.running else {
+            return false;
+        };
+        let line = self.input.text();
+        self.transcript.write(line);
+        if self.to_program.try_reserve(line.len()).is_ok() {
+            self.to_program.extend_from_slice(line);
+        }
+        self.input.clear();
+        let _ = id;
+        self.closing = true;
+        self.feed();
+        true
+    }
+
+    /// Tab: complete the word before the caret, a command name as the first
+    /// word and a path after it. Several matches extend the word as far as
+    /// they agree, and list themselves when they do not.
+    #[inline(never)]
+    fn complete(&mut self) -> bool {
+        let (start, word) = self.input.word_at_caret();
+        let mut typed = [0; LINE_BYTES];
+        let typed = &mut typed[..word.len()];
+        typed.copy_from_slice(word);
+        let mut matches = Matches::default();
+        if start == 0 && self.running.is_none() {
+            matches.skip = typed.len();
+            self.command_matches(typed, &mut matches);
+        } else {
+            self.path_matches(typed, &mut matches);
+        }
+        let Some(first) = matches.first() else {
+            return false;
+        };
+        let mut shared = first.len();
+        for name in matches.iter() {
+            shared = shared.min(common_prefix(first, name));
+        }
+        let skip = matches.skip;
+        if shared > skip {
+            let mut extension = [0; LINE_BYTES];
+            let length = shared - skip;
+            extension[..length].copy_from_slice(&first[skip..shared]);
+            let mut changed = self.input.insert(&extension[..length]);
+            if matches.count == 1 {
+                changed |= self
+                    .input
+                    .insert(if matches.directory { b"/" } else { b" " });
+            }
+            return changed;
+        }
+        if matches.count == 1 {
+            return false;
+        }
+        self.transcript.write(self.prompt());
+        self.transcript.write(self.input.text());
+        self.transcript.write(b"\n");
+        for (index, name) in matches.iter().enumerate() {
+            if index != 0 {
+                self.transcript.write(b"  ");
+            }
+            self.transcript.write(name);
+        }
+        self.transcript.write(b"\n");
+        true
+    }
+
+    /// The Terminal's commands, catalog programs and installed packages that
+    /// start with `typed`.
+    fn command_matches(&self, typed: &[u8], matches: &mut Matches) {
+        for name in BUILTINS {
+            matches.offer(typed, name.as_bytes());
+        }
+        let mut name = [0; nova_abi::ramfs::MAX_NAME];
+        for index in 1..nova_abi::ramfs::MAX_FILES as u64 {
+            let Some(length) = display::executable_name(index, &mut name) else {
+                break;
+            };
+            let name = &name[..length];
+            matches.offer(typed, name.strip_suffix(b".elf").unwrap_or(name));
+        }
+        if let Ok(apps) = display::installed_apps() {
+            for app in apps.names() {
+                matches.offer(typed, app.text().as_bytes());
+            }
+        }
+    }
+
+    /// The entries of the typed path's directory that start with its last
+    /// part.
+    fn path_matches(&self, typed: &[u8], matches: &mut Matches) {
+        let (directory, part) = match typed.iter().rposition(|&byte| byte == b'/') {
+            Some(slash) => (&typed[..=slash], &typed[slash + 1..]),
+            None => (&b""[..], typed),
+        };
+        let Ok(directory) = core::str::from_utf8(directory) else {
+            return;
+        };
+        let Ok(path) = self.resolve(if directory.is_empty() { "." } else { directory }) else {
+            return;
+        };
+        let Ok(mut listing) = Handle::open(path.text(), TRAVERSE) else {
+            return;
+        };
+        let mut name = [0; MAX_NAME];
+        for _ in 0..64 {
+            let Ok(Some(entry)) = listing.next(&mut name) else {
+                break;
+            };
+            matches.offer(part, entry.as_bytes());
+        }
+        matches.skip = part.len();
+        if matches.count == 1
+            && let Some(only) = matches.first()
+            && let Ok(only) = core::str::from_utf8(only)
+            && let Ok(full) = path.resolve(only).ok_or(Error::InvalidPath)
+        {
+            matches.directory = Handle::open(full.text(), TRAVERSE).is_ok();
+        }
     }
 
     fn resolve(&self, path: &str) -> Result<AbsolutePath, Error> {
@@ -319,10 +497,11 @@ impl Terminal<'_> {
             .rows(grid.columns)
             .count()
             .saturating_sub(grid.output_rows);
+        let page = grid.output_rows.saturating_sub(1).max(1);
         let next = if older {
-            self.back.saturating_add(1).min(maximum)
+            self.back.saturating_add(page).min(maximum)
         } else {
-            self.back.saturating_sub(1)
+            self.back.saturating_sub(page)
         };
         core::mem::replace(&mut self.back, next) != next
     }
@@ -350,6 +529,46 @@ impl Terminal<'_> {
     }
 }
 
+/// The names Tab completion found, in one heap buffer.
+#[derive(Default)]
+struct Matches {
+    names: Vec<u8>,
+    ends: [usize; MAX_MATCHES],
+    count: usize,
+    /// How much of each name the user typed already.
+    skip: usize,
+    /// Whether the only match is a directory.
+    directory: bool,
+}
+
+impl Matches {
+    fn offer(&mut self, typed: &[u8], name: &[u8]) {
+        if !name.starts_with(typed)
+            || self.count == MAX_MATCHES
+            || self.iter().any(|known| known == name)
+            || self.names.try_reserve(name.len()).is_err()
+        {
+            return;
+        }
+        self.names.extend_from_slice(name);
+        self.ends[self.count] = self.names.len();
+        self.count += 1;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.count).map(|index| {
+            let start = index
+                .checked_sub(1)
+                .map_or(0, |previous| self.ends[previous]);
+            &self.names[start..self.ends[index]]
+        })
+    }
+
+    fn first(&self) -> Option<&[u8]> {
+        self.iter().next()
+    }
+}
+
 struct Grid {
     columns: usize,
     output_rows: usize,
@@ -371,9 +590,23 @@ impl Application for Terminal<'_> {
                 self.submit();
                 true
             }
+            Event::Key(byte) if byte == ctrl(b'c') => self.interrupt(),
+            Event::Key(byte) if byte == ctrl(b'd') => self.end_input(),
+            Event::Key(byte) if byte == ctrl(b'l') => {
+                self.transcript.clear();
+                true
+            }
+            Event::Key(byte) if byte == ctrl(b'a') => self.input.navigate(NavigationKey::Home),
+            Event::Key(byte) if byte == ctrl(b'e') => self.input.navigate(NavigationKey::End),
+            Event::Key(byte) if byte == ctrl(b'u') => self.input.delete_to_start(),
+            Event::Key(byte) if byte == ctrl(b'k') => self.input.delete_to_end(),
+            Event::Key(byte) if byte == ctrl(b'w') => self.input.delete_word(),
+            Event::Key(b'\t') => self.complete(),
             Event::Key(byte) => self.input.key(byte),
-            Event::Navigation(NavigationKey::Up) => return self.scroll(true),
-            Event::Navigation(NavigationKey::Down) => return self.scroll(false),
+            Event::Navigation(NavigationKey::Up) => self.history.older(&mut self.input),
+            Event::Navigation(NavigationKey::Down) => self.history.newer(&mut self.input),
+            Event::Navigation(NavigationKey::PageUp) => return self.scroll(true),
+            Event::Navigation(NavigationKey::PageDown) => return self.scroll(false),
             Event::Navigation(key) => self.input.navigate(key),
             Event::Press { x, y } => return self.click_input(x.into(), y.into()),
             Event::Focus(focused) => {
@@ -431,9 +664,23 @@ impl Application for Terminal<'_> {
                 canvas.text(PADDING, y, PROMPT_COLOR, &visible[..prompt]);
                 canvas.text(PADDING + prompt * CELL_WIDTH, y, TEXT, &visible[prompt..]);
             }
-            if self.focused && (start..start + grid.columns).contains(&grid.caret) {
+            if (start..start + grid.columns).contains(&grid.caret) {
+                // A block cursor, solid with its character inverted while
+                // the window has focus, and hollow without it.
                 let x = PADDING + (grid.caret - start) * CELL_WIDTH;
-                widgets::caret(canvas, x, y + GLYPH_HEIGHT, PROMPT_COLOR);
+                let top = y.saturating_sub(1);
+                let (width, height) = (CELL_WIDTH, GLYPH_HEIGHT + 2);
+                if self.focused {
+                    canvas.fill_rect(x, top, width, height, CURSOR);
+                    if grid.caret < end {
+                        canvas.text(x, y, BACKGROUND, &input[grid.caret..=grid.caret]);
+                    }
+                } else {
+                    canvas.fill_rect(x, top, width, 1, CURSOR);
+                    canvas.fill_rect(x, top + height - 1, width, 1, CURSOR);
+                    canvas.fill_rect(x, top, 1, height, CURSOR);
+                    canvas.fill_rect(x + width - 1, top, 1, height, CURSOR);
+                }
             }
         }
     }

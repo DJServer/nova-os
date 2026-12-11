@@ -141,8 +141,9 @@ pub(crate) fn read_input() -> Option<u64> {
                 Some(Input::Key(Key::Byte(byte))) => InputEvent::Key(byte),
                 Some(Input::Key(Key::Escape)) => InputEvent::Key(ESCAPE),
                 Some(Input::Key(Key::Navigation(key))) => InputEvent::Navigation(key),
+                Some(Input::Key(Key::PageUp)) => InputEvent::Navigation(NavigationKey::PageUp),
+                Some(Input::Key(Key::PageDown)) => InputEvent::Navigation(NavigationKey::PageDown),
                 Some(Input::Pointer(packet)) => InputEvent::Pointer(packet),
-                Some(Input::Key(_)) => continue,
                 None => continue,
             };
             return Some(event.encode());

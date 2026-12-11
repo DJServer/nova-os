@@ -80,6 +80,186 @@ impl Input {
             .copy_within(self.caret + 1..self.length, self.caret);
         self.length -= 1;
     }
+
+    /// Replace the line with `text`, cut to the line's capacity and to
+    /// printable ASCII, with the caret at its end.
+    pub fn set(&mut self, text: &[u8]) {
+        self.clear();
+        for &byte in text.iter().take(LINE_BYTES) {
+            if (b' '..=b'~').contains(&byte) {
+                self.bytes[self.length] = byte;
+                self.length += 1;
+            }
+        }
+        self.caret = self.length;
+    }
+
+    /// Insert printable `text` at the caret, as far as it fits.
+    pub fn insert(&mut self, text: &[u8]) -> bool {
+        let mut changed = false;
+        for &byte in text {
+            changed |= (b' '..=b'~').contains(&byte) && self.key(byte);
+        }
+        changed
+    }
+
+    /// Delete `start..end` and put the caret at `start`.
+    fn remove(&mut self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        self.bytes.copy_within(end..self.length, start);
+        self.length -= end - start;
+        self.caret = start;
+        true
+    }
+
+    /// Ctrl+U: delete from the start of the line to the caret.
+    pub fn delete_to_start(&mut self) -> bool {
+        self.remove(0, self.caret)
+    }
+
+    /// Ctrl+K: delete from the caret to the end of the line.
+    pub fn delete_to_end(&mut self) -> bool {
+        self.remove(self.caret, self.length)
+    }
+
+    /// Ctrl+W: delete the word before the caret and the spaces after it.
+    pub fn delete_word(&mut self) -> bool {
+        let text = &self.bytes[..self.caret];
+        let end = text
+            .iter()
+            .rposition(|&byte| byte != b' ')
+            .map_or(0, |i| i + 1);
+        let start = text[..end]
+            .iter()
+            .rposition(|&byte| byte == b' ')
+            .map_or(0, |i| i + 1);
+        self.remove(start, self.caret)
+    }
+
+    /// The word that ends at the caret: from the space before it, or the
+    /// line's start, and its offset.
+    pub fn word_at_caret(&self) -> (usize, &[u8]) {
+        let text = &self.bytes[..self.caret];
+        let start = text
+            .iter()
+            .rposition(|&byte| byte == b' ')
+            .map_or(0, |i| i + 1);
+        (start, &text[start..])
+    }
+}
+
+/// The number of bytes `a` and `b` share at their start.
+pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+}
+
+pub const HISTORY_BYTES: usize = 2048;
+
+/// Entered command lines, oldest first, in a fixed buffer that drops the
+/// oldest lines when full. Up and Down walk it; the line being edited before
+/// the walk comes back after the newest.
+pub struct History {
+    bytes: [u8; HISTORY_BYTES],
+    length: usize,
+    /// How many lines back from the newest the shown line is; zero when
+    /// the walk is not active.
+    back: usize,
+    draft: [u8; LINE_BYTES],
+    draft_length: usize,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            bytes: [0; HISTORY_BYTES],
+            length: 0,
+            back: 0,
+            draft: [0; LINE_BYTES],
+            draft_length: 0,
+        }
+    }
+}
+
+impl History {
+    fn lines(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
+        self.bytes[..self.length]
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    /// Record `line`, unless it is blank or repeats the newest line, and end
+    /// any walk.
+    pub fn push(&mut self, line: &[u8]) {
+        self.back = 0;
+        let line = line.trim_ascii();
+        if line.is_empty() || line.len() >= HISTORY_BYTES || self.lines().next_back() == Some(line)
+        {
+            return;
+        }
+        let needed = line.len() + 1;
+        while self.length + needed > HISTORY_BYTES {
+            let first = self.bytes[..self.length]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(self.length, |i| i + 1);
+            self.bytes.copy_within(first..self.length, 0);
+            self.length -= first;
+        }
+        self.bytes[self.length..self.length + line.len()].copy_from_slice(line);
+        self.bytes[self.length + line.len()] = b'\n';
+        self.length += needed;
+    }
+
+    /// Show the line before the shown one in `input`, saving the edited line
+    /// when the walk starts. Return whether the input changed.
+    pub fn older(&mut self, input: &mut Input) -> bool {
+        if self.back >= self.len() {
+            return false;
+        }
+        if self.back == 0 {
+            let text = input.text();
+            self.draft[..text.len()].copy_from_slice(text);
+            self.draft_length = text.len();
+        }
+        self.back += 1;
+        self.show(input);
+        true
+    }
+
+    /// Show the line after the shown one, or the saved line after the newest.
+    pub fn newer(&mut self, input: &mut Input) -> bool {
+        if self.back == 0 {
+            return false;
+        }
+        self.back -= 1;
+        self.show(input);
+        true
+    }
+
+    fn show(&self, input: &mut Input) {
+        match self.back {
+            0 => input.set(&self.draft[..self.draft_length]),
+            back => {
+                let line = self.lines().nth_back(back - 1).unwrap_or_default();
+                input.set(line);
+            }
+        }
+    }
+
+    /// The recorded lines, oldest first.
+    pub fn entries(&self) -> impl Iterator<Item = &[u8]> {
+        self.lines()
+    }
 }
 
 /// A circular byte transcript whose rows wrap at the current viewport width.

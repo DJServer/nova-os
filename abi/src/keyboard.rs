@@ -24,6 +24,8 @@ pub enum NavigationKey {
     PreviousWindow = 10,
     CloseWindow = 11,
     WindowMenu = 12,
+    PageUp = 13,
+    PageDown = 14,
 }
 
 impl NavigationKey {
@@ -41,6 +43,8 @@ impl NavigationKey {
             10 => Some(Self::PreviousWindow),
             11 => Some(Self::CloseWindow),
             12 => Some(Self::WindowMenu),
+            13 => Some(Self::PageUp),
+            14 => Some(Self::PageDown),
             _ => None,
         }
     }
@@ -65,6 +69,8 @@ pub struct Keyboard {
     right_shift: bool,
     left_alt: bool,
     right_alt: bool,
+    left_ctrl: bool,
+    right_ctrl: bool,
     caps_lock: bool,
     caps_down: bool,
     menu_down: bool,
@@ -97,6 +103,10 @@ impl Keyboard {
                     self.right_alt = scan == 0x38;
                     None
                 }
+                0x1d | 0x9d => {
+                    self.right_ctrl = scan == 0x1d;
+                    None
+                }
                 0x47 => Some(Key::Navigation(NavigationKey::Home)),
                 0x48 => Some(Key::Navigation(NavigationKey::Up)),
                 0x49 => Some(Key::PageUp),
@@ -116,6 +126,7 @@ impl Keyboard {
             0x2a => self.left_shift = down,
             0x36 => self.right_shift = down,
             0x38 => self.left_alt = down,
+            0x1d => self.left_ctrl = down,
             0x3a => {
                 if down && !self.caps_down {
                     self.caps_lock = !self.caps_lock;
@@ -133,7 +144,11 @@ impl Keyboard {
                 } else {
                     &mut self.f4_down
                 };
-                if !core::mem::replace(held, down) && down && (self.left_alt || self.right_alt) {
+                let first = !core::mem::replace(held, down) && down;
+                if code == 0x0f && down && !(self.left_alt || self.right_alt) {
+                    return Some(Key::Byte(b'\t'));
+                }
+                if first && (self.left_alt || self.right_alt) {
                     let key = match code {
                         0x3e => NavigationKey::CloseWindow,
                         _ if self.left_shift || self.right_shift => NavigationKey::PreviousWindow,
@@ -154,6 +169,12 @@ impl Keyboard {
             _ if down => {
                 let shifted = self.left_shift || self.right_shift;
                 let (plain, upper) = keys(code)?;
+                // Ctrl with a letter gives its control byte, 1 to 26.
+                if self.left_ctrl || self.right_ctrl {
+                    return plain
+                        .is_ascii_lowercase()
+                        .then_some(Key::Byte(plain & 0x1f));
+                }
                 let byte = if shifted ^ (self.caps_lock && plain.is_ascii_lowercase()) {
                     upper
                 } else {

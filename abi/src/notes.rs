@@ -90,6 +90,8 @@ impl Notes {
             Right => (line, column + 1),
             Up => (line.saturating_sub(1), column),
             Down => ((line + 1).min(LINES - 1), column),
+            PageUp => (line.saturating_sub(8), column),
+            PageDown => ((line + 8).min(LINES - 1), column),
             Home => (line, 0),
             End => (line, length),
             Delete if column < length => {

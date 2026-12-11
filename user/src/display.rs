@@ -366,6 +366,22 @@ pub fn find_executable(name: &str) -> Option<u64> {
     })
 }
 
+/// Copy the name of RAM filesystem catalog entry `index` into `name` and
+/// return its length, or `None` past the catalog's end.
+pub fn executable_name(index: u64, name: &mut [u8]) -> Option<usize> {
+    for (offset, slot) in name.iter_mut().enumerate() {
+        let (status, value, _) = control(user::TASK_FILE_NAME, index, offset as u64, 0);
+        if status != TASK_OK {
+            return None;
+        }
+        if value == 0 {
+            return Some(offset);
+        }
+        *slot = value as u8;
+    }
+    Some(name.len())
+}
+
 /// Start executable `selection` with these argument bytes and return its
 /// task identifier. For the desktop server, selection 0 is its own image and
 /// any other selection a catalog index.

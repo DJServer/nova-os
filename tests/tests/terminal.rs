@@ -1,6 +1,6 @@
 use nova_abi::{
     keyboard::NavigationKey,
-    terminal::{Input, Transcript},
+    terminal::{History, Input, Transcript, common_prefix},
     vfs::AbsolutePath,
 };
 
@@ -80,4 +80,64 @@ fn terminal_paths_resolve_relative_names_without_leaving_the_root() {
     );
     assert!(data.resolve("invalid?").is_none());
     assert!(data.resolve(&"subfolder/".repeat(16)).is_none());
+}
+
+#[test]
+fn control_edits_cut_words_and_line_ends() {
+    let mut input = Input::default();
+    input.set(b"cat /data/a  ");
+    assert!(input.delete_word());
+    assert_eq!(input.text(), b"cat ");
+    input.set(b"echo one two");
+    input.place_caret(8);
+    assert_eq!(input.word_at_caret(), (5, &b"one"[..]));
+    assert!(input.delete_to_end());
+    assert_eq!(input.text(), b"echo one");
+    assert!(input.delete_to_start());
+    assert_eq!(input.text(), b"");
+    assert!(!input.delete_word());
+    input.set(b"a\x01b");
+    assert_eq!(input.text(), b"ab");
+    assert!(input.insert(b"cd"));
+    assert_eq!(input.text(), b"abcd");
+    assert_eq!(common_prefix(b"notes", b"nova"), 2);
+}
+
+#[test]
+fn history_walks_back_and_restores_the_edited_line() {
+    let mut history = History::default();
+    let mut input = Input::default();
+    assert!(!history.older(&mut input));
+    for line in [&b"ls"[..], b"  ", b"cat a", b"cat a", b"pwd"] {
+        history.push(line);
+    }
+    assert_eq!(history.len(), 3);
+    input.set(b"ec");
+    assert!(history.older(&mut input));
+    assert_eq!(input.text(), b"pwd");
+    assert!(history.older(&mut input));
+    assert!(history.older(&mut input));
+    assert_eq!(input.text(), b"ls");
+    assert!(!history.older(&mut input));
+    assert!(history.newer(&mut input));
+    assert_eq!(input.text(), b"cat a");
+    assert!(history.newer(&mut input));
+    assert!(history.newer(&mut input));
+    assert_eq!(input.text(), b"ec");
+    assert!(!history.newer(&mut input));
+}
+
+#[test]
+fn history_drops_the_oldest_lines_when_full() {
+    let mut history = History::default();
+    let line = [b'x'; 100];
+    for index in 0..30_u8 {
+        let mut entry = line;
+        entry[0] = b'a' + index % 26;
+        entry[1] = b'0' + index / 26;
+        history.push(&entry);
+    }
+    assert_eq!(history.len(), 20);
+    let first = history.entries().next().unwrap();
+    assert_eq!(&first[..2], b"k0");
 }
