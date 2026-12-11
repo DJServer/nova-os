@@ -261,6 +261,14 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
     assert_eq!(root, programs.kernel_root);
     // SAFETY: This is the BSP with interrupts masked and no live tasks.
     let mut serial = unsafe { Serial::init() };
+    // The deepest use of the BSP's kernel stack so far, on the serial line
+    // only (docs/adr/kernel-terminal-input.md).
+    writeln!(
+        serial,
+        "Kernel stack: peak {} of {STACK_SIZE} bytes",
+        crate::kernel_stack_peak()
+    )
+    .expect("serial console output failed");
     if let Some(failure) = desktop_failure {
         let description = failure.description();
         let restarts = &raw mut DESKTOP_RESTARTS;

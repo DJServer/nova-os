@@ -55,6 +55,7 @@ pub fn run() -> u64 {
         back: 0,
         focused: false,
         running: None,
+        to_program: Vec::new(),
     })
 }
 
@@ -67,6 +68,8 @@ struct Terminal<'a> {
     focused: bool,
     /// The program the Terminal runs, until it collects it.
     running: Option<u64>,
+    /// Typed lines its standard input has had no room for yet.
+    to_program: Vec<u8>,
 }
 
 impl Write for Terminal<'_> {
@@ -79,6 +82,7 @@ impl Write for Terminal<'_> {
 impl Terminal<'_> {
     fn submit(&mut self) {
         if self.running.is_some() {
+            self.send_line();
             return;
         }
         let mut command = [0; LINE_BYTES];
@@ -174,6 +178,41 @@ impl Terminal<'_> {
         }
     }
 
+    /// The prompt before the input line: none while a program runs, whose
+    /// standard input the line becomes.
+    fn prompt(&self) -> &'static [u8] {
+        if self.running.is_some() { b"" } else { PROMPT }
+    }
+
+    /// Echo the typed line and pass it, with a newline, to the running
+    /// program's standard input.
+    fn send_line(&mut self) {
+        let line = self.input.text();
+        self.transcript.write(line);
+        self.transcript.write(b"\n");
+        if self.to_program.try_reserve(line.len() + 1).is_ok() {
+            self.to_program.extend_from_slice(line);
+            self.to_program.push(b'\n');
+        }
+        self.input.clear();
+        self.back = 0;
+        self.feed();
+    }
+
+    /// Pass waiting typed bytes to the running program, as many as fit.
+    fn feed(&mut self) {
+        let Some(id) = self.running else {
+            self.to_program.clear();
+            return;
+        };
+        if self.to_program.is_empty() {
+            return;
+        }
+        if let Ok(count) = display::write_input(id, &self.to_program) {
+            self.to_program.drain(..count);
+        }
+    }
+
     /// Move the running program's output to the transcript, and collect it
     /// once it has ended. Return whether the transcript changed.
     #[inline(never)]
@@ -181,6 +220,7 @@ impl Terminal<'_> {
         let Some(id) = self.running else {
             return false;
         };
+        self.feed();
         let mut bytes = [0; OUTPUT_STEP];
         let count = display::read_output(id, &mut bytes).unwrap_or(0);
         if count != 0 {
@@ -193,6 +233,7 @@ impl Terminal<'_> {
             Err(status) => (status, 0),
         };
         self.running = None;
+        self.to_program.clear();
         match (outcome, detail) {
             (TASK_EXITED, _) => {}
             (TASK_FAILED, status) => {
@@ -259,14 +300,9 @@ impl Terminal<'_> {
         let (width, height) = self.extent.size();
         let columns = (width.saturating_sub(2 * PADDING) / CELL_WIDTH).clamp(1, COLUMNS);
         let rows = (height.saturating_sub(2 * PADDING) / CELL_HEIGHT).min(MAX_ROWS);
-        let caret = PROMPT.len() + self.input.caret();
-        let cells = (PROMPT.len() + self.input.text().len()).max(caret + 1);
-        // A running program's output takes the prompt's place.
-        let input_rows = if self.running.is_some() {
-            0
-        } else {
-            cells.div_ceil(columns).min(rows)
-        };
+        let caret = self.prompt().len() + self.input.caret();
+        let cells = (self.prompt().len() + self.input.text().len()).max(caret + 1);
+        let input_rows = cells.div_ceil(columns).min(rows);
         Grid {
             columns,
             output_rows: rows - input_rows,
@@ -310,7 +346,7 @@ impl Terminal<'_> {
         let column = widgets::text_column(x, PADDING).min(grid.columns - 1);
         let position = (grid.first_input_row + row) * grid.columns + column;
         self.input
-            .place_caret(position.saturating_sub(PROMPT.len()))
+            .place_caret(position.saturating_sub(self.prompt().len()))
     }
 }
 
@@ -324,19 +360,11 @@ struct Grid {
 
 impl Application for Terminal<'_> {
     fn event(&mut self, event: Event) -> bool {
-        if self.running.is_some() {
-            return match event {
-                Event::Key(ESCAPE) => {
-                    if let Some(id) = self.running {
-                        let _ = display::cancel(id);
-                    }
-                    false
-                }
-                Event::Navigation(NavigationKey::Up) => self.scroll(true),
-                Event::Navigation(NavigationKey::Down) => self.scroll(false),
-                Event::Focus(focused) => core::mem::replace(&mut self.focused, focused) != focused,
-                _ => false,
-            };
+        // Escape stops a running program; its other keys edit the line
+        // that goes to its standard input.
+        if let (Event::Key(ESCAPE), Some(id)) = (event, self.running) {
+            let _ = display::cancel(id);
+            return false;
         }
         let changed = match event {
             Event::Key(b'\r' | b'\n') => {
@@ -389,16 +417,17 @@ impl Application for Terminal<'_> {
             );
             widgets::label(canvas, bounds, TEXT, line.text());
         }
+        let prompt = self.prompt();
         let mut input = [b' '; PROMPT.len() + LINE_BYTES];
-        input[..PROMPT.len()].copy_from_slice(PROMPT);
-        let end = PROMPT.len() + self.input.text().len();
-        input[PROMPT.len()..end].copy_from_slice(self.input.text());
+        input[..prompt.len()].copy_from_slice(prompt);
+        let end = prompt.len() + self.input.text().len();
+        input[prompt.len()..end].copy_from_slice(self.input.text());
         for offset in 0..grid.input_rows {
             let y = PADDING + (output_rows + offset) * CELL_HEIGHT;
             let start = (grid.first_input_row + offset) * grid.columns;
             let stop = (start + grid.columns).min(end);
             if let Some(visible) = input.get(start..stop) {
-                let prompt = PROMPT.len().saturating_sub(start).min(visible.len());
+                let prompt = prompt.len().saturating_sub(start).min(visible.len());
                 canvas.text(PADDING, y, PROMPT_COLOR, &visible[..prompt]);
                 canvas.text(PADDING + prompt * CELL_WIDTH, y, TEXT, &visible[prompt..]);
             }

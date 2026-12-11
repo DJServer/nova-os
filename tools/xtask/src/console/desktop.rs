@@ -1812,10 +1812,10 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
 
     // Closing the Terminal cancels the program it runs.
     type_line(guest, "notes")?;
-    wait_for(guest, "Task spawn: id=7 executable=3 ")?;
+    wait_for(guest, "Task spawn: id=8 executable=3 ")?;
     click_at(guest, &mut cursor, center(model.control(2, Control::Close)))?;
     wait_for(guest, "Desktop: window 3 closed\r\n")?;
-    wait_for(guest, "Task cancel: id=7\n")?;
+    wait_for(guest, "Task cancel: id=8\n")?;
     wait_for(guest, "Desktop client collected: id=4")?;
     guest.keys(&["esc"])?;
     guest.prompt(9)?;
@@ -1844,7 +1844,7 @@ fn verify_terminal_programs(
     type_line(guest, "hello")?;
     wait_for(guest, "Task spawn: id=5 executable=1 ")?;
     wait_for(guest, "Task child: id=5 exited\n")?;
-    wait_for(guest, "Task output: id=5 bytes=37 waits=0\n")?;
+    wait_for(guest, "Task output: id=5 bytes=37 waits=0 input=0\n")?;
     settle(guest)?;
     let ran = disk.with_extension("desktop-terminal-program.ppm");
     capture(guest, &ran)?;
@@ -1858,8 +1858,8 @@ fn verify_terminal_programs(
     let trace = guest.trace()?;
     let waits = trace
         .rsplit_once(marker)
-        .and_then(|(_, rest)| rest.lines().next())
-        .and_then(|count| count.trim().parse::<u64>().ok())
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|count| count.parse::<u64>().ok())
         .ok_or("the flood's output waits are missing")?;
     if waits == 0 {
         return Err("the flood never waited for the Terminal to read its output".into());
@@ -1871,7 +1871,33 @@ fn verify_terminal_programs(
         return Err("a Terminal program's output reached the serial console".into());
     }
 
-    println!("Desktop Terminal: hello printed 37 bytes, the flood 7100 bytes with {waits} waits.");
+    // Typed lines go to the running program's standard input
+    // (docs/adr/kernel-terminal-input.md).
+    type_line(guest, "clear")?;
+    type_line(guest, "hello read")?;
+    wait_for(guest, "Task spawn: id=7 executable=1 ")?;
+    type_line(guest, "abc")?;
+    type_line(guest, "quit")?;
+    wait_for(guest, "Task output: id=7 bytes=13 waits=0 input=9\n")?;
+    settle(guest)?;
+    let read = disk.with_extension("desktop-terminal-input.ppm");
+    capture(guest, &read)?;
+    for (row, text) in [
+        b"nova> hello read".as_slice(),
+        b"abc",
+        b"got: abc",
+        b"quit",
+        b"bye",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        check_terminal_row(&read, origin, scale, row as i64, text)?;
+    }
+
+    println!(
+        "Desktop Terminal: hello printed 37 bytes, the flood 7100 bytes with {waits} waits, and a program read two typed lines."
+    );
     Ok(())
 }
 
@@ -3428,7 +3454,7 @@ fn test_session_terminal_programs(guest: &mut Guest, model: &mut Desktop) -> Res
     let hello = session_spawn(guest, "1")?;
     wait_for(
         guest,
-        &format!("Task output: id={hello} bytes=37 waits=0\n"),
+        &format!("Task output: id={hello} bytes=37 waits=0 input=0\n"),
     )?;
     let trace = guest.trace()?;
     let after = trace

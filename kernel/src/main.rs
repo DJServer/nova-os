@@ -28,7 +28,7 @@ use paging::{
     double_fault_stack, framebuffer_virtual,
 };
 
-const STACK_SIZE: usize = 64 * 1024;
+const STACK_SIZE: usize = 256 * 1024;
 const FRAME_PROBE: bool = cfg!(all(
     feature = "smoke",
     not(any(
@@ -46,17 +46,47 @@ const FRAME_PROBE: bool = cfg!(all(
     ))
 ));
 
-#[repr(align(16))]
-struct KernelStack {
-    _bytes: [u8; STACK_SIZE],
+/// The bottom of the BSP's kernel stack of `STACK_SIZE` bytes, which the
+/// linker script places above an unmapped guard page.
+fn kernel_stack_bottom() -> usize {
+    let stack = paging::kernel_stack();
+    assert_eq!(stack.end - stack.start, STACK_SIZE as u64);
+    stack.start as usize
 }
 
-static mut KERNEL_STACK: KernelStack = KernelStack {
-    _bytes: [0; STACK_SIZE],
-};
+/// The byte the boot code fills the unused kernel stack with, to measure
+/// its deepest use.
+const STACK_PAINT: u8 = 0xcd;
 
-fn kernel_stack_bottom() -> usize {
-    (&raw mut KERNEL_STACK).addr()
+/// Fill the BSP's kernel stack below the current frame with `STACK_PAINT`.
+///
+/// # Safety
+/// The caller runs on the BSP's kernel stack with interrupts masked, so
+/// nothing lives below its frame.
+unsafe fn paint_kernel_stack() {
+    let bottom = kernel_stack_bottom();
+    let here: usize;
+    // SAFETY: Reading RSP has no side effects.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) here, options(nomem, nostack)) };
+    let end = here - 512;
+    for address in bottom..end {
+        // SAFETY: The range lies in the mapped stack, below every live frame.
+        unsafe {
+            core::ptr::with_exposed_provenance_mut::<u8>(address).write_volatile(STACK_PAINT)
+        };
+    }
+}
+
+/// The most bytes of the BSP's kernel stack used since it was painted.
+pub fn kernel_stack_peak() -> usize {
+    let bottom = kernel_stack_bottom();
+    let untouched = (bottom..bottom + STACK_SIZE)
+        // SAFETY: The stack is mapped; a stale byte read is harmless.
+        .take_while(|&address| unsafe {
+            core::ptr::with_exposed_provenance::<u8>(address).read_volatile() == STACK_PAINT
+        })
+        .count();
+    STACK_SIZE - untouched
 }
 
 #[unsafe(link_section = ".data.nova_nx_probe")]
@@ -272,6 +302,8 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         emergency.start, emergency.end
     )
     .unwrap();
+    // SAFETY: The BSP runs on its kernel stack with interrupts masked.
+    unsafe { paint_kernel_stack() };
 
     // SAFETY: _start moved this initialized kernel-owned state into the mapped slot for this entry.
     let PrivateState {

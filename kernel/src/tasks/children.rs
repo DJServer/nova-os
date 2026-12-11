@@ -16,16 +16,17 @@ use nova_abi::{
         HEALTH_SERVICE_MODE, PACKAGE_INSTALL, PACKAGE_LIST, PACKAGE_REMOVE, PACKAGE_UPDATE,
         STACK_TOP, TASK_BAD_ARGUMENT, TASK_BUFFER_CREATE, TASK_BUFFER_DESTROY, TASK_BUFFER_GRANT,
         TASK_BUFFER_REVOKE, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CANCEL, TASK_CANCELLED,
-        TASK_CONSOLE_ERROR, TASK_DENIED, TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING,
-        TASK_FILE_NAME, TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME,
-        TASK_INVALID_OPERATION, TASK_NETWORK_TIMEOUT, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK,
-        TASK_PACKAGE, TASK_READ_CONSOLE, TASK_READ_FILE, TASK_READ_FILE_AT, TASK_READ_OUTPUT,
-        TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_SPAWN, TASK_SPAWN_ARGS, TASK_SPAWN_DISK,
-        TASK_SPAWN_DISPLAY, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE, TASK_SPAWN_REPOSITORY,
-        TASK_SPAWN_TCP, TASK_SPAWN_UDP, TASK_STORAGE, TASK_TCP_CLOSE, TASK_TCP_CLOSED,
-        TASK_TCP_EXCHANGE, TASK_TCP_FINISH, TASK_TCP_OPEN, TASK_TCP_READ, TASK_TCP_WRITE,
-        TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE, TASK_WRITE_FILE_AT, TCP_MAX_PAYLOAD,
-        UDP_MAX_PAYLOAD, UserRange, WORKER_SERVICE_MODE,
+        TASK_CLOSE_INPUT, TASK_CONSOLE_ERROR, TASK_DENIED, TASK_EXITED, TASK_FAILED, TASK_FAULTED,
+        TASK_FILE_MISSING, TASK_FILE_NAME, TASK_FILE_TOO_LONG, TASK_GRANT_IPC,
+        TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION, TASK_NETWORK_TIMEOUT, TASK_NO_MEMORY,
+        TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE, TASK_READ_CONSOLE, TASK_READ_FILE,
+        TASK_READ_FILE_AT, TASK_READ_OUTPUT, TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_SPAWN,
+        TASK_SPAWN_ARGS, TASK_SPAWN_DISK, TASK_SPAWN_DISPLAY, TASK_SPAWN_FILE_WRITER,
+        TASK_SPAWN_PACKAGE, TASK_SPAWN_REPOSITORY, TASK_SPAWN_TCP, TASK_SPAWN_UDP, TASK_STORAGE,
+        TASK_TCP_CLOSE, TASK_TCP_CLOSED, TASK_TCP_EXCHANGE, TASK_TCP_FINISH, TASK_TCP_OPEN,
+        TASK_TCP_READ, TASK_TCP_WRITE, TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE,
+        TASK_WRITE_FILE_AT, TASK_WRITE_INPUT, TCP_MAX_PAYLOAD, UDP_MAX_PAYLOAD, UserRange,
+        WORKER_SERVICE_MODE,
     },
 };
 use nova_hal::{Serial, x86};
@@ -51,6 +52,11 @@ const NESTED_CHILDREN: usize = 1;
 /// Output buffers for the programs of nested parents: one per window.
 const OUTPUTS: usize = nova_abi::desktop::WINDOWS;
 const OUTPUT_BYTES: usize = nova_abi::user::CHILD_OUTPUT_BYTES;
+const INPUT_BYTES: usize = nova_abi::user::CHILD_INPUT_BYTES;
+/// The internal result of a call that cannot finish yet: its output ring is
+/// full, or its input empty. The call executes again later; no task sees
+/// this status.
+pub(super) const RETRY: u64 = u64::MAX;
 const FIRST_CHILD_SLOT: usize = 1;
 const _: () = assert!(FIRST_CHILD_SLOT + CHILD_CAPACITY <= super::TASK_COUNT);
 /// Children of the domain supervisor, in paged slots above the fixed ones
@@ -117,46 +123,106 @@ pub(super) struct Children {
     outputs: [Output; OUTPUTS],
 }
 
-/// One child's captured console output, a ring in `OUTPUT`.
+/// The occupied part of a byte ring: `length` bytes from `start`, wrapping.
+#[derive(Clone, Copy)]
+struct Ring {
+    start: usize,
+    length: usize,
+}
+
+impl Ring {
+    const EMPTY: Self = Self {
+        start: 0,
+        length: 0,
+    };
+
+    /// Append `data`, which must fit in `bytes`.
+    fn push(&mut self, bytes: &mut [u8], data: &[u8]) {
+        assert!(bytes.len() - self.length >= data.len());
+        for &byte in data {
+            bytes[(self.start + self.length) % bytes.len()] = byte;
+            self.length += 1;
+        }
+    }
+
+    /// Copy the oldest bytes to `out` and return how many.
+    fn peek(&self, bytes: &[u8], out: &mut [u8]) -> usize {
+        let count = self.length.min(out.len());
+        for (offset, byte) in out[..count].iter_mut().enumerate() {
+            *byte = bytes[(self.start + offset) % bytes.len()];
+        }
+        count
+    }
+
+    /// Drop the `count` oldest bytes of a ring of `capacity` bytes.
+    fn consume(&mut self, count: usize, capacity: usize) {
+        assert!(count <= self.length);
+        self.start = (self.start + count) % capacity;
+        self.length -= count;
+    }
+}
+
+/// One child's standard streams: its captured console output, read by its
+/// parent, and its standard input, written by its parent. The bytes are in
+/// `STREAMS`.
 #[derive(Clone, Copy)]
 struct Output {
     child: Option<usize>,
-    start: usize,
-    length: usize,
+    output: Ring,
     /// Bytes the child wrote, and the writes that waited for room.
     total: u64,
     waits: u64,
+    input: Ring,
+    /// The parent ended the input.
+    input_closed: bool,
+    /// Bytes the child read.
+    input_total: u64,
 }
 
 impl Output {
     const FREE: Self = Self {
         child: None,
-        start: 0,
-        length: 0,
+        output: Ring::EMPTY,
         total: 0,
         waits: 0,
+        input: Ring::EMPTY,
+        input_closed: false,
+        input_total: 0,
     };
 }
 
-/// The bytes of the output rings, one per entry of `Children::outputs`.
-struct OutputBytes(core::cell::UnsafeCell<[[u8; OUTPUT_BYTES]; OUTPUTS]>);
+/// The bytes of one child's streams.
+struct StreamBytes {
+    output: [u8; OUTPUT_BYTES],
+    input: [u8; INPUT_BYTES],
+}
+
+/// The stream bytes, one entry per entry of `Children::outputs`.
+struct Streams(core::cell::UnsafeCell<[StreamBytes; OUTPUTS]>);
 
 // SAFETY: Only `with_output` reaches the bytes, under the kernel lock that
 // holds the runtime, so one CPU uses them at a time.
-unsafe impl Sync for OutputBytes {}
+unsafe impl Sync for Streams {}
 
-static OUTPUT: OutputBytes = OutputBytes(core::cell::UnsafeCell::new([[0; OUTPUT_BYTES]; OUTPUTS]));
+static STREAMS: Streams = Streams(core::cell::UnsafeCell::new(
+    [const {
+        StreamBytes {
+            output: [0; OUTPUT_BYTES],
+            input: [0; INPUT_BYTES],
+        }
+    }; OUTPUTS],
+));
 
-/// Run `operation` on output ring `index` and its bytes. The runtime's
+/// Run `operation` on the streams `index` and their bytes. The runtime's
 /// exclusive borrow shows that the caller holds the kernel lock.
 fn with_output<T>(
     runtime: &mut super::Runtime,
     index: usize,
-    operation: impl FnOnce(&mut Output, &mut [u8; OUTPUT_BYTES]) -> T,
+    operation: impl FnOnce(&mut Output, &mut StreamBytes) -> T,
 ) -> T {
     // SAFETY: The caller holds the kernel lock, as the runtime's exclusive
     // borrow shows, and no other reference to the bytes outlives a call.
-    let bytes = unsafe { &mut (*OUTPUT.0.get())[index] };
+    let bytes = unsafe { &mut (*STREAMS.0.get())[index] };
     operation(&mut runtime.children.outputs[index], bytes)
 }
 
@@ -175,16 +241,13 @@ fn output_of(runtime: &super::Runtime, slot: usize) -> Option<usize> {
 pub(super) fn capture_output(slot: usize, bytes: &[u8]) -> Option<bool> {
     with_runtime_mut(|runtime| {
         let index = output_of(runtime, slot)?;
-        Some(with_output(runtime, index, |output, ring| {
-            if OUTPUT_BYTES - output.length < bytes.len() {
+        Some(with_output(runtime, index, |output, streams| {
+            if OUTPUT_BYTES - output.output.length < bytes.len() {
                 output.waits += 1;
                 return false;
             }
             output.total += bytes.len() as u64;
-            for &byte in bytes {
-                ring[(output.start + output.length) % OUTPUT_BYTES] = byte;
-                output.length += 1;
-            }
+            output.output.push(&mut streams.output, bytes);
             true
         }))
     })
@@ -192,6 +255,8 @@ pub(super) fn capture_output(slot: usize, bytes: &[u8]) -> Option<bool> {
 
 /// Copy the captured output of the caller's child `id` to the caller's
 /// memory, oldest first, and drop what was copied.
+// Keeps its buffer out of the caller's stack frame.
+#[inline(never)]
 fn read_output(
     caller: usize,
     caller_root: u64,
@@ -208,12 +273,8 @@ fn read_output(
         let Some(index) = output_of(runtime, slot) else {
             return Ok(0);
         };
-        Ok(with_output(runtime, index, |output, ring| {
-            let count = output.length.min(capacity);
-            for (offset, byte) in bytes[..count].iter_mut().enumerate() {
-                *byte = ring[(output.start + offset) % OUTPUT_BYTES];
-            }
-            count
+        Ok(with_output(runtime, index, |output, streams| {
+            output.output.peek(&streams.output, &mut bytes[..capacity])
         }))
     })?;
     if count == 0 {
@@ -229,8 +290,7 @@ fn read_output(
         if let Some(index) = slot_of(runtime, caller, id).and_then(|slot| output_of(runtime, slot))
         {
             with_output(runtime, index, |output, _| {
-                output.start = (output.start + count) % OUTPUT_BYTES;
-                output.length -= count;
+                output.output.consume(count, OUTPUT_BYTES);
             });
         }
     });
@@ -239,7 +299,107 @@ fn read_output(
 
 /// Whether child `slot` has captured output its parent has not read.
 fn output_pending(runtime: &super::Runtime, slot: usize) -> bool {
-    output_of(runtime, slot).is_some_and(|index| runtime.children.outputs[index].length != 0)
+    output_of(runtime, slot).is_some_and(|index| runtime.children.outputs[index].output.length != 0)
+}
+
+/// Copy up to `length` bytes from the caller's memory to the standard input
+/// of its child `id`, and return how many fit.
+// Keeps its buffer out of the caller's stack frame.
+#[inline(never)]
+fn write_input(
+    caller: usize,
+    caller_root: u64,
+    id: u64,
+    length: u64,
+    address: u64,
+) -> Result<u64, u64> {
+    let length = usize::try_from(length)
+        .unwrap_or(usize::MAX)
+        .min(INPUT_BYTES);
+    let room = with_runtime(|runtime| {
+        let slot = slot_of(runtime, caller, id).ok_or(TASK_NOT_FOUND)?;
+        let index = output_of(runtime, slot).ok_or(TASK_NOT_FOUND)?;
+        let streams = &runtime.children.outputs[index];
+        if streams.input_closed {
+            return Err(TASK_INVALID_OPERATION);
+        }
+        Ok(INPUT_BYTES - streams.input.length)
+    })?;
+    let count = length.min(room);
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut bytes = [0; INPUT_BYTES];
+    let range = UserRange::new(address, count).ok_or(TASK_BAD_ARGUMENT)?;
+    with_user_memory(caller, caller_root, |memory| {
+        memory.read(range, &mut bytes[..count])
+    })?;
+    // Only the caller fills its child's input, so the room is still there.
+    with_runtime_mut(|runtime| {
+        let index = slot_of(runtime, caller, id)
+            .and_then(|slot| output_of(runtime, slot))
+            .expect("the child keeps its streams until collected");
+        with_output(runtime, index, |output, streams| {
+            output.input.push(&mut streams.input, &bytes[..count]);
+        });
+    });
+    Ok(count as u64)
+}
+
+/// End the standard input of the caller's child `id`.
+fn close_input(caller: usize, id: u64) -> Result<u64, u64> {
+    with_runtime_mut(|runtime| {
+        let slot = slot_of(runtime, caller, id).ok_or(TASK_NOT_FOUND)?;
+        let index = output_of(runtime, slot).ok_or(TASK_NOT_FOUND)?;
+        runtime.children.outputs[index].input_closed = true;
+        Ok(0)
+    })
+}
+
+/// Move up to `capacity` bytes of task `index`'s standard input to its
+/// memory at `address`. Return `RETRY` while the input is empty and open,
+/// and zero at its end.
+// Keeps its buffer out of the caller's stack frame.
+#[inline(never)]
+pub(super) fn read_input(
+    index: usize,
+    caller_root: u64,
+    address: u64,
+    capacity: u64,
+) -> Result<u64, u64> {
+    let capacity = usize::try_from(capacity)
+        .unwrap_or(usize::MAX)
+        .min(INPUT_BYTES);
+    if capacity == 0 {
+        return Err(TASK_BAD_ARGUMENT);
+    }
+    let mut bytes = [0; INPUT_BYTES];
+    let count = with_runtime_mut(|runtime| {
+        let streams = output_of(runtime, index).ok_or(TASK_DENIED)?;
+        with_output(runtime, streams, |output, streams| {
+            match output.input.peek(&streams.input, &mut bytes[..capacity]) {
+                0 if output.input_closed => Ok(0),
+                0 => Err(RETRY),
+                count => Ok(count),
+            }
+        })
+    })?;
+    if count == 0 {
+        return Ok(0);
+    }
+    let range = UserRange::new(address, count).ok_or(TASK_BAD_ARGUMENT)?;
+    with_user_memory(index, caller_root, |memory| {
+        memory.write(range, &bytes[..count])
+    })?;
+    // Only this task drains its input, so these bytes are still its oldest.
+    with_runtime_mut(|runtime| {
+        let streams = output_of(runtime, index).expect("a live task keeps its streams");
+        with_output(runtime, streams, |output, _| {
+            output.input.consume(count, INPUT_BYTES);
+            output.input_total += count as u64;
+        });
+    });
+    Ok(count as u64)
 }
 
 struct OwnedStream {
@@ -336,6 +496,8 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64, caller: 
             | TASK_WAIT_DETAIL
             | TASK_FILE_NAME
             | TASK_READ_OUTPUT
+            | TASK_WRITE_INPUT
+            | TASK_CLOSE_INPUT
             | TASK_CANCEL
     );
     if caller != PARENT_SLOT && !nested_call {
@@ -414,6 +576,8 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64, caller: 
         TASK_FILE_NAME => file_name(caller, selection, argument),
         TASK_STORAGE => storage(selection, argument),
         TASK_READ_OUTPUT => read_output(caller, caller_root, selection, context.value(), argument),
+        TASK_WRITE_INPUT => write_input(caller, caller_root, selection, argument, context.value()),
+        TASK_CLOSE_INPUT => close_input(caller, selection),
         TASK_CANCEL => cancel_child(&mut serial, caller, caller_root, selection),
         TASK_WAIT | TASK_WAIT_DETAIL => match wait(&mut serial, caller, context, selection) {
             Ok(Wait::Ready(completion)) => {
@@ -1714,7 +1878,7 @@ fn wait(
                 runtime.tasks.task_mut(slot).child = State::Empty;
                 output = output_of(runtime, slot).map(|index| {
                     let output = &runtime.children.outputs[index];
-                    (output.total, output.waits)
+                    (output.total, output.waits, output.input_total)
                 });
                 Ok(Wait::Ready(completion))
             }
@@ -1745,8 +1909,12 @@ fn wait(
     } else {
         collect_slot(slot);
         writeln!(serial, "Task wait: id={id} collected").unwrap();
-        if let Some((bytes, waits)) = output {
-            writeln!(serial, "Task output: id={id} bytes={bytes} waits={waits}").unwrap();
+        if let Some((bytes, waits, input)) = output {
+            writeln!(
+                serial,
+                "Task output: id={id} bytes={bytes} waits={waits} input={input}"
+            )
+            .unwrap();
         }
     }
     Ok(result)

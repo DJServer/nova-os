@@ -729,7 +729,8 @@ fn start_client(
     };
     let id = match spawn {
         Ok(id) => id,
-        Err(_) => {
+        Err(status) => {
+            let _ = writeln!(Console, "Desktop: client spawn status {status}");
             display::destroy_buffer(address).map_err(|_| "buffer cleanup failed")?;
             return Err("spawn failed");
         }

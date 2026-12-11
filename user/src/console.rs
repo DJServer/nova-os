@@ -87,6 +87,36 @@ fn write_bytes(bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Move up to `bytes.len()` bytes of this task's standard input into
+/// `bytes`, waiting until there are some, and return the count; zero means
+/// the input has ended. Only a program the desktop Terminal runs has a
+/// standard input: the line its user typed, ending in a newline. See
+/// docs/adr/kernel-terminal-input.md.
+pub fn read(bytes: &mut [u8]) -> Result<usize, Error> {
+    let status: u64;
+    let count: u64;
+    // SAFETY: Task control takes the operation in RAX and the destination and
+    // capacity in RDI and RSI. The kernel writes at most the capacity there,
+    // returns the status in RAX and the count in RDX, and preserves the
+    // other registers.
+    unsafe {
+        asm!(
+            "int {vector}",
+            vector = const TASK_CONTROL_VECTOR,
+            inlateout("rax") nova_abi::user::TASK_READ_INPUT => status,
+            in("rdi") bytes.as_mut_ptr().addr() as u64,
+            in("rsi") bytes.len() as u64,
+            lateout("rdx") count,
+            options(nostack, preserves_flags),
+        );
+    }
+    match status {
+        TASK_OK => Ok(count as usize),
+        nova_abi::user::TASK_DENIED => Err(Error::Denied),
+        status => Err(Error::Unknown(status)),
+    }
+}
+
 pub struct Console;
 
 impl fmt::Write for Console {

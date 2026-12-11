@@ -294,6 +294,22 @@ pub fn read_output(id: u64, bytes: &mut [u8]) -> Result<usize, u64> {
     Ok(count as usize)
 }
 
+/// Add `bytes` to the standard input of child `id`, and return how many fit.
+pub fn write_input(id: u64, bytes: &[u8]) -> Result<usize, u64> {
+    let count = reply(control(
+        user::TASK_WRITE_INPUT,
+        id,
+        bytes.len() as u64,
+        bytes.as_ptr().addr() as u64,
+    ))?;
+    Ok(count as usize)
+}
+
+/// End the standard input of child `id`.
+pub fn close_input(id: u64) -> Result<(), u64> {
+    reply(control(user::TASK_CLOSE_INPUT, id, 0, 0)).map(|_| ())
+}
+
 /// Cancel live child `id` and the programs it runs.
 pub fn cancel(id: u64) -> Result<(), u64> {
     reply(control(user::TASK_CANCEL, id, 0, 0)).map(|_| ())

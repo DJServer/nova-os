@@ -275,6 +275,8 @@ fn desktop_probe(args: nova_user::process::Args<'_>) -> u64 {
         user::TASK_SPAWN_PACKAGE,
         user::TASK_WAIT_DETAIL,
         user::TASK_READ_OUTPUT,
+        user::TASK_WRITE_INPUT,
+        user::TASK_CLOSE_INPUT,
         user::TASK_CANCEL,
         user::TASK_FILE_NAME,
         user::TASK_READ_CONSOLE,
@@ -284,6 +286,33 @@ fn desktop_probe(args: nova_user::process::Args<'_>) -> u64 {
         return 96;
     }
     match args.arguments() {
+        // Answer each line of standard input until `quit` or its end.
+        ["read"] => {
+            let mut line = [0_u8; 64];
+            let mut length = 0;
+            let mut byte = [0_u8; 1];
+            loop {
+                match console::read(&mut byte) {
+                    Ok(0) => return u64::from(console::write("end of input\n").is_err()),
+                    Ok(_) if byte[0] == b'\n' => {
+                        let text = core::str::from_utf8(&line[..length]).unwrap_or("?");
+                        if text == "quit" {
+                            return u64::from(console::write("bye\n").is_err());
+                        }
+                        if writeln!(Console, "got: {text}").is_err() {
+                            return 95;
+                        }
+                        length = 0;
+                    }
+                    Ok(_) if length < line.len() => {
+                        line[length] = byte[0];
+                        length += 1;
+                    }
+                    Ok(_) => {}
+                    Err(_) => return 94,
+                }
+            }
+        }
         ["flood"] => {
             const PATTERN: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWX";
             for number in 0..FLOOD_LINES {

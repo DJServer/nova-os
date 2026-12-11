@@ -1135,7 +1135,7 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
             return;
         }
         Some(false) => {
-            wait_for_output(context, index);
+            retry_later(context, index);
             return;
         }
         None => {}
@@ -1144,21 +1144,15 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
     context.set_status(if result.is_ok() { OK } else { CONSOLE_IO_ERROR });
 }
 
-/// The internal result of a console write whose captured output has no
-/// room: the write waits. No call returns it to a task.
-#[cfg(feature = "serial-console")]
-const OUTPUT_FULL: u64 = u64::MAX;
-
 /// The length of `int imm8`, the instruction of every system call.
 #[cfg(feature = "serial-console")]
 const INT_IMM8_LENGTH: u64 = 2;
 
-/// Let task `index` wait until its parent reads its captured output: its
-/// console write executes again when it runs next, and the BSP runs
-/// another task meanwhile. The parent, which reads the output, stays
-/// runnable.
+/// Let task `index` wait until its parent reads its captured output or
+/// fills its input: its call executes again when it runs next, and the BSP
+/// runs another task meanwhile. The parent stays runnable.
 #[cfg(feature = "serial-console")]
-fn wait_for_output(context: &mut x86::UserContext, index: usize) {
+fn retry_later(context: &mut x86::UserContext, index: usize) {
     context.set_instruction_pointer(context.instruction_pointer() - INT_IMM8_LENGTH);
     let next = with_runtime_mut(|runtime| {
         let next = runtime.take_next()?;
@@ -1197,7 +1191,7 @@ fn console_write(index: usize, root: u64, address: u64, length: u64) -> Result<u
     // (docs/adr/kernel-session-parents.md).
     match children::capture_output(index, bytes) {
         Some(true) => return Ok(length as u64),
-        Some(false) => return Err(OUTPUT_FULL),
+        Some(false) => return Err(children::RETRY),
         None => {}
     }
     // The gate keeps interrupts masked until it returns, so no kernel
@@ -1309,8 +1303,19 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
         nova_abi::user::TASK_CONSOLE_WRITE => {
             let (address, length) = context.arguments();
             match console_write(index, root, address, length) {
-                Err(OUTPUT_FULL) => {
-                    wait_for_output(context, index);
+                Err(children::RETRY) => {
+                    retry_later(context, index);
+                    return;
+                }
+                result => Some(result),
+            }
+        }
+        #[cfg(feature = "serial-console")]
+        nova_abi::user::TASK_READ_INPUT => {
+            let (address, capacity) = context.arguments();
+            match children::read_input(index, root, address, capacity) {
+                Err(children::RETRY) => {
+                    retry_later(context, index);
                     return;
                 }
                 result => Some(result),

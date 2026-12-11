@@ -270,6 +270,23 @@ pub const TASK_READ_OUTPUT: u64 = 82;
 pub const TASK_CANCEL: u64 = 83;
 /// Captured console output a child may hold before its writes wait.
 pub const CHILD_OUTPUT_BYTES: usize = 4096;
+/// Copy up to RSI bytes from the caller's memory at RDX to the standard
+/// input of the caller's child with identity RDI, and return how many fit,
+/// which may be zero. Only a child whose output is captured has a standard
+/// input, of `CHILD_INPUT_BYTES`; for another, the call returns
+/// TASK_NOT_FOUND, and after TASK_CLOSE_INPUT it returns
+/// TASK_INVALID_OPERATION. See docs/adr/kernel-terminal-input.md.
+pub const TASK_WRITE_INPUT: u64 = 84;
+/// End the standard input of the caller's child with identity RDI: once
+/// its program has read what is left, its reads return zero bytes.
+pub const TASK_CLOSE_INPUT: u64 = 85;
+/// Move up to RSI bytes of this task's standard input to its memory at RDI
+/// and return the count. The call waits while the input is empty and open,
+/// and returns zero at its end. A task without a standard input gets
+/// TASK_DENIED. See docs/adr/kernel-terminal-input.md.
+pub const TASK_READ_INPUT: u64 = 86;
+/// Standard input a child may hold before its parent's writes return less.
+pub const CHILD_INPUT_BYTES: usize = 1024;
 /// Device requests, for TASK_DOMAIN_IO: calls that reached the device.
 pub const IO_REQUESTS: u64 = 0;
 /// Sectors of 512 bytes moved by the device, for TASK_DOMAIN_IO.
