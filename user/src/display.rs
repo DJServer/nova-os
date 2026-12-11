@@ -259,6 +259,56 @@ pub fn package_scope_is_read_only() -> bool {
     results == [user::TASK_DENIED; 3]
 }
 
+/// Start installed package `name` with these argument bytes, as a child of
+/// the Terminal, and return its task identifier.
+pub fn spawn_installed(name: &str, arguments: &str) -> Result<u64, u64> {
+    let mut packet = [0; nova_abi::ramfs::MAX_NAME + nova_abi::args::MAX_ARGUMENT_BYTES];
+    let (name, arguments) = (name.as_bytes(), arguments.as_bytes());
+    if name.is_empty() || name.len() > nova_abi::ramfs::MAX_NAME {
+        return Err(user::TASK_INVALID_FILE_NAME);
+    }
+    if arguments.len() > nova_abi::args::MAX_ARGUMENT_BYTES {
+        return Err(user::TASK_BAD_ARGUMENT);
+    }
+    packet[..name.len()].copy_from_slice(name);
+    packet[name.len()..name.len() + arguments.len()].copy_from_slice(arguments);
+    let result = reply(control(
+        user::TASK_SPAWN_PACKAGE,
+        packet.as_ptr().addr() as u64,
+        name.len() as u64,
+        arguments.len() as u64,
+    ));
+    core::hint::black_box(packet);
+    result
+}
+
+/// Move the captured console output of child `id` into `bytes`, oldest
+/// first, and return the count.
+pub fn read_output(id: u64, bytes: &mut [u8]) -> Result<usize, u64> {
+    let count = reply(control(
+        user::TASK_READ_OUTPUT,
+        id,
+        bytes.len() as u64,
+        bytes.as_mut_ptr().addr() as u64,
+    ))?;
+    Ok(count as usize)
+}
+
+/// Cancel live child `id` and the programs it runs.
+pub fn cancel(id: u64) -> Result<(), u64> {
+    reply(control(user::TASK_CANCEL, id, 0, 0)).map(|_| ())
+}
+
+/// Collect child `id` if it has ended and its output is read: its outcome,
+/// such as `TASK_EXITED`, and its exit status or fault vector.
+pub fn poll_child(id: u64) -> Result<Option<(u64, u64)>, u64> {
+    match control(user::TASK_WAIT_DETAIL, id, 0, 0) {
+        (TASK_OK, outcome, detail) => Ok(Some((outcome, detail))),
+        (user::TASK_BUSY, _, _) => Ok(None),
+        (status, _, _) => Err(status),
+    }
+}
+
 /// Check and collect an exited desktop child without blocking the compositor.
 pub fn poll_client(id: u64) -> Result<Option<u64>, u64> {
     match reply(control(user::TASK_WAIT_DETAIL, id, 0, 0)) {

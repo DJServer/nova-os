@@ -1128,8 +1128,47 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
         context.set_status(CONSOLE_INVALID_BYTE);
         return;
     }
+    #[cfg(feature = "serial-console")]
+    match children::capture_output(index, &[byte as u8]) {
+        Some(true) => {
+            context.set_status(OK);
+            return;
+        }
+        Some(false) => {
+            wait_for_output(context, index);
+            return;
+        }
+        None => {}
+    }
     let result = emit_console_byte(byte as u8);
     context.set_status(if result.is_ok() { OK } else { CONSOLE_IO_ERROR });
+}
+
+/// The internal result of a console write whose captured output has no
+/// room: the write waits. No call returns it to a task.
+#[cfg(feature = "serial-console")]
+const OUTPUT_FULL: u64 = u64::MAX;
+
+/// The length of `int imm8`, the instruction of every system call.
+#[cfg(feature = "serial-console")]
+const INT_IMM8_LENGTH: u64 = 2;
+
+/// Let task `index` wait until its parent reads its captured output: its
+/// console write executes again when it runs next, and the BSP runs
+/// another task meanwhile. The parent, which reads the output, stays
+/// runnable.
+#[cfg(feature = "serial-console")]
+fn wait_for_output(context: &mut x86::UserContext, index: usize) {
+    context.set_instruction_pointer(context.instruction_pointer() - INT_IMM8_LENGTH);
+    let next = with_runtime_mut(|runtime| {
+        let next = runtime.take_next()?;
+        runtime.tasks.set_runnable(index, *context);
+        Some(next)
+    });
+    // With no other task ready, the write runs again at once.
+    if let Some((_, root, next)) = next {
+        switch_user_frame(context, root, next);
+    }
 }
 
 /// Print `length` bytes from the caller's memory at `address` as one piece.
@@ -1153,6 +1192,13 @@ fn console_write(index: usize, root: u64, address: u64, length: u64) -> Result<u
         .any(|&byte| nova_abi::user::console_byte(u64::from(byte)).is_none())
     {
         return Err(nova_abi::user::TASK_CONSOLE_INVALID_BYTE);
+    }
+    // A program of a nested parent writes to its parent's buffer
+    // (docs/adr/kernel-session-parents.md).
+    match children::capture_output(index, bytes) {
+        Some(true) => return Ok(length as u64),
+        Some(false) => return Err(OUTPUT_FULL),
+        None => {}
     }
     // The gate keeps interrupts masked until it returns, so no kernel
     // report or other task's write on this CPU can enter between these
@@ -1262,7 +1308,13 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
         #[cfg(feature = "serial-console")]
         nova_abi::user::TASK_CONSOLE_WRITE => {
             let (address, length) = context.arguments();
-            Some(console_write(index, root, address, length))
+            match console_write(index, root, address, length) {
+                Err(OUTPUT_FULL) => {
+                    wait_for_output(context, index);
+                    return;
+                }
+                result => Some(result),
+            }
         }
         #[cfg(feature = "serial-console")]
         nova_abi::user::TASK_LIST_FILES => Some(children::list_files(
@@ -1370,15 +1422,14 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
             context.set_auxiliary_value(detail);
             return;
         }
-        // Only a program's first task holds this authority, and the child
-        // calls act for it (docs/adr/kernel-task-authority.md).
+        // A program's first task and the desktop's Terminal hold this
+        // authority (docs/adr/kernel-session-parents.md).
         if with_runtime(|runtime| {
             runtime
                 .authority(index)
                 .contains(authority::Authority::CHILDREN)
         }) {
-            assert_eq!(index, children::PARENT_SLOT);
-            children::control(context, root);
+            children::control(context, root, index);
             return;
         }
     }
@@ -2065,6 +2116,8 @@ pub fn terminal_trap(
     #[cfg(feature = "serial-console")]
     if managed_child {
         children::finish_channel(serial, index, clean);
+        // A Terminal that ends cancels the program it runs.
+        children::orphan(serial, index);
     }
     reclaim(serial, index);
     if program.uses_services() && !is_client(index) {

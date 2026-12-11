@@ -73,7 +73,8 @@ fn main() {
                 | "nova-notes"
                 | "nova-domains"
                 | "nova-bss"
-        ) || (bin == "nova-app" && cfg!(feature = "shell-app-fault-probe"))
+        ) || (bin == "nova-app"
+            && (cfg!(feature = "shell-app-fault-probe") || cfg!(feature = "desktop-fault-probe")))
         {
             "link-general.ld"
         } else {

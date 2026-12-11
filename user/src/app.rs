@@ -20,6 +20,11 @@ core::arch::global_asm!(
     .if {fault}
         jmp .Lextended
     .endif
+    .if {flood}
+        mov rdi, rsp
+        call nova_desktop_probe
+        ud2
+    .endif
         cmp byte ptr [rip + .Linitialized], 0x5a
         jne .Lfailed
         mov eax, {read_console}
@@ -234,6 +239,7 @@ core::arch::global_asm!(
     .endif
     "#,
     fault = const cfg!(feature = "shell-app-fault-probe") as u8,
+    flood = const cfg!(feature = "desktop-fault-probe") as u8,
     control = const user::TASK_CONTROL_VECTOR,
     read_console = const user::TASK_READ_CONSOLE,
     file_name = const user::TASK_FILE_NAME,
@@ -247,6 +253,73 @@ core::arch::global_asm!(
     heap_max = const user::HEAP_REGION_PAGES,
     bad_argument = const user::TASK_BAD_ARGUMENT,
 );
+
+/// The desktop probe image's hello: `flood` prints more output than a
+/// Terminal's buffer holds, so its writes wait for the Terminal to read
+/// them (docs/adr/kernel-session-parents.md).
+#[cfg(feature = "desktop-fault-probe")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nova_desktop_probe(stack: u64, argv: u64) -> ! {
+    // SAFETY: The entry stub forwards the original stack pointer and RSI.
+    unsafe { nova_user::process::start(stack, argv, desktop_probe) }
+}
+
+#[cfg(feature = "desktop-fault-probe")]
+fn desktop_probe(args: nova_user::process::Args<'_>) -> u64 {
+    use core::fmt::Write;
+    use nova_user::console::{self, Console};
+
+    // What the Terminal runs may not spawn, nor make a parent's calls.
+    let parent_calls = [
+        user::TASK_SPAWN_ARGS,
+        user::TASK_SPAWN_PACKAGE,
+        user::TASK_WAIT_DETAIL,
+        user::TASK_READ_OUTPUT,
+        user::TASK_CANCEL,
+        user::TASK_FILE_NAME,
+        user::TASK_READ_CONSOLE,
+        user::TASK_STORAGE,
+    ];
+    if !parent_calls.into_iter().all(denied) {
+        return 96;
+    }
+    match args.arguments() {
+        ["flood"] => {
+            const PATTERN: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWX";
+            for number in 0..FLOOD_LINES {
+                if writeln!(Console, "Line {number:03}: {PATTERN}").is_err() {
+                    return 95;
+                }
+            }
+            0
+        }
+        _ => u64::from(console::write("Hello from a RAM filesystem program!\n").is_err()),
+    }
+}
+
+/// Whether the kernel refuses task-control call `operation` of this task.
+#[cfg(feature = "desktop-fault-probe")]
+fn denied(operation: u64) -> bool {
+    let status: u64;
+    // SAFETY: Task control takes the operation in RAX and plain arguments in
+    // RDI, RSI and RDX, which it may overwrite with its reply.
+    unsafe {
+        core::arch::asm!(
+            "int {vector}",
+            vector = const user::TASK_CONTROL_VECTOR,
+            inlateout("rax") operation => status,
+            inlateout("rdi") 1_u64 => _,
+            inlateout("rsi") 0_u64 => _,
+            inlateout("rdx") 0_u64 => _,
+            options(nostack),
+        );
+    }
+    status == user::TASK_DENIED
+}
+
+/// Lines of 71 bytes that `hello flood` prints.
+#[cfg(feature = "desktop-fault-probe")]
+const FLOOD_LINES: usize = 100;
 
 #[cfg(feature = "shell-app-fault-probe")]
 #[unsafe(no_mangle)]

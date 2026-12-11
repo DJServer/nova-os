@@ -59,6 +59,12 @@ pub trait Application {
     fn resize(&mut self, _extent: Extent) {}
     /// Draw the whole picture.
     fn paint(&self, canvas: &mut SurfaceCanvas<'_>);
+    /// Do background work between batches of events, such as reading the
+    /// output of a program the application runs. Return whether the
+    /// picture changed.
+    fn idle(&mut self) -> bool {
+        false
+    }
 }
 
 /// Wait for the server's grant of the surface and check it.
@@ -127,6 +133,7 @@ fn run_loop<A: Application>(application: &mut A, on_close: Option<fn(&mut A)>) -
         // Take initial focus before the first frame, and keep draining the
         // event ring even while the server has a presentation in flight.
         dirty |= take_events(&surface, application, &mut layout);
+        dirty |= application.idle();
         if let Some(on_close) = on_close
             && surface.close_requested()
         {

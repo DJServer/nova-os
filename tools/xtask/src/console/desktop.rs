@@ -1808,15 +1808,70 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
             "the key sent to Notes while Terminal was minimized",
         )],
     )?;
+    verify_terminal_programs(guest, disk, origin, scale)?;
 
+    // Closing the Terminal cancels the program it runs.
+    type_line(guest, "notes")?;
+    wait_for(guest, "Task spawn: id=7 executable=3 ")?;
     click_at(guest, &mut cursor, center(model.control(2, Control::Close)))?;
     wait_for(guest, "Desktop: window 3 closed\r\n")?;
+    wait_for(guest, "Task cancel: id=7\n")?;
     wait_for(guest, "Desktop client collected: id=4")?;
     guest.keys(&["esc"])?;
     guest.prompt(9)?;
     println!(
         "Desktop Terminal: pointer and keyboard editing, mounted VFS output and window lifetime verified."
     );
+    println!(
+        "Desktop Terminal: programs run as its children with captured output, a full buffer holds the writer, and closing the window cancels the program."
+    );
+    Ok(())
+}
+
+/// Run programs in the Terminal (docs/adr/kernel-session-parents.md): their
+/// console output reaches its window and not the serial console, a program
+/// that writes more than the buffer holds waits for the Terminal. The probe
+/// image's hello also checks that it cannot spawn or make a parent's calls.
+/// Escape closes this probe desktop, so the session scenario stops a program
+/// with it.
+fn verify_terminal_programs(
+    guest: &mut Guest,
+    disk: &Path,
+    origin: (i64, i64),
+    scale: i64,
+) -> Result<()> {
+    type_line(guest, "clear")?;
+    type_line(guest, "hello")?;
+    wait_for(guest, "Task spawn: id=5 executable=1 ")?;
+    wait_for(guest, "Task child: id=5 exited\n")?;
+    wait_for(guest, "Task output: id=5 bytes=37 waits=0\n")?;
+    settle(guest)?;
+    let ran = disk.with_extension("desktop-terminal-program.ppm");
+    capture(guest, &ran)?;
+    check_terminal_row(&ran, origin, scale, 0, b"nova> hello")?;
+    check_terminal_row(&ran, origin, scale, 1, b"Hello from a RAM")?;
+
+    type_line(guest, "hello flood")?;
+    wait_for(guest, "Task spawn: id=6 executable=1 ")?;
+    let marker = "Task output: id=6 bytes=7100 waits=";
+    wait_for(guest, marker)?;
+    let trace = guest.trace()?;
+    let waits = trace
+        .rsplit_once(marker)
+        .and_then(|(_, rest)| rest.lines().next())
+        .and_then(|count| count.trim().parse::<u64>().ok())
+        .ok_or("the flood's output waits are missing")?;
+    if waits == 0 {
+        return Err("the flood never waited for the Terminal to read its output".into());
+    }
+    let since = trace
+        .rsplit_once("Task spawn: id=5 ")
+        .map_or("", |(_, rest)| rest);
+    if since.contains("Hello from a RAM") || since.contains("Line 099: ") {
+        return Err("a Terminal program's output reached the serial console".into());
+    }
+
+    println!("Desktop Terminal: hello printed 37 bytes, the flood 7100 bytes with {waits} waits.");
     Ok(())
 }
 
@@ -3108,6 +3163,7 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
         return Err("the SDK window did not exercise its expected close path".into());
     }
     test_session_files_escape(&mut guest, disk, &mut model, scale)?;
+    test_session_terminal_programs(&mut guest, &mut model)?;
     guest.keys(&["f10", "end", "ret"])?;
     wait_for(&mut guest, "Desktop: exit to console\r\n")?;
     guest.prompt(3)?;
@@ -3330,6 +3386,66 @@ fn test_session_files_escape(
     capture(guest, &folder)?;
     check_gui_text(&folder, path, scale, b"/data/system ", ACCENT, CONSOLE)?;
     println!("Desktop session: Escape returns Files from a preview to its folder.");
+    Ok(())
+}
+
+/// The session's Terminal runs the ordinary hello, which prints byte by
+/// byte, shows its output instead of the console, and stops a program on
+/// Escape (docs/adr/kernel-session-parents.md).
+fn test_session_terminal_programs(guest: &mut Guest, model: &mut Desktop) -> Result<()> {
+    guest.keys(&["f10", "down", "ret"])?;
+    for key in [
+        Key::Navigation(NavigationKey::Menu),
+        Key::Navigation(NavigationKey::Down),
+        Key::Byte(b'\r'),
+    ] {
+        model.launcher_key(key);
+    }
+    if model.window(2).application() != App::Terminal {
+        return Err("the model did not open Terminal in window 3".into());
+    }
+    wait_after(
+        guest,
+        "Desktop: window 3 opened\r\n",
+        1,
+        "Desktop: window 3 frame ",
+    )?;
+    let session_spawn = |guest: &mut Guest, executable: &str| -> Result<String> {
+        let marker = format!(" executable={executable} ");
+        wait_for(guest, &marker)?;
+        guest
+            .trace()?
+            .rsplit_once("Desktop: window 3 opened")
+            .ok_or("missing Terminal window")?
+            .1
+            .lines()
+            .filter_map(|line| line.strip_prefix("Task spawn: id=")?.split_once(&marker))
+            .map(|(id, _)| id.to_owned())
+            .next_back()
+            .ok_or_else(|| format!("no spawn of executable {executable}").into())
+    };
+    type_line(guest, "hello")?;
+    let hello = session_spawn(guest, "1")?;
+    wait_for(
+        guest,
+        &format!("Task output: id={hello} bytes=37 waits=0\n"),
+    )?;
+    let trace = guest.trace()?;
+    let after = trace
+        .rsplit_once(&format!("Task spawn: id={hello} "))
+        .map_or("", |(_, rest)| rest);
+    if after.contains("Hello from a RAM") {
+        return Err("the Terminal's hello printed to the serial console".into());
+    }
+    type_line(guest, "notes")?;
+    let notes = session_spawn(guest, "3")?;
+    guest.keys(&["esc"])?;
+    wait_for(guest, &format!("Task cancel: id={notes}\n"))?;
+    wait_for(guest, &format!("Task wait: id={notes} collected\n"))?;
+    if guest.trace()?.contains("Desktop closed") {
+        return Err("Escape closed the session instead of stopping the program".into());
+    }
+    println!("Desktop session: the Terminal ran hello in its window and Escape stopped a program.");
     Ok(())
 }
 

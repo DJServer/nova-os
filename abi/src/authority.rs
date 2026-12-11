@@ -37,7 +37,8 @@ impl Authority {
     pub const REPOSITORY: Self = Self(1 << 10);
     /// Open the whole VFS, as the shell and its children do.
     pub const VFS: Self = Self(1 << 11);
-    /// The desktop Terminal's read and traversal access to `/data`.
+    /// The desktop Terminal's read and traversal access to `/data`, which
+    /// the programs it runs inherit.
     pub const VFS_TERMINAL: Self = Self(1 << 12);
     /// Desktop Files' metadata and write access to `/data`.
     pub const VFS_FILES: Self = Self(1 << 13);
@@ -50,8 +51,13 @@ impl Authority {
     pub const CHILD_IPC: Self = Self(1 << 16);
 
     /// What every child inherits from its parent's authority.
-    pub const INHERITED: Self =
-        Self::all(&[Self::VFS, Self::BUFFERS, Self::DOMAINS, Self::CHILD_IPC]);
+    pub const INHERITED: Self = Self::all(&[
+        Self::VFS,
+        Self::VFS_TERMINAL,
+        Self::BUFFERS,
+        Self::DOMAINS,
+        Self::CHILD_IPC,
+    ]);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -77,9 +83,13 @@ impl Authority {
 
     /// The authority of a child that a parent of authority `self` spawns
     /// with `grant`, or None if the parent cannot grant it. A child never
-    /// holds a parent's own calls: spawning, the shell's and the desktop
-    /// server's.
+    /// holds the shell's or the desktop server's own calls. Only the
+    /// desktop's Terminal may spawn, so it can run programs, and what it
+    /// runs may not spawn (docs/adr/kernel-session-parents.md).
     pub const fn child(self, grant: Grant) -> Option<Self> {
+        if !self.contains(Self::CHILDREN) {
+            return None;
+        }
         let shell = self.contains(Self::SHELL);
         let desktop = self.contains(Self::DESKTOP);
         let granted = match grant {
@@ -89,7 +99,9 @@ impl Authority {
             Grant::Tcp if shell => Self::TCP,
             Grant::Repository if shell => Self::TCP.union(Self::REPOSITORY),
             Grant::Display if shell => Self::DISPLAY,
-            Grant::DesktopTerminal if desktop => Self::VFS_TERMINAL,
+            Grant::DesktopTerminal if desktop => {
+                Self::all(&[Self::VFS_TERMINAL, Self::CHILDREN, Self::CATALOG])
+            }
             Grant::DesktopFiles if desktop => Self::VFS_FILES,
             _ => return None,
         };

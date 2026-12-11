@@ -15,16 +15,17 @@ use nova_abi::{
         BUFFER_WORKER_MODE, EXECUTABLE_HEALTH, EXECUTABLE_HELLO, EXECUTABLE_WORKER,
         HEALTH_SERVICE_MODE, PACKAGE_INSTALL, PACKAGE_LIST, PACKAGE_REMOVE, PACKAGE_UPDATE,
         STACK_TOP, TASK_BAD_ARGUMENT, TASK_BUFFER_CREATE, TASK_BUFFER_DESTROY, TASK_BUFFER_GRANT,
-        TASK_BUFFER_REVOKE, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CANCELLED, TASK_CONSOLE_ERROR,
-        TASK_DENIED, TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING, TASK_FILE_NAME,
-        TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME, TASK_INVALID_OPERATION,
-        TASK_NETWORK_TIMEOUT, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_PACKAGE,
-        TASK_READ_CONSOLE, TASK_READ_FILE, TASK_READ_FILE_AT, TASK_REMOVE_FILE, TASK_RENAME_FILE,
-        TASK_SPAWN, TASK_SPAWN_ARGS, TASK_SPAWN_DISK, TASK_SPAWN_DISPLAY, TASK_SPAWN_FILE_WRITER,
-        TASK_SPAWN_PACKAGE, TASK_SPAWN_REPOSITORY, TASK_SPAWN_TCP, TASK_SPAWN_UDP, TASK_STORAGE,
-        TASK_TCP_CLOSE, TASK_TCP_CLOSED, TASK_TCP_EXCHANGE, TASK_TCP_FINISH, TASK_TCP_OPEN,
-        TASK_TCP_READ, TASK_TCP_WRITE, TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE,
-        TASK_WRITE_FILE_AT, TCP_MAX_PAYLOAD, UDP_MAX_PAYLOAD, UserRange, WORKER_SERVICE_MODE,
+        TASK_BUFFER_REVOKE, TASK_BUFFER_TOO_SMALL, TASK_BUSY, TASK_CANCEL, TASK_CANCELLED,
+        TASK_CONSOLE_ERROR, TASK_DENIED, TASK_EXITED, TASK_FAILED, TASK_FAULTED, TASK_FILE_MISSING,
+        TASK_FILE_NAME, TASK_FILE_TOO_LONG, TASK_GRANT_IPC, TASK_INVALID_FILE_NAME,
+        TASK_INVALID_OPERATION, TASK_NETWORK_TIMEOUT, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK,
+        TASK_PACKAGE, TASK_READ_CONSOLE, TASK_READ_FILE, TASK_READ_FILE_AT, TASK_READ_OUTPUT,
+        TASK_REMOVE_FILE, TASK_RENAME_FILE, TASK_SPAWN, TASK_SPAWN_ARGS, TASK_SPAWN_DISK,
+        TASK_SPAWN_DISPLAY, TASK_SPAWN_FILE_WRITER, TASK_SPAWN_PACKAGE, TASK_SPAWN_REPOSITORY,
+        TASK_SPAWN_TCP, TASK_SPAWN_UDP, TASK_STORAGE, TASK_TCP_CLOSE, TASK_TCP_CLOSED,
+        TASK_TCP_EXCHANGE, TASK_TCP_FINISH, TASK_TCP_OPEN, TASK_TCP_READ, TASK_TCP_WRITE,
+        TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE, TASK_WRITE_FILE_AT, TCP_MAX_PAYLOAD,
+        UDP_MAX_PAYLOAD, UserRange, WORKER_SERVICE_MODE,
     },
 };
 use nova_hal::{Serial, x86};
@@ -44,6 +45,12 @@ const CHILD_CAPACITY: usize = 2;
 /// The desktop server's clients, one per window, in paged slots
 /// (docs/adr/kernel-task-pool.md).
 const DESKTOP_CHILDREN: usize = nova_abi::desktop::WINDOWS;
+/// Programs that one child running as a parent, the desktop's Terminal,
+/// runs at a time (docs/adr/kernel-session-parents.md).
+const NESTED_CHILDREN: usize = 1;
+/// Output buffers for the programs of nested parents: one per window.
+const OUTPUTS: usize = nova_abi::desktop::WINDOWS;
+const OUTPUT_BYTES: usize = nova_abi::user::CHILD_OUTPUT_BYTES;
 const FIRST_CHILD_SLOT: usize = 1;
 const _: () = assert!(FIRST_CHILD_SLOT + CHILD_CAPACITY <= super::TASK_COUNT);
 /// Children of the domain supervisor, in paged slots above the fixed ones
@@ -60,7 +67,8 @@ fn uses_paged_children(program: Program) -> bool {
 /// Maximum children whose records and task quota a program may use.
 pub(super) fn capacity(program: Program) -> usize {
     match program {
-        Program::Desktop => DESKTOP_CHILDREN,
+        // Each window's client may run one program of its own.
+        Program::Desktop => DESKTOP_CHILDREN + OUTPUTS * NESTED_CHILDREN,
         _ if program.supervises_domains() => PAGED_CHILDREN,
         _ if program.manages_children() => CHILD_CAPACITY,
         _ => 0,
@@ -86,6 +94,11 @@ fn child_slots(runtime: &super::Runtime) -> impl Iterator<Item = usize> + '_ {
         .filter(move |&slot| is_child_slot(program, slot))
 }
 
+/// The child records of task `parent`.
+fn children_of(runtime: &super::Runtime, parent: usize) -> impl Iterator<Item = usize> + '_ {
+    child_slots(runtime).filter(move |&slot| runtime.tasks.task(slot).parent == Some(parent))
+}
+
 /// The child state of slot `slot`, or none for a slot without a record.
 fn child_state(runtime: &super::Runtime, slot: usize) -> Option<&State> {
     runtime.tasks.get(slot).map(|task| &task.child)
@@ -99,6 +112,134 @@ pub(super) struct Children {
     stream: Option<OwnedStream>,
     staging: repository::Staging,
     next_stream: u64,
+    /// Captured console output of nested parents' children; the bytes are
+    /// in `OUTPUT`.
+    outputs: [Output; OUTPUTS],
+}
+
+/// One child's captured console output, a ring in `OUTPUT`.
+#[derive(Clone, Copy)]
+struct Output {
+    child: Option<usize>,
+    start: usize,
+    length: usize,
+    /// Bytes the child wrote, and the writes that waited for room.
+    total: u64,
+    waits: u64,
+}
+
+impl Output {
+    const FREE: Self = Self {
+        child: None,
+        start: 0,
+        length: 0,
+        total: 0,
+        waits: 0,
+    };
+}
+
+/// The bytes of the output rings, one per entry of `Children::outputs`.
+struct OutputBytes(core::cell::UnsafeCell<[[u8; OUTPUT_BYTES]; OUTPUTS]>);
+
+// SAFETY: Only `with_output` reaches the bytes, under the kernel lock that
+// holds the runtime, so one CPU uses them at a time.
+unsafe impl Sync for OutputBytes {}
+
+static OUTPUT: OutputBytes = OutputBytes(core::cell::UnsafeCell::new([[0; OUTPUT_BYTES]; OUTPUTS]));
+
+/// Run `operation` on output ring `index` and its bytes. The runtime's
+/// exclusive borrow shows that the caller holds the kernel lock.
+fn with_output<T>(
+    runtime: &mut super::Runtime,
+    index: usize,
+    operation: impl FnOnce(&mut Output, &mut [u8; OUTPUT_BYTES]) -> T,
+) -> T {
+    // SAFETY: The caller holds the kernel lock, as the runtime's exclusive
+    // borrow shows, and no other reference to the bytes outlives a call.
+    let bytes = unsafe { &mut (*OUTPUT.0.get())[index] };
+    operation(&mut runtime.children.outputs[index], bytes)
+}
+
+/// The output ring of child `slot`, if its console output is captured.
+fn output_of(runtime: &super::Runtime, slot: usize) -> Option<usize> {
+    runtime
+        .children
+        .outputs
+        .iter()
+        .position(|output| output.child == Some(slot))
+}
+
+/// Add console output `bytes` of task `slot` to its parent's buffer.
+/// Return None if its output is not captured, or whether the buffer had
+/// room for the whole piece; if not, nothing was added and the write waits.
+pub(super) fn capture_output(slot: usize, bytes: &[u8]) -> Option<bool> {
+    with_runtime_mut(|runtime| {
+        let index = output_of(runtime, slot)?;
+        Some(with_output(runtime, index, |output, ring| {
+            if OUTPUT_BYTES - output.length < bytes.len() {
+                output.waits += 1;
+                return false;
+            }
+            output.total += bytes.len() as u64;
+            for &byte in bytes {
+                ring[(output.start + output.length) % OUTPUT_BYTES] = byte;
+                output.length += 1;
+            }
+            true
+        }))
+    })
+}
+
+/// Copy the captured output of the caller's child `id` to the caller's
+/// memory, oldest first, and drop what was copied.
+fn read_output(
+    caller: usize,
+    caller_root: u64,
+    id: u64,
+    address: u64,
+    capacity: u64,
+) -> Result<u64, u64> {
+    let capacity = usize::try_from(capacity)
+        .unwrap_or(usize::MAX)
+        .min(OUTPUT_BYTES);
+    let mut bytes = [0; OUTPUT_BYTES];
+    let count = with_runtime_mut(|runtime| -> Result<usize, u64> {
+        let slot = slot_of(runtime, caller, id).ok_or(TASK_NOT_FOUND)?;
+        let Some(index) = output_of(runtime, slot) else {
+            return Ok(0);
+        };
+        Ok(with_output(runtime, index, |output, ring| {
+            let count = output.length.min(capacity);
+            for (offset, byte) in bytes[..count].iter_mut().enumerate() {
+                *byte = ring[(output.start + offset) % OUTPUT_BYTES];
+            }
+            count
+        }))
+    })?;
+    if count == 0 {
+        return Ok(0);
+    }
+    let range = UserRange::new(address, count).ok_or(TASK_BAD_ARGUMENT)?;
+    with_user_memory(caller, caller_root, |memory| {
+        memory.write(range, &bytes[..count])
+    })?;
+    // Only the caller drains its child's ring, so these bytes are still
+    // its oldest.
+    with_runtime_mut(|runtime| {
+        if let Some(index) = slot_of(runtime, caller, id).and_then(|slot| output_of(runtime, slot))
+        {
+            with_output(runtime, index, |output, _| {
+                output.start = (output.start + count) % OUTPUT_BYTES;
+                output.length -= count;
+            });
+        }
+    });
+    Ok(count as u64)
+}
+
+/// Whether child `slot` has captured output its parent has not read.
+fn output_pending(runtime: &super::Runtime, slot: usize) -> bool {
+    output_of(runtime, slot).is_some_and(|index| runtime.children.outputs[index].length != 0)
 }
 
 struct OwnedStream {
@@ -172,18 +313,39 @@ impl Children {
             stream: None,
             staging: repository::Staging::new(),
             next_stream: 1,
+            outputs: [Output::FREE; OUTPUTS],
         }
     }
 }
 
-pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
+/// Serve a task-control call of task `caller`, which holds the
+/// `CHILDREN` authority. A program's first task makes every call its role
+/// allows; a child that is itself a parent, the desktop's Terminal, only
+/// runs, reads, cancels and collects its own programs
+/// (docs/adr/kernel-session-parents.md).
+pub(super) fn control(context: &mut x86::UserContext, caller_root: u64, caller: usize) {
     // SAFETY: The sole CPU is in a user interrupt gate with interrupts masked.
     let mut serial = unsafe { Serial::use_initialized() };
     let (selection, argument) = context.arguments();
     let operation = context.operation();
+    let nested_call = matches!(
+        operation,
+        TASK_SPAWN_ARGS
+            | TASK_SPAWN_PACKAGE
+            | TASK_WAIT
+            | TASK_WAIT_DETAIL
+            | TASK_FILE_NAME
+            | TASK_READ_OUTPUT
+            | TASK_CANCEL
+    );
+    if caller != PARENT_SLOT && !nested_call {
+        set_reply(context, TASK_DENIED, 0);
+        return;
+    }
     let reply = match operation {
         TASK_SPAWN => spawn(
             &mut serial,
+            caller,
             caller_root,
             selection,
             SpawnPayload::Legacy(argument),
@@ -195,6 +357,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
         | TASK_SPAWN_REPOSITORY
         | TASK_SPAWN_DISPLAY => spawn(
             &mut serial,
+            caller,
             caller_root,
             selection,
             SpawnPayload::Arguments {
@@ -213,6 +376,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
         nova_abi::user::TASK_DESKTOP_SPAWN_TERMINAL | nova_abi::user::TASK_DESKTOP_SPAWN_FILES => {
             spawn(
                 &mut serial,
+                caller,
                 caller_root,
                 0,
                 SpawnPayload::Arguments {
@@ -228,6 +392,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
         }
         TASK_SPAWN_DISK | TASK_SPAWN_PACKAGE => spawn(
             &mut serial,
+            caller,
             caller_root,
             0,
             SpawnPayload::Disk {
@@ -246,9 +411,11 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
             close_desktop_client(&mut serial, caller_root, selection)
         }
         TASK_READ_CONSOLE => read_console(&mut serial),
-        TASK_FILE_NAME => file_name(selection, argument),
+        TASK_FILE_NAME => file_name(caller, selection, argument),
         TASK_STORAGE => storage(selection, argument),
-        TASK_WAIT | TASK_WAIT_DETAIL => match wait(&mut serial, context, selection) {
+        TASK_READ_OUTPUT => read_output(caller, caller_root, selection, context.value(), argument),
+        TASK_CANCEL => cancel_child(&mut serial, caller, caller_root, selection),
+        TASK_WAIT | TASK_WAIT_DETAIL => match wait(&mut serial, caller, context, selection) {
             Ok(Wait::Ready(completion)) => {
                 completion.reply(context, context.operation() == TASK_WAIT_DETAIL);
                 return;
@@ -278,7 +445,7 @@ fn close_desktop_client(serial: &mut Serial, caller_root: u64, id: u64) -> Resul
         if !runtime.authority(PARENT_SLOT).contains(Authority::DESKTOP) {
             return Err(TASK_DENIED);
         }
-        let slot = slot_of(runtime, id).ok_or(TASK_NOT_FOUND)?;
+        let slot = slot_of(runtime, PARENT_SLOT, id).ok_or(TASK_NOT_FOUND)?;
         let live = matches!(
             runtime.tasks.task(slot).child,
             State::Pending { .. } | State::Running { .. }
@@ -759,10 +926,11 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
     result
 }
 
-fn file_name(index: u64, offset: u64) -> Result<u64, u64> {
+fn file_name(caller: usize, index: u64, offset: u64) -> Result<u64, u64> {
     with_runtime(|runtime| {
-        // The desktop server looks up its window applications by name.
-        if !runtime.authority(PARENT_SLOT).contains(Authority::CATALOG) {
+        // The desktop server looks up its window applications by name, and
+        // its Terminal the programs it runs.
+        if !runtime.authority(caller).contains(Authority::CATALOG) {
             return Err(TASK_DENIED);
         }
         let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
@@ -806,11 +974,15 @@ impl SpawnPayload {
 
 fn spawn(
     serial: &mut Serial,
+    caller: usize,
     caller_root: u64,
     executable: u64,
     payload: SpawnPayload,
 ) -> Result<u64, u64> {
-    let (id, slot, mode, file, authority) = with_runtime(|runtime| {
+    // A parent other than the program's first task runs programs whose
+    // console output it reads (docs/adr/kernel-session-parents.md).
+    let nested = caller != PARENT_SLOT;
+    let (id, slot, mode, file, authority, output) = with_runtime(|runtime| {
         let arguments = matches!(
             payload,
             SpawnPayload::Arguments {
@@ -828,6 +1000,17 @@ fn spawn(
             }
         ) && runtime.display_owner == Some(PARENT_SLOT);
         let allowed = match runtime.program {
+            // The Terminal runs catalog programs and installed packages.
+            Program::Desktop if nested => {
+                arguments
+                    || matches!(
+                        payload,
+                        SpawnPayload::Disk {
+                            installed: true,
+                            ..
+                        }
+                    )
+            }
             Program::Shell => !desktop_mode,
             Program::Desktop => arguments || desktop_package || (desktop_mode && executable == 0),
             // The domain supervisor starts tenants from its own image.
@@ -844,10 +1027,29 @@ fn spawn(
         }
         // The parent grants only what its own authority lets it delegate.
         let authority = runtime
-            .authority(PARENT_SLOT)
+            .authority(caller)
             .child(payload.access())
             .ok_or(TASK_DENIED)?;
         let (limit, mode, file) = match (runtime.program, executable) {
+            (Program::Desktop, _) if nested && matches!(payload, SpawnPayload::Disk { .. }) => {
+                (NESTED_CHILDREN, None, None)
+            }
+            // Neither the shell, catalog entry 0, nor the desktop image.
+            (Program::Desktop, index) if nested => {
+                let fs = runtime
+                    .programs
+                    .ramfs
+                    .expect("desktop has a RAM filesystem");
+                let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
+                if index == 0 || fs.desktop_index() == Some(index) {
+                    return Err(TASK_DENIED);
+                }
+                let template = fs.executable(index)?;
+                let name = fs
+                    .executable_name(index)
+                    .expect("validated catalog executable");
+                (NESTED_CHILDREN, None, Some((template, name)))
+            }
             (Program::Launcher, EXECUTABLE_HELLO) if runtime.programs.hello.is_some() => {
                 (1, None, None)
             }
@@ -916,9 +1118,12 @@ fn spawn(
             return Err(TASK_BUSY);
         }
         let slot = if uses_paged_children(runtime.program) {
-            // The desktop's clients count against its window limit until
-            // it collects them; domain quotas bound the supervisor's.
-            if !runtime.program.supervises_domains() && child_slots(runtime).count() >= limit {
+            // The desktop's clients count against its window limit, and a
+            // Terminal's program against its own, until the parent collects
+            // them; domain quotas bound the supervisor's.
+            if !runtime.program.supervises_domains()
+                && children_of(runtime, caller).count() >= limit
+            {
                 return Err(TASK_BUSY);
             }
             runtime.tasks.free_paged().ok_or(TASK_BUSY)?
@@ -927,7 +1132,18 @@ fn spawn(
                 .find(|&slot| matches!(child_state(runtime, slot), Some(State::Empty)))
                 .ok_or(TASK_BUSY)?
         };
-        Ok((id, slot, mode, file, authority))
+        // A nested parent's program writes its output to a free ring.
+        let output = if nested {
+            let free = runtime
+                .children
+                .outputs
+                .iter()
+                .position(|output| output.child.is_none());
+            Some(free.ok_or(TASK_BUSY)?)
+        } else {
+            None
+        };
+        Ok((id, slot, mode, file, authority, output))
     })?;
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| -> Result<(usize, Option<Grant>), u64> {
@@ -955,7 +1171,7 @@ fn spawn(
                 let packet = &mut packet[..length];
                 runtime
                     .tasks
-                    .space_mut(PARENT_SLOT)
+                    .space_mut(caller)
                     .expect("disk launch caller must be live")
                     .read_user(&mut programs.window, range, packet)?;
                 let (name, arguments) = packet.split_at(name_length);
@@ -1002,7 +1218,7 @@ fn spawn(
                     let bytes = line.get_mut(..length).ok_or(TASK_BAD_ARGUMENT)?;
                     runtime
                         .tasks
-                        .space_mut(PARENT_SLOT)
+                        .space_mut(caller)
                         .expect("argument caller must be live")
                         .read_argument_line(&mut programs.window, address, bytes)?;
                     bytes
@@ -1037,7 +1253,7 @@ fn spawn(
             programs,
             &mut runtime.tasks,
             slot,
-            PARENT_SLOT,
+            caller,
             owned as u64,
         ) {
             Ok(extra) => extra,
@@ -1069,6 +1285,7 @@ fn spawn(
         // so desktop clients stay on the BSP.
         record.pinned = runtime.program == Program::Desktop;
         record.authority = authority;
+        record.parent = Some(caller);
         record.child = if pending {
             State::Pending { id, context }
         } else {
@@ -1078,6 +1295,12 @@ fn spawn(
             runtime.tasks.set_runnable(slot, context);
         }
         runtime.children.next_id += 1;
+        if let Some(index) = output {
+            runtime.children.outputs[index] = Output {
+                child: Some(slot),
+                ..Output::FREE
+            };
+        }
         runtime.expected_returned_frames += owned + extra - reused;
         let old_grant = take_grant(&mut runtime.children, slot);
         Ok((reused, old_grant))
@@ -1112,6 +1335,7 @@ pub(super) fn spawn_arguments(
 ) -> Result<u64, u64> {
     spawn(
         serial,
+        PARENT_SLOT,
         caller_root,
         0,
         SpawnPayload::Arguments {
@@ -1122,6 +1346,48 @@ pub(super) fn spawn_arguments(
     )
 }
 
+/// Cancel the caller's live child `id` with the programs it runs. A wait
+/// collects it as cancelled.
+fn cancel_child(serial: &mut Serial, caller: usize, caller_root: u64, id: u64) -> Result<u64, u64> {
+    let slot = with_runtime(|runtime| {
+        let slot = slot_of(runtime, caller, id).ok_or(TASK_NOT_FOUND)?;
+        match runtime.tasks.task(slot).child {
+            State::Pending { .. } | State::Running { .. } => Ok(slot),
+            _ => Err(TASK_NOT_FOUND),
+        }
+    })?;
+    cancel(serial, slot);
+    switch_tracked_root(caller_root);
+    Ok(0)
+}
+
+/// Cancel the live children of task `parent`, which retires, and drop the
+/// records of all of them: no task is left to collect them.
+pub(super) fn orphan(serial: &mut Serial, parent: usize) {
+    loop {
+        let Some((slot, live)) = with_runtime(|runtime| {
+            children_of(runtime, parent).next().map(|slot| {
+                let live = matches!(
+                    runtime.tasks.task(slot).child,
+                    State::Pending { .. } | State::Running { .. }
+                );
+                (slot, live)
+            })
+        }) else {
+            return;
+        };
+        if live {
+            cancel(serial, slot);
+        }
+        with_runtime_mut(|runtime| {
+            let record = runtime.tasks.task_mut(slot);
+            record.child = State::Empty;
+            record.parent = None;
+        });
+        collect_slot(slot);
+    }
+}
+
 /// Cancel the child in task slot `slot` with its domain. A waiting parent
 /// collects it as cancelled. The caller restores its own root afterwards.
 pub(super) fn cancel(serial: &mut Serial, slot: usize) {
@@ -1129,6 +1395,8 @@ pub(super) fn cancel(serial: &mut Serial, slot: usize) {
         slot, PARENT_SLOT,
         "the program's first task is never cancelled"
     );
+    // The programs a cancelled Terminal runs go first.
+    orphan(serial, slot);
     let (id, grant, stream) = with_runtime_mut(|runtime| {
         let id = match runtime.tasks.task(slot).child {
             State::Pending { id, .. } | State::Running { id, .. } => id,
@@ -1184,6 +1452,9 @@ fn collect(runtime: &mut super::Runtime, slot: usize) {
     if record.space.is_some() || !matches!(record.child, State::Empty) {
         return;
     }
+    if let Some(index) = output_of(runtime, slot) {
+        runtime.children.outputs[index] = Output::FREE;
+    }
     if runtime.tasks.is_paged(slot) {
         runtime
             .domains
@@ -1216,9 +1487,9 @@ pub(super) fn live_slot(runtime: &super::Runtime, id: u64) -> Option<usize> {
     })
 }
 
-/// The slot of the child with identity `id`, live or finished.
-fn slot_of(runtime: &super::Runtime, id: u64) -> Option<usize> {
-    child_slots(runtime).find(|&slot| runtime.tasks.task(slot).child.id() == Some(id))
+/// The slot of task `parent`'s child with identity `id`, live or finished.
+fn slot_of(runtime: &super::Runtime, parent: usize, id: u64) -> Option<usize> {
+    children_of(runtime, parent).find(|&slot| runtime.tasks.task(slot).child.id() == Some(id))
 }
 
 fn grant_ipc(serial: &mut Serial, id: u64) -> Result<u64, u64> {
@@ -1226,7 +1497,7 @@ fn grant_ipc(serial: &mut Serial, id: u64) -> Result<u64, u64> {
         if runtime.program != Program::Init {
             return Err(TASK_DENIED);
         }
-        let slot = slot_of(runtime, id).ok_or(TASK_NOT_FOUND)?;
+        let slot = slot_of(runtime, PARENT_SLOT, id).ok_or(TASK_NOT_FOUND)?;
         let child = slot - FIRST_CHILD_SLOT;
         if runtime.children.grants[child].is_some() {
             return Err(TASK_BUSY);
@@ -1417,23 +1688,37 @@ enum Wait {
     Other,
 }
 
-fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait, u64> {
+fn wait(
+    serial: &mut Serial,
+    caller: usize,
+    context: &x86::UserContext,
+    id: u64,
+) -> Result<Wait, u64> {
     let detailed = context.operation() == TASK_WAIT_DETAIL;
+    let mut output = None;
     let (result, slot) = with_runtime_mut(|runtime| -> Result<(Wait, usize), u64> {
-        let authority = runtime.authority(PARENT_SLOT);
-        // The desktop server polls its clients; only the shell blocks on a
-        // detailed wait.
-        let desktop_poll = detailed && authority.contains(Authority::DESKTOP);
-        if detailed && !authority.contains(Authority::SHELL) && !desktop_poll {
+        let authority = runtime.authority(caller);
+        // The desktop server polls its clients, and a nested parent its
+        // programs; only the shell blocks on a detailed wait.
+        let nested = caller != PARENT_SLOT;
+        let poll = nested || (detailed && authority.contains(Authority::DESKTOP));
+        if detailed && !authority.contains(Authority::SHELL) && !poll {
             return Err(TASK_DENIED);
         }
-        let slot = slot_of(runtime, id).ok_or(TASK_NOT_FOUND)?;
+        let slot = slot_of(runtime, caller, id).ok_or(TASK_NOT_FOUND)?;
         let wait = match runtime.tasks.task(slot).child {
+            // The parent reads all of a program's output before it collects
+            // the program.
+            State::Finished { .. } if output_pending(runtime, slot) => Err(TASK_BUSY),
             State::Finished { completion, .. } => {
                 runtime.tasks.task_mut(slot).child = State::Empty;
+                output = output_of(runtime, slot).map(|index| {
+                    let output = &runtime.children.outputs[index];
+                    (output.total, output.waits)
+                });
                 Ok(Wait::Ready(completion))
             }
-            State::Running { .. } if desktop_poll => Err(TASK_BUSY),
+            State::Running { .. } if poll => Err(TASK_BUSY),
             State::Running { .. } => {
                 assert!(
                     runtime.children.waiter.is_none() && !runtime.tasks.is_runnable(PARENT_SLOT)
@@ -1460,6 +1745,9 @@ fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait
     } else {
         collect_slot(slot);
         writeln!(serial, "Task wait: id={id} collected").unwrap();
+        if let Some((bytes, waits)) = output {
+            writeln!(serial, "Task output: id={id} bytes={bytes} waits={waits}").unwrap();
+        }
     }
     Ok(result)
 }
@@ -1473,6 +1761,7 @@ pub(super) fn complete(_serial: &mut Serial, slot: usize, completion: Completion
 pub(super) fn cancel_all(serial: &mut Serial) {
     let stream = with_runtime_mut(|runtime| {
         runtime.children.staging = repository::Staging::new();
+        runtime.children.outputs = [Output::FREE; OUTPUTS];
         runtime.children.stream.take()
     });
     if let Some(stream) = stream {

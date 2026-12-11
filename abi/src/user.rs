@@ -186,7 +186,9 @@ pub const TASK_DESKTOP_CLOSE_CLIENT: u64 = 66;
 /// See ADR 0114.
 pub const TASK_MAILBOX_WAIT: u64 = 67;
 /// Start the desktop image in Terminal mode with read-only VFS access.
-/// Only the Desktop parent may issue this operation.
+/// Only the Desktop parent may issue this operation. The Terminal may run
+/// programs of the RAM catalog and installed packages as its own children,
+/// one at a time (docs/adr/kernel-session-parents.md).
 pub const TASK_DESKTOP_SPAWN_TERMINAL: u64 = 68;
 /// Return the CPU time, in nanoseconds, of the domain in capability slot RDI
 /// and every domain below it, with the domain's own time in the auxiliary
@@ -254,6 +256,20 @@ pub const TASK_DOMAIN_IO: u64 = 80;
 /// domain in capability slot RDI bits 7–0 used in all, with its busiest
 /// period in the auxiliary value. Needs the read right. See ADR 0130.
 pub const TASK_DOMAIN_IO_USAGE: u64 = 81;
+/// Copy up to RSI bytes of the captured console output of the caller's
+/// child with identity RDI to the caller's memory at RDX, oldest first, and
+/// return the count. A child of a task that is itself a child, such as a
+/// program the desktop Terminal runs, writes its console output to a buffer
+/// of `CHILD_OUTPUT_BYTES` instead of the console, and waits while it is
+/// full. The output stays readable after the child ends, until the parent
+/// collects it. See docs/adr/kernel-session-parents.md.
+pub const TASK_READ_OUTPUT: u64 = 82;
+/// Cancel the caller's live child with identity RDI, and its own children
+/// with it. The child stays to be collected by a wait, which returns
+/// TASK_CANCELLED. See docs/adr/kernel-session-parents.md.
+pub const TASK_CANCEL: u64 = 83;
+/// Captured console output a child may hold before its writes wait.
+pub const CHILD_OUTPUT_BYTES: usize = 4096;
 /// Device requests, for TASK_DOMAIN_IO: calls that reached the device.
 pub const IO_REQUESTS: u64 = 0;
 /// Sectors of 512 bytes moved by the device, for TASK_DOMAIN_IO.

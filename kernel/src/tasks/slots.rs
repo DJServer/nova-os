@@ -85,6 +85,14 @@ pub(super) struct Task {
     /// What the task may ask of the kernel, fixed when it starts
     /// (docs/adr/kernel-task-authority.md).
     pub(super) authority: super::authority::Authority,
+    /// The slot of the task that spawned this one, kept until the parent
+    /// collects it; none for a program's starting tasks
+    /// (docs/adr/kernel-session-parents.md).
+    #[cfg_attr(
+        not(feature = "serial-console"),
+        expect(dead_code, reason = "Only the serial console's programs spawn")
+    )]
+    pub(super) parent: Option<usize>,
     /// The tenant mailbox entry the task waits on, until a send or the
     /// mailbox's end answers the wait (ADR 0114).
     waiting: Option<usize>,
@@ -118,6 +126,7 @@ impl Task {
             restart: false,
             pinned: false,
             authority: super::authority::Authority::NONE,
+            parent: None,
             waiting: None,
             answer: None,
             parked: false,

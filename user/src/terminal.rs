@@ -1,7 +1,13 @@
-//! The Desktop's read-only VFS command window.
+//! The Desktop's command window: read-only VFS commands, and programs of
+//! the RAM catalog and installed packages that it runs as its own children
+//! and whose console output it shows (docs/adr/kernel-session-parents.md).
 
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
+use nova_abi::user::{
+    TASK_BUSY, TASK_CANCELLED, TASK_DENIED, TASK_EXITED, TASK_FAILED, TASK_FAULTED,
+    TASK_FILE_MISSING, TASK_INVALID_FILE_NAME, TASK_NOT_FOUND,
+};
 use nova_abi::{
     desktop::Rect,
     keyboard::NavigationKey,
@@ -12,6 +18,7 @@ use nova_abi::{
     widgets::{self, CELL_WIDTH, GLYPH_HEIGHT},
 };
 use nova_user::{
+    display,
     vfs::{Error, Handle, MAX_NAME, READ, TRAVERSE},
     window::{self, Application},
 };
@@ -25,6 +32,10 @@ const CELL_HEIGHT: usize = 9;
 const MAX_ROWS: usize = 42;
 const HISTORY_BYTES: usize = 4096;
 const MAX_OUTPUT_BYTES: usize = 4096;
+/// Bytes of a running program's output that one idle step moves.
+const OUTPUT_STEP: usize = 512;
+/// The Escape byte, which stops a running program.
+const ESCAPE: u8 = nova_abi::display::ESCAPE;
 const _: () = assert!(MAX_ROWS * (COLUMNS.div_ceil(4) + 1) + 2 <= MAX_COMMANDS);
 
 #[inline(never)]
@@ -43,6 +54,7 @@ pub fn run() -> u64 {
         extent: RASTER_EXTENT,
         back: 0,
         focused: false,
+        running: None,
     })
 }
 
@@ -53,6 +65,8 @@ struct Terminal<'a> {
     extent: Extent,
     back: usize,
     focused: bool,
+    /// The program the Terminal runs, until it collects it.
+    running: Option<u64>,
 }
 
 impl Write for Terminal<'_> {
@@ -64,6 +78,9 @@ impl Write for Terminal<'_> {
 
 impl Terminal<'_> {
     fn submit(&mut self) {
+        if self.running.is_some() {
+            return;
+        }
         let mut command = [0; LINE_BYTES];
         let bytes = &mut command[..self.input.text().len()];
         bytes.copy_from_slice(self.input.text());
@@ -86,9 +103,15 @@ impl Terminal<'_> {
     #[inline(never)]
     fn execute(&mut self, name: &str, argument: &str) -> Result<(), Error> {
         match (name, argument) {
-            ("help", "") => self
-                .transcript
-                .write(b"help  clear  echo TEXT\npwd  cd PATH  ls [PATH]  cat PATH\n"),
+            ("help", "") => self.transcript.write(
+                b"help  clear  echo TEXT\npwd  cd PATH  ls [PATH]  cat PATH\n\
+                  run NAME [ARGS], or NAME [ARGS]: run a program; Esc stops it\n",
+            ),
+            ("run", "") => self.transcript.write(b"Program name required.\n"),
+            ("run", line) => {
+                let (name, arguments) = line.split_once(' ').unwrap_or((line, ""));
+                self.start(name, arguments.trim_start());
+            }
             ("clear", "") => self.transcript.clear(),
             ("echo", text) => {
                 self.transcript.write(text.as_bytes());
@@ -112,9 +135,78 @@ impl Terminal<'_> {
                 let path = self.resolve(path)?;
                 self.read(path.text())?;
             }
-            _ => self.transcript.write(b"Unknown command. Type help.\n"),
+            (name, arguments) => self.start(name, arguments),
         }
         Ok(())
+    }
+
+    /// Run program `name`: a RAM catalog executable, with or without its
+    /// `.elf` suffix, or else an installed package.
+    #[inline(never)]
+    fn start(&mut self, name: &str, arguments: &str) {
+        let mut file = [0; nova_abi::ramfs::MAX_NAME];
+        let catalog = if name.ends_with(".elf") {
+            Some(name)
+        } else {
+            let suffixed = name.len() + 4;
+            file.get_mut(..suffixed).map(|bytes| {
+                bytes[..name.len()].copy_from_slice(name.as_bytes());
+                bytes[name.len()..].copy_from_slice(b".elf");
+                core::str::from_utf8(bytes).expect("an ASCII name")
+            })
+        };
+        let result = match catalog.and_then(display::find_executable) {
+            Some(index) => display::spawn(index, arguments),
+            None => display::spawn_installed(name, arguments),
+        };
+        match result {
+            Ok(id) => self.running = Some(id),
+            Err(TASK_NOT_FOUND | TASK_FILE_MISSING | TASK_INVALID_FILE_NAME) => {
+                let _ = writeln!(self, "Unknown command or program: {name}. Type help.");
+            }
+            Err(TASK_DENIED) => {
+                let _ = writeln!(self, "{name} cannot run in the Terminal.");
+            }
+            Err(TASK_BUSY) => self.transcript.write(b"No room to run another program.\n"),
+            Err(status) => {
+                let _ = writeln!(self, "{name} did not start: status {status}.");
+            }
+        }
+    }
+
+    /// Move the running program's output to the transcript, and collect it
+    /// once it has ended. Return whether the transcript changed.
+    #[inline(never)]
+    fn follow(&mut self) -> bool {
+        let Some(id) = self.running else {
+            return false;
+        };
+        let mut bytes = [0; OUTPUT_STEP];
+        let count = display::read_output(id, &mut bytes).unwrap_or(0);
+        if count != 0 {
+            self.transcript.write(&bytes[..count]);
+            return true;
+        }
+        let (outcome, detail) = match display::poll_child(id) {
+            Ok(None) => return false,
+            Ok(Some(done)) => done,
+            Err(status) => (status, 0),
+        };
+        self.running = None;
+        match (outcome, detail) {
+            (TASK_EXITED, _) => {}
+            (TASK_FAILED, status) => {
+                let _ = writeln!(self, "[exit status {status}]");
+            }
+            (TASK_FAULTED, vector) => {
+                let _ = writeln!(self, "[stopped by fault {vector}]");
+            }
+            (TASK_CANCELLED, _) => self.transcript.write(b"[stopped]\n"),
+            (status, _) => {
+                let _ = writeln!(self, "[lost: status {status}]");
+            }
+        }
+        true
     }
 
     fn resolve(&self, path: &str) -> Result<AbsolutePath, Error> {
@@ -169,7 +261,12 @@ impl Terminal<'_> {
         let rows = (height.saturating_sub(2 * PADDING) / CELL_HEIGHT).min(MAX_ROWS);
         let caret = PROMPT.len() + self.input.caret();
         let cells = (PROMPT.len() + self.input.text().len()).max(caret + 1);
-        let input_rows = cells.div_ceil(columns).min(rows);
+        // A running program's output takes the prompt's place.
+        let input_rows = if self.running.is_some() {
+            0
+        } else {
+            cells.div_ceil(columns).min(rows)
+        };
         Grid {
             columns,
             output_rows: rows - input_rows,
@@ -227,6 +324,20 @@ struct Grid {
 
 impl Application for Terminal<'_> {
     fn event(&mut self, event: Event) -> bool {
+        if self.running.is_some() {
+            return match event {
+                Event::Key(ESCAPE) => {
+                    if let Some(id) = self.running {
+                        let _ = display::cancel(id);
+                    }
+                    false
+                }
+                Event::Navigation(NavigationKey::Up) => self.scroll(true),
+                Event::Navigation(NavigationKey::Down) => self.scroll(false),
+                Event::Focus(focused) => core::mem::replace(&mut self.focused, focused) != focused,
+                _ => false,
+            };
+        }
         let changed = match event {
             Event::Key(b'\r' | b'\n') => {
                 self.submit();
@@ -248,6 +359,14 @@ impl Application for Terminal<'_> {
     fn resize(&mut self, extent: Extent) {
         self.extent = extent;
         self.back = 0;
+    }
+
+    fn idle(&mut self) -> bool {
+        let changed = self.follow();
+        if changed {
+            self.back = 0;
+        }
+        changed
     }
 
     fn paint(&self, canvas: &mut SurfaceCanvas<'_>) {

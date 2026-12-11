@@ -11,13 +11,8 @@ const GRANTS: [Grant; 8] = [
     Grant::DesktopFiles,
 ];
 
-/// The parent's own calls, which no child holds.
-const PARENT_ONLY: [Authority; 4] = [
-    Authority::CHILDREN,
-    Authority::SHELL,
-    Authority::DESKTOP,
-    Authority::CATALOG,
-];
+/// The shell's and the desktop server's own calls, which no child holds.
+const ROLE_ONLY: [Authority; 2] = [Authority::SHELL, Authority::DESKTOP];
 
 fn shell() -> Authority {
     Authority::all(&[
@@ -70,7 +65,12 @@ fn a_desktop_grants_only_its_client_modes_and_keeps_display_to_itself() {
     assert_eq!(desktop().child(Grant::Ordinary), Some(base));
     assert_eq!(
         desktop().child(Grant::DesktopTerminal),
-        Some(base.union(Authority::VFS_TERMINAL))
+        Some(Authority::all(&[
+            base,
+            Authority::VFS_TERMINAL,
+            Authority::CHILDREN,
+            Authority::CATALOG,
+        ]))
     );
     assert_eq!(
         desktop().child(Grant::DesktopFiles),
@@ -91,7 +91,29 @@ fn a_desktop_grants_only_its_client_modes_and_keeps_display_to_itself() {
 }
 
 #[test]
-fn no_child_holds_a_parent_call_and_a_child_grants_less_than_its_parent() {
+fn the_terminal_runs_programs_that_read_data_but_cannot_spawn() {
+    let terminal = desktop().child(Grant::DesktopTerminal).unwrap();
+    let program = terminal.child(Grant::Ordinary).unwrap();
+    assert_eq!(
+        program,
+        Authority::all(&[
+            Authority::CONSOLE_OUTPUT,
+            Authority::BUFFERS,
+            Authority::VFS_TERMINAL,
+        ])
+    );
+    for grant in &GRANTS[1..] {
+        assert_eq!(terminal.child(*grant), None, "{grant:?}");
+    }
+    for grant in GRANTS {
+        assert_eq!(program.child(grant), None, "{grant:?}");
+    }
+    let files = desktop().child(Grant::DesktopFiles).unwrap();
+    assert!(!files.contains(Authority::CHILDREN));
+}
+
+#[test]
+fn no_child_holds_a_role_call_and_only_the_terminal_spawns() {
     let supervisor = Authority::all(&[
         Authority::CONSOLE_OUTPUT,
         Authority::CHILDREN,
@@ -103,14 +125,22 @@ fn no_child_holds_a_parent_call_and_a_child_grants_less_than_its_parent() {
             let Some(child) = parent.child(grant) else {
                 continue;
             };
-            for own in PARENT_ONLY {
+            for own in ROLE_ONLY {
                 assert!(!child.contains(own), "{parent:?} {grant:?}");
             }
-            // A child's own children, if it could spawn, gain no grant.
+            assert_eq!(
+                child.contains(Authority::CHILDREN),
+                grant == Grant::DesktopTerminal,
+                "{parent:?} {grant:?}"
+            );
+            // Only the Terminal has children: they gain no grant, hold
+            // nothing their parent lacks but console output, and never
+            // spawn.
             for next in GRANTS {
                 if let Some(grandchild) = child.child(next) {
                     assert_eq!(next, Grant::Ordinary);
                     assert!(child.contains(grandchild));
+                    assert!(!grandchild.contains(Authority::CHILDREN));
                 }
             }
         }
