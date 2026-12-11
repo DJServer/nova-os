@@ -56,10 +56,12 @@ fn backspace_deletes_and_joins_back_to_the_previous_line() {
 #[test]
 fn other_bytes_change_nothing() {
     let mut notes = typed(b"a");
-    for byte in [0u8, 9, 27, 0x80, 0xff] {
+    for byte in [0u8, 9, 27, 0x80, 0xbf] {
         assert!(!notes.key(byte));
     }
     assert_eq!(notes, typed(b"a"));
+    // Russian letters are cells too (docs/adr/gui-cyrillic.md).
+    assert!(notes.key(0xff));
 }
 
 #[test]

@@ -1181,14 +1181,16 @@ fn console_write(index: usize, root: u64, address: u64, length: u64) -> Result<u
     let mut bytes = [0; CONSOLE_WRITE_MAX];
     let bytes = &mut bytes[..length];
     children::read_user(index, root, address, bytes)?;
-    if bytes
-        .iter()
-        .any(|&byte| nova_abi::user::console_byte(u64::from(byte)).is_none())
-    {
+    // A program of a nested parent writes to its parent's buffer
+    // (docs/adr/kernel-session-parents.md), which also takes tabs and UTF-8
+    // (docs/adr/gui-cyrillic.md). The serial console takes printable ASCII.
+    let captured = children::captures_output(index);
+    if bytes.iter().any(|&byte| {
+        nova_abi::user::console_byte(u64::from(byte)).is_none()
+            && !(captured && (byte == b'\t' || byte >= 0x80))
+    }) {
         return Err(nova_abi::user::TASK_CONSOLE_INVALID_BYTE);
     }
-    // A program of a nested parent writes to its parent's buffer
-    // (docs/adr/kernel-session-parents.md).
     match children::capture_output(index, bytes) {
         Some(true) => return Ok(length as u64),
         Some(false) => return Err(children::RETRY),

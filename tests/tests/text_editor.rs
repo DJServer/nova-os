@@ -183,3 +183,19 @@ fn a_click_places_the_caret_within_existing_text() {
     type_text(&mut editor, "x");
     assert_eq!(editor.text(), b"first\nsecond\nx");
 }
+
+#[test]
+fn russian_text_loads_from_utf8_and_types_as_cells() {
+    let mut buffer = [0; 64];
+    let mut editor = TextEditor::new(&mut buffer);
+    let report = editor.load("Привет\nмир".as_bytes());
+    assert!(!report.converted);
+    let mut bytes = [0; 128];
+    let length = nova_abi::text::encode_all(editor.text(), &mut bytes);
+    assert_eq!(&bytes[..length], "Привет\nмир".as_bytes());
+    assert!(editor.key(nova_abi::text::cell('ё').unwrap()));
+    let report = editor.load("a€?".as_bytes());
+    assert!(report.converted);
+    assert_eq!(editor.text(), b"a??");
+    assert!(!editor.load(b"what?").converted);
+}

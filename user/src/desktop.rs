@@ -403,6 +403,23 @@ fn run_server(session: &mut Session) -> u64 {
                     false,
                 )
             }
+            Some(InputEvent::Navigation(
+                key @ (NavigationKey::LayoutLatin | NavigationKey::LayoutCyrillic),
+            )) => {
+                let cyrillic = key == NavigationKey::LayoutCyrillic;
+                let _ = writeln!(
+                    Console,
+                    "Desktop: layout {}",
+                    if cyrillic { "RU" } else { "EN" }
+                );
+                (
+                    Update {
+                        damage: model.set_cyrillic(cyrillic),
+                        ..Update::default()
+                    },
+                    false,
+                )
+            }
             Some(InputEvent::Navigation(_)) if model.settings_open() => continue,
             Some(InputEvent::Navigation(key)) if key.compositor_only() => {
                 previous = model.focus();

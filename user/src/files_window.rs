@@ -42,8 +42,10 @@ const FIELD_COLORS: FieldColors = FieldColors {
 const PREVIEW_BYTES: usize = 2048;
 const PREVIEW_ROWS: usize = 40;
 const _: () = assert!(PREVIEW_ROWS * COLUMNS.div_ceil(4) + 80 < MAX_COMMANDS);
-/// The largest file the editor opens.
+/// The most character cells the editor holds.
 const EDITOR_BYTES: usize = 8192;
+/// The largest file the editor opens: UTF-8 takes up to two bytes a cell.
+const FILE_BYTES: usize = 2 * EDITOR_BYTES;
 /// Rows and columns the editor paints, within the surface's command budget.
 const EDITOR_ROWS: usize = 32;
 const EDITOR_COLUMNS: usize = 120;
@@ -435,9 +437,9 @@ impl Files<'_> {
         // longer file: a call moves up to MAX_READ bytes.
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(EDITOR_BYTES + 1)
+            .try_reserve_exact(FILE_BYTES + 1)
             .map_err(|_| Error::Full)?;
-        bytes.resize(EDITOR_BYTES + 1, 0);
+        bytes.resize(FILE_BYTES + 1, 0);
         let mut length = 0;
         loop {
             let count = handle.read(&mut bytes[length..])?;
@@ -445,8 +447,8 @@ impl Files<'_> {
                 break;
             }
             length += count;
-            if length > EDITOR_BYTES {
-                self.status = b"File too large to edit (8 KiB limit)";
+            if length > FILE_BYTES {
+                self.status = b"File too large to edit (16 KiB limit)";
                 return Ok(());
             }
         }
@@ -496,7 +498,15 @@ impl Files<'_> {
         vfs::create_file(temporary.text())?;
         let written = (|| {
             let mut handle = Handle::open(temporary.text(), WRITE)?;
-            let mut rest = self.editor.text();
+            // The file holds UTF-8: two bytes for each Russian letter.
+            let cells = self.editor.text();
+            let mut encoded = Vec::new();
+            encoded
+                .try_reserve_exact(cells.len() * 2)
+                .map_err(|_| Error::Full)?;
+            encoded.resize(cells.len() * 2, 0);
+            let length = nova_abi::text::encode_all(cells, &mut encoded);
+            let mut rest = &encoded[..length];
             while !rest.is_empty() {
                 let count = handle.write(&rest[..rest.len().min(MAX_WRITE)])?;
                 if count == 0 {
@@ -614,7 +624,11 @@ impl Files<'_> {
 
     #[inline(never)]
     fn save(&mut self, action: Action) -> Result<(), Error> {
-        let name = core::str::from_utf8(self.draft.text()).expect("draft is ASCII");
+        // File names are ASCII.
+        let name = Some(self.draft.text())
+            .filter(|name| name.is_ascii())
+            .and_then(|name| core::str::from_utf8(name).ok())
+            .ok_or(Error::InvalidPath)?;
         let target = self.path.child(name).ok_or(Error::InvalidPath)?;
         let status: &'static [u8] = match action {
             Action::NewFile => {

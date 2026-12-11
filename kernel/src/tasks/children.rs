@@ -238,6 +238,11 @@ fn output_of(runtime: &super::Runtime, slot: usize) -> Option<usize> {
 /// Add console output `bytes` of task `slot` to its parent's buffer.
 /// Return None if its output is not captured, or whether the buffer had
 /// room for the whole piece; if not, nothing was added and the write waits.
+/// Whether the task in `slot` writes its console output to its parent.
+pub(super) fn captures_output(slot: usize) -> bool {
+    with_runtime_mut(|runtime| output_of(runtime, slot).is_some())
+}
+
 pub(super) fn capture_output(slot: usize, bytes: &[u8]) -> Option<bool> {
     with_runtime_mut(|runtime| {
         let index = output_of(runtime, slot)?;

@@ -56,7 +56,7 @@ impl Notes {
         let length = self.lengths[line];
         let column = self.column;
         match byte {
-            b' '..=b'~' if length < COLUMNS => {
+            byte if crate::text::is_printable(byte) && length < COLUMNS => {
                 self.text[line].copy_within(column..length, column + 1);
                 self.text[line][column] = byte;
                 self.lengths[line] += 1;
@@ -98,7 +98,8 @@ impl Notes {
                 self.remove_at(column);
                 return true;
             }
-            Delete | Menu | NextWindow | PreviousWindow | CloseWindow | WindowMenu => return false,
+            Delete | Menu | NextWindow | PreviousWindow | CloseWindow | WindowMenu
+            | LayoutLatin | LayoutCyrillic => return false,
         };
         self.place_caret(line, column)
     }

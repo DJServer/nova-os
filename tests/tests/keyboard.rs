@@ -168,3 +168,37 @@ fn control_letters_give_control_bytes_and_tab_types_a_tab() {
         ]
     );
 }
+
+#[test]
+fn alt_shift_switches_to_the_russian_layout_and_back() {
+    use nova_abi::text::cell;
+    let mut keyboard = Keyboard::default();
+    let keys: Vec<_> = [
+        0x38, 0x2a, 0xaa, 0xb8, // Alt+Shift: Russian.
+        0x23, 0x2a, 0x13, 0xaa, 0x29, 0x35, // р, Shift+к, ё, period.
+        0x1d, 0x2e, 0x9d, // Ctrl+C still gives its control byte.
+        0x3a, 0xba, 0x1e, 0x3a, 0xba, // Caps Lock gives Ф.
+        0x38, 0x2a, 0x0f, 0x8f, 0xaa, 0xb8, // Alt+Shift+Tab keeps the layout.
+        0x2a, 0x38, 0xb8, 0xaa, // Shift+Alt: Latin.
+        0x23,
+    ]
+    .into_iter()
+    .filter_map(|scan| keyboard.decode(scan))
+    .collect();
+    assert_eq!(
+        keys,
+        [
+            Key::Navigation(NavigationKey::LayoutCyrillic),
+            Key::Byte(cell('р').unwrap()),
+            Key::Byte(cell('К').unwrap()),
+            Key::Byte(cell('ё').unwrap()),
+            Key::Byte(b'.'),
+            Key::Byte(3),
+            Key::Byte(cell('Ф').unwrap()),
+            Key::Navigation(NavigationKey::PreviousWindow),
+            Key::Navigation(NavigationKey::LayoutLatin),
+            Key::Byte(b'h'),
+        ]
+    );
+    assert!(!keyboard.is_cyrillic());
+}

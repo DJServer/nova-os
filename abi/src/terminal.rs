@@ -1,6 +1,10 @@
 //! Bounded terminal input, output and path handling shared with host tests.
 
-use crate::{keyboard::NavigationKey, vfs::MAX_PATH};
+use crate::{
+    keyboard::NavigationKey,
+    text::{self, Decoder},
+    vfs::MAX_PATH,
+};
 
 pub const LINE_BYTES: usize = MAX_PATH + 8;
 pub const COLUMNS: usize = 100;
@@ -42,7 +46,7 @@ impl Input {
 
     pub fn key(&mut self, byte: u8) -> bool {
         match byte {
-            b' '..=b'~' if self.length < LINE_BYTES => {
+            byte if text::is_printable(byte) && self.length < LINE_BYTES => {
                 self.bytes
                     .copy_within(self.caret..self.length, self.caret + 1);
                 self.bytes[self.caret] = byte;
@@ -86,7 +90,7 @@ impl Input {
     pub fn set(&mut self, text: &[u8]) {
         self.clear();
         for &byte in text.iter().take(LINE_BYTES) {
-            if (b' '..=b'~').contains(&byte) {
+            if text::is_printable(byte) {
                 self.bytes[self.length] = byte;
                 self.length += 1;
             }
@@ -98,7 +102,7 @@ impl Input {
     pub fn insert(&mut self, text: &[u8]) -> bool {
         let mut changed = false;
         for &byte in text {
-            changed |= (b' '..=b'~').contains(&byte) && self.key(byte);
+            changed |= text::is_printable(byte) && self.key(byte);
         }
         changed
     }
@@ -267,6 +271,8 @@ pub struct Transcript<'a> {
     bytes: &'a mut [u8],
     first: usize,
     length: usize,
+    /// A UTF-8 character that one write split from the next.
+    decoder: Decoder,
 }
 
 impl<'a> Transcript<'a> {
@@ -276,6 +282,7 @@ impl<'a> Transcript<'a> {
             bytes,
             first: 0,
             length: 0,
+            decoder: Decoder::default(),
         }
     }
 
@@ -284,18 +291,34 @@ impl<'a> Transcript<'a> {
         self.length = 0;
     }
 
+    /// Append UTF-8 text, such as a program's output or a file. Characters
+    /// without a cell (`crate::text`) show as `?`.
     pub fn write(&mut self, bytes: &[u8]) {
+        let mut decoder = core::mem::take(&mut self.decoder);
         for &byte in bytes {
-            match byte {
-                b'\r' => {}
-                b'\t' => {
-                    for _ in 0..4 {
-                        self.push(b' ');
-                    }
+            decoder.push(byte, &mut |cell| self.write_cell(cell));
+        }
+        self.decoder = decoder;
+    }
+
+    /// Append character cells, such as a typed line.
+    pub fn write_cells(&mut self, cells: &[u8]) {
+        for &cell in cells {
+            self.write_cell(cell);
+        }
+    }
+
+    fn write_cell(&mut self, cell: u8) {
+        match cell {
+            b'\r' => {}
+            b'\t' => {
+                for _ in 0..4 {
+                    self.push(b' ');
                 }
-                b' '..=b'~' | b'\n' => self.push(byte),
-                _ => self.push(b'?'),
             }
+            b'\n' => self.push(cell),
+            cell if text::is_printable(cell) => self.push(cell),
+            _ => self.push(b'?'),
         }
     }
 

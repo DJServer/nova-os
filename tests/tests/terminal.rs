@@ -141,3 +141,22 @@ fn history_drops_the_oldest_lines_when_full() {
     let first = history.entries().next().unwrap();
     assert_eq!(&first[..2], b"k0");
 }
+
+#[test]
+fn the_transcript_decodes_utf8_and_keeps_typed_cells() {
+    let mut bytes = [0; 64];
+    let mut transcript = Transcript::new(&mut bytes);
+    let word = "мир".as_bytes();
+    transcript.write(&word[..3]);
+    transcript.write(&word[3..]);
+    transcript.write(b"\n");
+    let typed = [nova_abi::text::cell('Я').unwrap(), b'!'];
+    transcript.write_cells(&typed);
+    let rows: Vec<Vec<u8>> = transcript.rows(20).map(|row| row.text().to_vec()).collect();
+    let mut expected = Vec::new();
+    nova_abi::text::decode_all("мир".as_bytes(), |cell| expected.push(cell));
+    assert_eq!(rows, [expected, typed.to_vec()]);
+    let mut input = Input::default();
+    assert!(input.key(typed[0]));
+    assert_eq!(input.text(), &typed[..1]);
+}

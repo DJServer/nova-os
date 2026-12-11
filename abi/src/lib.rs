@@ -31,6 +31,7 @@ pub mod smp;
 pub mod storage;
 pub mod surface;
 pub mod terminal;
+pub mod text;
 pub mod text_editor;
 pub mod time;
 pub mod trail;

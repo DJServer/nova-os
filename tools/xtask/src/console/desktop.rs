@@ -1813,10 +1813,10 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
 
     // Closing the Terminal cancels the program it runs.
     type_line(guest, "notes")?;
-    wait_for(guest, "Task spawn: id=9 executable=3 ")?;
+    wait_for(guest, "Task spawn: id=10 executable=3 ")?;
     click_at(guest, &mut cursor, center(model.control(2, Control::Close)))?;
     wait_for(guest, "Desktop: window 3 closed\r\n")?;
-    wait_for(guest, "Task cancel: id=9\n")?;
+    wait_for(guest, "Task cancel: id=10\n")?;
     wait_for(guest, "Desktop client collected: id=4")?;
     guest.keys(&["esc"])?;
     guest.prompt(9)?;
@@ -1940,11 +1940,53 @@ fn verify_terminal_programs(
     // Ctrl+U deletes the typed command, and Ctrl+L clears the window.
     guest.keys(&["ctrl-u", "ctrl-l"])?;
 
+    // Alt+Shift switches to Russian (docs/adr/gui-cyrillic.md): typed
+    // letters show in the Terminal and reach a program as UTF-8.
+    guest.keys(&["e", "c", "h", "o", "spc", "alt-shift"])?;
+    wait_for(guest, "Desktop: layout RU\r\n")?;
+    guest.keys(&["g", "h", "b", "d", "t", "n", "alt-shift"])?;
+    wait_for(guest, "Desktop: layout EN\r\n")?;
+    guest.keys(&["ret"])?;
+    type_line(guest, "hello read")?;
+    wait_for(guest, "Task spawn: id=9 executable=1 ")?;
+    guest.keys(&["alt-shift"])?;
+    wait_for(guest, "Desktop: layout RU\r\n")?;
+    guest.keys(&["v", "b", "h", "ret", "alt-shift"])?;
+    wait_for(guest, "Desktop: layout EN\r\n")?;
+    type_line(guest, "quit")?;
+    wait_for(guest, "Task output: id=9 bytes=16 waits=0 input=12\n")?;
+    settle(guest)?;
+    let russian = disk.with_extension("desktop-terminal-russian.ppm");
+    capture(guest, &russian)?;
+    let cells = |text: &str| {
+        let mut cells = Vec::new();
+        nova_abi::text::decode_all(text.as_bytes(), |cell| cells.push(cell));
+        cells
+    };
+    for (row, text) in [
+        "nova> echo привет",
+        "привет",
+        "nova> hello read",
+        "мир",
+        "got: мир",
+        "quit",
+        "bye",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        check_terminal_row(&russian, origin, scale, row as i64, &cells(text))?;
+    }
+    guest.keys(&["ctrl-l"])?;
+
     println!(
         "Desktop Terminal: hello printed 37 bytes, the flood 7100 bytes with {waits} waits, and a program read two typed lines."
     );
     println!(
         "Desktop Terminal: Tab completion, history, Ctrl+C, Ctrl+D and the block cursor verified."
+    );
+    println!(
+        "Desktop Terminal: Alt+Shift typed Russian, shown in the window and passed to a program as UTF-8."
     );
     Ok(())
 }

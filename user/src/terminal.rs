@@ -102,14 +102,14 @@ impl Terminal<'_> {
             self.send_line();
             return;
         }
-        let mut command = [0; LINE_BYTES];
-        let bytes = &mut command[..self.input.text().len()];
-        bytes.copy_from_slice(self.input.text());
-        let line = core::str::from_utf8(bytes).expect("the input is ASCII");
+        // Commands and their arguments are UTF-8 (docs/adr/gui-cyrillic.md).
+        let mut command = [0; 2 * LINE_BYTES];
+        let length = nova_abi::text::encode_all(self.input.text(), &mut command);
+        let line = core::str::from_utf8(&command[..length]).expect("encoded cells");
         self.transcript.write(PROMPT);
-        self.transcript.write(bytes);
+        self.transcript.write_cells(self.input.text());
         self.transcript.write(b"\n");
-        self.history.push(bytes);
+        self.history.push(self.input.text());
         self.input.clear();
         self.back = 0;
         let line = line.trim();
@@ -144,7 +144,7 @@ impl Terminal<'_> {
                         value /= 10;
                     }
                     self.transcript.write(&number);
-                    self.transcript.write(line);
+                    self.transcript.write_cells(line);
                     self.transcript.write(b"\n");
                 }
             }
@@ -224,16 +224,24 @@ impl Terminal<'_> {
     /// Echo the typed line and pass it, with a newline, to the running
     /// program's standard input.
     fn send_line(&mut self) {
-        let line = self.input.text();
-        self.transcript.write(line);
+        self.transcript.write_cells(self.input.text());
         self.transcript.write(b"\n");
-        if self.to_program.try_reserve(line.len() + 1).is_ok() {
-            self.to_program.extend_from_slice(line);
+        self.queue_typed();
+        if self.to_program.try_reserve(1).is_ok() {
             self.to_program.push(b'\n');
         }
         self.input.clear();
         self.back = 0;
         self.feed();
+    }
+
+    /// Queue the typed line, as UTF-8, for the running program.
+    fn queue_typed(&mut self) {
+        let mut bytes = [0; 2 * LINE_BYTES];
+        let length = nova_abi::text::encode_all(self.input.text(), &mut bytes);
+        if self.to_program.try_reserve(length).is_ok() {
+            self.to_program.extend_from_slice(&bytes[..length]);
+        }
     }
 
     /// Pass waiting typed bytes to the running program, as many as fit.
@@ -295,7 +303,7 @@ impl Terminal<'_> {
     /// Ctrl+C: stop the running program, or else drop the typed line.
     fn interrupt(&mut self) -> bool {
         self.transcript.write(self.prompt());
-        self.transcript.write(self.input.text());
+        self.transcript.write_cells(self.input.text());
         self.transcript.write(b"^C\n");
         self.input.clear();
         if let Some(id) = self.running {
@@ -310,11 +318,8 @@ impl Terminal<'_> {
         let Some(id) = self.running else {
             return false;
         };
-        let line = self.input.text();
-        self.transcript.write(line);
-        if self.to_program.try_reserve(line.len()).is_ok() {
-            self.to_program.extend_from_slice(line);
-        }
+        self.transcript.write_cells(self.input.text());
+        self.queue_typed();
         self.input.clear();
         let _ = id;
         self.closing = true;
@@ -362,7 +367,7 @@ impl Terminal<'_> {
             return false;
         }
         self.transcript.write(self.prompt());
-        self.transcript.write(self.input.text());
+        self.transcript.write_cells(self.input.text());
         self.transcript.write(b"\n");
         for (index, name) in matches.iter().enumerate() {
             if index != 0 {

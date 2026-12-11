@@ -52,16 +52,24 @@ impl<'a> TextEditor<'a> {
         }
     }
 
-    /// Replace the text with `bytes`, normalized to printable ASCII and line
-    /// feeds. CR LF and lone CR become LF, a tab becomes spaces and any other
-    /// byte becomes `?`. Text beyond the capacity is dropped.
+    /// Replace the text with UTF-8 `bytes`, normalized to character cells
+    /// (`crate::text`) and line feeds. CR LF and lone CR become LF, a tab
+    /// becomes spaces and any other character becomes `?`. Text beyond the
+    /// capacity is dropped.
     pub fn load(&mut self, bytes: &[u8]) -> LoadReport {
         let mut report = LoadReport::default();
-        self.length = 0;
+        let buffer = &mut *self.buffer;
+        let mut length = 0;
         let mut previous = 0;
-        for &byte in bytes {
-            let normalized: &[u8] = match byte {
-                b' '..=b'~' | NEWLINE => core::slice::from_ref(&byte),
+        let mut marks = 0;
+        crate::text::decode_all(bytes, |cell| {
+            // The LF of a CR LF pair was already written for the CR.
+            if core::mem::replace(&mut previous, cell) == RETURN && cell == NEWLINE {
+                return;
+            }
+            let single = [cell];
+            let normalized: &[u8] = match cell {
+                NEWLINE => b"\n",
                 RETURN => {
                     report.converted = true;
                     b"\n"
@@ -70,24 +78,28 @@ impl<'a> TextEditor<'a> {
                     report.converted = true;
                     &b"    "[..TAB_WIDTH]
                 }
+                b'?' => {
+                    marks += 1;
+                    b"?"
+                }
+                cell if crate::text::is_printable(cell) => &single,
                 _ => {
                     report.converted = true;
                     b"?"
                 }
             };
-            // The LF of a CR LF pair was already written for the CR.
-            if byte == NEWLINE && previous == RETURN {
-                previous = byte;
-                continue;
-            }
-            previous = byte;
-            if self.length + normalized.len() > self.buffer.len() {
+            if report.truncated || length + normalized.len() > buffer.len() {
                 report.truncated = true;
-                break;
+                return;
             }
-            self.buffer[self.length..self.length + normalized.len()].copy_from_slice(normalized);
-            self.length += normalized.len();
+            buffer[length..length + normalized.len()].copy_from_slice(normalized);
+            length += normalized.len();
+        });
+        // A `?` the file did not hold stands for a character without a cell.
+        if marks > bytes.iter().filter(|&&byte| byte == b'?').count() {
+            report.converted = true;
         }
+        self.length = length;
         self.caret = 0;
         self.goal = None;
         self.top = 0;
@@ -96,6 +108,8 @@ impl<'a> TextEditor<'a> {
         report
     }
 
+    /// The text as character cells and line feeds; see `crate::text` for
+    /// its UTF-8 form.
     pub fn text(&self) -> &[u8] {
         &self.buffer[..self.length]
     }
@@ -161,7 +175,7 @@ impl<'a> TextEditor<'a> {
     /// Apply a typed byte. Return whether the text or caret changed.
     pub fn key(&mut self, byte: u8) -> bool {
         match byte {
-            b' '..=b'~' => self.insert(&[byte]),
+            byte if crate::text::is_printable(byte) => self.insert(&[byte]),
             NEWLINE | RETURN => self.insert(b"\n"),
             TAB => {
                 let column = self.caret().1;

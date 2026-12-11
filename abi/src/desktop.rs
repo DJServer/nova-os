@@ -356,6 +356,8 @@ pub struct Desktop {
     demo_available: bool,
     /// Hours and minutes of UTC that the taskbar clock shows.
     clock: Option<(u8, u8)>,
+    /// The keyboard types Russian (docs/adr/gui-cyrillic.md).
+    cyrillic: bool,
     /// Window indices from back to front. The front window has focus.
     order: [usize; WINDOWS],
     drag: Option<Drag>,
@@ -405,6 +407,7 @@ impl Desktop {
             pinned: PINNED,
             demo_available: true,
             clock: None,
+            cyrillic: false,
             order: core::array::from_fn(|index| index),
             drag: None,
             armed: None,
@@ -446,6 +449,33 @@ impl Desktop {
 
     pub fn clock(&self) -> Option<(u8, u8)> {
         self.clock
+    }
+
+    /// Show the keyboard layout, Russian or Latin, on the taskbar. Return
+    /// the area to repaint, empty when nothing changed.
+    pub fn set_cyrillic(&mut self, cyrillic: bool) -> Rect {
+        if core::mem::replace(&mut self.cyrillic, cyrillic) == cyrillic {
+            return Rect::default();
+        }
+        self.layout_bounds()
+    }
+
+    /// The layout indicator's text: `RU` or `EN`.
+    pub fn layout_text(&self) -> &'static [u8; 2] {
+        if self.cyrillic { b"RU" } else { b"EN" }
+    }
+
+    /// The taskbar area that holds the layout indicator, left of the clock.
+    pub fn layout_bounds(&self) -> Rect {
+        let clock = self.clock_bounds();
+        let scale = (self.geometry.title / 12).max(1);
+        let width = (2 * 6 + 6) * scale;
+        Rect::new(
+            clock.x.saturating_sub(width),
+            clock.y,
+            width.min(clock.x),
+            clock.height,
+        )
     }
 
     /// The taskbar area that holds the clock, left of Settings. The space
@@ -1033,7 +1063,7 @@ impl Desktop {
         let gap = bar.height / 6;
         let launcher = self.launcher_button();
         let start = launcher.x + launcher.width + gap;
-        let available = self.clock_bounds().x.saturating_sub(start + WINDOWS * gap);
+        let available = self.layout_bounds().x.saturating_sub(start + WINDOWS * gap);
         let width = (available / WINDOWS).min(bar.height * 5);
         // Buttons pack from the left in window order, so a session without
         // pinned windows shows no gaps.
@@ -1572,7 +1602,7 @@ impl Desktop {
                 window.length -= 1;
                 true
             }
-            b' '..=b'~' if window.length < TEXT => {
+            byte if crate::text::is_printable(byte) && window.length < TEXT => {
                 window.text[window.length] = byte;
                 window.length += 1;
                 true
@@ -2345,6 +2375,15 @@ fn render_taskbar(canvas: &mut impl Canvas, desktop: &Desktop, scale: usize) {
         };
         draw_button_label(canvas, button, scale, ink, desktop.window_label(index));
     }
+    let layout = desktop.layout_bounds();
+    draw_text(
+        canvas,
+        layout.x + 3 * scale,
+        layout.y + layout.height.saturating_sub(7 * scale) / 2,
+        scale,
+        colors::CURSOR,
+        desktop.layout_text(),
+    );
     if let Some(text) = desktop.clock_text() {
         let clock = desktop.clock_bounds();
         draw_text(
