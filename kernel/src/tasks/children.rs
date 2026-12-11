@@ -30,8 +30,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, enter_bootstrap_root, reclaim, report_task, switch_tracked_root, switch_user_frame,
-    with_runtime, with_runtime_mut,
+    Program, authority::Authority, enter_bootstrap_root, reclaim, report_task, switch_tracked_root,
+    switch_user_frame, with_runtime, with_runtime_mut,
 };
 
 mod channel;
@@ -114,29 +114,19 @@ struct OwnedStream {
 pub(super) enum State {
     Empty,
     Pending { id: u64, context: x86::UserContext },
-    Running { id: u64, access: Access },
+    Running { id: u64 },
     Finished { id: u64, completion: Completion },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Access {
-    Ordinary,
-    FileWriter,
-    Udp,
-    Tcp,
-    Repository,
-    Display,
-    DesktopTerminal,
-    DesktopFiles,
-}
+/// The grant a spawn asks for its child (docs/adr/kernel-task-authority.md).
+pub(super) use nova_abi::authority::Grant as Access;
 
-impl Access {
-    fn desktop_startup(self) -> Option<&'static str> {
-        match self {
-            Self::DesktopTerminal => Some(nova_abi::user::DESKTOP_TERMINAL_MODE),
-            Self::DesktopFiles => Some(nova_abi::user::DESKTOP_FILES_MODE),
-            _ => None,
-        }
+/// The startup mode of a built-in desktop client with grant `access`.
+fn desktop_startup(access: Access) -> Option<&'static str> {
+    match access {
+        Access::DesktopTerminal => Some(nova_abi::user::DESKTOP_TERMINAL_MODE),
+        Access::DesktopFiles => Some(nova_abi::user::DESKTOP_FILES_MODE),
+        _ => None,
     }
 }
 
@@ -285,7 +275,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64) {
 
 fn close_desktop_client(serial: &mut Serial, caller_root: u64, id: u64) -> Result<u64, u64> {
     let (slot, live) = with_runtime(|runtime| {
-        if runtime.program != Program::Desktop {
+        if !runtime.authority(PARENT_SLOT).contains(Authority::DESKTOP) {
             return Err(TASK_DENIED);
         }
         let slot = slot_of(runtime, id).ok_or(TASK_NOT_FOUND)?;
@@ -312,7 +302,7 @@ fn set_reply(context: &mut x86::UserContext, status: u64, value: u64) {
 
 fn read_console(serial: &mut Serial) -> Result<u64, u64> {
     let allowed = with_runtime(|runtime| {
-        runtime.program == Program::Shell && runtime.tasks.live().all(|slot| slot == PARENT_SLOT)
+        runtime.authority(PARENT_SLOT).contains(Authority::SHELL) && shell_alone(runtime)
     });
     if !allowed {
         return Err(TASK_DENIED);
@@ -325,8 +315,7 @@ fn read_console(serial: &mut Serial) -> Result<u64, u64> {
 
 fn storage(operation: u64, argument: u64) -> Result<u64, u64> {
     with_runtime_mut(|runtime| {
-        if runtime.program != Program::Shell || runtime.tasks.live().any(|slot| slot != PARENT_SLOT)
-        {
+        if !runtime.authority(PARENT_SLOT).contains(Authority::SHELL) || !shell_alone(runtime) {
             return Err(TASK_DENIED);
         }
         // SAFETY: The shell's gate runs on the BSP with interrupts masked.
@@ -448,66 +437,47 @@ pub(super) fn list_files(
     })
 }
 
+/// Whether the shell runs without children, as console input, storage and
+/// package management require.
+fn shell_alone(runtime: &super::Runtime) -> bool {
+    runtime.tasks.live().all(|slot| slot == PARENT_SLOT)
+}
+
+/// Require that task `index` holds `needed`.
+fn require(index: usize, needed: Authority) -> Result<(), u64> {
+    with_runtime(|runtime| runtime.authority(index).contains(needed))
+        .then_some(())
+        .ok_or(TASK_DENIED)
+}
+
+/// Allow a shell child to read saved files, and one spawned as a file
+/// writer to change them.
 pub(super) fn check_file_access(index: usize, writing: bool) -> Result<(), u64> {
-    with_runtime(|runtime| {
-        (runtime.program == Program::Shell
-            && index != PARENT_SLOT
-            && matches!(
-                child_state(runtime, index),
-                Some(State::Running { access, .. }) if !writing || *access == Access::FileWriter
-            ))
-        .then_some(())
-        .ok_or(TASK_DENIED)
-    })
+    require(
+        index,
+        if writing {
+            Authority::FILE_WRITE
+        } else {
+            Authority::FILE_READ
+        },
+    )
 }
 
-/// Access granted to a built-in file client of the current Desktop program.
-pub(super) fn desktop_vfs_access(runtime: &super::Runtime, index: usize) -> Option<Access> {
-    if runtime.program != Program::Desktop {
-        return None;
-    }
-    match child_state(runtime, index) {
-        Some(State::Running {
-            access: access @ (Access::DesktopTerminal | Access::DesktopFiles),
-            ..
-        }) => Some(*access),
-        _ => None,
-    }
-}
-
-/// Allow a running shell child spawned with the display grant, or the
-/// desktop server itself.
+/// Allow the desktop server, or a shell child spawned with the display grant.
 pub(super) fn check_display_access(index: usize) -> Result<(), u64> {
-    with_runtime(|runtime| {
-        let allowed = match runtime.program {
-            Program::Desktop => index == PARENT_SLOT,
-            Program::Shell => {
-                index != PARENT_SLOT
-                    && matches!(
-                        child_state(runtime, index),
-                        Some(State::Running {
-                            access: Access::Display,
-                            ..
-                        })
-                    )
-            }
-            _ => false,
-        };
-        allowed.then_some(()).ok_or(TASK_DENIED)
-    })
+    require(index, Authority::DISPLAY)
 }
 
+/// Allow a shell child spawned with the grant `access` needs. A repository
+/// grant includes TCP.
 fn check_network_access(index: usize, access: Access) -> Result<(), u64> {
-    with_runtime(|runtime| {
-        (runtime.program == Program::Shell
-            && index != PARENT_SLOT
-            && matches!(
-                child_state(runtime, index),
-                Some(State::Running { access: grant, .. }) if *grant == access || (*grant == Access::Repository && access == Access::Tcp)
-            ))
-        .then_some(())
-        .ok_or(TASK_DENIED)
-    })
+    let needed = match access {
+        Access::Udp => Authority::UDP,
+        Access::Tcp => Authority::TCP,
+        Access::Repository => Authority::REPOSITORY,
+        _ => return Err(TASK_DENIED),
+    };
+    require(index, needed)
 }
 
 pub(super) fn network_exchange(
@@ -731,10 +701,12 @@ pub(super) fn with_user_memory<T>(
 }
 
 fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) -> Result<u64, u64> {
-    let allowed = with_runtime(|runtime| match runtime.program {
-        Program::Shell => runtime.tasks.live().all(|slot| slot == PARENT_SLOT),
-        Program::Desktop => operation == PACKAGE_LIST && runtime.display_owner == Some(PARENT_SLOT),
-        _ => false,
+    let allowed = with_runtime(|runtime| {
+        let authority = runtime.authority(PARENT_SLOT);
+        (authority.contains(Authority::SHELL) && shell_alone(runtime))
+            || (authority.contains(Authority::DESKTOP)
+                && operation == PACKAGE_LIST
+                && runtime.display_owner == Some(PARENT_SLOT))
     });
     if !allowed {
         return Err(TASK_DENIED);
@@ -790,7 +762,7 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
 fn file_name(index: u64, offset: u64) -> Result<u64, u64> {
     with_runtime(|runtime| {
         // The desktop server looks up its window applications by name.
-        if !matches!(runtime.program, Program::Shell | Program::Desktop) {
+        if !runtime.authority(PARENT_SLOT).contains(Authority::CATALOG) {
             return Err(TASK_DENIED);
         }
         let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
@@ -822,13 +794,23 @@ enum SpawnPayload {
     },
 }
 
+impl SpawnPayload {
+    /// The grant the spawn asks for its child.
+    fn access(&self) -> Access {
+        match *self {
+            Self::Arguments { access, .. } => access,
+            Self::Legacy(_) | Self::Disk { .. } => Access::Ordinary,
+        }
+    }
+}
+
 fn spawn(
     serial: &mut Serial,
     caller_root: u64,
     executable: u64,
     payload: SpawnPayload,
 ) -> Result<u64, u64> {
-    let (id, slot, mode, file) = with_runtime(|runtime| {
+    let (id, slot, mode, file, authority) = with_runtime(|runtime| {
         let arguments = matches!(
             payload,
             SpawnPayload::Arguments {
@@ -836,7 +818,7 @@ fn spawn(
                 ..
             }
         );
-        let desktop_mode = matches!(payload, SpawnPayload::Arguments { access, .. } if access.desktop_startup().is_some());
+        let desktop_mode = matches!(payload, SpawnPayload::Arguments { access, .. } if desktop_startup(access).is_some());
         let desktop_package = matches!(
             payload,
             SpawnPayload::Disk {
@@ -860,6 +842,11 @@ fn spawn(
         if !allowed {
             return Err(TASK_DENIED);
         }
+        // The parent grants only what its own authority lets it delegate.
+        let authority = runtime
+            .authority(PARENT_SLOT)
+            .child(payload.access())
+            .ok_or(TASK_DENIED)?;
         let (limit, mode, file) = match (runtime.program, executable) {
             (Program::Launcher, EXECUTABLE_HELLO) if runtime.programs.hello.is_some() => {
                 (1, None, None)
@@ -940,7 +927,7 @@ fn spawn(
                 .find(|&slot| matches!(child_state(runtime, slot), Some(State::Empty)))
                 .ok_or(TASK_BUSY)?
         };
-        Ok((id, slot, mode, file))
+        Ok((id, slot, mode, file, authority))
     })?;
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| -> Result<(usize, Option<Grant>), u64> {
@@ -1008,7 +995,7 @@ fn spawn(
             } = payload
             {
                 let mut line = [0; MAX_ARGUMENT_BYTES];
-                let bytes = if let Some(mode) = access.desktop_startup() {
+                let bytes = if let Some(mode) = desktop_startup(access) {
                     mode.as_bytes()
                 } else {
                     let length = usize::try_from(length).map_err(|_| TASK_BAD_ARGUMENT)?;
@@ -1081,16 +1068,11 @@ fn spawn(
         // Loans to APs serve only the domain supervisor's tasks (ADR 0112),
         // so desktop clients stay on the BSP.
         record.pinned = runtime.program == Program::Desktop;
+        record.authority = authority;
         record.child = if pending {
             State::Pending { id, context }
         } else {
-            State::Running {
-                id,
-                access: match payload {
-                    SpawnPayload::Arguments { access, .. } => access,
-                    _ => Access::Ordinary,
-                },
-            }
+            State::Running { id }
         };
         if !pending {
             runtime.tasks.set_runnable(slot, context);
@@ -1291,10 +1273,7 @@ pub(super) fn ipc(task: usize, context: &mut x86::UserContext) {
                 .tasks
                 .set_runnable(FIRST_CHILD_SLOT + child, context);
             let record = runtime.tasks.task_mut(FIRST_CHILD_SLOT + child);
-            record.child = State::Running {
-                id,
-                access: Access::Ordinary,
-            };
+            record.child = State::Running { id };
         }
         let revoked = if grant.drained(parent, handle, reply) {
             runtime.children.grants[child].take()
@@ -1441,8 +1420,11 @@ enum Wait {
 fn wait(serial: &mut Serial, context: &x86::UserContext, id: u64) -> Result<Wait, u64> {
     let detailed = context.operation() == TASK_WAIT_DETAIL;
     let (result, slot) = with_runtime_mut(|runtime| -> Result<(Wait, usize), u64> {
-        let desktop_poll = detailed && runtime.program == Program::Desktop;
-        if detailed && runtime.program != Program::Shell && !desktop_poll {
+        let authority = runtime.authority(PARENT_SLOT);
+        // The desktop server polls its clients; only the shell blocks on a
+        // detailed wait.
+        let desktop_poll = detailed && authority.contains(Authority::DESKTOP);
+        if detailed && !authority.contains(Authority::SHELL) && !desktop_poll {
             return Err(TASK_DENIED);
         }
         let slot = slot_of(runtime, id).ok_or(TASK_NOT_FOUND)?;

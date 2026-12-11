@@ -39,8 +39,9 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, Programs, Runtime, TASK_COUNT, buffers, children, enter_bootstrap_root, mailboxes,
-    slots::Tasks, switch_tracked_root, with_runtime, with_runtime_mut,
+    Program, Programs, Runtime, TASK_COUNT, authority::Authority, buffers, children,
+    enter_bootstrap_root, mailboxes, slots::Tasks, switch_tracked_root, with_runtime,
+    with_runtime_mut,
 };
 use crate::paging;
 use nova_abi::time::{CPU_PERIOD_US, SYSTEM_CPU_US};
@@ -840,7 +841,7 @@ pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index
         return false;
     }
     let (slot, _) = context.arguments();
-    let result = if !runtime.program.supervises_domains() {
+    let result = if !runtime.authority(index).contains(Authority::DOMAINS) {
         Err(TASK_DENIED)
     } else {
         match operation {
@@ -897,7 +898,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
     let mut serial = unsafe { Serial::use_initialized() };
     let (slot, argument) = context.arguments();
     let length = context.value();
-    let result = if !with_runtime(|runtime| runtime.program).supervises_domains() {
+    let result = if !with_runtime(|runtime| runtime.authority(index).contains(Authority::DOMAINS)) {
         Err(TASK_DENIED)
     } else {
         match operation {

@@ -17,6 +17,7 @@ use crate::{
     },
 };
 
+mod authority;
 #[cfg(feature = "serial-console")]
 mod buffers;
 #[cfg(feature = "serial-console")]
@@ -313,6 +314,15 @@ impl Runtime {
         self.tasks.space(index).expect("missing live task")
     }
 
+    /// What task `index` may ask of the kernel; nothing for a slot
+    /// without a live task (docs/adr/kernel-task-authority.md).
+    fn authority(&self, index: usize) -> authority::Authority {
+        self.tasks
+            .get(index)
+            .filter(|record| record.space.is_some())
+            .map_or(authority::Authority::NONE, |record| record.authority)
+    }
+
     /// The task CPU `cpu` runs.
     fn current(&self, cpu: usize) -> Option<usize> {
         self.current[cpu].map(usize::from)
@@ -575,6 +585,7 @@ pub unsafe fn start(
     #[cfg(not(feature = "serial-console"))]
     let stack = None;
     for slot in 0..count {
+        tasks.task_mut(slot).authority = authority::initial(program, slot);
         tasks.task_mut(slot).space = Some(
             template
                 .allocate_with_stack(
@@ -1052,7 +1063,11 @@ pub fn has_service_access() -> bool {
 
 #[cfg(feature = "serial-console")]
 pub fn route_child_ipc(task: usize, context: &mut x86::UserContext) -> bool {
-    if with_runtime(|runtime| matches!(runtime.program, Program::Init | Program::Buffers)) {
+    if with_runtime(|runtime| {
+        runtime
+            .authority(task)
+            .contains(authority::Authority::CHILD_IPC)
+    }) {
         children::ipc(task, context);
         true
     } else {
@@ -1060,27 +1075,13 @@ pub fn route_child_ipc(task: usize, context: &mut x86::UserContext) -> bool {
     }
 }
 
-/// Whether task `index` of `program` may write to the console.
-fn console_allowed(program: Program, index: usize) -> bool {
-    match program {
-        Program::Demo => false,
-        Program::Hello => index == 0,
-        #[cfg(feature = "serial-console")]
-        Program::Increment(_) => index == 0,
-        #[cfg(feature = "serial-console")]
-        Program::Launcher => index != children::PARENT_SLOT,
-        #[cfg(feature = "serial-console")]
-        Program::Init
-        | Program::Buffers
-        | Program::Shell
-        | Program::Desktop
-        | Program::Domains
-        | Program::Tenants
-        | Program::Cpu
-        | Program::Namespaces
-        | Program::Disk
-        | Program::Io => true,
-    }
+/// Whether task `index` may write to the console.
+fn console_allowed(index: usize) -> bool {
+    with_runtime(|runtime| {
+        runtime
+            .authority(index)
+            .contains(authority::Authority::CONSOLE_OUTPUT)
+    })
 }
 
 /// Print one accepted console byte on COM1 and the screen console, with a
@@ -1108,14 +1109,19 @@ fn emit_console_byte_to(serial: &mut Serial, byte: u8) -> Result<(), core::fmt::
 extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
     let (index, _) = current_task((context as *mut x86::UserContext).addr() as u64);
-    let program = with_runtime(|runtime| runtime.program);
-    if !console_allowed(program, index) {
+    if !console_allowed(index) {
         context.set_status(DENIED);
         return;
     }
     let byte = context.first_argument();
+    // The shell itself may erase a character.
     #[cfg(feature = "serial-console")]
-    let shell_edit = program == Program::Shell && index == children::PARENT_SLOT && byte == 8;
+    let shell_edit = byte == 8
+        && with_runtime(|runtime| {
+            runtime
+                .authority(index)
+                .contains(authority::Authority::SHELL)
+        });
     #[cfg(not(feature = "serial-console"))]
     let shell_edit = false;
     if !shell_edit && nova_abi::user::console_byte(byte).is_none() {
@@ -1132,7 +1138,7 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
 #[cfg(feature = "serial-console")]
 fn console_write(index: usize, root: u64, address: u64, length: u64) -> Result<u64, u64> {
     use nova_abi::user::{CONSOLE_WRITE_MAX, TASK_BAD_ARGUMENT, TASK_DENIED};
-    if !console_allowed(with_runtime(|runtime| runtime.program), index) {
+    if !console_allowed(index) {
         return Err(TASK_DENIED);
     }
     let length = usize::try_from(length)
@@ -1364,7 +1370,14 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
             context.set_auxiliary_value(detail);
             return;
         }
-        if index == children::PARENT_SLOT && program.manages_children() {
+        // Only a program's first task holds this authority, and the child
+        // calls act for it (docs/adr/kernel-task-authority.md).
+        if with_runtime(|runtime| {
+            runtime
+                .authority(index)
+                .contains(authority::Authority::CHILDREN)
+        }) {
+            assert_eq!(index, children::PARENT_SLOT);
             children::control(context, root);
             return;
         }
@@ -1882,6 +1895,7 @@ fn retire(runtime: &mut Runtime, serial: &mut Serial, cpu: usize, index: usize, 
     assert!(runtime.task(index).retire(), "task root still in use");
     let record = runtime.tasks.task_mut(index);
     let task = record.space.take().expect("task already retired");
+    record.authority = authority::Authority::NONE;
     #[cfg(feature = "serial-console")]
     record.vfs.clear();
     if let Some(wait) = runtime.waiting_ipc.get_mut(index).and_then(Option::take) {

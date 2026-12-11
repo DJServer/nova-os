@@ -17,7 +17,7 @@ use nova_abi::domains::{IoAdmission, ROOT};
 use nova_abi::user;
 use nova_hal::{Serial, x86};
 
-use super::{next_for_bsp, switch_user_frame, with_runtime_mut};
+use super::{authority::Authority, next_for_bsp, switch_user_frame, with_runtime_mut};
 
 /// The length of `INT imm8`, the instruction of every task call.
 const INT_IMM8_LENGTH: u64 = 2;
@@ -57,7 +57,7 @@ fn governed(index: usize) -> Option<usize> {
     with_runtime_mut(|runtime| {
         // Without a measured clock no period ends, so a limit would hold a
         // task forever: disk I/O is then not governed.
-        if !runtime.program.supervises_domains() || crate::cputime::hz() == 0 {
+        if !runtime.authority(index).contains(Authority::DOMAINS) || crate::cputime::hz() == 0 {
             return None;
         }
         runtime

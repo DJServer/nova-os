@@ -12,8 +12,8 @@
 use core::fmt::Write;
 
 use super::{
-    Program,
-    children::{Access, UserMemory, check_file_access, desktop_vfs_access},
+    authority::Authority,
+    children::{UserMemory, check_file_access},
     enter_bootstrap_root,
     slots::Tasks,
     switch_tracked_root, with_runtime, with_runtime_mut,
@@ -148,7 +148,8 @@ pub(super) fn control(
     // This takes the runtime itself, so it comes first.
     let can_write = check_file_access(owner, true).is_ok();
     let (boot, view) = with_runtime(|runtime| {
-        let view = if runtime.program.supervises_domains() {
+        let authority = runtime.authority(owner);
+        let view = if authority.contains(Authority::DOMAINS) {
             View::Tenant(
                 runtime
                     .domains
@@ -156,15 +157,18 @@ pub(super) fn control(
                     .ok_or(TASK_DENIED)?,
             )
         } else {
-            // Every record keeps its task's handles, and desktop clients
-            // live in paged slots (docs/adr/kernel-task-pool.md).
-            let desktop = desktop_vfs_access(runtime, owner);
-            if runtime.program != Program::Shell && desktop.is_none() {
+            // The shell's tasks and the desktop's Terminal and Files see
+            // the whole volume (docs/adr/kernel-task-authority.md).
+            let files = authority.contains(Authority::VFS_FILES);
+            if !authority.contains(Authority::VFS)
+                && !files
+                && !authority.contains(Authority::VFS_TERMINAL)
+            {
                 return Err(TASK_DENIED);
             }
             View::Whole {
                 can_write,
-                metadata: desktop == Some(Access::DesktopFiles),
+                metadata: files,
             }
         };
         let boot = runtime

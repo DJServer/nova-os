@@ -31,8 +31,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Programs, Runtime, children, domains, enter_bootstrap_root, next_for_bsp, switch_tracked_root,
-    switch_user_frame, with_runtime, with_runtime_mut,
+    Programs, Runtime, authority::Authority, children, domains, enter_bootstrap_root, next_for_bsp,
+    switch_tracked_root, switch_user_frame, with_runtime, with_runtime_mut,
 };
 use crate::paging;
 
@@ -194,56 +194,57 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
     }
     let (first, second) = context.arguments();
     let third = context.value();
-    let (status, value) = if !with_runtime(|runtime| runtime.program).supervises_domains() {
-        (TASK_DENIED, 0)
-    } else {
-        match operation {
-            TASK_MAILBOX_SEND => {
-                with_runtime_mut(|runtime| reported(send(runtime, index, first, second)))
-            }
-            TASK_MAILBOX_RECEIVE => {
-                with_runtime_mut(|runtime| reported(receive(runtime, index, first)))
-            }
-            TASK_MAILBOX_WAIT => {
-                let waited = with_runtime_mut(|runtime| match wait(runtime, index, first) {
-                    Ok(Some(taken)) => Err(reported(Ok(taken))),
-                    Err(status) => Err((status, 0)),
-                    Ok(None) => {
-                        runtime.tasks.park(index, *context);
-                        Ok(runtime.tasks.lend())
-                    }
-                });
-                match waited {
-                    Err(reply) => reply,
-                    Ok(offered) => {
-                        crate::ap::loans::wake(offered);
-                        // The waiter itself can be answered, so some task
-                        // always runs next.
-                        let (_, root, next) = next_for_bsp().expect("no task can run");
-                        switch_user_frame(context, root, next);
-                        return true;
+    let (status, value) =
+        if !with_runtime(|runtime| runtime.authority(index).contains(Authority::DOMAINS)) {
+            (TASK_DENIED, 0)
+        } else {
+            match operation {
+                TASK_MAILBOX_SEND => {
+                    with_runtime_mut(|runtime| reported(send(runtime, index, first, second)))
+                }
+                TASK_MAILBOX_RECEIVE => {
+                    with_runtime_mut(|runtime| reported(receive(runtime, index, first)))
+                }
+                TASK_MAILBOX_WAIT => {
+                    let waited = with_runtime_mut(|runtime| match wait(runtime, index, first) {
+                        Ok(Some(taken)) => Err(reported(Ok(taken))),
+                        Err(status) => Err((status, 0)),
+                        Ok(None) => {
+                            runtime.tasks.park(index, *context);
+                            Ok(runtime.tasks.lend())
+                        }
+                    });
+                    match waited {
+                        Err(reply) => reply,
+                        Ok(offered) => {
+                            crate::ap::loans::wake(offered);
+                            // The waiter itself can be answered, so some task
+                            // always runs next.
+                            let (_, root, next) = next_for_bsp().expect("no task can run");
+                            switch_user_frame(context, root, next);
+                            return true;
+                        }
                     }
                 }
+                TASK_MAILBOX_GRANT => with_runtime_mut(|runtime| {
+                    reported(grant(runtime, index, first, second, third))
+                }),
+                _ => {
+                    // Record pages are zeroed and scrubbed through the frame
+                    // window, which only the bootstrap root maps.
+                    enter_bootstrap_root();
+                    let result = with_runtime_mut(|runtime| {
+                        reported(if operation == TASK_MAILBOX_CREATE {
+                            create(runtime, index, first)
+                        } else {
+                            destroy(runtime, index, first)
+                        })
+                    });
+                    switch_tracked_root(caller_root);
+                    result
+                }
             }
-            TASK_MAILBOX_GRANT => {
-                with_runtime_mut(|runtime| reported(grant(runtime, index, first, second, third)))
-            }
-            _ => {
-                // Record pages are zeroed and scrubbed through the frame
-                // window, which only the bootstrap root maps.
-                enter_bootstrap_root();
-                let result = with_runtime_mut(|runtime| {
-                    reported(if operation == TASK_MAILBOX_CREATE {
-                        create(runtime, index, first)
-                    } else {
-                        destroy(runtime, index, first)
-                    })
-                });
-                switch_tracked_root(caller_root);
-                result
-            }
-        }
-    };
+        };
     context.set_status(status);
     context.set_value(value);
     true
@@ -255,7 +256,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
 /// its slice ends, and the answer sets its status and value (ADR 0114).
 pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index: usize) -> bool {
     let (first, second) = context.arguments();
-    let (status, value) = if !runtime.program.supervises_domains() {
+    let (status, value) = if !runtime.authority(index).contains(Authority::DOMAINS) {
         (TASK_DENIED, 0)
     } else {
         match context.operation() {
@@ -279,7 +280,7 @@ pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index
 pub(super) fn serve_object(runtime: &mut Runtime, context: &mut x86::UserContext, index: usize) {
     let (first, second) = context.arguments();
     let third = context.value();
-    let (status, value) = if !runtime.program.supervises_domains() {
+    let (status, value) = if !runtime.authority(index).contains(Authority::DOMAINS) {
         (TASK_DENIED, 0)
     } else {
         reported(match context.operation() {

@@ -196,7 +196,11 @@ pub(super) fn control(
     operation: u64,
     context: &x86::UserContext,
 ) -> Result<u64, u64> {
-    if !super::with_runtime(|runtime| runtime.program.shares_buffers()) {
+    if !super::with_runtime(|runtime| {
+        runtime
+            .authority(caller)
+            .contains(super::authority::Authority::BUFFERS)
+    }) {
         return Err(TASK_DENIED);
     }
     let (first, second) = context.arguments();
@@ -559,7 +563,10 @@ fn unmap(tasks: &mut Tasks, window: &mut paging::FrameWindow, buffer: &Buffer, g
 /// Return a grantee's mapping number `index`: its address and its detail.
 pub(super) fn query(slot: usize, index: u64) -> Result<(u64, u64), u64> {
     with_runtime_mut(|runtime| {
-        if !runtime.program.shares_buffers() {
+        if !runtime
+            .authority(slot)
+            .contains(super::authority::Authority::BUFFERS)
+        {
             return Err(TASK_DENIED);
         }
         let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;

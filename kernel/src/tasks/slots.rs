@@ -82,6 +82,9 @@ pub(super) struct Task {
     /// client, as loans serve only the domain supervisor's tasks
     /// (docs/adr/kernel-task-pool.md).
     pub(super) pinned: bool,
+    /// What the task may ask of the kernel, fixed when it starts
+    /// (docs/adr/kernel-task-authority.md).
+    pub(super) authority: super::authority::Authority,
     /// The tenant mailbox entry the task waits on, until a send or the
     /// mailbox's end answers the wait (ADR 0114).
     waiting: Option<usize>,
@@ -114,6 +117,7 @@ impl Task {
             home: None,
             restart: false,
             pinned: false,
+            authority: super::authority::Authority::NONE,
             waiting: None,
             answer: None,
             parked: false,
