@@ -13,6 +13,8 @@ use nova_user::{
 };
 
 nova_user::entry!(main);
+// Window programs nest painting and event frames; one page is too little.
+nova_user::stack_size!(64 * 1024);
 
 const BACKGROUND: u32 = 0x18_23_34;
 const TEXT: u32 = 0xee_f3_fa;

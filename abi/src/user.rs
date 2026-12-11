@@ -2,10 +2,33 @@ use crate::FRAME_SIZE;
 
 pub const TEXT_BASE: u64 = 0x40_0000;
 pub const DATA_BASE: u64 = TEXT_BASE + FRAME_SIZE;
-pub const STACK_GUARD: u64 = DATA_BASE + FRAME_SIZE;
-pub const STACK_BASE: u64 = STACK_GUARD + FRAME_SIZE;
-pub const STACK_TOP: u64 = STACK_BASE + FRAME_SIZE;
 pub const SMALL_PAGE_TABLE_SPAN: u64 = 512 * FRAME_SIZE;
+/// The stack region (docs/adr/kernel-user-stack.md). It lies in the leaf
+/// table that maps `TEXT_BASE`, which every image uses, so a stack adds no
+/// table. A task's stack holds the pages just below `STACK_TOP`; the pages
+/// below them down to `STACK_GUARD` stay unmapped and catch an overflow.
+pub const STACK_GUARD: u64 = 0x41_f000;
+/// The lowest page a stack may use.
+pub const STACK_LIMIT: u64 = STACK_GUARD + FRAME_SIZE;
+/// The initial stack pointer.
+pub const STACK_TOP: u64 = 0x5e_0000;
+/// The stack's top page, which holds the initial argument stack.
+pub const STACK_BASE: u64 = STACK_TOP - FRAME_SIZE;
+/// The most pages a stack may have.
+pub const MAX_STACK_PAGES: usize = ((STACK_TOP - STACK_LIMIT) / FRAME_SIZE) as usize;
+/// The end of the virtual range no image may load into: the stack region
+/// and the shared-buffer window above it.
+pub const RESERVED_END: u64 = STACK_TOP + crate::buffers::WINDOW_PAGES as u64 * FRAME_SIZE;
+const _: () = assert!(
+    STACK_GUARD & !(SMALL_PAGE_TABLE_SPAN - 1) == TEXT_BASE
+        && RESERVED_END <= TEXT_BASE + SMALL_PAGE_TABLE_SPAN
+        && STACK_GUARD >= EXTENDED_DATA_BASE + FRAME_SIZE
+);
+
+/// The stack of `pages` pages: its lowest address.
+pub const fn stack_bottom(pages: usize) -> u64 {
+    STACK_TOP - pages as u64 * FRAME_SIZE
+}
 /// The start of every task's heap region, the third GiB of the address
 /// space. Its directory and leaf tables are allocated as the heap grows,
 /// and only the domain's frame quota bounds the growth (ADR 0106).

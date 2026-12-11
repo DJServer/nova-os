@@ -742,8 +742,10 @@ impl Heap {
 /// own, mapped when the address space is built and recorded only in page
 /// table entries, with every leaf that holds nothing else (ADR 0107).
 struct ZeroTails {
-    /// The first page of each tail and the pages mapped from it.
-    tails: [(u64, usize); MAX_SEGMENTS],
+    /// The first page of each tail and the pages mapped from it. The stack
+    /// pages below its listed top page are the last tail
+    /// (docs/adr/kernel-user-stack.md).
+    tails: [(u64, usize); MAX_SEGMENTS + 1],
     count: usize,
     /// The pages and owned leaves mapped.
     frames: usize,
@@ -752,7 +754,7 @@ struct ZeroTails {
 impl ZeroTails {
     const fn new() -> Self {
         Self {
-            tails: [(0, 0); MAX_SEGMENTS],
+            tails: [(0, 0); MAX_SEGMENTS + 1],
             count: 0,
             frames: 0,
         }
@@ -773,6 +775,14 @@ impl ZeroTails {
             self.tails[index] = (segment.zero_base(), 0);
             self.count += 1;
             for _ in 0..segment.zero_pages() {
+                self.map_page(index, pdpt, allocator, window)?;
+            }
+        }
+        if let Some(extra) = elf.stack_pages.checked_sub(1).filter(|&extra| extra != 0) {
+            let index = self.count;
+            self.tails[index] = (user::stack_bottom(elf.stack_pages), 0);
+            self.count += 1;
+            for _ in 0..extra {
                 self.map_page(index, pdpt, allocator, window)?;
             }
         }
@@ -916,6 +926,8 @@ impl UserTables {
             leaf_count: 0,
         };
         tables.add(user::STACK_BASE);
+        // The whole stack region shares the top page's listed leaf.
+        tables.add(user::stack_bottom(elf.stack_pages));
         for segment in elf.segments() {
             tables.add(segment.base);
             if let Some(last) = segment.image_pages().checked_sub(1) {
@@ -940,7 +952,9 @@ impl UserTables {
                     .count();
                 segment.zero_pages() + owned
             })
-            .sum()
+            .sum::<usize>()
+            // The stack pages below the listed top page, in a listed leaf.
+            + (elf.stack_pages - 1)
     }
 
     fn add(&mut self, address: u64) {

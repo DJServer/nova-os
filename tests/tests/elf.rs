@@ -1,6 +1,6 @@
 use nova_abi::{
     FRAME_SIZE,
-    elf::{MAX_IMAGE_PAGES, Permission, USER_END, UserElf},
+    elf::{MAX_IMAGE_PAGES, Permission, StackNote, USER_END, UserElf, stack_note},
     user,
 };
 
@@ -103,6 +103,8 @@ fn rejects_wrong_machine_permissions_mappings_and_entry() {
         (24, user::DATA_BASE),
         (DATA_HEADER + 16, user::TEXT_BASE),
         (DATA_HEADER + 16, user::STACK_BASE),
+        (DATA_HEADER + 16, user::STACK_GUARD),
+        (DATA_HEADER + 16, user::RESERVED_END - FRAME_SIZE),
     ] {
         let mut bytes = elf();
         write(&mut bytes, offset, &value.to_le_bytes());
@@ -173,21 +175,86 @@ fn keeps_the_previous_extended_addresses_valid() {
 }
 
 #[test]
-fn places_the_shared_window_above_the_stack_outside_segments() {
-    let mut bytes = elf();
+fn places_the_shared_window_above_the_stack_in_the_reserved_range() {
+    let bytes = elf();
     let window = nova_abi::buffers::WINDOW_PAGES as u64 * FRAME_SIZE;
     assert_eq!(
         UserElf::parse(&bytes).unwrap().shared_base(),
         Some(user::STACK_TOP)
     );
-
-    // A segment in the first free range moves the window past it.
-    write(&mut bytes, DATA_HEADER + 16, &user::STACK_TOP.to_le_bytes());
-    write(&mut bytes, DATA_HEADER + 40, &(window + 1).to_le_bytes());
-    assert_eq!(
-        UserElf::parse(&bytes).unwrap().shared_base(),
-        Some(user::STACK_TOP + 2 * window)
+    assert_eq!(user::STACK_TOP + window, user::RESERVED_END);
+    // The first page past the reserved range loads again.
+    let mut bytes = elf();
+    write(
+        &mut bytes,
+        DATA_HEADER + 16,
+        &user::RESERVED_END.to_le_bytes(),
     );
+    assert!(UserElf::parse(&bytes).is_ok());
+}
+
+/// Append `notes` as a third program header of type PT_NOTE.
+fn with_notes(notes: &[u8]) -> Vec<u8> {
+    const NOTE_HEADER: usize = DATA_HEADER + 56;
+    let mut bytes = elf();
+    let offset = bytes.len();
+    bytes.extend_from_slice(notes);
+    write(&mut bytes, 56, &3_u16.to_le_bytes());
+    write(&mut bytes, NOTE_HEADER, &4_u32.to_le_bytes());
+    write(&mut bytes, NOTE_HEADER + 4, &4_u32.to_le_bytes());
+    write(&mut bytes, NOTE_HEADER + 8, &(offset as u64).to_le_bytes());
+    write(
+        &mut bytes,
+        NOTE_HEADER + 32,
+        &(notes.len() as u64).to_le_bytes(),
+    );
+    bytes
+}
+
+fn note_bytes(bytes: u64) -> Vec<u8> {
+    let note = StackNote::new(bytes);
+    // SAFETY: StackNote is plain repr(C) data without padding.
+    unsafe { core::slice::from_raw_parts((&raw const note).cast::<u8>(), size_of::<StackNote>()) }
+        .to_vec()
+}
+
+#[test]
+fn reads_the_stack_size_from_its_note() {
+    assert_eq!(UserElf::parse(&elf()).unwrap().stack_pages, 1);
+    assert_eq!(UserElf::parse(&with_notes(&[])).unwrap().stack_pages, 1);
+    for (bytes, pages) in [(0, 1), (1, 1), (4096, 1), (4097, 2), (64 * 1024, 16)] {
+        let image = with_notes(&note_bytes(bytes));
+        let parsed = UserElf::parse(&image).unwrap();
+        assert_eq!(parsed.stack_pages, pages, "{bytes} bytes");
+        assert_eq!(parsed.segments().count(), 2);
+    }
+    let largest = user::MAX_STACK_PAGES as u64 * FRAME_SIZE;
+    assert!(UserElf::parse(&with_notes(&note_bytes(largest))).is_ok());
+    assert!(UserElf::parse(&with_notes(&note_bytes(largest + 1))).is_err());
+    assert_eq!(user::stack_bottom(user::MAX_STACK_PAGES), user::STACK_LIMIT);
+}
+
+#[test]
+fn skips_foreign_notes_and_rejects_malformed_ones() {
+    // A GNU build ID note: owner "GNU", type 3, four descriptor bytes.
+    let mut notes = vec![4, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0];
+    notes.extend_from_slice(b"GNU\0");
+    notes.extend_from_slice(&[1, 2, 3, 4]);
+    assert_eq!(stack_note(&notes), Ok(None));
+    notes.extend_from_slice(&note_bytes(8192));
+    assert_eq!(stack_note(&notes), Ok(Some(2)));
+
+    let twice = [note_bytes(8192), note_bytes(8192)].concat();
+    assert!(stack_note(&twice).is_err());
+    let valid = note_bytes(8192);
+    assert!(stack_note(&valid[..valid.len() - 1]).is_err());
+    assert!(stack_note(&valid[..8]).is_err());
+    let mut wrong_size = valid.clone();
+    wrong_size[4] = 4;
+    assert!(stack_note(&wrong_size).is_err());
+    let mut huge_name = valid;
+    huge_name[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(stack_note(&huge_name).is_err());
 }
 
 #[test]

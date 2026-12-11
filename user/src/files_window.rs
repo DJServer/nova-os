@@ -54,7 +54,7 @@ const SAVE_SUFFIX: &str = ".saving";
 #[inline(never)]
 pub fn run() -> u64 {
     #[cfg(feature = "desktop-fault-probe")]
-    if !verify_vfs_scope() || !verify_user_buffers() {
+    if !verify_vfs_scope() || !verify_user_buffers() || !verify_deep_stack() {
         return 2;
     }
     let mut buffer = Vec::new();
@@ -146,6 +146,34 @@ fn verify_vfs_scope() -> bool {
     }
 }
 
+/// The stack `nova_user::stack_size!` requests in `desktop.rs`.
+#[cfg(feature = "desktop-fault-probe")]
+const DESKTOP_STACK_BYTES: u64 = 64 * 1024;
+
+/// Fill 48 KiB of stack, which faults on the former single stack page
+/// (docs/adr/kernel-user-stack.md).
+#[cfg(feature = "desktop-fault-probe")]
+#[inline(never)]
+fn verify_deep_stack() -> bool {
+    use core::fmt::Write;
+
+    let mut frame = [0_u8; 48 * 1024];
+    for (index, byte) in frame.iter_mut().enumerate() {
+        *byte = index as u8;
+    }
+    let frame = core::hint::black_box(&frame);
+    let passed = frame
+        .iter()
+        .enumerate()
+        .all(|(index, &byte)| byte == index as u8);
+    let _ = writeln!(
+        nova_user::console::Console,
+        "Files: 48 KiB of stack {}.",
+        if passed { "in use" } else { "corrupted" }
+    );
+    passed
+}
+
 /// The kernel copies VFS data into any buffer this task may store to, and
 /// refuses the rest before it moves the file cursor
 /// (docs/adr/kernel-user-buffers.md).
@@ -155,7 +183,7 @@ fn verify_user_buffers() -> bool {
     use core::fmt::Write;
     use nova_abi::{
         FRAME_SIZE,
-        user::{HEAP_BASE, STACK_BASE, TASK_BAD_ARGUMENT},
+        user::{HEAP_BASE, STACK_TOP, TASK_BAD_ARGUMENT},
     };
 
     const LENGTH: usize = 256;
@@ -174,8 +202,8 @@ fn verify_user_buffers() -> bool {
         let checks = [
             // Code is mapped read-only.
             file.read_raw(text, 4),
-            // The last bytes of the stack guard and the first of the stack.
-            file.read_raw(STACK_BASE - 4, 8),
+            // The last bytes below the stack and the first of it.
+            file.read_raw(STACK_TOP - DESKTOP_STACK_BYTES - 4, 8),
             // A kernel address.
             file.read_raw(0xffff_8000_0000_0000, 4),
         ];

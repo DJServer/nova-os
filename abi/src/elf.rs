@@ -65,6 +65,73 @@ impl Segment<'_> {
 pub struct UserElf<'a> {
     pub entry: u64,
     segments: [Option<Segment<'a>>; MAX_SEGMENTS],
+    /// The stack's pages, from the image's stack note; one without it.
+    pub stack_pages: usize,
+}
+
+/// The note that sets a program's stack size: owner `NovaOS`, type
+/// `NOTE_STACK`, and a little-endian 64-bit byte count as its descriptor.
+pub const NOTE_OWNER: &[u8; 7] = b"NovaOS\0";
+pub const NOTE_STACK: u32 = 1;
+const PT_LOAD: u32 = 1;
+const PT_NOTE: u32 = 4;
+
+/// The note a program embeds with `nova_user::stack_size!` and a linker
+/// script that places `.note.nova.stack` in a `PT_NOTE` segment.
+#[repr(C, align(4))]
+pub struct StackNote {
+    name_size: u32,
+    descriptor_size: u32,
+    kind: u32,
+    name: [u8; 8],
+    bytes: [u32; 2],
+}
+
+impl StackNote {
+    pub const fn new(bytes: u64) -> Self {
+        Self {
+            name_size: NOTE_OWNER.len() as u32,
+            descriptor_size: 8,
+            kind: NOTE_STACK,
+            name: *b"NovaOS\0\0",
+            bytes: [bytes as u32, (bytes >> 32) as u32],
+        }
+    }
+}
+
+/// The stack pages the notes in `bytes` ask for, or None without a stack
+/// note. Notes are 4-byte aligned. Other owners and types are ignored.
+pub fn stack_note(mut bytes: &[u8]) -> Result<Option<usize>, &'static str> {
+    let invalid = "invalid ELF note";
+    let mut found = None;
+    while !bytes.is_empty() {
+        if bytes.len() < 12 {
+            return Err(invalid);
+        }
+        let name_size = u32::from_le_bytes(field(bytes, 0)) as usize;
+        let descriptor_size = u32::from_le_bytes(field(bytes, 4)) as usize;
+        let kind = u32::from_le_bytes(field(bytes, 8));
+        let name_end = 12usize
+            .checked_add(name_size.next_multiple_of(4))
+            .ok_or(invalid)?;
+        let end = name_end
+            .checked_add(descriptor_size.next_multiple_of(4))
+            .filter(|&end| end <= bytes.len())
+            .ok_or(invalid)?;
+        if bytes[12..12 + name_size] == NOTE_OWNER[..] && kind == NOTE_STACK {
+            if descriptor_size != 8 || found.is_some() {
+                return Err(invalid);
+            }
+            let size = u64::from_le_bytes(field(bytes, name_end));
+            let pages = size.div_ceil(FRAME_SIZE).max(1);
+            if pages > user::MAX_STACK_PAGES as u64 {
+                return Err("ELF stack exceeds the stack region");
+            }
+            found = Some(pages as usize);
+        }
+        bytes = &bytes[end..];
+    }
+    Ok(found)
 }
 
 impl<'a> UserElf<'a> {
@@ -123,12 +190,29 @@ impl<'a> UserElf<'a> {
         let mut segments: [Option<Segment<'a>>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
         let mut extents = [const { 0..0 }; MAX_SEGMENTS];
         let mut pages = 0;
+        let mut stack_pages = None;
         for (index, header) in bytes[offset..table_end]
             .as_chunks::<PROGRAM_HEADER_SIZE>()
             .0
             .iter()
             .enumerate()
         {
+            if u32::from_le_bytes(field(header, 0)) == PT_NOTE {
+                let start = usize::try_from(u64::from_le_bytes(field(header, 8)))
+                    .map_err(|_| "invalid ELF note")?;
+                let size = usize::try_from(u64::from_le_bytes(field(header, 32)))
+                    .map_err(|_| "invalid ELF note")?;
+                let notes = start
+                    .checked_add(size)
+                    .and_then(|end| bytes.get(start..end))
+                    .ok_or("invalid ELF note")?;
+                if let Some(found) = stack_note(notes)?
+                    && stack_pages.replace(found).is_some()
+                {
+                    return Err("invalid ELF note");
+                }
+                continue;
+            }
             let (segment, extent) = segment(header, bytes, table_end)?;
             if segments[..index].iter().flatten().any(|prior| {
                 overlaps(
@@ -150,7 +234,11 @@ impl<'a> UserElf<'a> {
             extents[index] = extent;
         }
 
-        let elf = Self { entry, segments };
+        let elf = Self {
+            entry,
+            segments,
+            stack_pages: stack_pages.unwrap_or(1),
+        };
         if !elf.segments().any(|segment| {
             segment.permission == Permission::Execute
                 && (segment.base..segment.base + segment.bytes.len() as u64).contains(&entry)
@@ -177,7 +265,7 @@ fn segment<'a>(
     let size = u64::from_le_bytes(field(header, 32));
     let memory = u64::from_le_bytes(field(header, 40));
     let align = u64::from_le_bytes(field(header, 48));
-    if u32::from_le_bytes(field(header, 0)) != 1
+    if u32::from_le_bytes(field(header, 0)) != PT_LOAD
         || !(MIN_LOAD_ADDRESS..USER_END).contains(&base)
         || !base.is_multiple_of(FRAME_SIZE)
         || !offset.is_multiple_of(FRAME_SIZE)
@@ -191,7 +279,7 @@ fn segment<'a>(
     let end = base + memory.div_ceil(FRAME_SIZE) * FRAME_SIZE;
     let heap_end = user::HEAP_BASE + user::HEAP_REGION_PAGES as u64 * FRAME_SIZE;
     if end > USER_END
-        || overlaps(base..end, user::STACK_GUARD..user::STACK_TOP)
+        || overlaps(base..end, user::STACK_GUARD..user::RESERVED_END)
         || overlaps(base..end, user::HEAP_BASE..heap_end)
     {
         return Err("ELF load segment overlaps reserved virtual memory");

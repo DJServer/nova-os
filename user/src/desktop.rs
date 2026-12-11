@@ -62,6 +62,9 @@ use nova_user::{
 static HEAP: HeapAllocator = HeapAllocator;
 
 nova_user::entry!(main);
+// The server and its windows nest painting, VFS and layout frames deeper
+// than one page. Keep in step with `files_window::DESKTOP_STACK_BYTES`.
+nova_user::stack_size!(64 * 1024);
 
 /// Pixels in the server's off-screen band: 7 rows of a 2048-pixel screen,
 /// 56 KiB of the 64 KiB task heap.

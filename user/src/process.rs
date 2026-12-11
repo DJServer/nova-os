@@ -42,6 +42,21 @@ pub unsafe fn start(stack: u64, argv: u64, main: for<'a> fn(Args<'a>) -> u64) ->
     }
 }
 
+pub use nova_abi::elf::StackNote;
+
+/// Ask the kernel for a stack of `bytes`, rounded up to whole pages, in
+/// place of the single default page (docs/adr/kernel-user-stack.md). The
+/// program must link with `link-general.ld`, which keeps the note.
+#[macro_export]
+macro_rules! stack_size {
+    ($bytes:expr) => {
+        #[used]
+        #[unsafe(link_section = ".note.nova.stack")]
+        static __NOVA_STACK_NOTE: $crate::process::StackNote =
+            $crate::process::StackNote::new($bytes);
+    };
+}
+
 /// Supply the NovaOS entry point for a Rust function of type
 /// `fn(nova_user::process::Args<'_>) -> u64`.
 #[macro_export]
