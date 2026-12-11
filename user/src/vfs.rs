@@ -39,29 +39,26 @@ impl Handle {
     }
 
     /// Read at the current offset. Zero indicates EOF or an empty output buffer.
+    /// The kernel copies straight into `output`, which may live anywhere
+    /// in this task's memory.
     pub fn read(&mut self, output: &mut [u8]) -> Result<usize, Error> {
-        let mut packet = [0; MAX_READ];
-        let capacity = output.len().min(packet.len());
-        let count = counted(
-            call(TASK_VFS_READ, &mut packet[..capacity], self.0)?,
+        let capacity = output.len().min(MAX_READ);
+        counted(
+            call(TASK_VFS_READ, &mut output[..capacity], self.0)?,
             capacity,
-        )?;
-        output[..count].copy_from_slice(&packet[..count]);
-        Ok(count)
+        )
     }
 
     /// Get the next basename. EOF returns None. Short buffers preserve the cursor.
     pub fn next<'a>(&mut self, output: &'a mut [u8]) -> Result<Option<&'a str>, Error> {
-        let mut packet = [0; MAX_NAME];
-        let capacity = output.len().min(packet.len());
+        let capacity = output.len().min(MAX_NAME);
         let count = counted(
-            call(TASK_VFS_NEXT, &mut packet[..capacity], self.0)?,
+            call(TASK_VFS_NEXT, &mut output[..capacity], self.0)?,
             capacity,
         )?;
         if count == 0 {
             return Ok(None);
         }
-        output[..count].copy_from_slice(&packet[..count]);
         core::str::from_utf8(&output[..count])
             .map(Some)
             .map_err(|_| Error::InvalidPath)
@@ -69,10 +66,19 @@ impl Handle {
 
     /// Commit up to MAX_WRITE bytes at the current cursor.
     pub fn write(&mut self, input: &[u8]) -> Result<usize, Error> {
-        let mut packet = [0; MAX_WRITE];
-        let count = input.len().min(packet.len());
-        packet[..count].copy_from_slice(&input[..count]);
-        counted(call(TASK_VFS_WRITE, &mut packet[..count], self.0)?, count)
+        let count = input.len().min(MAX_WRITE);
+        // The kernel only reads the bytes of a write.
+        counted(
+            invoke(TASK_VFS_WRITE, input.as_ptr() as u64, count, self.0)?,
+            count,
+        )
+    }
+
+    /// Read into an arbitrary address, for the probe of the kernel's buffer
+    /// checks. The kernel refuses ranges this task could not store to.
+    #[cfg(feature = "desktop-fault-probe")]
+    pub fn read_raw(&mut self, address: u64, length: usize) -> Result<usize, Error> {
+        counted(invoke(TASK_VFS_READ, address, length, self.0)?, length)
     }
 
     pub fn seek(&mut self, offset: u64) -> Result<u64, Error> {
@@ -127,19 +133,19 @@ pub fn rename(source: &str, target: &str) -> Result<(), Error> {
 }
 
 fn path_call(operation: u64, path: &str, value: u64) -> Result<u64, Error> {
-    let mut packet = [0; MAX_PATH];
-    packet
-        .get_mut(..path.len())
-        .ok_or(Error::InvalidPath)?
-        .copy_from_slice(path.as_bytes());
-    call(operation, &mut packet[..path.len()], value)
+    if path.len() > MAX_PATH {
+        return Err(Error::InvalidPath);
+    }
+    // The kernel only reads a path.
+    invoke(operation, path.as_ptr() as u64, path.len(), value)
 }
 
 fn invoke(operation: u64, address: u64, length: usize, value: u64) -> Result<u64, Error> {
     let status: u64;
     let result: u64;
-    // SAFETY: Packet operations borrow bounded local stack arrays until the
-    // gate returns. Seek and close pass scalar arguments.
+    // SAFETY: Packet operations borrow the caller's buffer until the gate
+    // returns, and the kernel writes only to buffers passed as mutable. Seek
+    // and close pass scalar arguments.
     unsafe {
         asm!(
             "int {vector}",

@@ -1973,6 +1973,7 @@ fn open_files_window(
         "Desktop: window 3 opened\r\n",
         "Task spawn: id=4 executable=0 ",
         "Files: package store writes and cross-directory rename denied.\r\n",
+        "Files: heap buffer across a page read; code, guard and kernel buffers refused.\r\n",
         "Desktop: window 3 frame 1\r\n",
     ] {
         wait_after(guest, "Escape closes.", run, marker)?;

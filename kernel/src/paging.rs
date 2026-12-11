@@ -27,6 +27,12 @@ const UNCACHEABLE: u64 = (1 << 3) | (1 << 4);
 const ACCESSED: u64 = 1 << 5;
 const DIRTY: u64 = 1 << 6;
 const NO_EXECUTE: u64 = 1 << 63;
+/// A directory or PDPT entry that maps a large page instead of a table.
+#[cfg(feature = "serial-console")]
+const LARGE_PAGE: u64 = 1 << 7;
+/// A 4 KiB leaf's cache-type bits: PWT, PCD and PAT.
+#[cfg(feature = "serial-console")]
+const CACHE_TYPE: u64 = (1 << 3) | (1 << 4) | (1 << 7);
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const FRAMEBUFFER_ADDRESS: u64 = 0xffff_fe80_0000_0000;
 pub const LOCAL_APIC_ADDRESS: usize = 0xffff_fe00_0000_0000;
@@ -473,8 +479,99 @@ impl TaskAddressSpace {
         })
     }
 
+    /// The physical frame that maps the user page at `page` in this task,
+    /// if every level of the walk is present and user-accessible, and with
+    /// `write` also writable. Large pages and leaves with a cache type other
+    /// than write-back are refused: ordinary task memory has neither, and a
+    /// copy through the write-back scratch window must not alias them.
+    ///
+    /// The caller holds the kernel lock under the bootstrap root, and this
+    /// task is suspended in a system call or not running. The lock serializes
+    /// every other change to these tables, so the frames found here stay
+    /// mapped and allocated until the caller releases the lock.
     #[cfg(feature = "serial-console")]
-    pub fn with_stack<T>(
+    fn user_frame(&self, window: &mut FrameWindow, page: u64, write: bool) -> Result<u64, u64> {
+        let required = PRESENT | USER | if write { WRITE } else { 0 };
+        let mut table = self.root();
+        for shift in [39, 30, 21, 12] {
+            let index = ((page >> shift) & 511) as usize;
+            let entry = window
+                .map_frame(table, 0)
+                .and_then(|frame| frame.read_word(index))
+                .map_err(|_| user::TASK_BAD_ARGUMENT)?;
+            let refused = if shift == 12 { CACHE_TYPE } else { LARGE_PAGE };
+            if entry & required != required || entry & refused != 0 {
+                return Err(user::TASK_BAD_ARGUMENT);
+            }
+            table = entry & ADDRESS_MASK;
+        }
+        Ok(table)
+    }
+
+    /// Check that the task could access every byte of `range` itself, and
+    /// with `write` also store to it.
+    #[cfg(feature = "serial-console")]
+    pub fn check_user(
+        &self,
+        window: &mut FrameWindow,
+        range: user::UserRange,
+        write: bool,
+    ) -> Result<(), u64> {
+        range
+            .pages()
+            .try_for_each(|(page, _, _)| self.user_frame(window, page, write).map(drop))
+    }
+
+    /// Copy the task's bytes in `range` into `bytes`, which must be as long.
+    #[cfg(feature = "serial-console")]
+    pub fn read_user(
+        &self,
+        window: &mut FrameWindow,
+        range: user::UserRange,
+        bytes: &mut [u8],
+    ) -> Result<(), u64> {
+        if bytes.len() != range.len() {
+            return Err(user::TASK_BAD_ARGUMENT);
+        }
+        let mut copied = 0;
+        for (page, offset, length) in range.pages() {
+            let frame = self.user_frame(window, page, false)?;
+            window
+                .map_frame(frame, 0)
+                .and_then(|mapped| mapped.read_bytes(offset, &mut bytes[copied..copied + length]))
+                .map_err(|_| user::TASK_BAD_ARGUMENT)?;
+            copied += length;
+        }
+        Ok(())
+    }
+
+    /// Copy `bytes` into the task's `range`, which must be as long. The
+    /// whole range is checked first, so a refusal writes nothing.
+    #[cfg(feature = "serial-console")]
+    pub fn write_user(
+        &self,
+        window: &mut FrameWindow,
+        range: user::UserRange,
+        bytes: &[u8],
+    ) -> Result<(), u64> {
+        if bytes.len() != range.len() {
+            return Err(user::TASK_BAD_ARGUMENT);
+        }
+        self.check_user(window, range, true)?;
+        let mut copied = 0;
+        for (page, offset, length) in range.pages() {
+            let frame = self.user_frame(window, page, true)?;
+            window
+                .map_frame(frame, WRITE)
+                .and_then(|mut mapped| mapped.write_bytes(offset, &bytes[copied..copied + length]))
+                .map_err(|_| user::TASK_BAD_ARGUMENT)?;
+            copied += length;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "serial-console")]
+    fn with_stack<T>(
         &mut self,
         window: &mut FrameWindow,
         operation: impl FnOnce(&mut MappedFrame<'_>) -> Result<T, u64>,

@@ -54,7 +54,7 @@ const SAVE_SUFFIX: &str = ".saving";
 #[inline(never)]
 pub fn run() -> u64 {
     #[cfg(feature = "desktop-fault-probe")]
-    if !verify_vfs_scope() {
+    if !verify_vfs_scope() || !verify_user_buffers() {
         return 2;
     }
     let mut buffer = Vec::new();
@@ -144,6 +144,66 @@ fn verify_vfs_scope() -> bool {
         );
         false
     }
+}
+
+/// The kernel copies VFS data into any buffer this task may store to, and
+/// refuses the rest before it moves the file cursor
+/// (docs/adr/kernel-user-buffers.md).
+#[cfg(feature = "desktop-fault-probe")]
+#[inline(never)]
+fn verify_user_buffers() -> bool {
+    use core::fmt::Write;
+    use nova_abi::{
+        FRAME_SIZE,
+        user::{HEAP_BASE, STACK_BASE, TASK_BAD_ARGUMENT},
+    };
+
+    const LENGTH: usize = 256;
+    let refused = Err(Error::Unexpected(TASK_BAD_ARGUMENT));
+    let mut first = [0; LENGTH];
+    let mut heap = Vec::new();
+    if heap.try_reserve_exact(2 * FRAME_SIZE as usize).is_err() {
+        return false;
+    }
+    heap.resize(2 * FRAME_SIZE as usize, 0);
+    // A heap range that crosses a page boundary.
+    let start = FRAME_SIZE as usize - (heap.as_ptr() as usize % FRAME_SIZE as usize) - LENGTH / 2;
+    let outcome = (|| {
+        let mut file = Handle::open("/boot/desktop.elf", vfs::READ)?;
+        let text = verify_user_buffers as *const () as u64;
+        let checks = [
+            // Code is mapped read-only.
+            file.read_raw(text, 4),
+            // The last bytes of the stack guard and the first of the stack.
+            file.read_raw(STACK_BASE - 4, 8),
+            // A kernel address.
+            file.read_raw(0xffff_8000_0000_0000, 4),
+        ];
+        let read = file.read(&mut first)?;
+        // Boot files have no seek; a second handle starts at offset zero.
+        let crossing =
+            Handle::open("/boot/desktop.elf", vfs::READ)?.read(&mut heap[start..start + LENGTH])?;
+        Ok::<_, Error>((checks, read, crossing))
+    })();
+    let heap_address = heap.as_ptr() as u64;
+    let passed = matches!(
+        outcome,
+        Ok((checks, LENGTH, LENGTH)) if checks == [refused; 3]
+    ) && first.starts_with(b"\x7fELF")
+        && heap[start..start + LENGTH] == first
+        && heap_address >= HEAP_BASE;
+    if passed {
+        let _ = writeln!(
+            nova_user::console::Console,
+            "Files: heap buffer across a page read; code, guard and kernel buffers refused."
+        );
+    } else {
+        let _ = writeln!(
+            nova_user::console::Console,
+            "Files user buffers: unexpected {outcome:?} at {heap_address:#x}"
+        );
+    }
+    passed
 }
 
 #[derive(Clone, Copy)]

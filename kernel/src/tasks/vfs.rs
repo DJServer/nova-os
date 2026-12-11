@@ -13,7 +13,7 @@ use core::fmt::Write;
 
 use super::{
     Program, TASK_COUNT,
-    children::{Access, check_file_access, desktop_vfs_access},
+    children::{Access, UserMemory, check_file_access, desktop_vfs_access},
     enter_bootstrap_root,
     slots::Tasks,
     switch_tracked_root, with_runtime, with_runtime_mut,
@@ -84,27 +84,13 @@ fn with_gate<T>(
     result
 }
 
-/// Copy `buffer.len()` bytes at `offset` in task `owner`'s stack page into
-/// `buffer`, or with `write`, the other way.
-fn stack_bytes(
-    runtime: &mut super::Runtime,
-    owner: usize,
-    offset: usize,
-    buffer: &mut [u8],
-    write: bool,
-) -> Result<(), u64> {
+/// The memory of `owner`, the suspended VFS caller.
+fn user_memory(runtime: &mut super::Runtime, owner: usize) -> UserMemory<'_> {
     let task = runtime
         .tasks
         .space_mut(owner)
         .expect("VFS caller must be live");
-    task.with_stack(&mut runtime.programs.window, |page| {
-        if write {
-            page.write_bytes(offset, buffer)
-        } else {
-            page.read_bytes(offset, buffer)
-        }
-        .map_err(|_| TASK_BAD_ARGUMENT)
-    })
+    UserMemory::new(task, &mut runtime.programs.window)
 }
 
 pub(super) fn desktop_theme(
@@ -234,13 +220,17 @@ pub(super) fn control(
         }
         length
     } as usize;
-    let offset = stack_offset(packet, byte_count).ok_or(TASK_BAD_ARGUMENT)?;
+    let range = UserRange::new(packet, byte_count).ok_or(TASK_BAD_ARGUMENT)?;
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
         let mut buffer = [0; MAX_WRITE];
         let buffer = &mut buffer[..byte_count];
         if input {
-            stack_bytes(runtime, owner, offset, buffer, false)?;
+            user_memory(runtime, owner).read(range, buffer)?;
+        } else {
+            // The call advances a cursor before it copies out, so the
+            // destination must be writable before the call acts.
+            user_memory(runtime, owner).check(range, true)?;
         }
         let count = with_gate(runtime, owner, |gate| {
             if path_input {
@@ -269,8 +259,14 @@ pub(super) fn control(
             transfer(gate, value, operation, buffer).map(|count| count as u64)
         })?;
         if !input {
-            stack_bytes(runtime, owner, offset, &mut buffer[..count as usize], true)
-                .expect("stack packet validated before advancing the cursor");
+            user_memory(runtime, owner)
+                .write(
+                    range
+                        .prefix(count as usize)
+                        .expect("count within the packet"),
+                    &buffer[..count as usize],
+                )
+                .expect("packet checked before advancing the cursor");
         }
         Ok(count)
     });
@@ -295,7 +291,7 @@ pub(super) fn bind(
     if !(1..=MAX_PATH as u64).contains(&length) {
         return Err(TASK_INVALID_FILE_NAME);
     }
-    let offset = stack_offset(packet, length as usize).ok_or(TASK_BAD_ARGUMENT)?;
+    let range = UserRange::new(packet, length as usize).ok_or(TASK_BAD_ARGUMENT)?;
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
         let domain = runtime
@@ -304,7 +300,7 @@ pub(super) fn bind(
         let inherited = runtime.domains.namespace_of(domain);
         let mut buffer = [0; MAX_PATH];
         let buffer = &mut buffer[..length as usize];
-        stack_bytes(runtime, index, offset, buffer, false)?;
+        user_memory(runtime, index).read(range, buffer)?;
         let text = core::str::from_utf8(buffer).map_err(|_| TASK_INVALID_FILE_NAME)?;
         // The packet names a directory below the namespace in effect, as
         // `/data/...` does for the domain's tasks.

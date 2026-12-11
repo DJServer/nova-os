@@ -356,6 +356,69 @@ pub const REPLY_RECEIVE_HANDLE: u64 = 0x40;
 pub const GENERATION_STRIDE: u64 = 0x100;
 pub const SERVICE_HANDLE_STRIDE: u64 = 0x1000;
 
+/// A byte range of a task's lower-half address space that a system call
+/// names as a buffer (see docs/adr/kernel-user-buffers.md). Only its
+/// arithmetic is checked here; the kernel checks the mappings and their
+/// rights when it copies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UserRange {
+    address: u64,
+    length: usize,
+}
+
+impl UserRange {
+    /// The range of `length` bytes at `address`, if it ends at or below
+    /// `elf::USER_END`. An empty range must still name a user address.
+    pub fn new(address: u64, length: usize) -> Option<Self> {
+        let end = address.checked_add(u64::try_from(length).ok()?)?;
+        (end <= crate::elf::USER_END && address < crate::elf::USER_END)
+            .then_some(Self { address, length })
+    }
+
+    pub fn address(self) -> u64 {
+        self.address
+    }
+
+    pub fn len(self) -> usize {
+        self.length
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.length == 0
+    }
+
+    /// The first `length` bytes of the range.
+    pub fn prefix(self, length: usize) -> Option<Self> {
+        (length <= self.length).then_some(Self { length, ..self })
+    }
+
+    /// The range that starts `offset` bytes in.
+    pub fn skip(self, offset: usize) -> Option<Self> {
+        let length = self.length.checked_sub(offset)?;
+        Some(Self {
+            address: self.address + offset as u64,
+            length,
+        })
+    }
+
+    /// Split the range at page boundaries: each item is a page's address,
+    /// the offset in that page and the bytes the range covers there.
+    pub fn pages(self) -> impl Iterator<Item = (u64, usize, usize)> {
+        let mut address = self.address;
+        let end = self.address + self.length as u64;
+        core::iter::from_fn(move || {
+            if address >= end {
+                return None;
+            }
+            let page = address & !(FRAME_SIZE - 1);
+            let offset = (address - page) as usize;
+            let length = (end.min(page + FRAME_SIZE) - address) as usize;
+            address += length as u64;
+            Some((page, offset, length))
+        })
+    }
+}
+
 pub fn stack_offset(address: u64, length: usize) -> Option<usize> {
     let end = address.checked_add(u64::try_from(length).ok()?)?;
     (address >= STACK_BASE && end <= STACK_TOP).then(|| (address - STACK_BASE) as usize)

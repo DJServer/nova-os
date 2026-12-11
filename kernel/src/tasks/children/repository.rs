@@ -6,11 +6,11 @@ use nova_abi::{
         MAX_STAGE_CHUNK, STAGE_APPLY, STAGE_BEGIN, STAGE_COMMIT, STAGE_QUERY, STAGE_QUEUE,
         STAGE_REQUIREMENTS_BYTES, STAGE_WRITE, TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED,
         TASK_DIRECTORY_FULL, TASK_INVALID_EXECUTABLE, TASK_INVALID_FILE_NAME,
-        TASK_INVALID_OPERATION, stack_offset,
+        TASK_INVALID_OPERATION, UserRange,
     },
 };
 
-use super::{with_runtime, with_runtime_mut, with_user_stack};
+use super::{with_runtime, with_runtime_mut, with_user_memory};
 
 pub(super) struct Staging {
     owner: Option<usize>,
@@ -149,26 +149,23 @@ pub(super) fn control(
     if !(1..=MAX_STAGE_CHUNK).contains(&size) {
         return Err(TASK_BAD_ARGUMENT);
     }
-    let offset = stack_offset(address, size).ok_or(TASK_BAD_ARGUMENT)?;
+    let range = UserRange::new(address, size).ok_or(TASK_BAD_ARGUMENT)?;
     if operation == STAGE_QUEUE {
         if size != STAGE_REQUIREMENTS_BYTES {
             return Err(TASK_BAD_ARGUMENT);
         }
+        // Queueing changes the staging state, so the destination is checked first.
+        with_user_memory(slot, caller_root, |memory| memory.check(range, true))?;
         let requirements = queue(slot)?;
-        return with_user_stack(slot, caller_root, |page| {
-            page.write_bytes(offset, &requirements)
-                .map_err(|_| TASK_BAD_ARGUMENT)?;
+        return with_user_memory(slot, caller_root, |memory| {
+            memory.write(range, &requirements)?;
             Ok(0)
         });
     }
 
     let mut packet = [0; MAX_STAGE_CHUNK];
     let bytes = &mut packet[..size];
-    with_user_stack(slot, caller_root, |page| {
-        page.read_bytes(offset, bytes)
-            .map_err(|_| TASK_BAD_ARGUMENT)?;
-        Ok(0)
-    })?;
+    with_user_memory(slot, caller_root, |memory| memory.read(range, bytes))?;
     match operation {
         STAGE_BEGIN => {
             let stage = Stage::parse(bytes)?;

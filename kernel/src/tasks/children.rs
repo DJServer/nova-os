@@ -24,7 +24,7 @@ use nova_abi::{
         TASK_SPAWN_PACKAGE, TASK_SPAWN_REPOSITORY, TASK_SPAWN_TCP, TASK_SPAWN_UDP, TASK_STORAGE,
         TASK_TCP_CLOSE, TASK_TCP_CLOSED, TASK_TCP_EXCHANGE, TASK_TCP_FINISH, TASK_TCP_OPEN,
         TASK_TCP_READ, TASK_TCP_WRITE, TASK_WAIT, TASK_WAIT_DETAIL, TASK_WRITE_FILE,
-        TASK_WRITE_FILE_AT, TCP_MAX_PAYLOAD, UDP_MAX_PAYLOAD, WORKER_SERVICE_MODE, stack_offset,
+        TASK_WRITE_FILE_AT, TCP_MAX_PAYLOAD, UDP_MAX_PAYLOAD, UserRange, WORKER_SERVICE_MODE,
     },
 };
 use nova_hal::{Serial, x86};
@@ -357,19 +357,21 @@ pub(super) fn transfer_file(
     }
     let name_length = name_length as usize;
     let capacity = capacity as usize;
-    let offset = stack_offset(packet, name_length + capacity).ok_or(TASK_BAD_ARGUMENT)?;
+    let range = UserRange::new(packet, name_length + capacity).ok_or(TASK_BAD_ARGUMENT)?;
+    let (name_range, data_range) = (
+        range.prefix(name_length).expect("name within packet"),
+        range.skip(name_length).expect("data within packet"),
+    );
 
-    with_user_stack(index, caller_root, |page| {
+    with_user_memory(index, caller_root, |memory| {
         let mut name = [0; MAX_NAME];
         let name = &mut name[..name_length];
-        page.read_bytes(offset, name)
-            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        memory.read(name_range, name)?;
         let name = validated_file_name(name)?;
         if mutating {
             let mut buffer = [0; MAX_FILE_TEXT];
             let data = &mut buffer[..capacity];
-            page.read_bytes(offset + name_length, data)
-                .map_err(|_| TASK_BAD_ARGUMENT)?;
+            memory.read(data_range, data)?;
             let replacement = if operation == TASK_RENAME_FILE {
                 Some(validated_file_name(data)?)
             } else {
@@ -401,8 +403,7 @@ pub(super) fn transfer_file(
             }
             text
         };
-        page.write_bytes(offset + name_length, text)
-            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        memory.write(data_range.prefix(text.len()).expect("text fits"), text)?;
         Ok(text.len() as u64)
     })
 }
@@ -425,8 +426,8 @@ pub(super) fn list_files(
         return Err(TASK_BAD_ARGUMENT);
     }
     let capacity = capacity as usize;
-    let offset = stack_offset(packet, capacity).ok_or(TASK_BAD_ARGUMENT)?;
-    with_user_stack(index, caller_root, |page| {
+    let range = UserRange::new(packet, capacity).ok_or(TASK_BAD_ARGUMENT)?;
+    with_user_memory(index, caller_root, |memory| {
         // SAFETY: This is the only CPU, the shell is suspended, and IF is clear.
         let directory = unsafe { crate::storage::read_directory()? };
         let listing = Listing::from_directory(&directory);
@@ -434,8 +435,7 @@ pub(super) fn list_files(
         if bytes.len() > capacity {
             return Err(TASK_BUFFER_TOO_SMALL);
         }
-        page.write_bytes(offset, bytes)
-            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        memory.write(range.prefix(bytes.len()).expect("listing fits"), bytes)?;
         Ok(bytes.len() as u64)
     })
 }
@@ -523,13 +523,16 @@ pub(super) fn network_exchange(
     if extent > limit as u64 {
         return Err(TASK_BAD_ARGUMENT);
     }
-    let offset = stack_offset(packet, extent as usize).ok_or(TASK_BAD_ARGUMENT)?;
+    let range = UserRange::new(packet, extent as usize).ok_or(TASK_BAD_ARGUMENT)?;
     let mut input = [0; TCP_MAX_PAYLOAD];
     let input = &mut input[..length as usize];
-    with_user_stack(index, caller_root, |page| {
-        page.read_bytes(offset, input)
-            .map_err(|_| TASK_BAD_ARGUMENT)?;
-        Ok(0)
+    // The reply overwrites the request, so check that before the exchange.
+    with_user_memory(index, caller_root, |memory| {
+        memory.check(
+            range.prefix(capacity as usize).expect("within extent"),
+            true,
+        )?;
+        memory.read(range.prefix(input.len()).expect("within extent"), input)
     })?;
     let mut output = [0; TCP_MAX_PAYLOAD];
     let destination = &mut output[..capacity as usize];
@@ -538,9 +541,11 @@ pub(super) fn network_exchange(
         Access::Udp => crate::console::udp_exchange(input, destination),
         _ => unreachable!(),
     }?;
-    with_user_stack(index, caller_root, |page| {
-        page.write_bytes(offset, &output[..count])
-            .map_err(|_| TASK_BAD_ARGUMENT)?;
+    with_user_memory(index, caller_root, |memory| {
+        memory.write(
+            range.prefix(count).expect("reply fits capacity"),
+            &output[..count],
+        )?;
         Ok(count as u64)
     })
 }
@@ -584,21 +589,24 @@ pub(super) fn tcp_stream(
 
     let transfer = matches!(operation, TASK_TCP_READ | TASK_TCP_WRITE);
     let length = usize::try_from(length).map_err(|_| TASK_BAD_ARGUMENT)?;
-    let offset = if transfer {
+    let range = if transfer {
         if !(1..=TCP_MAX_PAYLOAD).contains(&length) {
             return Err(TASK_BAD_ARGUMENT);
         }
-        stack_offset(packet, length).ok_or(TASK_BAD_ARGUMENT)?
+        UserRange::new(packet, length).ok_or(TASK_BAD_ARGUMENT)?
     } else {
-        0
+        UserRange::new(0, 0).expect("empty range")
     };
     let mut bytes = [0; TCP_MAX_PAYLOAD];
-    if operation == TASK_TCP_WRITE {
-        with_user_stack(index, caller_root, |page| {
-            page.read_bytes(offset, &mut bytes[..length])
-                .map_err(|_| TASK_BAD_ARGUMENT)?;
-            Ok(0)
-        })?;
+    match operation {
+        TASK_TCP_WRITE => with_user_memory(index, caller_root, |memory| {
+            memory.read(range, &mut bytes[..length])
+        })?,
+        // A read consumes stream data, so the destination is checked first.
+        TASK_TCP_READ => {
+            with_user_memory(index, caller_root, |memory| memory.check(range, true))?;
+        }
+        _ => {}
     }
     let result = with_runtime_mut(|runtime| {
         let stream = &mut runtime
@@ -625,10 +633,8 @@ pub(super) fn tcp_stream(
     }
     let count = result?;
     if operation == TASK_TCP_READ {
-        with_user_stack(index, caller_root, |page| {
-            page.write_bytes(offset, &bytes[..count])
-                .map_err(|_| TASK_BAD_ARGUMENT)?;
-            Ok(0)
+        with_user_memory(index, caller_root, |memory| {
+            memory.write(range.prefix(count).expect("read fits"), &bytes[..count])
         })?;
     }
     Ok(count as u64)
@@ -656,34 +662,61 @@ fn take_stream(
         .map(|stream| stream.data)
 }
 
-/// Copy `bytes.len()` bytes from the caller's private stack at `address`.
-pub(super) fn read_user_stack(
+/// Copy `bytes.len()` bytes from the caller's memory at `address`.
+pub(super) fn read_user(
     index: usize,
     caller_root: u64,
     address: u64,
     bytes: &mut [u8],
 ) -> Result<(), u64> {
-    let offset = stack_offset(address, bytes.len()).ok_or(TASK_BAD_ARGUMENT)?;
-    with_user_stack(index, caller_root, |page| {
-        page.read_bytes(offset, bytes)
-            .map_err(|_| TASK_BAD_ARGUMENT)?;
-        Ok(0)
-    })
-    .map(drop)
+    let range = UserRange::new(address, bytes.len()).ok_or(TASK_BAD_ARGUMENT)?;
+    with_user_memory(index, caller_root, |memory| memory.read(range, bytes))
 }
 
-fn with_user_stack(
+/// The memory of a task suspended in a system call, reached by walking its
+/// own page tables (docs/adr/kernel-user-buffers.md).
+pub(super) struct UserMemory<'a> {
+    task: &'a crate::paging::TaskAddressSpace,
+    window: &'a mut crate::paging::FrameWindow,
+}
+
+impl<'a> UserMemory<'a> {
+    pub(super) fn new(
+        task: &'a crate::paging::TaskAddressSpace,
+        window: &'a mut crate::paging::FrameWindow,
+    ) -> Self {
+        Self { task, window }
+    }
+
+    pub(super) fn read(&mut self, range: UserRange, bytes: &mut [u8]) -> Result<(), u64> {
+        self.task.read_user(self.window, range, bytes)
+    }
+
+    pub(super) fn write(&mut self, range: UserRange, bytes: &[u8]) -> Result<(), u64> {
+        self.task.write_user(self.window, range, bytes)
+    }
+
+    /// Check a range before a call changes state that a later refusal to
+    /// copy its result could not undo.
+    pub(super) fn check(&mut self, range: UserRange, write: bool) -> Result<(), u64> {
+        self.task.check_user(self.window, range, write)
+    }
+}
+
+/// Run `operation` on the memory of task `index`, the suspended caller,
+/// under the bootstrap root, and return to `caller_root` afterwards.
+pub(super) fn with_user_memory<T>(
     index: usize,
     caller_root: u64,
-    operation: impl FnOnce(&mut crate::paging::MappedFrame<'_>) -> Result<u64, u64>,
-) -> Result<u64, u64> {
+    operation: impl FnOnce(&mut UserMemory<'_>) -> Result<T, u64>,
+) -> Result<T, u64> {
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
         let task = runtime
             .tasks
             .space_mut(index)
-            .expect("stack caller must be live");
-        task.with_stack(&mut runtime.programs.window, operation)
+            .expect("system call caller must be live");
+        operation(&mut UserMemory::new(task, &mut runtime.programs.window))
     });
     switch_tracked_root(caller_root);
     result
@@ -699,7 +732,7 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
         return Err(TASK_DENIED);
     }
     let size = usize::try_from(size).map_err(|_| TASK_BAD_ARGUMENT)?;
-    let offset = stack_offset(address, size).ok_or(TASK_BAD_ARGUMENT)?;
+    let range = UserRange::new(address, size).ok_or(TASK_BAD_ARGUMENT)?;
     enter_bootstrap_root();
     let result = with_runtime_mut(|runtime| {
         let window = &mut runtime.programs.window;
@@ -712,18 +745,17 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
                 let mut listing = [0; PACKAGE_LIST_BYTES];
                 // SAFETY: This BSP gate masks interrupts and owns the storage controller.
                 let length = unsafe { crate::storage::list_packages(&mut listing[..size])? };
-                parent.with_stack(window, |page| {
-                    page.write_bytes(offset, &listing[..=length])
-                        .map_err(|_| TASK_BAD_ARGUMENT)
-                })?;
+                parent.write_user(
+                    window,
+                    range.prefix(length + 1).expect("listing fits"),
+                    &listing[..=length],
+                )?;
                 Ok(length as u64)
             }
             PACKAGE_INSTALL | PACKAGE_REMOVE | PACKAGE_UPDATE if (1..=MAX_NAME).contains(&size) => {
                 let mut bytes = [0; MAX_NAME];
                 let name = &mut bytes[..size];
-                parent.with_stack(window, |page| {
-                    page.read_bytes(offset, name).map_err(|_| TASK_BAD_ARGUMENT)
-                })?;
+                parent.read_user(window, range, name)?;
                 let name = validated_file_name(name)?;
                 let source_open = |id| runtime.tasks.keeps_data_node(id);
                 // SAFETY: The shell is alone on the BSP and the gate masks interrupts.
@@ -918,17 +950,14 @@ fn spawn(
                     .filter(|&length| length <= MAX_ARGUMENT_BYTES)
                     .ok_or(TASK_BAD_ARGUMENT)?;
                 let length = name_length + argument_length;
-                let offset = stack_offset(address, length).ok_or(TASK_BAD_ARGUMENT)?;
+                let range = UserRange::new(address, length).ok_or(TASK_BAD_ARGUMENT)?;
                 let mut packet = [0; MAX_NAME + MAX_ARGUMENT_BYTES];
                 let packet = &mut packet[..length];
                 runtime
                     .tasks
                     .space_mut(PARENT_SLOT)
                     .expect("disk launch caller must be live")
-                    .with_stack(&mut programs.window, |page| {
-                        page.read_bytes(offset, packet)
-                            .map_err(|_| TASK_BAD_ARGUMENT)
-                    })?;
+                    .read_user(&mut programs.window, range, packet)?;
                 let (name, arguments) = packet.split_at(name_length);
                 let name = validated_file_name(name)?;
                 let stack = InitialStack::build(name, arguments).ok_or(TASK_BAD_ARGUMENT)?;

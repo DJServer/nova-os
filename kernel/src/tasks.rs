@@ -1126,7 +1126,7 @@ extern "C" fn nova_console_write_handler(context: &mut x86::UserContext) {
     context.set_status(if result.is_ok() { OK } else { CONSOLE_IO_ERROR });
 }
 
-/// Print `length` bytes from the caller's stack at `address` as one piece.
+/// Print `length` bytes from the caller's memory at `address` as one piece.
 /// Validate every byte before printing any, so a rejected call prints
 /// nothing. Return the number of bytes printed.
 #[cfg(feature = "serial-console")]
@@ -1141,7 +1141,7 @@ fn console_write(index: usize, root: u64, address: u64, length: u64) -> Result<u
         .ok_or(TASK_BAD_ARGUMENT)?;
     let mut bytes = [0; CONSOLE_WRITE_MAX];
     let bytes = &mut bytes[..length];
-    children::read_user_stack(index, root, address, bytes)?;
+    children::read_user(index, root, address, bytes)?;
     if bytes
         .iter()
         .any(|&byte| nova_abi::user::console_byte(u64::from(byte)).is_none())
