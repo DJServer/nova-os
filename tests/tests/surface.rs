@@ -341,6 +341,11 @@ fn pattern() -> [u32; WIDTH * HEIGHT] {
     image
 }
 
+/// The surfaces of the first three windows, the rest without one.
+fn first_three<T: Copy>(first: [Option<T>; 3]) -> [Option<T>; desktop::WINDOWS] {
+    core::array::from_fn(|index| first.get(index).copied().flatten())
+}
+
 fn render(
     width: usize,
     height: usize,
@@ -367,7 +372,7 @@ fn render(
 #[test]
 fn render_with_shows_a_surface_in_its_window_body() {
     let image = pattern();
-    let (pixels, desktop) = render(1280, 800, 2, [None, Some(&image), None]);
+    let (pixels, desktop) = render(1280, 800, 2, first_three([None, Some(&image), None]));
     let title = desktop.geometry().title;
     let frame = desktop.window(1).frame;
     let (left, top) = (frame.x + 2, frame.y + title);
@@ -392,7 +397,7 @@ fn render_with_shows_a_surface_in_its_window_body() {
 #[test]
 fn render_with_clips_a_surface_to_its_window() {
     let image = [0x22; WIDTH * HEIGHT];
-    let (pixels, desktop) = render(320, 200, 2, [Some(&image), Some(&image), None]);
+    let (pixels, desktop) = render(320, 200, 2, first_three([Some(&image), Some(&image), None]));
     let title = desktop.geometry().title;
     for index in 0..2 {
         let frame = desktop.window(index).frame;
@@ -457,7 +462,7 @@ fn surface_points_follow_the_rendered_surface() {
     // The point names the pixel that render_with draws there.
     let mut image = [0; WIDTH * HEIGHT];
     image[30 * WIDTH + 60] = 0x77;
-    let (pixels, _) = render(1280, 800, 2, [None, Some(&image), None]);
+    let (pixels, _) = render(1280, 800, 2, first_three([None, Some(&image), None]));
     assert_eq!(pixels.at(left + 121, top + 61), 0x77);
     assert_eq!(pixels.at(left + 119, top + 61), 0);
 }
@@ -671,7 +676,7 @@ fn a_rectangle_frame_fills_and_hits_beyond_the_old_raster() {
         &desktop,
         Rect::new(0, 0, 1280, 800),
         2,
-        [None, Some(Content::Commands(frame, &copy)), None],
+        first_three([None, Some(Content::Commands(frame, &copy)), None]),
     );
     let point = (body.x + 399, body.y + 119);
     assert_eq!(pixels.at(point.0, point.1), 0x123456);
@@ -709,7 +714,7 @@ fn text_commands_keep_the_preview_font_and_clip_to_the_presented_viewport() {
         &desktop,
         outer,
         2,
-        [None, Some(Content::Commands(frame, &copy)), None],
+        first_three([None, Some(Content::Commands(frame, &copy)), None]),
     );
     let (x, y) = (outer.x + 104 * 2, outer.y + 47 * 2);
     // A lights the second through fourth columns of its top row.

@@ -460,23 +460,25 @@ impl TaskAddressSpace {
         Ok(())
     }
 
+    /// Copy a spawn's argument line from anywhere in this task's memory, as
+    /// any other system call packet (docs/adr/kernel-user-buffers.md). It
+    /// once had to lie in the stack's top page, which a stack of more pages
+    /// no longer keeps it in (docs/adr/kernel-task-pool.md).
     #[cfg(feature = "serial-console")]
     pub fn read_argument_line(
-        &mut self,
+        &self,
         window: &mut FrameWindow,
         address: u64,
         bytes: &mut [u8],
     ) -> Result<(), u64> {
-        let offset =
-            nova_abi::args::source_offset(address, bytes.len()).ok_or(user::TASK_BAD_ARGUMENT)?;
+        if bytes.len() > nova_abi::args::MAX_ARGUMENT_BYTES {
+            return Err(user::TASK_BAD_ARGUMENT);
+        }
         if bytes.is_empty() {
             return Ok(());
         }
-
-        self.with_stack(window, |page| {
-            page.read_bytes(offset, bytes)
-                .map_err(|_| user::TASK_BAD_ARGUMENT)
-        })
+        let range = user::UserRange::new(address, bytes.len()).ok_or(user::TASK_BAD_ARGUMENT)?;
+        self.read_user(window, range, bytes)
     }
 
     /// The physical frame that maps the user page at `page` in this task,
@@ -568,21 +570,6 @@ impl TaskAddressSpace {
             copied += length;
         }
         Ok(())
-    }
-
-    #[cfg(feature = "serial-console")]
-    fn with_stack<T>(
-        &mut self,
-        window: &mut FrameWindow,
-        operation: impl FnOnce(&mut MappedFrame<'_>) -> Result<T, u64>,
-    ) -> Result<T, u64> {
-        let slot = &mut self.frames[self.stack];
-        let frame = slot.take().expect("live task must own a stack");
-        // SAFETY: The stack was zeroed at creation and belongs to the suspended caller.
-        let mut stack = unsafe { WindowFrame::from_initialized(frame) };
-        let result = window.with_frame(&mut stack, operation);
-        *slot = Some(stack.into_physical());
-        result.map_err(|_| user::TASK_BAD_ARGUMENT)?
     }
 
     #[cfg(feature = "serial-console")]

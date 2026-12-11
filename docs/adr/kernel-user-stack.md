@@ -22,6 +22,8 @@ The top page stays the one listed stack frame. The pages below it are mapped whe
 
 The desktop program and the window SDK example ask for 64 KiB. Every other program keeps one page.
 
+The [task pool decision](kernel-task-pool.md) later grew the shared-buffer window to 64 pages and moved `STACK_TOP` to 0x5b0000, which leaves room for 400 stack pages. `RESERVED_END` stayed at 0x5f0000.
+
 ## Consequences
 
 A task with the default stack has the same frames and tables as before. Only its stack address and its shared-buffer window move: the window is now always at `STACK_TOP`. A program that asks for N pages takes N − 1 more frames, all charged to its domain. The stack is reserved eagerly, so a program pays for its declared size even if it never uses it. Growing the stack on demand needs a resumable page-fault path and remains open.

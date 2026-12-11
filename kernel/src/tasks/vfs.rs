@@ -12,7 +12,7 @@
 use core::fmt::Write;
 
 use super::{
-    Program, TASK_COUNT,
+    Program,
     children::{Access, UserMemory, check_file_access, desktop_vfs_access},
     enter_bootstrap_root,
     slots::Tasks,
@@ -156,11 +156,8 @@ pub(super) fn control(
                     .ok_or(TASK_DENIED)?,
             )
         } else {
-            // Other programs' handles exist only for fixed task slots
-            // (ADR 0103).
-            if owner >= TASK_COUNT {
-                return Err(TASK_DENIED);
-            }
+            // Every record keeps its task's handles, and desktop clients
+            // live in paged slots (docs/adr/kernel-task-pool.md).
             let desktop = desktop_vfs_access(runtime, owner);
             if runtime.program != Program::Shell && desktop.is_none() {
                 return Err(TASK_DENIED);

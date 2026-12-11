@@ -1087,6 +1087,10 @@ fn verify_init(trace: &str, kernel_root: u64) -> Result<()> {
 /// access works, a read-only write faults, revocation and destruction fault a
 /// running worker, freed frames return scrubbed, and the supervisor's exit
 /// revokes the last grant.
+/// The largest buffers the buffer supervisor fits in its shared window after
+/// its 2-page and 1-page buffers, as `hello.S` computes it.
+const WINDOW_FILL: usize = (nova_abi::buffers::WINDOW_PAGES - 3) / nova_abi::buffers::MAX_PAGES;
+
 fn verify_buffers(trace: &str, kernel_root: u64) -> Result<()> {
     let supervisor = verify_task_launch_at(trace, 1, TEXT_BASE + 0x20)?;
     if !trace.starts_with("run buffers\r\nStarting buffers.\r\n")
@@ -1119,7 +1123,7 @@ fn verify_buffers(trace: &str, kernel_root: u64) -> Result<()> {
             base + offset
         )
     };
-    let expected = [
+    let mut expected = vec![
         "Health service online.".to_owned(),
         format!("Buffer grant: id=3 address=0x{base:x} rights=rw"),
         format!("Buffer release: id=3 address=0x{base:x}"),
@@ -1142,32 +1146,20 @@ fn verify_buffers(trace: &str, kernel_root: u64) -> Result<()> {
             "Buffer create: address=0x{:x} pages=1 reused=1",
             base + 0x2000
         ),
-        // Three largest buffers fill the 16-page window, which refuses a
-        // fourth (ADR 0101). Their reuse depends on the recycled pool.
-        format!(
-            "Buffer create: address=0x{:x} pages=4 reused=",
-            base + 0x3000
-        ),
-        format!(
-            "Buffer create: address=0x{:x} pages=4 reused=",
-            base + 0x7000
-        ),
-        format!(
-            "Buffer create: address=0x{:x} pages=4 reused=",
-            base + 0xb000
-        ),
-        format!(
-            "Buffer destroy: address=0x{:x} revoked=0 frames=4",
-            base + 0x3000
-        ),
-        format!(
-            "Buffer destroy: address=0x{:x} revoked=0 frames=4",
-            base + 0x7000
-        ),
-        format!(
-            "Buffer destroy: address=0x{:x} revoked=0 frames=4",
-            base + 0xb000
-        ),
+        // The largest buffers fill the shared window but one page, which
+        // refuses one more (ADR 0101). Their reuse depends on the recycled
+        // pool.
+    ];
+    let largest = (0..WINDOW_FILL).map(|index| base + 0x3000 + index as u64 * 0x4000);
+    expected.extend(
+        largest
+            .clone()
+            .map(|address| format!("Buffer create: address=0x{address:x} pages=4 reused=")),
+    );
+    expected.extend(
+        largest.map(|address| format!("Buffer destroy: address=0x{address:x} revoked=0 frames=4")),
+    );
+    expected.extend([
         format!(
             "Buffer destroy: address=0x{:x} revoked=0 frames=1",
             base + 0x2000
@@ -1178,7 +1170,7 @@ fn verify_buffers(trace: &str, kernel_root: u64) -> Result<()> {
         format!("Buffer destroy: address=0x{base:x} revoked=1 frames=2"),
         "Task cancel: id=2".to_owned(),
         "Task cancel: id=7".to_owned(),
-    ];
+    ]);
     let mut remaining = lines.iter();
     for line in &expected {
         // A line that ends with "reused=" leaves the count open.
@@ -1191,7 +1183,7 @@ fn verify_buffers(trace: &str, kernel_root: u64) -> Result<()> {
     }
     if trace.matches("Buffer release:").count() != 2
         || trace.matches("Buffer revoke:").count() != 1
-        || trace.matches("Buffer destroy:").count() != 6
+        || trace.matches("Buffer destroy:").count() != 3 + WINDOW_FILL
     {
         return Err("unexpected buffer revocations".into());
     }

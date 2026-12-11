@@ -1,7 +1,7 @@
 use crate::{
     FRAME_SIZE,
     ramfs::{MAX_NAME, valid_name},
-    user::{STACK_BASE, STACK_TOP, stack_offset},
+    user::{STACK_BASE, STACK_TOP},
 };
 
 pub const MAX_ARGUMENT_BYTES: usize = 64;
@@ -73,16 +73,6 @@ impl InitialStack {
     pub fn argv(&self) -> u64 {
         self.pointer() + WORD_BYTES as u64
     }
-}
-
-pub fn source_offset(address: u64, length: usize) -> Option<usize> {
-    if length > MAX_ARGUMENT_BYTES {
-        return None;
-    }
-    if length == 0 {
-        return Some(0);
-    }
-    stack_offset(address, length)
 }
 
 /// Argument strings borrowed from a validated initial stack block.

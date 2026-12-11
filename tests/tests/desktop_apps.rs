@@ -1,5 +1,5 @@
 use nova_abi::{
-    desktop::{App, Desktop, Event, Geometry, Rect, Target, WindowAction},
+    desktop::{App, Desktop, Event, Geometry, Rect, Target, WINDOWS, WindowAction},
     desktop_apps::{InstalledApps, PackageName},
     keyboard::{Key, NavigationKey},
     pointer::{LEFT, Packet},
@@ -114,6 +114,7 @@ fn a_small_launcher_reaches_every_installed_app_and_obeys_the_window_limit() {
         })
     );
     assert_eq!(desktop.window(2).application(), application);
+    fill_windows(&mut desktop, 3);
     click(&mut desktop, launcher);
     let installed = desktop.launcher_link(Target::BrowseInstalled);
     click(&mut desktop, installed);
@@ -123,6 +124,34 @@ fn a_small_launcher_reaches_every_installed_app_and_obeys_the_window_limit() {
         Some(Event::Window { .. })
     ));
     assert_eq!(desktop.window(2).application(), application);
+}
+
+/// Open installed app 1 in every window from `first` up, through the
+/// pointer launcher.
+fn fill_windows(desktop: &mut Desktop, first: usize) {
+    for window in first..WINDOWS {
+        if !desktop.launcher_open() {
+            let launcher = desktop.launcher_button();
+            click(desktop, launcher);
+        }
+        let installed = desktop.launcher_link(Target::BrowseInstalled);
+        if !installed.is_empty() {
+            click(desktop, installed);
+        }
+        let mut app = desktop.launcher_item(App::Installed(1));
+        while app.is_empty() {
+            let more = desktop.launcher_link(Target::LauncherMore);
+            click(desktop, more);
+            app = desktop.launcher_item(App::Installed(1));
+        }
+        assert_eq!(
+            click(desktop, app),
+            Some(Event::Window {
+                window,
+                action: WindowAction::Opened
+            })
+        );
+    }
 }
 
 #[test]
@@ -166,6 +195,10 @@ fn keyboard_launch_reaches_later_pages_and_keeps_full_menu_navigation_enabled() 
     );
     assert_eq!(desktop.window(2).application(), next);
     assert_eq!(desktop.focus(), Some(2));
+    fill_windows(&mut desktop, 3);
+    if desktop.launcher_open() {
+        desktop.launcher_key(Key::Navigation(Menu));
+    }
 
     desktop.launcher_key(Key::Navigation(Menu));
     assert_eq!(

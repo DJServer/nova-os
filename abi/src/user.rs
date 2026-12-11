@@ -10,8 +10,9 @@ pub const SMALL_PAGE_TABLE_SPAN: u64 = 512 * FRAME_SIZE;
 pub const STACK_GUARD: u64 = 0x41_f000;
 /// The lowest page a stack may use.
 pub const STACK_LIMIT: u64 = STACK_GUARD + FRAME_SIZE;
-/// The initial stack pointer.
-pub const STACK_TOP: u64 = 0x5e_0000;
+/// The initial stack pointer, 0x5e0000 before the shared window grew to 64
+/// pages (docs/adr/kernel-task-pool.md).
+pub const STACK_TOP: u64 = 0x5b_0000;
 /// The stack's top page, which holds the initial argument stack.
 pub const STACK_BASE: u64 = STACK_TOP - FRAME_SIZE;
 /// The most pages a stack may have.
@@ -22,6 +23,8 @@ pub const RESERVED_END: u64 = STACK_TOP + crate::buffers::WINDOW_PAGES as u64 * 
 const _: () = assert!(
     STACK_GUARD & !(SMALL_PAGE_TABLE_SPAN - 1) == TEXT_BASE
         && RESERVED_END <= TEXT_BASE + SMALL_PAGE_TABLE_SPAN
+        // General images load their text at 0x5ff000 (`link-general.ld`).
+        && RESERVED_END <= 0x5f_f000
         && STACK_GUARD >= EXTENDED_DATA_BASE + FRAME_SIZE
 );
 
@@ -440,11 +443,6 @@ impl UserRange {
             Some((page, offset, length))
         })
     }
-}
-
-pub fn stack_offset(address: u64, length: usize) -> Option<usize> {
-    let end = address.checked_add(u64::try_from(length).ok()?)?;
-    (address >= STACK_BASE && end <= STACK_TOP).then(|| (address - STACK_BASE) as usize)
 }
 
 /// Rounds of the domain supervisor's `compute` task: long enough for many

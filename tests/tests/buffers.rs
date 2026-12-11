@@ -32,6 +32,8 @@ fn window_reserves_first_free_runs() {
     assert_eq!(window.reserve(2), Some(10));
     assert_eq!(window.reserve(4), Some(12));
     assert_eq!(window.reserve(1), Some(5));
+    // The rest of the window takes one run; then nothing is free.
+    assert_eq!(window.reserve(WINDOW_PAGES - 16), Some(16));
     assert_eq!(window.reserve(1), None);
     assert_eq!(window.reserve(0), None);
     assert_eq!(window.reserve(WINDOW_PAGES + 1), None);

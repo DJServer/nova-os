@@ -18,8 +18,20 @@ use crate::{
     surface::{self, Extent, Frame, Image, PAYLOAD_WORDS, WindowOptions, WindowTitle},
 };
 
-/// Maximum simultaneous windows, including minimized windows.
-pub const WINDOWS: usize = 3;
+/// Maximum simultaneous windows, including minimized windows. Each is a
+/// client task in a paged slot (docs/adr/kernel-task-pool.md).
+pub const WINDOWS: usize = 8;
+/// The labels of demo windows, by index.
+const DEMO_LABELS: [&[u8]; WINDOWS] = [
+    b"WINDOW 1",
+    b"WINDOW 2",
+    b"WINDOW 3",
+    b"WINDOW 4",
+    b"WINDOW 5",
+    b"WINDOW 6",
+    b"WINDOW 7",
+    b"WINDOW 8",
+];
 /// Startup windows double as pinned shortcuts when closed.
 const PINNED: usize = 2;
 /// Bytes of text a window keeps.
@@ -526,11 +538,17 @@ impl Desktop {
 
     fn new_window(geometry: Geometry, index: usize, application: App) -> Window {
         let Geometry { width, height, .. } = geometry;
-        let (x, y) = [
-            (width / 10, height / 6),
-            (width * 2 / 5, height * 3 / 10),
-            (width / 4, height * 9 / 20),
-        ][index];
+        // The first three keep their places; later windows cascade from the
+        // first by a title bar's height each.
+        let (x, y) = match index {
+            0 => (width / 10, height / 6),
+            1 => (width * 2 / 5, height * 3 / 10),
+            2 => (width / 4, height * 9 / 20),
+            _ => {
+                let step = (index - 2) * geometry.title;
+                (width / 10 + 2 * step, height / 6 + step)
+            }
+        };
         Window {
             frame: Rect::new(x, y, width * 3 / 8, height * 3 / 8),
             text: [0; TEXT],
@@ -548,7 +566,7 @@ impl Desktop {
         if self.is_session() {
             return self.app_label(self.windows[index].application);
         }
-        let demo = [b"WINDOW 1".as_slice(), b"WINDOW 2", b"WINDOW 3"][index];
+        let demo = DEMO_LABELS[index];
         if self.closed(index) {
             return if self.default_app(index) == App::Notes {
                 b"NOTES"

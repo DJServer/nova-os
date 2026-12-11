@@ -170,18 +170,22 @@ _start:
     jne .Lfailure
     TASK_CONTROL {buffer_create}, 1, {task_ok}
     mov r13, rdx
-    // The kernel keeps 512 buffer records (ADR 0101), so the 16-page window
-    // bounds this task: three more largest buffers fit and a fourth does not.
+    // The kernel keeps 512 buffer records (ADR 0101), so the shared window
+    // bounds this task: the largest buffers fill the rest of it but one page,
+    // and one more does not fit.
+    mov r15, {window_fill}
+.Lfill_window:
     TASK_CONTROL {buffer_create}, {buffer_max_pages}, {task_ok}
-    TASK_CONTROL {buffer_create}, {buffer_max_pages}, {task_ok}
-    TASK_CONTROL {buffer_create}, {buffer_max_pages}, {task_ok}
+    dec r15
+    jnz .Lfill_window
     TASK_CONTROL {buffer_create}, {buffer_max_pages}, {task_no_memory}
     lea r14, [r13 + 0x1000]
+    mov r15, {window_fill}
+.Lempty_window:
     TASK_CONTROL {buffer_destroy}, r14, {task_ok}
-    lea r14, [r13 + 0x5000]
-    TASK_CONTROL {buffer_destroy}, r14, {task_ok}
-    lea r14, [r13 + 0x9000]
-    TASK_CONTROL {buffer_destroy}, r14, {task_ok}
+    add r14, {buffer_max_pages} * 0x1000
+    dec r15
+    jnz .Lempty_window
     TASK_CONTROL {buffer_destroy}, r13, {task_ok}
     TASK_CONTROL {task_yield}, 0, {task_ok}
     cmp rdx, r12

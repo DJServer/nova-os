@@ -198,9 +198,14 @@ fn a_session_exits_from_the_launcher_instead_of_escape() {
 #[test]
 fn a_full_session_launcher_keeps_exit_above_the_capacity_message() {
     let mut desktop = session();
-    for app in [App::Notes, App::Terminal, App::Files] {
+    for app in [App::Notes, App::Terminal, App::Files]
+        .into_iter()
+        .cycle()
+        .take(WINDOWS)
+    {
         launch(&mut desktop, app);
     }
+    assert!(desktop.order().count() == WINDOWS);
     desktop.launcher_key(Key::Navigation(NavigationKey::Menu));
     let exit = desktop.launcher_link(Target::ExitDesktop);
     assert!(!exit.is_empty());

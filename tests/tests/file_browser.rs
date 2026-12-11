@@ -79,9 +79,12 @@ fn four_apps_and_capacity_message_fit_the_smallest_launcher() {
         });
     };
     let launcher = desktop.launcher_button();
-    aim(&mut desktop, launcher);
-    let files = desktop.launcher_item(App::Files);
-    aim(&mut desktop, files);
+    // Fill every window so the launcher shows its capacity message.
+    while desktop.order().count() < nova_abi::desktop::WINDOWS {
+        aim(&mut desktop, launcher);
+        let files = desktop.launcher_item(App::Files);
+        aim(&mut desktop, files);
+    }
     aim(&mut desktop, launcher);
     let files = desktop.launcher_item(App::Files);
     let demo = desktop.launcher_item(App::Demo);

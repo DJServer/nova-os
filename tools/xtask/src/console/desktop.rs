@@ -190,7 +190,8 @@ pub fn test(disk: &Path) -> Result<()> {
     test_restart(&mut guest)?;
     guest.deadline = std::time::Instant::now() + Duration::from_secs(60);
     test_window_controls(&mut guest, disk)?;
-    guest.deadline = std::time::Instant::now() + Duration::from_secs(60);
+    // Eight clients start and five close again.
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(120);
     test_launcher(&mut guest, disk)?;
     guest.deadline = std::time::Instant::now() + Duration::from_secs(65);
     test_responsive_notes(&mut guest, disk)?;
@@ -1331,9 +1332,21 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
         &[(third_ink, CLIENT_TEXT[1], "typed text in the new note")],
     )?;
 
+    // Demo clients fill the remaining windows, each in a paged task slot
+    // (docs/adr/kernel-task-pool.md).
+    let demo = model.launcher_item(App::Demo);
+    for window in 4..=desktop::WINDOWS {
+        click_at(guest, &mut cursor, button)?;
+        guest.prompt_text("Desktop: launcher opened\r\n", window - 1)?;
+        click_at(guest, &mut cursor, center(demo))?;
+        wait_for(guest, &format!("Desktop: window {window} opened\r\n"))?;
+        wait_for(guest, &format!("Desktop: window {window} frame 1\r\n"))?;
+    }
+    let opened = desktop::WINDOWS - 3;
+
     // A full launcher stays open and starts no task.
     click_at(guest, &mut cursor, button)?;
-    guest.prompt_text("Desktop: launcher opened\r\n", 3)?;
+    guest.prompt_text("Desktop: launcher opened\r\n", 3 + opened)?;
     let full = disk.with_extension("desktop-launcher-full.ppm");
     capture(guest, &full)?;
     let row_height = choice.height as i64;
@@ -1346,7 +1359,6 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
             "the disabled app entry at capacity",
         )],
     )?;
-    let demo = model.launcher_item(App::Demo);
     let mut full_demo = center(demo);
     full_demo.1 -= row_height;
     click_at(guest, &mut cursor, full_demo)?;
@@ -1357,7 +1369,7 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
     if guest
         .trace()?
         .rsplit_once("Starting desktop.")
-        .is_some_and(|(_, current)| current.matches("Task spawn: ").count() != 3)
+        .is_some_and(|(_, current)| current.matches("Task spawn: ").count() != desktop::WINDOWS)
     {
         return Err("the full launcher changed the client count".into());
     }
@@ -1365,9 +1377,18 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
     wait_after(
         guest,
         "Desktop: launcher opened",
-        3,
+        3 + opened,
         "Desktop: launcher dismissed\r\n",
     )?;
+    // Closing the added windows from the top returns three.
+    for window in (4..=desktop::WINDOWS).rev() {
+        click_at(
+            guest,
+            &mut cursor,
+            center(model.control(window - 1, Control::Close)),
+        )?;
+        wait_for(guest, &format!("Desktop: window {window} closed\r\n"))?;
+    }
 
     click_at(
         guest,
@@ -1414,12 +1435,13 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
     )?;
 
     click_at(guest, &mut cursor, button)?;
-    guest.prompt_text("Desktop: launcher opened\r\n", 4)?;
+    guest.prompt_text("Desktop: launcher opened\r\n", 4 + opened)?;
     click_at(guest, &mut cursor, center(demo))?;
-    wait_for(guest, "Task spawn: id=5 executable=0 ")?;
+    let reuse = 5 + opened;
+    wait_for(guest, &format!("Task spawn: id={reuse} executable=0 "))?;
     wait_after(
         guest,
-        "Task spawn: id=5 ",
+        &format!("Task spawn: id={reuse} "),
         1,
         "Desktop: window 3 frame 1\r\n",
     )?;
@@ -1444,7 +1466,7 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
     guest.keys(&["esc"])?;
     guest.prompt(7)?;
     println!(
-        "Desktop launcher: three clients, capacity limit and independent slot reuse verified."
+        "Desktop launcher: eight clients, capacity limit and independent slot reuse verified."
     );
     Ok(())
 }
@@ -3068,10 +3090,12 @@ pub fn test_sdk(disk: &Path, package: &[u8], expect_current_example: bool) -> Re
     if graceful {
         let callback = trace.find("Window SDK: close callback, count 2\r\n");
         let collected = trace.find(&format!("Task wait: id={sdk_task} collected"));
-        let exit = format!("Task {sdk_task} exit:");
-        let exited = trace
-            .lines()
-            .any(|line| line.starts_with(&exit) && line.contains(" status=0 "));
+        // The exit line names the client's task slot, which is paged and
+        // differs from its child id (docs/adr/kernel-task-pool.md).
+        let exited = matches!((callback, collected), (Some(callback), Some(collected)) if callback < collected
+        && trace[callback..collected].lines().any(|line| {
+            line.starts_with("Task ") && line.contains(" exit: ") && line.contains(" status=0 ")
+        }));
         if !matches!((callback, collected), (Some(callback), Some(collected)) if callback < collected)
             || !exited
             || trace.contains(&collected_by_desktop)

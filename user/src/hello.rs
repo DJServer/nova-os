@@ -43,6 +43,7 @@ core::arch::global_asm!(
     buffer_read = const nova_abi::buffers::READ,
     buffer_write = const nova_abi::buffers::WRITE,
     buffer_max_pages = const nova_abi::buffers::MAX_PAGES,
+    window_fill = const (nova_abi::buffers::WINDOW_PAGES - 3) / nova_abi::buffers::MAX_PAGES,
     buffer_detail = const nova_abi::buffers::detail(2, true),
     supervised_exit_marker = const user::HELLO_EXIT_MARKER,
 );

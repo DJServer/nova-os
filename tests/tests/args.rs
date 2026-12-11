@@ -1,5 +1,5 @@
 use nova_abi::{
-    args::{Arguments, InitialStack, MAX_ARGUMENT_BYTES, source_offset},
+    args::{Arguments, InitialStack, MAX_ARGUMENT_BYTES},
     user::{STACK_BASE, STACK_TOP},
 };
 
@@ -37,12 +37,6 @@ fn bounds_the_argument_count_and_validates_the_caller_range() {
         word(InitialStack::build("hello.elf", b"").unwrap().bytes(), 0),
         1
     );
-
-    assert_eq!(source_offset(STACK_BASE, MAX_ARGUMENT_BYTES), Some(0));
-    assert_eq!(source_offset(STACK_TOP - 1, 1), Some(4095));
-    assert_eq!(source_offset(STACK_BASE - 1, 1), None);
-    assert_eq!(source_offset(STACK_TOP - 1, 2), None);
-    assert_eq!(source_offset(u64::MAX, 2), None);
 }
 
 #[test]

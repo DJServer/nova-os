@@ -41,13 +41,21 @@ use channel::Grant;
 pub(super) const PARENT_SLOT: usize = 0;
 /// Children of the other programs that use fixed slots.
 const CHILD_CAPACITY: usize = 2;
+/// The desktop server's clients, one per window, in paged slots
+/// (docs/adr/kernel-task-pool.md).
 const DESKTOP_CHILDREN: usize = nova_abi::desktop::WINDOWS;
 const FIRST_CHILD_SLOT: usize = 1;
-const _: () = assert!(FIRST_CHILD_SLOT + DESKTOP_CHILDREN <= super::TASK_COUNT);
 const _: () = assert!(FIRST_CHILD_SLOT + CHILD_CAPACITY <= super::TASK_COUNT);
 /// Children of the domain supervisor, in paged slots above the fixed ones
 /// (ADR 0103).
 const PAGED_CHILDREN: usize = MAX_TASKS - super::TASK_COUNT;
+const _: () = assert!(DESKTOP_CHILDREN <= PAGED_CHILDREN);
+
+/// Whether `program`'s children use paged slots: the domain supervisor's
+/// (ADR 0103) and the desktop server's.
+fn uses_paged_children(program: Program) -> bool {
+    program.supervises_domains() || program == Program::Desktop
+}
 
 /// Maximum children whose records and task quota a program may use.
 pub(super) fn capacity(program: Program) -> usize {
@@ -62,7 +70,7 @@ pub(super) fn capacity(program: Program) -> usize {
 /// Whether task slot `slot` can hold a child of `program`. The domain
 /// supervisor's children use paged slots.
 pub(super) fn is_child_slot(program: Program, slot: usize) -> bool {
-    if program.supervises_domains() {
+    if uses_paged_children(program) {
         (super::TASK_COUNT..MAX_TASKS).contains(&slot)
     } else {
         (FIRST_CHILD_SLOT..FIRST_CHILD_SLOT + capacity(program)).contains(&slot)
@@ -920,7 +928,12 @@ fn spawn(
         if id == u64::MAX {
             return Err(TASK_BUSY);
         }
-        let slot = if runtime.program.supervises_domains() {
+        let slot = if uses_paged_children(runtime.program) {
+            // The desktop's clients count against its window limit until
+            // it collects them; domain quotas bound the supervisor's.
+            if !runtime.program.supervises_domains() && child_slots(runtime).count() >= limit {
+                return Err(TASK_BUSY);
+            }
             runtime.tasks.free_paged().ok_or(TASK_BUSY)?
         } else {
             (FIRST_CHILD_SLOT..FIRST_CHILD_SLOT + limit)
@@ -1065,6 +1078,9 @@ fn spawn(
         let pending = runtime.program == Program::Init && executable == EXECUTABLE_WORKER;
         let record = runtime.tasks.task_mut(slot);
         record.space = Some(task);
+        // Loans to APs serve only the domain supervisor's tasks (ADR 0112),
+        // so desktop clients stay on the BSP.
+        record.pinned = runtime.program == Program::Desktop;
         record.child = if pending {
             State::Pending { id, context }
         } else {

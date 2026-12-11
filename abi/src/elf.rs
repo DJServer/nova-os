@@ -146,7 +146,7 @@ impl<'a> UserElf<'a> {
         self.free_ranges().next()
     }
 
-    /// Free 64 KiB ranges above the stack in the stack's leaf table.
+    /// Free window-sized ranges above the stack in the stack's leaf table.
     fn free_ranges(&self) -> impl Iterator<Item = u64> + '_ {
         let span = user::SMALL_PAGE_TABLE_SPAN;
         let table_end = (user::STACK_BASE & !(span - 1)) + span;

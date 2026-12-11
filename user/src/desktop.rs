@@ -719,7 +719,7 @@ fn start_client(
         surface.send_event(ClientEvent::Focus(focused));
     }
     let spawn = match app {
-        App::Demo => display::spawn_client(["client 1", "client 2", "client 3"][index]),
+        App::Demo => display::spawn_client(CLIENT_ARGUMENTS[index]),
         App::Notes => notes
             .ok_or(TASK_NOT_FOUND)
             .and_then(|notes| display::spawn(notes, "")),
@@ -1151,6 +1151,15 @@ const CLIENT_COLORS: [(u32, u32); WINDOWS] = [
     (0x30_50_a0, 0xff_ff_ff),
     (0x80_30_50, 0xff_e0_80),
     (0x22_50_4c, 0xdc_ff_f4),
+    (0x5a_40_1c, 0xff_ec_c8),
+    (0x3c_2c_6a, 0xe8_dc_ff),
+    (0x1c_4a_2a, 0xd8_ff_d8),
+    (0x5c_24_24, 0xff_d8_d0),
+    (0x24_44_5c, 0xd4_ec_ff),
+];
+/// The demo clients' startup arguments, by window.
+const CLIENT_ARGUMENTS: [&str; WINDOWS] = [
+    "client 1", "client 2", "client 3", "client 4", "client 5", "client 6", "client 7", "client 8",
 ];
 const CLIENT_TEXT: usize = 15;
 /// Rows of the bar a focused client draws along its bottom edge.
@@ -1158,10 +1167,8 @@ const FOCUS_BAR: usize = 2;
 
 #[inline(never)]
 fn client(number: &str) -> u64 {
-    let index = match number {
-        "1" => 0,
-        "2" => 1,
-        "3" => 2,
+    let index = match number.parse::<usize>() {
+        Ok(number @ 1..=WINDOWS) => number - 1,
         _ => return 2,
     };
     #[cfg(feature = "desktop-fault-probe")]

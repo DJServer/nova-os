@@ -1,7 +1,7 @@
 use nova_abi::{
     desktop::{
         self, App, Control, Desktop, Event, Geometry, Rect, TEXT, Target, ThemeStatus, Visibility,
-        WindowAction, WindowMenuItem,
+        WINDOWS, WindowAction, WindowMenuItem,
     },
     desktop_settings::Theme,
     keyboard::{Key, NavigationKey},
@@ -700,18 +700,35 @@ fn launcher_opens_an_independent_window_and_reuses_its_closed_slot() {
     assert_eq!(desktop.window(1).text(), b"o");
     assert_eq!(desktop.window(2).text(), b"n");
 
+    // Demo windows take the rest; then the launcher opens nothing more.
+    for window in 3..WINDOWS {
+        assert_eq!(click(&mut desktop, button), Event::Launcher { open: true });
+        let demo = desktop.launcher_item(App::Demo);
+        assert_eq!(
+            click(&mut desktop, demo),
+            Event::Window {
+                window,
+                action: WindowAction::Opened
+            }
+        );
+    }
     assert_eq!(click(&mut desktop, button), Event::Launcher { open: true });
     let demo = desktop.launcher_item(App::Demo);
     assert!(matches!(
         click(&mut desktop, demo),
         Event::Release { moved: None, .. }
     ));
-    assert_eq!(desktop.focus(), Some(2));
+    assert_eq!(desktop.focus(), Some(WINDOWS - 1));
     assert!(desktop.launcher_open());
     assert_eq!(
         desktop.dismiss_launcher().event,
         Some(Event::Launcher { open: false })
     );
+    for window in (3..WINDOWS).rev() {
+        let close = desktop.control(window, Control::Close);
+        click(&mut desktop, close);
+    }
+    assert_eq!(desktop.focus(), Some(2));
 
     let minimize = desktop.control(2, Control::Minimize);
     assert_eq!(

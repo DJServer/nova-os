@@ -4,7 +4,7 @@
 //! not running, its state as a child of the program's first task and what
 //! its domain is charged for it. Slots below `TASK_COUNT` are the fixed
 //! slots of every program, and their records live in the runtime. Higher
-//! slots, which only the domain supervisor's children use, keep their
+//! slots, which the domain supervisor's and the desktop's children use, keep their
 //! records in kernel object pages charged to the child's domain as one
 //! frame. A paged record exists from the child's admission until its parent
 //! collects it. The BSP owns every record with the rest of the runtime and
@@ -78,6 +78,10 @@ pub(super) struct Task {
     /// The task came back from an AP with a system call or fault to execute
     /// on the BSP, and is not lent again until the BSP took it (ADR 0113).
     restart: bool,
+    /// The task runs only on the BSP although its slot is paged: a desktop
+    /// client, as loans serve only the domain supervisor's tasks
+    /// (docs/adr/kernel-task-pool.md).
+    pub(super) pinned: bool,
     /// The tenant mailbox entry the task waits on, until a send or the
     /// mailbox's end answers the wait (ADR 0114).
     waiting: Option<usize>,
@@ -109,6 +113,7 @@ impl Task {
             lent: None,
             home: None,
             restart: false,
+            pinned: false,
             waiting: None,
             answer: None,
             parked: false,
@@ -411,6 +416,12 @@ impl Tasks {
         }
     }
 
+    /// Whether task `slot` runs only on the BSP: a fixed slot, a task that
+    /// must restart a call there, or a pinned one.
+    fn bound_to_bsp(&self, slot: usize) -> bool {
+        slot < TASK_COUNT || self.task(slot).restart || self.task(slot).pinned
+    }
+
     /// The CPU whose run queue task `slot` joins (ADR 0118). A task bound to
     /// the BSP joins the BSP's. An ordinary task joins the queue of an AP
     /// that serves loans and may run it (ADR 0125): `preferred`, then its
@@ -419,7 +430,7 @@ impl Tasks {
     /// and another task the BSP's queue, from which the runtime still lends
     /// it.
     fn placement(&self, slot: usize, preferred: Option<usize>) -> usize {
-        if !self.lendable() || slot < TASK_COUNT || self.task(slot).restart {
+        if !self.lendable() || self.bound_to_bsp(slot) {
             return super::BOOTSTRAP_CPU_SLOT;
         }
         let domain = self.cpu_domain(slot);
@@ -828,10 +839,7 @@ impl Tasks {
         }
         for _ in 0..2 {
             let (slot, context) = self.pop_queued(false, None)?;
-            if slot >= TASK_COUNT
-                && !self.task(slot).restart
-                && cpusets::allows(cpu, self.cpu_domain(slot))
-            {
+            if !self.bound_to_bsp(slot) && cpusets::allows(cpu, self.cpu_domain(slot)) {
                 return Some((slot, context));
             }
             self.set_runnable(slot, context);
@@ -866,7 +874,7 @@ impl Tasks {
             for cpu in band.queued_cpus().iter() {
                 for _ in 0..band.len(cpu) {
                     let Some(slot) = band.pop(cpu) else { break };
-                    let movable = slot >= TASK_COUNT && !self.task(slot).restart;
+                    let movable = !self.bound_to_bsp(slot);
                     let stays = if cpu == super::BOOTSTRAP_CPU_SLOT {
                         !movable
                     } else {
@@ -1076,7 +1084,7 @@ impl Tasks {
                 return Err("a slot is queued in both bands");
             }
             if queue_of(slot).is_some_and(|cpu| cpu != super::BOOTSTRAP_CPU_SLOT)
-                && (slot < TASK_COUNT || task.restart)
+                && self.bound_to_bsp(slot)
             {
                 return Err("a task bound to the BSP is queued on an AP");
             }

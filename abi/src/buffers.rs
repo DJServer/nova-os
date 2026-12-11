@@ -8,8 +8,10 @@
 
 /// The largest buffer, in 4 KiB pages.
 pub const MAX_PAGES: usize = 4;
-/// Pages in each task's shared window, which holds the buffers it can access.
-pub const WINDOW_PAGES: usize = 16;
+/// Pages in each task's shared window, which holds the buffers it can access:
+/// enough for the desktop server's surface of every window
+/// (docs/adr/kernel-task-pool.md).
+pub const WINDOW_PAGES: usize = 64;
 /// Grant rights. Write access requires read access.
 pub const READ: u64 = 1;
 pub const WRITE: u64 = 2;
@@ -39,9 +41,10 @@ pub const fn detail(pages: usize, writable: bool) -> u64 {
 
 /// The pages of one task's shared window that hold a mapping, one bit each.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Window(u16);
+pub struct Window(u64);
 
-const _: () = assert!(WINDOW_PAGES == u16::BITS as usize);
+const _: () = assert!(WINDOW_PAGES == u64::BITS as usize);
+const _: () = assert!(crate::desktop::WINDOWS * MAX_PAGES <= WINDOW_PAGES);
 
 impl Window {
     pub const fn new() -> Self {
@@ -81,7 +84,7 @@ impl Window {
         self.0 == 0
     }
 
-    fn run(first: usize, pages: usize) -> u16 {
-        (u16::MAX >> (WINDOW_PAGES - pages)) << first
+    fn run(first: usize, pages: usize) -> u64 {
+        (u64::MAX >> (WINDOW_PAGES - pages)) << first
     }
 }
