@@ -18,6 +18,8 @@ Each section names the audit IDs it addresses. Start regression coverage with th
 <a id="m133"></a>
 ## 133 — Transactional resource manager
 
+In progress under [ADR 0133](../adr/0133-manager-publication.md). The manager regression covers field refusals, live frame and weight readback, failed staging and an interrupted recovery. Open work includes atomic admission, persistent owner reconciliation, full media, short writes and interruption at every publication boundary.
+
 **P0-04, P1-01, P1-02, P1-06.** Build on 132. Define a commit point across live settings, manager state and persistent configuration. Validate all fields before making changes visible. Preserve a complete recoverable generation through the next successful commit. Support the existing tenants.conf and replacement-only recovery states.
 
 **Acceptance**

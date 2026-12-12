@@ -17,10 +17,8 @@
 //! `weight=W`, `blocks=G:L`, `records=L`, `io=G:L` (requests per period) or
 //! `sectors=G:L`, with a limit of zero for none where the kernel allows it.
 //! The configuration also keeps the device's I/O capacity, set with
-//! `capacity REQUESTS SECTORS`. Each change is saved before it is
-//! reported: the manager writes `tenants.new`, removes the old file and
-//! renames the new one, and at start takes `tenants.new` if the old file is
-//! gone.
+//! `capacity REQUESTS SECTORS`. See ADR 0133 for staging,
+//! publication and recovery.
 
 #![no_std]
 #![no_main]
@@ -45,6 +43,7 @@ nova_user::stack_size!(64 * 1024);
 const ROOT: u64 = 0;
 const DIRECTORY: &str = "/data/manager";
 const CONFIGURATION: &str = "/data/manager/tenants.conf";
+const STAGE: &str = "/data/manager/tenants.tmp";
 const REPLACEMENT: &str = "/data/manager/tenants.new";
 const TENANTS: &str = "/data/tenants";
 const HEADER: &str = "nova-tenants 1";
@@ -132,6 +131,7 @@ struct Tenant {
     live: Option<Live>,
 }
 
+#[derive(Clone, Copy)]
 struct Manager {
     tenants: [Option<Tenant>; MAX_TENANTS],
     /// The device's I/O capacity per period, in requests and sectors.
@@ -224,6 +224,7 @@ impl Manager {
                 text.length = 0;
                 match read_file(REPLACEMENT, &mut text) {
                     Err(vfs::Error::NotFound) => return Ok(0),
+                    Ok(()) => vfs::rename(REPLACEMENT, CONFIGURATION),
                     other => other,
                 }
             }
@@ -250,7 +251,7 @@ impl Manager {
                     parse_capacity(&mut words).map(|pair| self.capacity = Some(pair))
                 }
                 Some("tenant") => parse_tenant(words).and_then(|spec| {
-                    self.next_owner = self.next_owner.max(spec.owner + 1);
+                    self.next_owner = self.next_owner.max(spec.owner.checked_add(1).ok_or(())?);
                     self.insert(spec).map(|_| count += 1).map_err(|_| ())
                 }),
                 Some(_) => Err(()),
@@ -265,36 +266,54 @@ impl Manager {
         Ok(count)
     }
 
-    /// Write the configuration: a replacement first, then the rename.
+    /// Only the manager writes these paths. Neither loader reads STAGE.
     #[inline(never)]
-    fn save(&self) -> Result<(), &'static str> {
+    fn stage(&self) -> Result<(), &'static str> {
         let mut text = Text::<TEXT_BYTES>::new();
         self.format(&mut text)
             .map_err(|_| "the configuration is too long")?;
+        // load promotes a sole replacement before accepting commands.
         match vfs::remove(REPLACEMENT) {
             Ok(()) | Err(vfs::Error::NotFound) => {}
-            Err(_) => return Err("the old replacement cannot be removed"),
+            Err(_) => return Err("cannot retire the previous generation"),
         }
-        vfs::create_file(REPLACEMENT).map_err(|_| "the replacement cannot be created")?;
+        match vfs::remove(STAGE) {
+            Ok(()) | Err(vfs::Error::NotFound) => {}
+            Err(_) => return Err("the old staging file cannot be removed"),
+        }
+        vfs::create_file(STAGE).map_err(|_| "the staging file cannot be created")?;
         {
-            let mut file = Handle::open(REPLACEMENT, vfs::WRITE)
-                .map_err(|_| "the replacement cannot be opened")?;
+            let mut file =
+                Handle::open(STAGE, vfs::WRITE).map_err(|_| "the staging file cannot be opened")?;
             let mut rest = text.as_bytes();
             while !rest.is_empty() {
                 let written = file
                     .write(rest)
-                    .map_err(|_| "the replacement cannot be written")?;
+                    .map_err(|_| "the staging file cannot be written")?;
                 if written == 0 {
-                    return Err("the replacement took no bytes");
+                    return Err("the staging file took no bytes");
                 }
                 rest = &rest[written..];
             }
         }
-        match vfs::remove(CONFIGURATION) {
+        Ok(())
+    }
+
+    fn publish(&mut self, candidate: Self) -> Result<(), &'static str> {
+        match vfs::rename(CONFIGURATION, REPLACEMENT) {
             Ok(()) | Err(vfs::Error::NotFound) => {}
-            Err(_) => return Err("the old configuration cannot be removed"),
+            Err(_) => return Err("cannot preserve the configuration"),
         }
-        vfs::rename(REPLACEMENT, CONFIGURATION).map_err(|_| "the configuration cannot be renamed")
+        // Until this rename succeeds, recovery still selects the old generation.
+        if vfs::rename(STAGE, CONFIGURATION).is_err() {
+            match vfs::rename(REPLACEMENT, CONFIGURATION) {
+                Ok(()) | Err(vfs::Error::NotFound) => {}
+                Err(_) => abort_manager(),
+            }
+            return Err("cannot publish the configuration");
+        }
+        *self = candidate;
+        Ok(())
     }
 
     fn format(&self, text: &mut impl Write) -> fmt::Result {
@@ -417,6 +436,17 @@ impl Manager {
             let mut line = Text::<LINE_BYTES>::new();
             let _ = write_spec(&mut line, &tenant.spec);
             let line = core::str::from_utf8(line.as_bytes()).unwrap_or("?");
+            if let Some(live) = tenant.live
+                && let (Ok(q), Ok(weight)) =
+                    (domain::quotas(live.slot), domain::cpu_weight(live.slot, 0))
+            {
+                say(format_args!(
+                    "Live {} frames={}:{} weight={weight}",
+                    tenant.spec.name.text(),
+                    q.guarantee,
+                    q.limit
+                ));
+            }
             match tenant.live {
                 // A workload that ended, or faulted, leaves its domain
                 // without tasks until the tenant is destroyed.
@@ -483,6 +513,13 @@ impl Manager {
         if self.tenants.iter().all(Option::is_some) {
             return Err("the manager holds its most tenants");
         }
+        let mut candidate = *self;
+        candidate.next_owner = self
+            .next_owner
+            .checked_add(1)
+            .ok_or("owner space exhausted")?;
+        let index = candidate.insert(spec)?;
+        candidate.stage()?;
         let live = match start(&spec) {
             Ok(live) => live,
             Err(refusal) => {
@@ -498,13 +535,18 @@ impl Manager {
                 return Err("the kernel refused the tenant");
             }
         };
-        self.next_owner += 1;
-        let index = self.insert(spec)?;
-        self.tenants[index] = Some(Tenant {
+        candidate.tenants[index] = Some(Tenant {
             spec,
             live: Some(live),
         });
-        self.save()?;
+        if let Err(error) = self.publish(candidate) {
+            domain::destroy(live.slot).unwrap_or_else(|_| abort_manager());
+            let _ = domain::wait(live.task);
+            let mut path = Text::<{ vfs::MAX_PATH }>::new();
+            write!(path, "{TENANTS}/{name}").map_err(|_| "the tenant's path is too long")?;
+            remove_tree(&mut path, 0).unwrap_or_else(|_| abort_manager());
+            return Err(error);
+        }
         say(format_args!("Tenant {name} created and saved."));
         report_start(&spec, live);
         Ok(())
@@ -534,15 +576,19 @@ impl Manager {
         if !any {
             return Err("set needs a name and settings");
         }
-        if let Some(live) = tenant.live {
-            configure(live.slot, &changed).map_err(|_| "the kernel refused the setting")?;
-        }
+        let live = tenant.live.ok_or("the tenant is stopped")?;
         merge(&mut spec, &changed);
-        self.tenants[index] = Some(Tenant {
-            spec,
-            live: tenant.live,
-        });
-        self.save()?;
+        let mut candidate = *self;
+        candidate.tenants[index] = Some(Tenant { spec, ..tenant });
+        candidate.stage()?;
+        let previous = snapshot(live.slot, &tenant.spec, &changed)?;
+        let result = configure(live.slot, &changed)
+            .map_err(|_| "the kernel refused the setting")
+            .and_then(|()| self.publish(candidate));
+        if let Err(reason) = result {
+            configure(live.slot, &previous).unwrap_or_else(|_| abort_manager());
+            return Err(reason);
+        }
         say(format_args!("Tenant {name} changed and saved."));
         Ok(())
     }
@@ -555,6 +601,9 @@ impl Manager {
         let name = words.next().ok_or("destroy needs a name")?;
         let index = self.find(name).ok_or("no such tenant")?;
         let tenant = self.tenants[index].ok_or("no such tenant")?;
+        let mut candidate = *self;
+        candidate.tenants[index] = None;
+        candidate.stage()?;
         let mut cancelled = 0;
         if let Some(live) = tenant.live {
             let (tasks, _) =
@@ -564,8 +613,7 @@ impl Manager {
             // exit if it ended before.
             let _ = domain::wait(live.task);
         }
-        self.tenants[index] = None;
-        self.save()?;
+        self.publish(candidate).unwrap_or_else(|_| abort_manager());
         let mut path = Text::<{ vfs::MAX_PATH }>::new();
         write!(path, "{TENANTS}/{name}").map_err(|_| "the tenant's path is too long")?;
         let removed = match remove_tree(&mut path, 0) {
@@ -587,9 +635,17 @@ impl Manager {
         mut words: impl Iterator<Item = &'a str>,
     ) -> Result<(), &'static str> {
         let capacity = parse_capacity(&mut words).map_err(|_| "capacity needs two numbers")?;
-        apply_capacity(capacity).map_err(|_| "the kernel refused the capacity")?;
-        self.capacity = Some(capacity);
-        self.save()?;
+        let mut candidate = *self;
+        candidate.capacity = Some(capacity);
+        candidate.stage()?;
+        let previous = self.capacity.unwrap_or_default();
+        if let Err(reason) = apply_capacity(capacity)
+            .map_err(|_| "the kernel refused the capacity")
+            .and_then(|()| self.publish(candidate))
+        {
+            apply_capacity(previous).unwrap_or_else(|_| abort_manager());
+            return Err(reason);
+        }
         say(format_args!("I/O capacity set and saved."));
         Ok(())
     }
@@ -619,6 +675,38 @@ fn report_start(spec: &Spec, live: Live) {
         spec.package.text(),
         live.task
     ));
+}
+
+fn abort_manager() -> ! {
+    say(format_args!(
+        "Manager: FAILED: cannot restore consistent state."
+    ));
+    nova_user::process::exit(1)
+}
+
+// Disk and I/O have no quota query. The manager is their sole writer
+// for a newly provisioned tenant, with zero denoting the initial policy.
+fn snapshot(slot: u64, old: &Spec, changed: &Spec) -> Result<Spec, &'static str> {
+    let pair = |q: domain::Quotas| Pair {
+        guarantee: q.guarantee,
+        limit: q.limit,
+    };
+    let mut undo = *changed;
+    let error = "cannot read live settings";
+    if changed.frames.is_some() {
+        undo.frames = Some(pair(domain::quotas(slot).map_err(|_| error)?));
+    }
+    if changed.cpu.is_some() {
+        undo.cpu = Some(pair(domain::cpu_quotas(slot).map_err(|_| error)?));
+    }
+    if changed.weight.is_some() {
+        undo.weight = Some(domain::cpu_weight(slot, 0).map_err(|_| error)?);
+    }
+    undo.blocks = changed.blocks.map(|_| old.blocks.unwrap_or_default());
+    undo.records = changed.records.map(|_| old.records.unwrap_or_default());
+    undo.io = changed.io.map(|_| old.io.unwrap_or_default());
+    undo.sectors = changed.sectors.map(|_| old.sectors.unwrap_or_default());
+    Ok(undo)
 }
 
 fn apply_capacity(capacity: Pair) -> Result<(), u64> {
@@ -665,7 +753,7 @@ fn start(spec: &Spec) -> Result<Live, Refusal> {
     match started() {
         Ok(task) => Ok(Live { slot, task }),
         Err(status) => {
-            let _ = domain::destroy(slot);
+            domain::destroy(slot).unwrap_or_else(|_| abort_manager());
             Err(Refusal { status, bound })
         }
     }
@@ -786,7 +874,17 @@ fn apply_word(spec: &mut Spec, word: &str) -> Result<(), ()> {
     match key {
         "frames" => spec.frames = Some(pair(value)?),
         "cpu" => spec.cpu = Some(pair(value)?),
-        "weight" => spec.weight = Some(number(value)?),
+        "weight" => {
+            let max = nova_abi::domains::MAX_CPU_WEIGHT;
+            let Ok(weight) = number(value) else {
+                return Err(());
+            };
+            if !(1..=max).contains(&weight) {
+                say(format_args!("CPU weight must be in 1..={max}."));
+                return Err(());
+            }
+            spec.weight = Some(weight);
+        }
         "blocks" => spec.blocks = Some(pair(value)?),
         "records" => spec.records = Some(number(value)?),
         "io" => spec.io = Some(pair(value)?),

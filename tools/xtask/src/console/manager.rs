@@ -71,6 +71,7 @@ pub fn test(disk: &Path) -> Result<()> {
             return Err(format!("a refused tenant left records: {owners:?}").into());
         }
     }
+    recovery(disk, &backing, &config)?;
     second_boot(disk, &backing)?;
     let config = configuration(&backing)?;
     if config.contains("tenant db") || !config.contains("tenant web") {
@@ -96,6 +97,10 @@ pub fn test(disk: &Path) -> Result<()> {
         let file = volume
             .lookup(["manager", "tenants.conf"])
             .map_err(|error| format!("the configuration: {error:?}"))?;
+        let backup = volume
+            .lookup(["manager", "tenants.new"])
+            .map_err(|e| format!("{e:?}"))?;
+        volume.remove(backup.id).map_err(|e| format!("{e:?}"))?;
         volume
             .rename(file.id, directory.id, "tenants.new")
             .map_err(|error| format!("renaming the configuration: {error:?}"))?;
@@ -139,6 +144,89 @@ pub fn test(disk: &Path) -> Result<()> {
     println!(
         "Manager: web started 3 times with its records, db was destroyed with its records, and cache took owner {CACHE}; first boot {first}."
     );
+    Ok(())
+}
+
+/// Exercise replacement-only recovery twice on an isolated copy. A nonempty
+/// directory at the staging path forces a real VFS error before provisioning.
+fn recovery(disk: &Path, original: &Path, config: &str) -> Result<()> {
+    use nova_abi::storage::data::Kind;
+    let copy = original.with_extension("recovery.img");
+    let _scratch = Scratch::new(&copy);
+    std::fs::copy(original, &copy)?;
+    let invalid = "tenant low package=workload owner=1003 weight=0\ntenant high package=workload owner=1004 weight=10001\n";
+    let expected = format!("{config}{invalid}");
+    {
+        let mut volume = vfs_disk::open_writable(&copy)?;
+        let parent = volume.lookup(["manager"]).map_err(|e| format!("{e:?}"))?.id;
+        let file = volume
+            .lookup(["manager", "tenants.conf"])
+            .map_err(|e| format!("{e:?}"))?
+            .id;
+        let n = volume
+            .write_at(file, config.len() as u64, invalid.as_bytes())
+            .map_err(|e| format!("{e:?}"))?;
+        if n != invalid.len() {
+            return Err("short recovery fixture".into());
+        }
+        volume
+            .rename(file, parent, "tenants.new")
+            .map_err(|e| format!("{e:?}"))?;
+        let stage = volume
+            .lookup(["manager", "tenants.tmp"])
+            .map_err(|e| format!("{e:?}"))?;
+        volume.remove(stage.id).map_err(|e| format!("{e:?}"))?;
+        let blocked = volume
+            .create(parent, "tenants.tmp", Kind::Directory)
+            .map_err(|e| format!("{e:?}"))?;
+        volume
+            .create(blocked, "keep", Kind::File)
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    for case in ["manager-interrupt", "manager-retry"] {
+        let mut guest = boot(disk, &copy, case)?;
+        let mut prompts = 0;
+        let trace = start(&mut guest, &mut prompts)?;
+        if trace.matches("CPU weight must be in 1..=10000.").count() != 2 {
+            return Err("bad weight diagnostics on restore".into());
+        }
+        expect(&trace, "Manager: 2 of 2 tenants started", &guest.log)?;
+        for command in [
+            "create extra workload blocks=20:32",
+            "set web frames=64:192",
+            "capacity 500 50000",
+        ] {
+            let output = manager(&mut guest, command, &mut prompts)?;
+            expect(
+                &output,
+                "Refused: the old staging file cannot be removed.",
+                &guest.log,
+            )?;
+        }
+        let output = manager(&mut guest, "list", &mut prompts)?;
+        expect(&output, "Live web frames=48:256 weight=100", &guest.log)?;
+        if output.contains("Tenant extra") {
+            return Err("failed create was retained".into());
+        }
+        if case == "manager-interrupt" {
+            guest.child.kill()?;
+            let status = guest.child.wait()?;
+            println!("Interrupted QEMU after recovery: {status}");
+        } else {
+            stop(&mut guest, &mut prompts)?;
+        }
+        drop(guest);
+        if configuration(&copy)? != expected {
+            return Err("recovery changed configuration bytes".into());
+        }
+        let mut volume = vfs_disk::open(&copy)?;
+        if vfs_disk::owners(&mut volume)?
+            .iter()
+            .any(|(path, owner)| *owner >= CACHE || path.starts_with("/tenants/extra"))
+        {
+            return Err("failed provisioning left tenant records".into());
+        }
+    }
     Ok(())
 }
 
@@ -248,6 +336,34 @@ fn first_boot(disk: &Path, backing: &Path) -> Result<String> {
     }
     let output = manager(&mut guest, "set web cpu=10000:20000", &mut prompts)?;
     expect(&output, "Tenant web changed and saved.", &log)?;
+    for command in [
+        "create bad workload weight=0",
+        "create bad workload weight=10001",
+        "set web weight=0",
+        "set web weight=10001",
+    ] {
+        let output = manager(&mut guest, command, &mut prompts)?;
+        expect(&output, "CPU weight must be in 1..=10000.", &log)?;
+        expect(&output, "Refused:", &log)?;
+    }
+    for settings in [
+        "frames=300:200",
+        "frames=64:192 cpu=90000000:90000000",
+        "frames=64:192 blocks=90:64",
+        "frames=64:192 records=1",
+        "frames=64:192 io=401:0",
+        "frames=64:192 sectors=40001:0",
+    ] {
+        let output = manager(&mut guest, &format!("set web {settings}"), &mut prompts)?;
+        expect(&output, "Refused: the kernel refused the setting.", &log)?;
+        let output = manager(&mut guest, "list", &mut prompts)?;
+        expect(&output, "Live web frames=48:256 weight=100", &log)?;
+        expect(
+            &output,
+            "Tenant web package=workload owner=1000 frames=48:256",
+            &log,
+        )?;
+    }
     wait_for(&mut guest, "Workload web: start 1.", 1)?;
     wait_for(&mut guest, "Workload db: start 1.", 1)?;
     let output = manager(&mut guest, "usage", &mut prompts)?;
@@ -296,6 +412,34 @@ fn second_boot(disk: &Path, backing: &Path) -> Result<()> {
     let db = usage(&output, "db").map_err(|error| format!("{error}. See {}", log.display()))?;
     if db.records != 3 {
         return Err(format!("db kept {db:?}. See {}", log.display()).into());
+    }
+    for weight in [1, 10000] {
+        let output = manager(&mut guest, &format!("set db weight={weight}"), &mut prompts)?;
+        expect(&output, "Tenant db changed and saved.", &log)?;
+        let output = manager(&mut guest, "list", &mut prompts)?;
+        expect(
+            &output,
+            &format!("Live db frames=32:128 weight={weight}\r"),
+            &log,
+        )?;
+    }
+    for (command, expected) in [
+        ("set db sectors=10:0", "Tenant db changed and saved."),
+        (
+            "capacity 3 40000",
+            "Refused: the kernel refused the capacity.",
+        ),
+        (
+            "capacity 500 9",
+            "Refused: the kernel refused the capacity.",
+        ),
+        (
+            "set db io=397:0",
+            "Refused: the kernel refused the setting.",
+        ),
+    ] {
+        let output = manager(&mut guest, command, &mut prompts)?;
+        expect(&output, expected, &log)?;
     }
     let output = manager(&mut guest, "destroy db", &mut prompts)?;
     expect(

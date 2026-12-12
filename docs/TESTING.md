@@ -88,9 +88,11 @@ Run `cargo xtask test-disk-quotas`, which `cargo xtask test` runs after `test-na
 Run `cargo xtask test-disk-io`, which `cargo xtask test` runs after `test-disk-quotas`. On one CPU, the domain supervisor's `run io` runs the writers of each phase in one window of 800 ms: the victim and the adversary's four writers alone, then together with 70% of the CPU guaranteed to the adversary. It then sets the device's capacity to three quarters of the adversary's rate, guarantees the victim half of it, rejects maximal sibling guarantees in both units and runs both again, and runs a tenant limited to an eighth of the capacity. The host checks that the victim fell below its guarantee without settings and reached it with them, that the request peak stayed within its limit, and that calls waited for a period. The sector check permits an overshoot of twice the rounded-up ratio of sector capacity to request capacity. This tolerance cannot establish a hard sector cap. See the [Milestone 130 acceptance record](milestones/130-disk-io.md).
 
 Run `cargo xtask test-manager`, which `cargo xtask test` runs after `test-disk-io`. The host installs the workload package on an 8 MiB version-2 volume and boots the domains image three times on it:
-1. The resource manager creates two tenants, refuses 8 invalid commands, changes a setting and reports usage.
-2. It restores both tenants from its configuration and destroys one.
+1. The resource manager creates two tenants, checks refused multi-field updates against live frame quotas, changes a setting and reports usage.
+2. It restores both tenants, reads back both weight endpoints, checks capacity rollback by testing sibling admission and destroys one.
 3. Before the last boot, the host leaves only the configuration's replacement file. The manager then starts the remaining tenant from it and gives a new tenant an unused owner.
+
+Two additional boots use a copy with only the replacement, two invalid weight lines and a blocked staging path. After failed create, set and capacity commands the host kills the first guest, reopens the volume and repeats the checks on restart. Both runs must preserve the configuration bytes and leave no extra tenant records.
 
 The host checks the configuration, the owners and quota records of the tenants' records, the remaining workload's start count of 3 and the volume's consistency. See the [Milestone 131 acceptance record](milestones/131-resource-manager.md).
 
