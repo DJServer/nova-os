@@ -109,7 +109,7 @@ fn history_walks_back_and_restores_the_edited_line() {
     let mut input = Input::default();
     assert!(!history.older(&mut input));
     for line in [&b"ls"[..], b"  ", b"cat a", b"cat a", b"pwd"] {
-        history.push(line);
+        let _ = history.push(line);
     }
     assert_eq!(history.len(), 3);
     input.set(b"ec");
@@ -135,11 +135,30 @@ fn history_drops_the_oldest_lines_when_full() {
         let mut entry = line;
         entry[0] = b'a' + index % 26;
         entry[1] = b'0' + index / 26;
-        history.push(&entry);
+        let _ = history.push(&entry);
     }
     assert_eq!(history.len(), 20);
     let first = history.entries().next().unwrap();
     assert_eq!(&first[..2], b"k0");
+}
+
+#[test]
+fn history_saves_as_lines_and_restores_into_a_new_session() {
+    let mut history = History::default();
+    assert!(history.push(b"ls"));
+    assert!(!history.push(b"ls"), "a repeat is not recorded");
+    assert!(history.push(b"echo \xef\xf0"));
+    assert_eq!(history.bytes(), b"ls\necho \xef\xf0\n");
+    let mut next = History::default();
+    next.restore(history.bytes());
+    let mut input = Input::default();
+    assert!(next.older(&mut input));
+    assert_eq!(input.text(), b"echo \xef\xf0");
+    assert!(next.older(&mut input));
+    assert_eq!(input.text(), b"ls");
+    next.restore(&[]);
+    assert!(next.is_empty());
+    assert_eq!(next.bytes(), b"");
 }
 
 #[test]

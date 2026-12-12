@@ -1,5 +1,7 @@
 //! The text model of the notes window application: two lines of printable
-//! characters edited with the keys the desktop routes to its client.
+//! characters edited with the keys the desktop routes to its client. A
+//! selection runs from an anchor to the caret; typing, Backspace, Delete and
+//! a paste replace it (docs/adr/gui-notes-selection.md).
 
 use crate::keyboard::NavigationKey;
 
@@ -21,6 +23,8 @@ pub struct Notes {
     lengths: [usize; LINES],
     line: usize,
     column: usize,
+    /// The other end of the selection, when one is being made.
+    anchor: Option<(usize, usize)>,
 }
 
 impl Notes {
@@ -30,7 +34,122 @@ impl Notes {
             lengths: [0; LINES],
             line: 0,
             column: 0,
+            anchor: None,
         }
+    }
+
+    /// The selection's ordered ends as lines and columns, when it holds
+    /// something.
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let anchor = self.anchor?;
+        let caret = self.caret();
+        (anchor != caret).then(|| (anchor.min(caret), anchor.max(caret)))
+    }
+
+    /// Copy the selected cells into `out`, the lines joined by a line feed,
+    /// and return how many it took.
+    pub fn selected(&self, out: &mut [u8]) -> usize {
+        let Some((start, end)) = self.selection() else {
+            return 0;
+        };
+        let mut count = 0;
+        for line in start.0..=end.0 {
+            if line != start.0 && count < out.len() {
+                out[count] = ENTER;
+                count += 1;
+            }
+            let from = if line == start.0 { start.1 } else { 0 };
+            let to = if line == end.0 {
+                end.1
+            } else {
+                self.lengths[line]
+            };
+            let piece = &self.line(line)[from..to];
+            let take = piece.len().min(out.len() - count);
+            out[count..count + take].copy_from_slice(&piece[..take]);
+            count += take;
+        }
+        count
+    }
+
+    /// Place the caret and drop the selection: a click.
+    pub fn click(&mut self, line: usize, column: usize) -> bool {
+        let had = self.selection().is_some();
+        self.anchor = None;
+        self.place_caret(line, column) || had
+    }
+
+    /// Move the caret as `click` does, selecting from where it was: a drag.
+    pub fn select_to(&mut self, line: usize, column: usize) -> bool {
+        let anchor = *self.anchor.get_or_insert(self.caret());
+        let moved = self.place_caret(line, column);
+        self.anchor = Some(anchor);
+        moved
+    }
+
+    /// Select both lines.
+    pub fn select_all(&mut self) -> bool {
+        let before = self.selection();
+        self.anchor = Some((0, 0));
+        self.line = LINES - 1;
+        self.column = self.lengths[LINES - 1];
+        self.selection() != before
+    }
+
+    /// Remove the selected cells; lines stay apart. Return whether there
+    /// were any.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        self.anchor = None;
+        if start.0 == end.0 {
+            let line = start.0;
+            self.text[line].copy_within(end.1..self.lengths[line], start.1);
+            self.lengths[line] -= end.1 - start.1;
+        } else {
+            self.lengths[start.0] = start.1;
+            let last = end.0;
+            self.text[last].copy_within(end.1..self.lengths[last], 0);
+            self.lengths[last] -= end.1;
+            self.lengths[start.0 + 1..end.0].fill(0);
+        }
+        self.line = start.0;
+        self.column = start.1;
+        true
+    }
+
+    /// Insert character cells at the caret in place of the selection. A
+    /// line feed continues at the start of the next line; cells beyond a
+    /// line's room or past the last line are dropped. Return whether the
+    /// note changed.
+    pub fn paste(&mut self, cells: &[u8]) -> bool {
+        let mut changed = self.delete_selection();
+        for &cell in cells {
+            match cell {
+                ENTER if self.line + 1 < LINES => {
+                    self.line += 1;
+                    self.column = 0;
+                }
+                ENTER => break,
+                cell if crate::text::is_printable(cell) && self.lengths[self.line] < COLUMNS => {
+                    self.insert(cell);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    fn insert(&mut self, byte: u8) {
+        let (line, column) = (self.line, self.column);
+        let length = self.lengths[line];
+        self.text[line].copy_within(column..length, column + 1);
+        self.text[line][column] = byte;
+        self.lengths[line] += 1;
+        self.column += 1;
     }
 
     /// Set the insertion position on an existing line, capped at its end.
@@ -52,16 +171,19 @@ impl Notes {
     /// end of the next line. Backspace deletes to the left of the caret or
     /// moves back to the previous line from an empty one.
     pub fn key(&mut self, byte: u8) -> bool {
+        let printable = crate::text::is_printable(byte);
+        if (printable || matches!(byte, BACKSPACE | DELETE)) && self.delete_selection() {
+            if printable {
+                self.insert(byte);
+            }
+            return true;
+        }
+        self.anchor = None;
         let line = self.line;
         let length = self.lengths[line];
         let column = self.column;
         match byte {
-            byte if crate::text::is_printable(byte) && length < COLUMNS => {
-                self.text[line].copy_within(column..length, column + 1);
-                self.text[line][column] = byte;
-                self.lengths[line] += 1;
-                self.column += 1;
-            }
+            byte if printable && length < COLUMNS => self.insert(byte),
             ENTER | RETURN if line + 1 < LINES => {
                 return self.place_caret(line + 1, self.lengths[line + 1]);
             }
@@ -78,12 +200,32 @@ impl Notes {
     }
 
     /// Move the caret with the keyboard, or delete the character to its right.
+    /// Shift with a move selects; a plain move drops the selection.
     pub fn navigation_key(&mut self, key: NavigationKey) -> bool {
+        use NavigationKey::*;
+
+        if key.selects() {
+            let anchor = *self.anchor.get_or_insert(self.caret());
+            let moved = self.move_caret(key.plain());
+            self.anchor = Some(anchor);
+            return moved;
+        }
+        if key == Delete && self.delete_selection() {
+            return true;
+        }
+        let had = self
+            .anchor
+            .take()
+            .is_some_and(|anchor| anchor != self.caret());
+        self.move_caret(key) || had
+    }
+
+    fn move_caret(&mut self, key: NavigationKey) -> bool {
         use NavigationKey::*;
 
         let (line, column) = self.caret();
         let length = self.lengths[line];
-        let (line, column) = match key.plain() {
+        let (line, column) = match key {
             Left if column == 0 && line != 0 => (line - 1, self.lengths[line - 1]),
             Left => (line, column.saturating_sub(1)),
             Right if column == length && line + 1 < LINES => (line + 1, 0),
@@ -208,6 +350,26 @@ impl<'a> View<'a> {
         (0..self.count).filter_map(|row| {
             self.fragment(row)
                 .map(|(_, _, text)| (FIRST_ROW + row * ROW_PITCH, text))
+        })
+    }
+
+    /// The selected part of visual row `visual`, from `rows`, as a pixel
+    /// X and width.
+    pub fn selection_span(&self, visual: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.note.selection()?;
+        let (line, first, text) = self.fragment(visual)?;
+        let from = if line == start.0 { start.1 } else { 0 };
+        let to = if line == end.0 { end.1 } else { usize::MAX };
+        if line < start.0 || line > end.0 {
+            return None;
+        }
+        let from = from.max(first);
+        let to = to.min(first + text.len());
+        (from < to).then(|| {
+            (
+                TEXT_LEFT + (from - first) * CELL_WIDTH,
+                (to - from) * CELL_WIDTH,
+            )
         })
     }
 

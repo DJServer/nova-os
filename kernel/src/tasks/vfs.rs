@@ -23,11 +23,13 @@ use nova_abi::{
     desktop_settings::{self, Theme},
     domains::{Namespace, NamespaceError},
     storage::{
-        data::{self, Kind},
+        data::{self, Error as DataError, Kind},
         data_volume::{self, DataVolume},
         v2,
         vfs_packages::SYSTEM,
     },
+    terminal::HISTORY_BYTES,
+    terminal_history,
     user::*,
     vfs::{self, DATA, Error, Handles, MAX_NAME, MAX_PATH, MAX_READ, MAX_WRITE, Path, Row},
 };
@@ -45,7 +47,12 @@ struct Transfer(core::cell::UnsafeCell<[u8; MAX_WRITE]>);
 unsafe impl Sync for Transfer {}
 
 static TRANSFER: Transfer = Transfer(core::cell::UnsafeCell::new([0; MAX_WRITE]));
-const _: () = assert!(MAX_READ <= MAX_WRITE && MAX_NAME <= MAX_WRITE && 2 * MAX_PATH <= MAX_WRITE);
+const _: () = assert!(
+    MAX_READ <= MAX_WRITE
+        && MAX_NAME <= MAX_WRITE
+        && 2 * MAX_PATH <= MAX_WRITE
+        && HISTORY_BYTES <= MAX_WRITE
+);
 
 /// What a task's paths below `/data` name.
 #[derive(Clone, Copy)]
@@ -135,6 +142,80 @@ pub(super) fn desktop_theme(
     });
     switch_tracked_root(caller_root);
     result
+}
+
+/// Load or replace the desktop Terminal's command history, a record in the
+/// volume's system directory that no VFS path writes
+/// (docs/adr/gui-terminal-history.md).
+pub(super) fn terminal_history(
+    owner: usize,
+    caller_root: u64,
+    packet: u64,
+    length: u64,
+    action: u64,
+) -> Result<u64, u64> {
+    // The Terminal itself, not the programs it runs: they inherit its VFS
+    // access but may not spawn.
+    let terminal = Authority::VFS_TERMINAL.union(Authority::CHILDREN);
+    if !with_runtime(|runtime| runtime.authority(owner).contains(terminal)) {
+        return Err(TASK_DENIED);
+    }
+    if length > HISTORY_BYTES as u64
+        || !matches!(action, TERMINAL_HISTORY_LOAD | TERMINAL_HISTORY_SAVE)
+    {
+        return Err(TASK_BAD_ARGUMENT);
+    }
+    let length = length as usize;
+    let range = UserRange::new(packet, length).ok_or(TASK_BAD_ARGUMENT)?;
+    let save = action == TERMINAL_HISTORY_SAVE;
+    enter_bootstrap_root();
+    let result = with_runtime_mut(|runtime| {
+        // SAFETY: The runtime lock is held, so this is the only reference
+        // to the buffer until the closure returns (see `Transfer`).
+        let buffer = &mut unsafe { &mut *TRANSFER.0.get() }[..HISTORY_BYTES];
+        if save {
+            user_memory(runtime, owner).read(range, &mut buffer[..length])?;
+        } else {
+            user_memory(runtime, owner).check(range, true)?;
+        }
+        let count = with_gate(runtime, owner, |gate| {
+            with_data(gate, |_, volume| {
+                if save {
+                    terminal_history::save(volume, &buffer[..length]).map(|()| 0)
+                } else {
+                    match terminal_history::load(volume, buffer) {
+                        Err(DataError::NotFound) => Ok(0),
+                        result => result,
+                    }
+                }
+                .map_err(data_status)
+            })
+        })?;
+        if count > length {
+            return Err(TASK_BAD_ARGUMENT);
+        }
+        if !save && count != 0 {
+            let range = UserRange::new(packet, count).ok_or(TASK_BAD_ARGUMENT)?;
+            user_memory(runtime, owner).write(range, &buffer[..count])?;
+        }
+        Ok(count as u64)
+    });
+    switch_tracked_root(caller_root);
+    // SAFETY: The BSP is in a user interrupt gate with interrupts masked:
+    // desktop clients, the Terminal among them, run only on the BSP.
+    let mut serial = unsafe { nova_hal::Serial::use_initialized() };
+    let verb = if save { "save" } else { "load" };
+    match result {
+        Ok(count) => {
+            let count = if save { length as u64 } else { count };
+            writeln!(serial, "Terminal history: {verb} {count} bytes").unwrap();
+            Ok(if save { 0 } else { count })
+        }
+        Err(status) => {
+            writeln!(serial, "Terminal history: {verb} failed status={status}").unwrap();
+            Err(status)
+        }
+    }
 }
 
 pub(super) fn control(

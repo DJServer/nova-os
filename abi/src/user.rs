@@ -295,6 +295,14 @@ pub const TASK_DOMAIN_SPAWN_PACKAGE: u64 = 87;
 /// Return the next byte of console input, or TASK_EMPTY without waiting.
 /// Only the resource manager's first task may. See ADR 0131.
 pub const TASK_CONSOLE_POLL: u64 = 88;
+/// Load (RDX = 0) or replace (RDX = 1) the desktop Terminal's saved command
+/// history: RDI and RSI give a user buffer and its length, at most
+/// `terminal::HISTORY_BYTES`. Load returns the byte count, zero when none is
+/// saved. Only a task with the Terminal's VFS authority may call it
+/// (docs/adr/gui-terminal-history.md).
+pub const TASK_TERMINAL_HISTORY: u64 = 89;
+pub const TERMINAL_HISTORY_LOAD: u64 = 0;
+pub const TERMINAL_HISTORY_SAVE: u64 = 1;
 /// Standard input a child may hold before its parent's writes return less.
 pub const CHILD_INPUT_BYTES: usize = 1024;
 /// Device requests, for TASK_DOMAIN_IO: calls that reached the device.

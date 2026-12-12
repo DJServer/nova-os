@@ -33,6 +33,7 @@ pub mod smp;
 pub mod storage;
 pub mod surface;
 pub mod terminal;
+pub mod terminal_history;
 pub mod text;
 pub mod text_editor;
 pub mod time;

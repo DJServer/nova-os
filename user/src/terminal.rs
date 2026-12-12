@@ -60,6 +60,12 @@ pub fn run() -> u64 {
     bytes.resize(HISTORY_BYTES, 0);
     let mut transcript = Transcript::new(&mut bytes);
     transcript.write(b"Type help for commands.\n");
+    // Commands entered in earlier sessions (docs/adr/gui-terminal-history.md).
+    let mut history = History::default();
+    let mut saved = [0; nova_abi::terminal::HISTORY_BYTES];
+    if let Ok(count) = display::load_history(&mut saved) {
+        history.restore(&saved[..count]);
+    }
     window::run(&mut Terminal {
         transcript,
         input: Input::default(),
@@ -69,7 +75,7 @@ pub fn run() -> u64 {
         focused: false,
         running: None,
         to_program: Vec::new(),
-        history: History::default(),
+        history,
         closing: false,
         selection: None,
         selecting: false,
@@ -109,6 +115,12 @@ impl Write for Terminal<'_> {
 }
 
 impl Terminal<'_> {
+    /// Keep the history for later sessions. Without a writable volume it
+    /// lasts only as long as the window; the kernel logs why.
+    fn save_history(&mut self) {
+        let _ = display::save_history(self.history.bytes());
+    }
+
     fn submit(&mut self) {
         if self.running.is_some() {
             self.send_line();
@@ -121,7 +133,9 @@ impl Terminal<'_> {
         self.transcript.write(PROMPT);
         self.transcript.write_cells(self.input.text());
         self.transcript.write(b"\n");
-        self.history.push(self.input.text());
+        if self.history.push(self.input.text()) {
+            self.save_history();
+        }
         self.input.clear();
         self.back = 0;
         let line = line.trim();
@@ -138,12 +152,16 @@ impl Terminal<'_> {
     fn execute(&mut self, name: &str, argument: &str) -> Result<(), Error> {
         match (name, argument) {
             ("help", "") => self.transcript.write(
-                b"help  clear  echo TEXT  history\npwd  cd PATH  ls [PATH]  cat PATH\n\
+                b"help  clear  echo TEXT  history [-c]\npwd  cd PATH  ls [PATH]  cat PATH\n\
                   run NAME [ARGS], or NAME [ARGS]: run a program\n\
                   Keys: Up/Down history, Tab completes, PgUp/PgDn scroll,\n\
                   Ctrl+C or Esc stops a program, Ctrl+D ends its input,\n\
                   Ctrl+L clears, Ctrl+A/E start/end, Ctrl+U/K/W delete\n",
             ),
+            ("history", "-c") => {
+                self.history.restore(&[]);
+                self.save_history();
+            }
             ("history", "") => {
                 for (index, line) in self.history.entries().enumerate() {
                     let mut number = *b"    0  ";

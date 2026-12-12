@@ -1384,6 +1384,17 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
             context.value(),
         )),
         #[cfg(feature = "serial-console")]
+        nova_abi::user::TASK_TERMINAL_HISTORY => {
+            let (packet, length) = context.arguments();
+            Some(vfs::terminal_history(
+                index,
+                root,
+                packet,
+                length,
+                context.value(),
+            ))
+        }
+        #[cfg(feature = "serial-console")]
         nova_abi::user::TASK_DESKTOP_THEME => {
             let (action, value) = context.arguments();
             Some(vfs::desktop_theme(index, root, action, value))

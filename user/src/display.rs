@@ -354,6 +354,29 @@ pub fn save_theme(theme: Theme) -> Result<(), u64> {
     .map(|_| ())
 }
 
+/// Load the Terminal's saved command history into `bytes`, which holds
+/// `terminal::HISTORY_BYTES`, and return its length.
+pub fn load_history(bytes: &mut [u8]) -> Result<usize, u64> {
+    reply(control(
+        user::TASK_TERMINAL_HISTORY,
+        bytes.as_mut_ptr() as u64,
+        bytes.len() as u64,
+        user::TERMINAL_HISTORY_LOAD,
+    ))
+    .map(|count| count as usize)
+}
+
+/// Replace the Terminal's saved command history.
+pub fn save_history(bytes: &[u8]) -> Result<(), u64> {
+    reply(control(
+        user::TASK_TERMINAL_HISTORY,
+        bytes.as_ptr() as u64,
+        bytes.len() as u64,
+        user::TERMINAL_HISTORY_SAVE,
+    ))
+    .map(|_| ())
+}
+
 /// Return the RAM filesystem catalog index of the executable `name`. Catalog
 /// entries start at index 1.
 pub fn find_executable(name: &str) -> Option<u64> {

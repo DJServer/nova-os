@@ -33,6 +33,8 @@ const DESK: [u8; 3] = [0x20, 0x30, 0x40];
 const BORDER: [u8; 3] = [0x05, 0x08, 0x0c];
 const CONSOLE: [u8; 3] = [0x10, 0x18, 0x24];
 /// Selected text's background in the Terminal and the Files editor.
+/// Notes' selection colour (user/src/notes.rs).
+const NOTES_SELECTION: [u8; 3] = [0xc0, 0x70, 0x90];
 const SELECTION: [u8; 3] = [0x35, 0x61, 0x69];
 
 /// The layout the desktop reports when it opens.
@@ -922,6 +924,37 @@ fn test_notes_editing(
             (pixel(16, 26), background, "the emptied third cell"),
         ],
     )?;
+
+    // Selection (docs/adr/gui-notes-selection.md): Shift+End selects the
+    // k, Ctrl+X cuts it to the clipboard and Ctrl+V puts it back.
+    guest.keys(&["shift-end"])?;
+    settle(guest)?;
+    let selected = disk.with_extension("desktop-notes-selected.ppm");
+    capture(guest, &selected)?;
+    check(
+        &selected,
+        &[
+            (pixel(15, 33), NOTES_SELECTION, "the selected k"),
+            (pixel(9, 33), background, "the unselected o"),
+        ],
+    )?;
+    guest.keys(&["ctrl-x"])?;
+    wait_for(guest, "Desktop: window 2 copied 1 bytes\r\n")?;
+    guest.keys(&["ctrl-v"])?;
+    wait_for(guest, "Desktop: window 2 pasted 1 bytes\r\n")?;
+    settle(guest)?;
+    let restored = disk.with_extension("desktop-notes-pasted.ppm");
+    capture(guest, &restored)?;
+    check(
+        &restored,
+        &[
+            (pixel(10, 26), foreground, "the pasted k"),
+            (pixel(15, 33), background, "no selection after the paste"),
+        ],
+    )?;
+    println!(
+        "Desktop Notes: Shift+End selected, Ctrl+X cut and Ctrl+V pasted through the clipboard."
+    );
 
     // Change both rows using only the keyboard. The first sequence changes
     // "ok" into "xk", the second changes "hix" into "hiyx".
@@ -1821,6 +1854,53 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
     wait_for(guest, "Desktop: window 3 closed\r\n")?;
     wait_for(guest, "Task cancel: id=10\n")?;
     wait_for(guest, "Desktop client collected: id=4")?;
+
+    // A new Terminal loads the saved history: Up recalls the last command
+    // of the closed one (docs/adr/gui-terminal-history.md).
+    const LOAD: &str = "Terminal history: load ";
+    let loads = guest.trace()?.matches(LOAD).count();
+    click_at(guest, &mut cursor, center(model.launcher_button()))?;
+    wait_for(guest, "Desktop: launcher opened\r\n")?;
+    click_at(
+        guest,
+        &mut cursor,
+        center(model.launcher_item(App::Terminal)),
+    )?;
+    wait_after(guest, LOAD, loads + 1, "\n")?;
+    let trace = guest.trace()?;
+    let (_, loaded) = trace
+        .rsplit_once(LOAD)
+        .ok_or("the history load is missing")?;
+    if loaded.starts_with("0 bytes") || loaded.starts_with("failed") {
+        return Err(format!(
+            "the reopened Terminal found no history: {}",
+            loaded.lines().next().unwrap_or("")
+        )
+        .into());
+    }
+    wait_after(guest, LOAD, loads + 1, "Desktop: window 3 frame ")?;
+    guest.keys(&["up"])?;
+    move_to(guest, &mut cursor, (20, 20))?;
+    settle(guest)?;
+    let recalled = disk.with_extension("desktop-terminal-history.ppm");
+    capture(guest, &recalled)?;
+    check_terminal_row(&recalled, origin, scale, 0, b"Type help for commands.")?;
+    // The prompt has its own colour; the recalled command follows it.
+    check_gui_text(
+        &recalled,
+        (
+            origin.0 + (4 + 6 * CELL_WIDTH as i64) * scale,
+            origin.1 + (4 + 9) * scale,
+        ),
+        scale,
+        b"notes",
+        BODY,
+        CONSOLE,
+    )?;
+    guest.keys(&["ctrl-u"])?;
+    click_at(guest, &mut cursor, center(model.control(2, Control::Close)))?;
+    wait_after(guest, LOAD, loads + 1, "Desktop client collected: ")?;
+    println!("Desktop Terminal: a reopened Terminal recalled the last command of the closed one.");
     guest.keys(&["esc"])?;
     guest.prompt(9)?;
     println!(

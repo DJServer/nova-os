@@ -107,6 +107,61 @@ fn interrupted_desktop_theme_update_keeps_the_previous_selection() {
 }
 
 #[test]
+fn terminal_history_round_trips_shrinks_and_rejects_damage() {
+    use nova_abi::{
+        terminal::HISTORY_BYTES,
+        terminal_history::{self, HISTORY_FILE, RECORD_BYTES},
+    };
+    let mut disk = Disk::new();
+    let mut volume = DataVolume::from(Volume::format(&mut disk).unwrap());
+    volume.create(0, SYSTEM, Kind::Directory).unwrap();
+    let mut out = [0; HISTORY_BYTES];
+    assert_eq!(
+        terminal_history::load(&mut volume, &mut out),
+        Err(Error::NotFound)
+    );
+    terminal_history::save(&mut volume, b"ls /data\necho \xef\xf0\n").unwrap();
+    let mut volume = DataVolume::from(Volume::open(&mut disk).unwrap());
+    assert_eq!(terminal_history::load(&mut volume, &mut out), Ok(17));
+    assert_eq!(&out[..17], b"ls /data\necho \xef\xf0\n");
+    // A shorter history leaves the longer file's tail unused.
+    terminal_history::save(&mut volume, b"pwd\n").unwrap();
+    assert_eq!(terminal_history::load(&mut volume, &mut out), Ok(4));
+    terminal_history::save(&mut volume, b"").unwrap();
+    assert_eq!(terminal_history::load(&mut volume, &mut out), Ok(0));
+    // Bytes that are not lines of cells are refused.
+    for bad in [&b"no newline"[..], b"\n", b"a\n\nb\n", b"tab\there\n"] {
+        assert_eq!(
+            terminal_history::save(&mut volume, bad),
+            Err(Error::Invalid)
+        );
+    }
+    let too_long = vec![b'x'; HISTORY_BYTES + 1];
+    assert_eq!(
+        terminal_history::save(&mut volume, &too_long),
+        Err(Error::Invalid)
+    );
+    // A damaged record, as after a torn write, loads as invalid.
+    terminal_history::save(&mut volume, b"pwd\n").unwrap();
+    let file = volume.lookup([SYSTEM, HISTORY_FILE]).unwrap().id;
+    volume.write_at(file, 13, b"q").unwrap();
+    assert_eq!(
+        terminal_history::load(&mut volume, &mut out),
+        Err(Error::Invalid)
+    );
+    let mut full = Vec::new();
+    while full.len() + 10 <= HISTORY_BYTES {
+        full.extend_from_slice(b"command 1\n");
+    }
+    terminal_history::save(&mut volume, &full).unwrap();
+    assert_eq!(
+        terminal_history::load(&mut volume, &mut out),
+        Ok(full.len())
+    );
+    assert!(volume.lookup([SYSTEM, HISTORY_FILE]).unwrap().len <= RECORD_BYTES);
+}
+
+#[test]
 fn hierarchy_survives_reopen_and_renames_keep_open_object_identity() {
     let mut disk = Disk::new();
     let mut volume = DataVolume::from(Volume::format(&mut disk).unwrap());

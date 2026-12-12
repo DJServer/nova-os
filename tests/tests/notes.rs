@@ -1,6 +1,6 @@
 use nova_abi::{
     keyboard::NavigationKey,
-    notes::{COLUMNS, LINES, Notes},
+    notes::{COLUMNS, LINES, Notes, View},
 };
 
 fn typed(keys: &[u8]) -> Notes {
@@ -146,8 +146,6 @@ fn forward_delete_erases_at_the_caret_without_moving_it() {
 
 #[test]
 fn a_narrow_view_wraps_text_and_keeps_caret_and_hits_in_the_same_note() {
-    use nova_abi::notes::{Notes, View};
-
     let mut note = Notes::new();
     for &key in b"abcdefghi" {
         note.key(key);
@@ -179,4 +177,62 @@ fn a_narrow_view_wraps_text_and_keeps_caret_and_hits_in_the_same_note() {
     assert_eq!(View::new(&note, 30, 28).caret(), Some((15, 16)));
     assert_eq!(View::new(&note, 150, 60).caret(), Some((39, 16)));
     assert_eq!(View::new(&note, 30, 12).caret(), None);
+}
+
+fn selected(note: &Notes) -> Vec<u8> {
+    let mut out = [0; 64];
+    let count = note.selected(&mut out);
+    out[..count].to_vec()
+}
+
+#[test]
+fn shift_moves_select_and_typing_replaces_the_selection() {
+    use NavigationKey::*;
+    let mut note = typed(b"hello");
+    assert!(note.navigation_key(SelectLeft));
+    assert!(note.navigation_key(SelectLeft));
+    assert_eq!(note.selection(), Some(((0, 3), (0, 5))));
+    assert_eq!(selected(&note), b"lo");
+    assert!(note.key(b'p'));
+    assert_eq!(note.line(0), b"help");
+    assert_eq!(note.selection(), None);
+    // A plain move drops a selection.
+    note.navigation_key(SelectHome);
+    assert!(note.navigation_key(End));
+    assert_eq!(note.selection(), None);
+    // Backspace and Delete remove a selection.
+    note.navigation_key(SelectLeft);
+    assert!(note.key(8));
+    assert_eq!(note.line(0), b"hel");
+    note.navigation_key(SelectHome);
+    assert!(note.navigation_key(Delete));
+    assert_eq!(note.line(0), b"");
+}
+
+#[test]
+fn a_selection_across_lines_copies_with_a_line_feed_and_deletes_apart() {
+    let mut note = typed(b"first\rsecond");
+    assert!(note.click(0, 2));
+    assert!(note.select_to(1, 3));
+    assert_eq!(selected(&note), b"rst\nsec");
+    assert!(note.delete_selection());
+    assert_eq!(note.line(0), b"fi");
+    assert_eq!(note.line(1), b"ond");
+    assert_eq!(note.caret(), (0, 2));
+    assert!(note.select_all());
+    assert_eq!(selected(&note), b"fi\nond");
+    let view = View::new(&note, 200, 60);
+    assert_eq!(view.selection_span(0), Some((4, 12)));
+    assert_eq!(view.selection_span(1), Some((4, 18)));
+}
+
+#[test]
+fn a_paste_replaces_the_selection_and_fills_lines_up_to_their_room() {
+    let mut note = typed(b"abc");
+    note.navigation_key(NavigationKey::SelectHome);
+    assert!(note.paste(b"0123456789abcdefgh\nnext\nlost"));
+    assert_eq!(note.line(0), b"0123456789abcde");
+    assert_eq!(note.line(1), b"next");
+    assert_eq!(note.caret(), (1, 4));
+    assert!(!note.paste(b"\t"));
 }

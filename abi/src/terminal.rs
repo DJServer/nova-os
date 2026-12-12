@@ -199,18 +199,33 @@ impl History {
         self.lines().count()
     }
 
+    /// The recorded lines, each ended by a line feed, for saving.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+
+    /// Replace the lines with saved `bytes`, as `bytes` returned them.
+    /// Lines past the capacity are dropped from the oldest.
+    pub fn restore(&mut self, bytes: &[u8]) {
+        self.length = 0;
+        self.back = 0;
+        for line in bytes.split(|&byte| byte == b'\n') {
+            let _ = self.push(line);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.length == 0
     }
 
     /// Record `line`, unless it is blank or repeats the newest line, and end
-    /// any walk.
-    pub fn push(&mut self, line: &[u8]) {
+    /// any walk. Return whether it was recorded.
+    pub fn push(&mut self, line: &[u8]) -> bool {
         self.back = 0;
         let line = line.trim_ascii();
         if line.is_empty() || line.len() >= HISTORY_BYTES || self.lines().next_back() == Some(line)
         {
-            return;
+            return false;
         }
         let needed = line.len() + 1;
         while self.length + needed > HISTORY_BYTES {
@@ -224,6 +239,7 @@ impl History {
         self.bytes[self.length..self.length + line.len()].copy_from_slice(line);
         self.bytes[self.length + line.len()] = b'\n';
         self.length += needed;
+        true
     }
 
     /// Show the line before the shown one in `input`, saving the edited line
