@@ -349,6 +349,29 @@ pub fn io_usage(slot: u64, unit: u64) -> Result<(u64, u64), u64> {
 /// Start the installed package `name` with `arguments` in the tenant in
 /// `slot`, for the resource manager. Return the task ID (ADR 0131).
 pub fn spawn_package(slot: u64, name: &str, arguments: &str) -> Result<u64, u64> {
+    launch(slot, name, arguments, 0)
+}
+
+pub fn spawn_pending(slot: u64, name: &str, arguments: &str) -> Result<u64, u64> {
+    launch(slot, name, arguments, user::MANAGER_PENDING)
+}
+
+pub fn manager_commit(
+    slot: u64,
+    pending: u64,
+    packet: &[u64; user::MANAGER_WORDS],
+) -> Result<(), u64> {
+    let result = result(control(
+        user::TASK_MANAGER_COMMIT,
+        slot,
+        packet.as_ptr().addr() as u64,
+        pending,
+    ));
+    core::hint::black_box(packet);
+    result.map(|_| ())
+}
+
+fn launch(slot: u64, name: &str, arguments: &str, flags: u64) -> Result<u64, u64> {
     let mut packet = [0_u8; nova_abi::package::MAX_NAME + nova_abi::args::MAX_ARGUMENT_BYTES];
     let (name, arguments) = (name.as_bytes(), arguments.as_bytes());
     let length = name.len() + arguments.len();
@@ -359,7 +382,7 @@ pub fn spawn_package(slot: u64, name: &str, arguments: &str) -> Result<u64, u64>
     }
     packet[..name.len()].copy_from_slice(name);
     packet[name.len()..length].copy_from_slice(arguments);
-    let lengths = name.len() as u64 | (arguments.len() as u64) << 16;
+    let lengths = flags | name.len() as u64 | (arguments.len() as u64) << 16;
     let address = packet.as_ptr().addr() as u64;
     let result = result(control(
         user::TASK_DOMAIN_SPAWN_PACKAGE,

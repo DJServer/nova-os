@@ -1544,7 +1544,8 @@ fn spawn(
             (_, _, Some(stack)) => context.with_startup_argument(0, stack.argv()),
             _ => context,
         };
-        let pending = runtime.program == Program::Init && executable == EXECUTABLE_WORKER;
+        let pending = runtime.domains.defer_package
+            || (runtime.program == Program::Init && executable == EXECUTABLE_WORKER);
         let record = runtime.tasks.task_mut(slot);
         record.space = Some(task);
         // Loans to APs serve only the domain supervisor's tasks (ADR 0112),

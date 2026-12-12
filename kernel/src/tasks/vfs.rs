@@ -809,3 +809,16 @@ fn status(error: Error) -> u64 {
         Error::BufferTooSmall => TASK_BUFFER_TOO_SMALL,
     }
 }
+
+pub(super) fn manager_packet(
+    runtime: &mut super::Runtime,
+    index: usize,
+    address: u64,
+) -> Result<[u64; MANAGER_WORDS], u64> {
+    let mut bytes = [0u8; MANAGER_WORDS * 8];
+    let range = UserRange::new(address, bytes.len()).ok_or(TASK_BAD_ARGUMENT)?;
+    user_memory(runtime, index).read(range, &mut bytes)?;
+    Ok(core::array::from_fn(|i| {
+        u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap())
+    }))
+}

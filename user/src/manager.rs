@@ -43,6 +43,7 @@ nova_user::stack_size!(64 * 1024);
 const ROOT: u64 = 0;
 const DIRECTORY: &str = "/data/manager";
 const CONFIGURATION: &str = "/data/manager/tenants.conf";
+const PENDING: &str = "/data/manager/pending";
 const STAGE: &str = "/data/manager/tenants.tmp";
 const REPLACEMENT: &str = "/data/manager/tenants.new";
 const TENANTS: &str = "/data/tenants";
@@ -185,13 +186,19 @@ fn run() -> Result<(), &'static str> {
         }
     }
     confined()?;
+    // Pending workloads have never run. Only an empty directory may be
+    // left here by a crash before publication.
+    match vfs::remove(PENDING) {
+        Ok(()) | Err(vfs::Error::NotFound) => {}
+        Err(_) => return Err("cannot reclaim the pending namespace"),
+    }
     let loaded = manager.load()?;
     if let Some(capacity) = manager.capacity {
         apply_capacity(capacity).map_err(|_| "the configured I/O capacity was refused")?;
     }
     let mut started = 0;
     for tenant in manager.tenants.iter_mut().flatten() {
-        match start(&tenant.spec) {
+        match start(&tenant.spec, false) {
             Ok(live) => {
                 tenant.live = Some(live);
                 started += 1;
@@ -285,34 +292,15 @@ impl Manager {
         {
             let mut file =
                 Handle::open(STAGE, vfs::WRITE).map_err(|_| "the staging file cannot be opened")?;
-            let mut rest = text.as_bytes();
-            while !rest.is_empty() {
-                let written = file
-                    .write(rest)
-                    .map_err(|_| "the staging file cannot be written")?;
-                if written == 0 {
-                    return Err("the staging file took no bytes");
-                }
-                rest = &rest[written..];
-            }
+            nova_abi::vfs::write_all(
+                text.as_bytes(),
+                |bytes| {
+                    file.write(bytes)
+                        .map_err(|_| "the staging file cannot be written")
+                },
+                "invalid staging write length",
+            )?;
         }
-        Ok(())
-    }
-
-    fn publish(&mut self, candidate: Self) -> Result<(), &'static str> {
-        match vfs::rename(CONFIGURATION, REPLACEMENT) {
-            Ok(()) | Err(vfs::Error::NotFound) => {}
-            Err(_) => return Err("cannot preserve the configuration"),
-        }
-        // Until this rename succeeds, recovery still selects the old generation.
-        if vfs::rename(STAGE, CONFIGURATION).is_err() {
-            match vfs::rename(REPLACEMENT, CONFIGURATION) {
-                Ok(()) | Err(vfs::Error::NotFound) => {}
-                Err(_) => abort_manager(),
-            }
-            return Err("cannot publish the configuration");
-        }
-        *self = candidate;
         Ok(())
     }
 
@@ -520,16 +508,11 @@ impl Manager {
             .ok_or("owner space exhausted")?;
         let index = candidate.insert(spec)?;
         candidate.stage()?;
-        let live = match start(&spec) {
+        let live = match start(&spec, true) {
             Ok(live) => live,
             Err(refusal) => {
-                // A new tenant's directory holds nothing yet: it goes with
-                // the refusal, so no record keeps the unused owner.
                 if refusal.bound {
-                    let mut path = Text::<{ vfs::MAX_PATH }>::new();
-                    write!(path, "{TENANTS}/{name}")
-                        .map_err(|_| "the tenant's path is too long")?;
-                    remove_tree(&mut path, 0).map_err(|_| "the tenant's directory remains")?;
+                    vfs::remove(PENDING).unwrap_or_else(|_| abort_manager());
                 }
                 say(format_args!("Tenant {name}: status {}.", refusal.status));
                 return Err("the kernel refused the tenant");
@@ -539,14 +522,13 @@ impl Manager {
             spec,
             live: Some(live),
         });
-        if let Err(error) = self.publish(candidate) {
+        if domain::manager_commit(live.slot, live.task, &packet(&spec, true)).is_err() {
             domain::destroy(live.slot).unwrap_or_else(|_| abort_manager());
             let _ = domain::wait(live.task);
-            let mut path = Text::<{ vfs::MAX_PATH }>::new();
-            write!(path, "{TENANTS}/{name}").map_err(|_| "the tenant's path is too long")?;
-            remove_tree(&mut path, 0).unwrap_or_else(|_| abort_manager());
-            return Err(error);
+            vfs::remove(PENDING).unwrap_or_else(|_| abort_manager());
+            return Err("the kernel refused the tenant");
         }
+        *self = candidate;
         say(format_args!("Tenant {name} created and saved."));
         report_start(&spec, live);
         Ok(())
@@ -581,14 +563,9 @@ impl Manager {
         let mut candidate = *self;
         candidate.tenants[index] = Some(Tenant { spec, ..tenant });
         candidate.stage()?;
-        let previous = snapshot(live.slot, &tenant.spec, &changed)?;
-        let result = configure(live.slot, &changed)
-            .map_err(|_| "the kernel refused the setting")
-            .and_then(|()| self.publish(candidate));
-        if let Err(reason) = result {
-            configure(live.slot, &previous).unwrap_or_else(|_| abort_manager());
-            return Err(reason);
-        }
+        domain::manager_commit(live.slot, 0, &packet(&spec, false))
+            .map_err(|_| "the kernel refused the setting")?;
+        *self = candidate;
         say(format_args!("Tenant {name} changed and saved."));
         Ok(())
     }
@@ -613,7 +590,9 @@ impl Manager {
             // exit if it ended before.
             let _ = domain::wait(live.task);
         }
-        self.publish(candidate).unwrap_or_else(|_| abort_manager());
+        domain::manager_commit(ROOT, 0, &[0; nova_abi::user::MANAGER_WORDS])
+            .unwrap_or_else(|_| abort_manager());
+        *self = candidate;
         let mut path = Text::<{ vfs::MAX_PATH }>::new();
         write!(path, "{TENANTS}/{name}").map_err(|_| "the tenant's path is too long")?;
         let removed = match remove_tree(&mut path, 0) {
@@ -638,14 +617,12 @@ impl Manager {
         let mut candidate = *self;
         candidate.capacity = Some(capacity);
         candidate.stage()?;
-        let previous = self.capacity.unwrap_or_default();
-        if let Err(reason) = apply_capacity(capacity)
-            .map_err(|_| "the kernel refused the capacity")
-            .and_then(|()| self.publish(candidate))
-        {
-            apply_capacity(previous).unwrap_or_else(|_| abort_manager());
-            return Err(reason);
-        }
+        let mut words = [0; nova_abi::user::MANAGER_WORDS];
+        words[0] = 8 | 16;
+        words[6] = capacity.guarantee;
+        words[8] = capacity.limit;
+        domain::manager_commit(ROOT, 0, &words).map_err(|_| "the kernel refused the capacity")?;
+        *self = candidate;
         say(format_args!("I/O capacity set and saved."));
         Ok(())
     }
@@ -684,29 +661,36 @@ fn abort_manager() -> ! {
     nova_user::process::exit(1)
 }
 
-// Disk and I/O have no quota query. The manager is their sole writer
-// for a newly provisioned tenant, with zero denoting the initial policy.
-fn snapshot(slot: u64, old: &Spec, changed: &Spec) -> Result<Spec, &'static str> {
-    let pair = |q: domain::Quotas| Pair {
-        guarantee: q.guarantee,
-        limit: q.limit,
-    };
-    let mut undo = *changed;
-    let error = "cannot read live settings";
-    if changed.frames.is_some() {
-        undo.frames = Some(pair(domain::quotas(slot).map_err(|_| error)?));
+fn packet(spec: &Spec, creating: bool) -> [u64; nova_abi::user::MANAGER_WORDS] {
+    let mut words = [0; nova_abi::user::MANAGER_WORDS];
+    for (bit, offset, pair) in [
+        (1, 1, spec.frames),
+        (2, 3, spec.cpu),
+        (8, 6, spec.io),
+        (16, 8, spec.sectors),
+    ] {
+        if let Some(pair) = pair {
+            words[0] |= bit;
+            words[offset] = pair.guarantee;
+            words[offset + 1] = pair.limit;
+        }
     }
-    if changed.cpu.is_some() {
-        undo.cpu = Some(pair(domain::cpu_quotas(slot).map_err(|_| error)?));
+    if let Some(weight) = spec.weight {
+        words[0] |= 4;
+        words[5] = weight;
     }
-    if changed.weight.is_some() {
-        undo.weight = Some(domain::cpu_weight(slot, 0).map_err(|_| error)?);
+    let blocks = spec.blocks.unwrap_or_default();
+    words[10] = blocks.guarantee;
+    words[11] = blocks.limit;
+    words[12] = spec.records.unwrap_or_default();
+    if creating {
+        let name = spec.name.text().as_bytes();
+        words[13] = name.len() as u64;
+        for (i, &byte) in name.iter().enumerate() {
+            words[14 + i / 8] |= u64::from(byte) << ((i % 8) * 8);
+        }
     }
-    undo.blocks = changed.blocks.map(|_| old.blocks.unwrap_or_default());
-    undo.records = changed.records.map(|_| old.records.unwrap_or_default());
-    undo.io = changed.io.map(|_| old.io.unwrap_or_default());
-    undo.sectors = changed.sectors.map(|_| old.sectors.unwrap_or_default());
-    Ok(undo)
+    words
 }
 
 fn apply_capacity(capacity: Pair) -> Result<(), u64> {
@@ -731,7 +715,7 @@ fn confined() -> Result<(), &'static str> {
 /// Create the tenant's domain, set its quotas, bind its namespace and start
 /// its workload. A refusal destroys the domain again.
 #[inline(never)]
-fn start(spec: &Spec) -> Result<Live, Refusal> {
+fn start(spec: &Spec, creating: bool) -> Result<Live, Refusal> {
     let (slot, _) = domain::create(ROOT).map_err(|status| Refusal {
         status,
         bound: false,
@@ -745,8 +729,11 @@ fn start(spec: &Spec) -> Result<Live, Refusal> {
             core::str::from_utf8(path.as_bytes()).map_err(|_| nova_abi::user::TASK_BAD_ARGUMENT)?;
         // The namespace names the owner whose disk quotas follow, and every
         // quota is in place before the workload's image is charged.
-        domain::namespace(slot, path, spec.owner)?;
+        domain::namespace(slot, if creating { PENDING } else { path }, spec.owner)?;
         bound = true;
+        if creating {
+            return domain::spawn_pending(slot, spec.package.text(), spec.name.text());
+        }
         configure(slot, spec)?;
         domain::spawn_package(slot, spec.package.text(), spec.name.text())
     };

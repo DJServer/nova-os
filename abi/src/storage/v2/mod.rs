@@ -1546,19 +1546,36 @@ impl<'b, S: Store> Volume<'b, S> {
     /// uses. A larger reservation must fit in the free blocks that the
     /// reserve and the other owners' reservations leave (ADR 0129).
     pub fn set_quota(&mut self, owner: u64, guarantee: u64, limit: u64) -> Result<(), Error> {
+        let old = self.quota_for_update(owner)?;
+        self.transaction(|volume| {
+            volume.replace_limits(owner, old, guarantee, limit, old.record_limit)
+        })
+    }
+
+    fn replace_limits(
+        &mut self,
+        owner: u64,
+        old: Quota,
+        guarantee: u64,
+        limit: u64,
+        record_limit: u64,
+    ) -> Result<(), Error> {
         if limit != 0 && guarantee > limit {
             return Err(Error::Invalid);
         }
         if guarantee > self.layout.data_blocks() {
             return Err(Error::Overcommit);
         }
-        let old = self.quota_for_update(owner)?;
+        if record_limit != 0 && old.records > record_limit {
+            return Err(Error::Overcommit);
+        }
         if limit != 0 && old.used > limit {
             return Err(Error::Overcommit);
         }
         let new = Quota {
             guarantee,
             limit,
+            record_limit,
             ..old
         };
         let others = self
@@ -1575,17 +1592,16 @@ impl<'b, S: Store> Volume<'b, S> {
         if growing && floor > self.free_blocks() {
             return Err(Error::Overcommit);
         }
-        self.transaction(|volume| {
-            // Copy the quota path using the old floor. A split may consume
-            // additional blocks, so check the final cost before committing.
-            volume.context = Some((owner, old.reservation()));
-            volume.set_quota_record(owner, new)?;
-            if growing && floor > volume.layout.data_blocks() - volume.used {
-                return Err(Error::Overcommit);
-            }
-            volume.reserved = reserved;
-            Ok(())
-        })
+
+        // Copy the quota path using the old floor. A split may consume
+        // additional blocks, so check the final cost before committing.
+        self.context = Some((owner, old.reservation()));
+        self.set_quota_record(owner, new)?;
+        if growing && floor > self.layout.data_blocks() - self.used {
+            return Err(Error::Overcommit);
+        }
+        self.reserved = reserved;
+        Ok(())
     }
 
     /// Set the most records `owner` may hold; zero is none. It must cover
@@ -1727,53 +1743,75 @@ impl<'b, S: Store> Volume<'b, S> {
 
     /// Move `id` to `name` in directory `parent` in one transaction.
     pub fn rename(&mut self, id: u64, parent: u64, name: &str) -> Result<(), Error> {
+        self.mutate(|volume| volume.rename_in_transaction(id, parent, name))
+    }
+
+    /// Publish a group of namespace changes and optional owner limits in one
+    /// superblock. All names and limits are checked before the commit.
+    pub fn publish(
+        &mut self,
+        moves: &[(u64, u64, &str)],
+        limits: Option<(u64, u64, u64, u64)>,
+    ) -> Result<(), Error> {
+        self.mutate(|volume| {
+            for &(id, parent, name) in moves {
+                volume.rename_in_transaction(id, parent, name)?;
+            }
+            if let Some((owner, guarantee, limit, records)) = limits {
+                let old = volume.quota(owner)?;
+                volume.replace_limits(owner, old, guarantee, limit, records)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn rename_in_transaction(&mut self, id: u64, parent: u64, name: &str) -> Result<(), Error> {
         if !valid_name(name) {
             return Err(Error::InvalidName);
         }
         if id == ROOT {
             return Err(Error::InvalidName);
         }
-        self.mutate(|volume| {
-            let mut inode = volume.inode(id)?;
-            if inode.parent == ORPHANS {
-                return Err(Error::NotFound);
-            }
-            volume.directory(parent)?;
-            if let Some((_, existing, _)) = volume.find(parent, name)? {
-                return if existing == id {
-                    Ok(())
-                } else {
-                    Err(Error::Exists)
-                };
-            }
-            // No directory may move below itself.
-            let mut ancestor = parent;
-            loop {
-                if ancestor == id {
-                    return Err(Error::InvalidName);
-                }
-                if ancestor == ROOT {
-                    break;
-                }
-                ancestor = volume.inode(ancestor)?.parent;
-            }
-            // Every path below the moved node stays within the limit.
-            let mut total = volume.path_len(parent)? + 1 + name.len();
-            if inode.kind == Kind::Directory {
-                total += volume.deepest_below(id)?;
-            }
-            if total > MAX_PATH_BYTES {
+
+        let mut inode = self.inode(id)?;
+        if inode.parent == ORPHANS {
+            return Err(Error::NotFound);
+        }
+        self.directory(parent)?;
+        if let Some((_, existing, _)) = self.find(parent, name)? {
+            return if existing == id {
+                Ok(())
+            } else {
+                Err(Error::Exists)
+            };
+        }
+        // No directory may move below itself.
+        let mut ancestor = parent;
+        loop {
+            if ancestor == id {
                 return Err(Error::InvalidName);
             }
-            volume.delete(Key::new(inode.parent, ENTRY, inode.entry))?;
-            let entry = volume.free_entry(parent, name)?;
-            let mut value = [0; MAX_VALUE];
-            let length = encode_entry(id, inode.kind, name, &mut value);
-            volume.put(Key::new(parent, ENTRY, entry), &value[..length])?;
-            inode.parent = parent;
-            inode.entry = entry;
-            volume.set_inode(id, &inode)
-        })
+            if ancestor == ROOT {
+                break;
+            }
+            ancestor = self.inode(ancestor)?.parent;
+        }
+        // Every path below the moved node stays within the limit.
+        let mut total = self.path_len(parent)? + 1 + name.len();
+        if inode.kind == Kind::Directory {
+            total += self.deepest_below(id)?;
+        }
+        if total > MAX_PATH_BYTES {
+            return Err(Error::InvalidName);
+        }
+        self.delete(Key::new(inode.parent, ENTRY, inode.entry))?;
+        let entry = self.free_entry(parent, name)?;
+        let mut value = [0; MAX_VALUE];
+        let length = encode_entry(id, inode.kind, name, &mut value);
+        self.put(Key::new(parent, ENTRY, entry), &value[..length])?;
+        inode.parent = parent;
+        inode.entry = entry;
+        self.set_inode(id, &inode)
     }
 
     /// Remove `id`, an empty directory or a file. The name goes in one

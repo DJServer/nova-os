@@ -1047,3 +1047,77 @@ fn accounting_sibling_updates_match_wide_model() {
         }
     }
 }
+
+#[test]
+fn manager_publication_rolls_back_every_account() {
+    use nova_abi::domains::Policy;
+    let mut d = tree();
+    d.set_cpu_capacity(100, 0);
+    d.set_io_capacity(0, 40).unwrap();
+    d.set_io_capacity(1, 50).unwrap();
+    let id = create(&mut d, ROOT).index();
+    let read = |d: &Tree| {
+        (
+            d.guarantee(Resource::Frames, id),
+            d.limit(Resource::Frames, id),
+            d.cpu_quota(id),
+            d.cpu_quota(ROOT),
+            d.io_quota(id),
+            d.io_quota(ROOT),
+        )
+    };
+    let before = read(&d);
+    let policy = Policy {
+        frames: Some((40, 45)),
+        cpu: Some((50, 60)),
+        weight: Some(1),
+        requests: Some((10, 12)),
+        sectors: Some((20, 30)),
+    };
+    for bad in [
+        Policy {
+            frames: Some((49, 49)),
+            ..policy
+        },
+        Policy {
+            cpu: Some((101, 101)),
+            ..policy
+        },
+        Policy {
+            weight: Some(0),
+            ..policy
+        },
+        Policy {
+            requests: Some((41, 0)),
+            ..policy
+        },
+        Policy {
+            sectors: Some((51, 0)),
+            ..policy
+        },
+    ] {
+        assert_eq!(
+            d.publish_policy(id, bad, "denied", || panic!("unexpected publication")),
+            Err("denied")
+        );
+        assert_eq!(read(&d), before);
+    }
+    assert_eq!(
+        d.publish_policy(id, policy, "denied", || Err("full")),
+        Err("full")
+    );
+    assert_eq!(read(&d), before);
+    d.publish_policy(id, policy, "denied", || Ok(())).unwrap();
+    let after = read(&d);
+    assert_eq!(after.0, 40);
+    let change = Policy {
+        requests: Some((60, 0)),
+        sectors: Some((19, 0)),
+        ..Default::default()
+    };
+    assert!(
+        d.publish_policy(ROOT, change, (), || panic!("capacity was refused"))
+            .is_err()
+    );
+    assert_eq!(read(&d), after);
+}

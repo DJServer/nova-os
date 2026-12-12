@@ -92,7 +92,11 @@ Run `cargo xtask test-manager`, which `cargo xtask test` runs after `test-disk-i
 2. It restores both tenants, reads back both weight endpoints, checks capacity rollback by testing sibling admission and destroys one.
 3. Before the last boot, the host leaves only the configuration's replacement file. The manager then starts the remaining tenant from it and gives a new tenant an unused owner.
 
-Two additional boots use a copy with only the replacement, two invalid weight lines and a blocked staging path. After failed create, set and capacity commands the host kills the first guest, reopens the volume and repeats the checks on restart. Both runs must preserve the configuration bytes and leave no extra tenant records.
+Two additional boots use a copy with only the replacement, two invalid weight lines, a leftover pending namespace and a blocked staging path. After failed create, set and capacity commands the host kills the first guest, reopens the volume and repeats the checks on restart. Both runs must preserve the configuration bytes and leave no extra tenant records.
+
+The first boot repeatedly refuses a pending workload with an impossible disk reservation. The host requires a package admission on each attempt, no workload start, no leftover owner quota and an exact configuration byte match. The second boot reads the live frame policy again.
+
+Run `cargo test --locked --test domains --test volume_v2 manager_` and repeat with `--release`. The tests cover refused admission, failed publication, short writes, zero progress, full media and consecutive failed writes starting with only a replacement. Each interrupted volume is reopened and checked for a complete generation, matching directory and matching owner limits. These tests use an in-memory v2 block store. The QEMU staging error uses a nonempty directory.
 
 The host checks the configuration, the owners and quota records of the tenants' records, the remaining workload's start count of 3 and the volume's consistency. See the [Milestone 131 acceptance record](milestones/131-resource-manager.md).
 

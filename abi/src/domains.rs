@@ -1336,3 +1336,66 @@ impl Capabilities {
         }
     }
 }
+
+/// Fields of a manager policy, with absent settings left unchanged.
+#[derive(Default, Clone, Copy)]
+pub struct Policy {
+    pub frames: Option<(u64, u64)>,
+    pub cpu: Option<(u64, u64)>,
+    pub weight: Option<u64>,
+    pub requests: Option<(u64, u64)>,
+    pub sectors: Option<(u64, u64)>,
+}
+
+impl<S: Store> Domains<S> {
+    /// A manager owns direct children only. Admission changes at most
+    /// those two records. Keep them private until publication succeeds.
+    pub fn publish_policy<E>(
+        &mut self,
+        index: usize,
+        policy: Policy,
+        refused: E,
+        publish: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        if index != ROOT && (index == SYSTEM || self.parent_index(index) != Some(ROOT)) {
+            return Err(refused);
+        }
+        let root = *self.record(ROOT);
+        let old = *self.record(index);
+        let mut admit = || -> Result<(), QuotaError> {
+            if index == ROOT
+                && (policy.frames.is_some() || policy.cpu.is_some() || policy.weight.is_some())
+            {
+                return Err(QuotaError::Invalid);
+            }
+            if let Some((g, l)) = policy.frames {
+                self.configure(Resource::Frames, index, g, l)?;
+            }
+            if let Some((g, l)) = policy.cpu {
+                self.configure_cpu(index, g, l)?;
+            }
+            if let Some(w) = policy.weight {
+                self.set_cpu_weight(index, w)?;
+            }
+            for (unit, pair) in [policy.requests, policy.sectors].into_iter().enumerate() {
+                if let Some((g, l)) = pair {
+                    if index == ROOT {
+                        if l != 0 {
+                            return Err(QuotaError::Invalid);
+                        }
+                        self.set_io_capacity(unit, g)?;
+                    } else {
+                        self.configure_io(index, unit, g, if l == 0 { u64::MAX } else { l })?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        let result = admit().map_err(|_| refused).and_then(|()| publish());
+        if result.is_err() {
+            *self.record_mut(ROOT) = root;
+            *self.record_mut(index) = old;
+        }
+        result
+    }
+}

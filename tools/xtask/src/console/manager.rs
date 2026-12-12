@@ -44,24 +44,26 @@ pub fn test(disk: &Path) -> Result<()> {
 
     let first = first_boot(disk, &backing)?;
     let config = configuration(&backing)?;
-    for expected in [
+    let expected = [
         "nova-tenants 1",
         "owners 1002",
         "capacity 400 40000",
         "tenant web package=workload owner=1000 frames=48:256 cpu=10000:20000 blocks=16:64 io=4:0 records=8",
         "tenant db package=workload owner=1001 frames=32:128 cpu=5000:20000 blocks=8:32",
-    ] {
-        if !config.lines().any(|line| line == expected) {
-            return Err(format!("configuration lacks {expected:?}:\n{config}").into());
-        }
-    }
-    if config.contains("big") || config.lines().count() != 5 {
+        "",
+    ].join("\n");
+    if config != expected {
         return Err(format!("unexpected configuration:\n{config}").into());
     }
     {
         // A refused tenant leaves no directory, and so no record of the
         // owner it was offered.
         let mut volume = vfs_disk::open(&backing)?;
+        if volume.quota(CACHE).map_err(|e| format!("{e:?}"))?
+            != nova_abi::storage::v2::Quota::default()
+        {
+            return Err("refused tenant retained a quota".into());
+        }
         let owners = vfs_disk::owners(&mut volume)?;
         if owners.iter().any(|(path, owner)| {
             *owner == CACHE
@@ -176,6 +178,9 @@ fn recovery(disk: &Path, original: &Path, config: &str) -> Result<()> {
             .lookup(["manager", "tenants.tmp"])
             .map_err(|e| format!("{e:?}"))?;
         volume.remove(stage.id).map_err(|e| format!("{e:?}"))?;
+        volume
+            .create_owned(parent, "pending", Kind::Directory, CACHE)
+            .map_err(|e| format!("{e:?}"))?;
         let blocked = volume
             .create(parent, "tenants.tmp", Kind::Directory)
             .map_err(|e| format!("{e:?}"))?;
@@ -346,6 +351,18 @@ fn first_boot(disk: &Path, backing: &Path) -> Result<String> {
         expect(&output, "CPU weight must be in 1..=10000.", &log)?;
         expect(&output, "Refused:", &log)?;
     }
+    wait_for(&mut guest, "Workload web: start 1.", 1)?;
+    // Exercise refusal after loading a pending package and rotating the
+    // candidate names. A leaked slot would eventually exhaust the table.
+    for _ in 0..10 {
+        let output = manager(
+            &mut guest,
+            "create big workload blocks=999999:0",
+            &mut prompts,
+        )?;
+        expect(&output, "Domain package: task=", &log)?;
+        expect(&output, "Refused: the kernel refused the tenant.", &log)?;
+    }
     for settings in [
         "frames=300:200",
         "frames=64:192 cpu=90000000:90000000",
@@ -364,7 +381,6 @@ fn first_boot(disk: &Path, backing: &Path) -> Result<String> {
             &log,
         )?;
     }
-    wait_for(&mut guest, "Workload web: start 1.", 1)?;
     wait_for(&mut guest, "Workload db: start 1.", 1)?;
     let output = manager(&mut guest, "usage", &mut prompts)?;
     let web = usage(&output, "web").map_err(|error| format!("{error}. See {}", log.display()))?;
@@ -382,6 +398,9 @@ fn first_boot(disk: &Path, backing: &Path) -> Result<String> {
         return Err(format!("a refused tenant was kept. See {}", log.display()).into());
     }
     stop(&mut guest, &mut prompts)?;
+    if std::fs::read_to_string(&log)?.contains("Workload big:") {
+        return Err("pending workload ran before commit".into());
+    }
     Ok(format!(
         "web used {} frames, {} us of CPU, {} blocks and {} requests",
         web.frames, web.cpu_us, web.blocks, web.requests
@@ -403,6 +422,7 @@ fn second_boot(disk: &Path, backing: &Path) -> Result<()> {
     wait_for(&mut guest, "Workload web: start 2.", 1)?;
     wait_for(&mut guest, "Workload db: start 2.", 1)?;
     let output = manager(&mut guest, "list", &mut prompts)?;
+    expect(&output, "Live web frames=48:256 weight=100", &log)?;
     expect(
         &output,
         "Tenant web package=workload owner=1000 frames=48:256 cpu=10000:20000 blocks=16:64 io=4:0 records=8 running",

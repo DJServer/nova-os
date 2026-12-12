@@ -143,3 +143,20 @@ Append line (11) stages the existing file name, a space and the line to add. The
 | Closed | 4 |
 | Invalid operation | 5 |
 | Would block | 6 |
+
+## Manager publication
+
+The serial-console manager leader may set bit 63 of the packed lengths in TASK_DOMAIN_SPAWN_PACKAGE to request a pending child. The lower two 16-bit lengths retain their original meanings. Bits 32–62 must be zero. A pending child has an address space and a task charge but no runnable context in the scheduler.
+
+TASK_MANAGER_COMMIT (91) uses RDI for a configure capability, RSI for a readable 128-byte packet and RDX for the pending child identity or zero. Only a manager leader with domain authority can invoke it. The packet contains 16 little-endian u64 words.
+
+| Words | Meaning |
+| --- | --- |
+| 0 | Presence bits 0–4 for frames, CPU time, CPU weight, requests and sectors. Higher bits must be clear. |
+| 1–2, 3–4 | Frame and CPU guarantee and limit pairs |
+| 5 | Weight from 1 through 10000 when present. Zero remains a query only in TASK_DOMAIN_CPU_WEIGHT. |
+| 6–7, 8–9 | Request and sector pairs. Root uses the guarantee fields for capacity and zero limit fields. |
+| 10–12 | Complete tenant block guarantee, block limit and record limit. Zero defaults follow the volume rules. |
+| 13–15 | Name length followed by up to 16 name bytes for creation. Other requests use zero length. |
+
+Root calls publish configuration with optional capacity changes. Tenant calls require a direct child domain with a bound namespace. Creation additionally requires the caller's pending child in that domain. The call returns TASK_OK after the v2 commit and scheduler update. A refusal preserves the previous policy. See [ADR 0133](../adr/0133-manager-publication.md).

@@ -246,6 +246,7 @@ pub(super) struct State {
     /// The domain slot that the spawn in progress places its child in,
     /// instead of the spawner's.
     pub(super) target: Option<usize>,
+    pub(super) defer_package: bool,
 }
 
 /// The frames the domain supervisor's tree may hold: a small machine, so
@@ -331,7 +332,11 @@ impl State {
         // domain keeps a tenth of one CPU (ADR 0122).
         let cpus = 1 + crate::ap::loans::idle_cpus().count() as u64;
         tree.set_cpu_capacity(cpus * CPU_PERIOD_US, SYSTEM_CPU_US);
-        let mut state = Self { tree, target: None };
+        let mut state = Self {
+            tree,
+            target: None,
+            defer_package: false,
+        };
         for (slot, frames) in frames.into_iter().enumerate() {
             if let Some(frames) = frames {
                 state.place(tasks, slot, SYSTEM, frames);
@@ -874,7 +879,8 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
     let operation = context.operation();
     if !matches!(
         operation,
-        TASK_DOMAIN_CREATE
+        nova_abi::user::TASK_MANAGER_COMMIT
+            | TASK_DOMAIN_CREATE
             | TASK_DOMAIN_DESTROY
             | TASK_DOMAIN_SPAWN
             | TASK_DOMAIN_QUERY
@@ -904,6 +910,9 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
         Err(TASK_DENIED)
     } else {
         match operation {
+            nova_abi::user::TASK_MANAGER_COMMIT => {
+                manager_commit(index, caller_root, slot, argument, length)
+            }
             TASK_DOMAIN_CREATE => create(&mut serial, index, slot, caller_root),
             TASK_DOMAIN_DESTROY => destroy(&mut serial, index, slot, caller_root),
             TASK_DOMAIN_SPAWN => spawn(&mut serial, index, slot, argument, length, caller_root),
@@ -1171,6 +1180,8 @@ fn spawn_package(
     }) {
         return Err(TASK_DENIED);
     }
+    let defer = lengths & nova_abi::user::MANAGER_PENDING != 0;
+    let lengths = lengths & !nova_abi::user::MANAGER_PENDING;
     if lengths >> 32 != 0 {
         return Err(TASK_BAD_ARGUMENT);
     }
@@ -1187,7 +1198,10 @@ fn spawn_package(
     if matches!(domain.index(), ROOT | SYSTEM) {
         return Err(TASK_DENIED);
     }
-    with_runtime_mut(|runtime| runtime.domains.target = Some(domain.index()));
+    with_runtime_mut(|runtime| {
+        runtime.domains.target = Some(domain.index());
+        runtime.domains.defer_package = defer;
+    });
     let spawned = children::spawn_package(
         serial,
         caller_root,
@@ -1195,7 +1209,10 @@ fn spawn_package(
         lengths & 0xffff,
         lengths >> 16,
     );
-    with_runtime_mut(|runtime| runtime.domains.target = None);
+    with_runtime_mut(|runtime| {
+        runtime.domains.target = None;
+        runtime.domains.defer_package = false;
+    });
     let id = spawned?;
     writeln!(
         serial,
@@ -1656,4 +1673,131 @@ fn quotas_in(
             state.tree.limit(resource, domain),
         ))
     }
+}
+
+/// Keep admission, durable publication and the first runnable transition
+/// under the same runtime lock. No fallible task operation follows publish.
+fn manager_commit(
+    index: usize,
+    caller_root: u64,
+    slot: u64,
+    address: u64,
+    task: u64,
+) -> Result<(u64, u64), u64> {
+    use crate::storage::data_status;
+    use nova_abi::storage::{
+        data_volume::{self, DataVolume},
+        v2,
+    };
+    enter_bootstrap_root();
+    let result = with_runtime_mut(|runtime| {
+        if !runtime
+            .authority(index)
+            .contains(Authority::MANAGER.union(Authority::LEADER))
+        {
+            return Err(TASK_DENIED);
+        }
+        let p = super::vfs::manager_packet(runtime, index, address)?;
+        let state = &mut runtime.domains;
+        let domain = state
+            .capabilities(index)
+            .check(&state.tree, slot, rights::CONFIGURE)
+            .map_err(status)?
+            .domain
+            .index();
+        let ns = if domain == ROOT {
+            None
+        } else {
+            Some(state.disk_owner(&runtime.tasks, index, slot)?.1)
+        };
+        let pending = if task == 0 {
+            None
+        } else {
+            let child = children::live_slot(runtime, task).ok_or(TASK_NOT_FOUND)?;
+            let record = runtime.tasks.task(child);
+            if record.parent != Some(index)
+                || domain == ROOT
+                || domain_of(&runtime.tasks, child) != domain
+            {
+                return Err(TASK_DENIED);
+            }
+            let children::State::Pending { id, context } = record.child else {
+                return Err(TASK_BAD_ARGUMENT);
+            };
+            Some((child, id, context))
+        };
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&p[14].to_le_bytes());
+        bytes[8..].copy_from_slice(&p[15].to_le_bytes());
+        let name = core::str::from_utf8(bytes.get(..p[13] as usize).ok_or(TASK_BAD_ARGUMENT)?)
+            .map_err(|_| TASK_BAD_ARGUMENT)?;
+        if p[0] & !31 != 0
+            || (task != 0 && !nova_abi::ramfs::valid_name(name))
+            || (task == 0 && !name.is_empty())
+        {
+            return Err(TASK_BAD_ARGUMENT);
+        }
+        let policy = nova_abi::domains::Policy {
+            frames: (p[0] & 1 != 0).then_some((p[1], p[2])),
+            cpu: (p[0] & 2 != 0).then_some((p[3], p[4])),
+            weight: (p[0] & 4 != 0).then_some(p[5]),
+            requests: (p[0] & 8 != 0).then_some((p[6], p[7])),
+            sectors: (p[0] & 16 != 0).then_some((p[8], p[9])),
+        };
+        let tree = &mut runtime.domains.tree;
+        tree.publish_policy(domain, policy, TASK_OVERCOMMIT, || {
+            // SAFETY: The BSP owns the controller, cache and buffers in the
+            // task gate. This closure uses only the borrowed volume.
+            unsafe {
+                crate::storage::with_data_volume(|volume| {
+                    let DataVolume::V2(v) = volume else {
+                        return Err(TASK_DENIED);
+                    };
+                    let map = |e| data_status(data_volume::error(e));
+                    let parent = v.lookup(["manager"]).map_err(map)?.id;
+                    let stage = v.lookup(["manager", "tenants.tmp"]).map_err(map)?.id;
+                    let mut moves = [(stage, parent, "tenants.conf"); 3];
+                    let mut n = 0;
+                    match v.lookup(["manager", "tenants.conf"]) {
+                        Ok(old) => {
+                            moves[n] = (old.id, parent, "tenants.new");
+                            n += 1;
+                        }
+                        Err(v2::Error::NotFound) => {}
+                        Err(e) => return Err(map(e)),
+                    }
+                    n += 1;
+                    if let Some(namespace) = ns
+                        && pending.is_some()
+                    {
+                        let dir = v.lookup(["manager", "pending"]).map_err(map)?;
+                        if dir.id != namespace.root || dir.owner != namespace.owner {
+                            return Err(TASK_DENIED);
+                        }
+                        moves[n] = (dir.id, v.lookup(["tenants"]).map_err(map)?.id, name);
+                        n += 1;
+                    }
+                    v.publish(
+                        &moves[..n],
+                        ns.map(|namespace| (namespace.owner, p[10], p[11], p[12])),
+                    )
+                    .map_err(map)
+                })
+            }
+        })?;
+        if let Some((g, l)) = policy.cpu {
+            crate::cputime::set_limit(domain, (l < tree.cpu_quota(ROOT).limit).then_some(l));
+            crate::cputime::set_guarantee(domain, g);
+        }
+        if let Some(w) = policy.weight {
+            crate::cputime::set_weight(domain, w);
+        }
+        if let Some((child, id, context)) = pending {
+            runtime.tasks.task_mut(child).child = children::State::Running { id };
+            runtime.tasks.set_runnable(child, context);
+        }
+        Ok((0, 0))
+    });
+    switch_tracked_root(caller_root);
+    result
 }

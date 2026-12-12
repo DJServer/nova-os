@@ -525,3 +525,11 @@ pub fn checksum(rounds: u64) -> u64 {
     }
     sum
 }
+
+/// Manager leader only. RDI is a root or direct tenant capability, RSI
+/// points to MANAGER_WORDS little-endian words, RDX is a pending child ID
+/// (zero for updates). See ADR 0133.
+pub const TASK_MANAGER_COMMIT: u64 = 91;
+pub const MANAGER_WORDS: usize = 16;
+/// Defer this manager package until TASK_MANAGER_COMMIT.
+pub const MANAGER_PENDING: u64 = 1 << 63;

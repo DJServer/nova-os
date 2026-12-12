@@ -1165,3 +1165,152 @@ fn accounting_refuses_sealed_wrapped_quota_without_rewriting_it() {
         assert_eq!(disk.writes, writes);
     });
 }
+
+#[test]
+fn manager_short_writes_and_failures() {
+    use nova_abi::vfs::write_all;
+    let config = b"nova-tenants 1\nowners 1001\n";
+    for cut in 0..config.len() {
+        let mut staged = Vec::new();
+        let result = write_all(
+            config,
+            |bytes| {
+                let n = bytes.len().min(3).min(cut - staged.len());
+                staged.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            },
+            "stalled",
+        );
+        assert_eq!(result, Err("stalled"));
+        assert_eq!(staged, &config[..cut]);
+    }
+    let mut staged = Vec::new();
+    write_all(
+        config,
+        |bytes| {
+            staged.push(bytes[0]);
+            Ok(1)
+        },
+        (),
+    )
+    .unwrap();
+    assert_eq!(staged, config);
+    assert_eq!(
+        write_all(config, |_| Err("device"), "stalled"),
+        Err("device")
+    );
+    assert_eq!(
+        write_all(config, |b| Ok(b.len() + 1), "invalid"),
+        Err("invalid")
+    );
+}
+
+#[test]
+fn manager_publication_survives_repeated_interruptions() {
+    big_stack(|| {
+        let mut buffers = Box::new(Buffers::new());
+        let mut initial = Memory::new(256);
+        let mut v = Volume::format(&mut initial, &mut buffers).unwrap();
+        let manager = v.create(0, "manager", Kind::Directory, 0).unwrap();
+        let tenants = v.create(0, "tenants", Kind::Directory, 0).unwrap();
+        let old = v.create(manager, "tenants.new", Kind::File, 0).unwrap();
+        v.write_at(old, 0, b"old").unwrap();
+        v.into_store();
+        let save = |v: &mut Volume<&mut Memory>| -> Result<(), Error> {
+            if v.lookup(["manager", "tenants.conf"]) == Err(Error::NotFound) {
+                v.rename(old, manager, "tenants.conf")?;
+            }
+            for name in ["pending", "tenants.tmp", "tenants.new"] {
+                match v.lookup(["manager", name]) {
+                    Ok(node) => v.remove(node.id)?,
+                    Err(Error::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let stage = v.create(manager, "tenants.tmp", Kind::File, 0)?;
+            v.write_at(stage, 0, b"ne")?;
+            v.write_at(stage, 2, b"w")?;
+            let dir = v.create(manager, "pending", Kind::Directory, 1000)?;
+            v.publish(
+                &[
+                    (old, manager, "tenants.new"),
+                    (stage, manager, "tenants.conf"),
+                    (dir, tenants, "web"),
+                ],
+                Some((1000, 8, 16, 4)),
+            )
+        };
+        let mut clean = initial.clone();
+        save(&mut Volume::open(&mut clean, &mut buffers).unwrap()).unwrap();
+        let total = clean.writes - initial.writes;
+        for fail in 0..total {
+            for torn in [0, 4] {
+                let mut disk = initial.clone();
+                for attempt in 0..=2 {
+                    disk.fail_at = (attempt < 2).then_some(disk.writes + fail);
+                    disk.torn = torn;
+                    let result = save(&mut Volume::open(&mut disk, &mut buffers).unwrap());
+                    if attempt == 0 {
+                        assert!(result.is_err());
+                    }
+                    disk.fail_at = None;
+                    let mut v = Volume::open(&mut disk, &mut buffers).unwrap();
+                    let entries = tree(&mut v);
+                    let current = entries
+                        .get("/manager/tenants.conf")
+                        .or_else(|| entries.get("/manager/tenants.new"))
+                        .unwrap()
+                        .as_deref()
+                        .unwrap();
+                    let q = v.quota(1000).unwrap();
+                    check(&mut v);
+                    if current == b"new" {
+                        assert_eq!(
+                            (q.guarantee, q.limit, q.record_limit, q.records),
+                            (8, 16, 4, 1)
+                        );
+                        assert!(entries.contains_key("/tenants/web"));
+                        assert!(!entries.contains_key("/manager/pending"));
+                        break;
+                    }
+                    assert!(result.is_err() && attempt < 2);
+                    assert_eq!(current, b"old");
+                    assert!(!entries.contains_key("/tenants/web"));
+                    assert_eq!(
+                        (q.guarantee, q.limit, q.record_limit, v.reserved_blocks()),
+                        (0, 0, 0, 0)
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn manager_full_media_preserves_configuration() {
+    big_stack(|| {
+        let mut b = Box::new(Buffers::new());
+        let mut disk = Memory::new(256);
+        let mut v = Volume::format(&mut disk, &mut b).unwrap();
+        let old = v.create(0, "tenants.conf", Kind::File, 0).unwrap();
+        v.write_at(old, 0, b"original").unwrap();
+        let tmp = v.create(0, "tenants.tmp", Kind::File, 0).unwrap();
+        let fill = v.create(0, "fill", Kind::File, 1).unwrap();
+        let mut offset = 0;
+        loop {
+            match v.write_at(fill, offset, &[7; BLOCK_BYTES]) {
+                Ok(n) => offset += n as u64,
+                Err(Error::Full) => break,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert_eq!(v.write_at(tmp, 0, &[1; BLOCK_BYTES]), Err(Error::Full));
+        v.into_store();
+        let mut v = Volume::open(&mut disk, &mut b).unwrap();
+        assert_eq!(
+            tree(&mut v)["/tenants.conf"].as_deref(),
+            Some(b"original".as_slice())
+        );
+        check(&mut v);
+    });
+}

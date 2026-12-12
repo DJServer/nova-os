@@ -387,3 +387,19 @@ impl Default for Handles {
         Self::new()
     }
 }
+
+/// Complete a staged write, retrying positive short transfers only.
+pub fn write_all<E>(
+    mut bytes: &[u8],
+    mut write: impl FnMut(&[u8]) -> Result<usize, E>,
+    invalid: E,
+) -> Result<(), E> {
+    while !bytes.is_empty() {
+        let n = write(bytes)?;
+        if n == 0 || n > bytes.len() {
+            return Err(invalid);
+        }
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
