@@ -1,0 +1,110 @@
+--- a/tests/tests/domains.rs
++++ b/tests/tests/domains.rs
+@@ -956,3 +956,28 @@
+         .configure_io(adversary, IO_REQUESTS, 100, u64::MAX)
+         .unwrap();
+ }
++
++#[test]
++fn review_io_reservation_is_bounded() {
++    let mut domains = tree();
++    let first = create(&mut domains, ROOT).index();
++    let second = create(&mut domains, ROOT).index();
++    domains.set_io_capacity(IO_REQUESTS, 100).unwrap();
++    domains.configure_io(first, IO_REQUESTS, 40, u64::MAX).unwrap();
++    assert_eq!(domains.configure_io(second, IO_REQUESTS, u64::MAX, u64::MAX), Err(QuotaError::Overcommit));
++}
++
++#[test]
++fn review_child_io_guarantee_is_available() {
++    let mut domains = tree();
++    let parent = create(&mut domains, ROOT).index();
++    let first = create(&mut domains, parent).index();
++    let second = create(&mut domains, parent).index();
++    domains.set_io_capacity(IO_REQUESTS, 100).unwrap();
++    domains.configure_io(parent, IO_REQUESTS, 100, u64::MAX).unwrap();
++    domains.configure_io(first, IO_REQUESTS, 50, u64::MAX).unwrap();
++    domains.configure_io(second, IO_REQUESTS, 50, u64::MAX).unwrap();
++    domains.charge_io(second, 1);
++    for _ in 0..50 { domains.charge_io(first, 1); }
++    assert_eq!(domains.admit_io(first), IoAdmission::Reserved);
++}
+--- a/tests/tests/data_vfs.rs
++++ b/tests/tests/data_vfs.rs
+@@ -642,3 +642,18 @@
+         Err(Error::NotFound)
+     );
+ }
++
++#[test]
++fn review_history_clear_removes_old_payload() {
++    use nova_abi::terminal_history::{self, HISTORY_FILE};
++    let mut disk = Disk::new();
++    let mut volume = DataVolume::from(Volume::format(&mut disk).unwrap());
++    volume.create(0, SYSTEM, Kind::Directory).unwrap();
++    terminal_history::save(&mut volume, b"echo review-marker\n").unwrap();
++    terminal_history::save(&mut volume, b"").unwrap();
++    let mut reopened = DataVolume::from(Volume::open(&mut disk).unwrap());
++    let file = reopened.lookup([SYSTEM, HISTORY_FILE]).unwrap();
++    let mut bytes = [0; 100];
++    let count = reopened.read_at(file.id, 0, &mut bytes).unwrap();
++    assert!(!bytes[..count].windows(13).any(|s| s == b"review-marker"));
++}
+--- a/tests/tests/volume_v2.rs
++++ b/tests/tests/volume_v2.rs
+@@ -1018,3 +1018,15 @@
+     assert!(volume.set_quota(3, 100, 0).is_ok());
+     check(&mut volume);
+ }
++
++#[test]
++fn review_disk_reservation_is_bounded() {
++    big_stack(|| {
++        let mut buffers = Box::new(Buffers::new());
++        let mut memory = Memory::new(2048);
++        let mut volume = Volume::format(&mut memory, &mut buffers).unwrap();
++        let outcome = volume.set_quota(1000, u64::MAX, 0);
++        eprintln!("result={outcome:?}, reserved={}, quota={:?}", volume.reserved_blocks(), volume.quota(1000));
++        assert_eq!(outcome, Err(Error::Overcommit));
++    });
++}
+--- a/tools/xtask/src/console/manager.rs
++++ b/tools/xtask/src/console/manager.rs
+@@ -48,7 +48,7 @@
+         "nova-tenants 1",
+         "owners 1002",
+         "capacity 400 40000",
+-        "tenant web package=workload owner=1000 frames=48:256 cpu=10000:20000 blocks=16:64 io=4:0 records=8",
++        "tenant web package=workload owner=1000 frames=48:256 cpu=10000:20000 blocks=16:64 io=4:0 weight=100 records=8",
+         "tenant db package=workload owner=1001 frames=32:128 cpu=5000:20000 blocks=8:32",
+     ] {
+         if !config.lines().any(|line| line == expected) {
+@@ -129,6 +129,8 @@
+     volume
+         .check(|_, _| {})
+         .map_err(|error| format!("invalid version-2 volume: {error:?}"))?;
++    let db_quota = volume.quota(DB).unwrap();
++    println!("REVIEW removed db: {db_quota:?} reserved={}",db_quota.reservation());
+     let web = volume
+         .quota(WEB)
+         .map_err(|error| format!("quota of web: {error:?}"))?;
+@@ -218,6 +220,10 @@
+         &mut prompts,
+     )?;
+     expect(&output, "Tenant db started: owner 1001", &log)?;
++    for command in ["set web frames=64:192 cpu=90000000:90000000", "list", "set web weight=0", "list", "set web weight=100"] {
++        let out = manager(&mut guest, command, &mut prompts)?;
++        println!("REVIEW {command} {out}");
++    }
+     for (command, refusal) in [
+         ("create web workload", "Refused: the tenant exists."),
+         (
+@@ -289,7 +295,7 @@
+     let output = manager(&mut guest, "list", &mut prompts)?;
+     expect(
+         &output,
+-        "Tenant web package=workload owner=1000 frames=48:256 cpu=10000:20000 blocks=16:64 io=4:0 records=8 running",
++        "Tenant web package=workload owner=1000 frames=48:256 cpu=10000:20000 blocks=16:64 io=4:0 weight=100 records=8 running",
+         &log,
+     )?;
+     let output = manager(&mut guest, "usage", &mut prompts)?;

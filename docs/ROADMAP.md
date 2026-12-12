@@ -4,6 +4,8 @@ The [design principles](DESIGN_PRINCIPLES.md) govern all new milestones; long-te
 
 NovaOS is a server operating system for hosting, built to control and isolate each tenant's CPU, memory and disk resources ([Vision](VISION.md)). See the [NovaOS 0.2.0 Tenant Isolation Preview roadmap](ROADMAP-TENANT-ISOLATION.md) for planned work and release acceptance criteria. The superseded [Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) records Milestones 067 to 092.
 
+The [December 2026 engineering audit](audits/2026-12-12-tenant-isolation.md) records open findings at 699a092. See [proposed milestones 132–139](milestones/132-139-stabilization.md) for fixes and acceptance tests. The table below records delivered work.
+
 | Milestone | Scope and evidence |
 | --- | --- |
 | 001 Genesis | Reproducible ELF boot, serial identity, checked memory report and terminal panic path under QEMU. See the acceptance record. |
