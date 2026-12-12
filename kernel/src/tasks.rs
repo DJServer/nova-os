@@ -240,8 +240,7 @@ impl Programs {
     #[cfg(feature = "serial-console")]
     pub fn has_desktop(&self) -> bool {
         self.ramfs
-            .and_then(crate::ram_programs::RamPrograms::desktop)
-            .is_some()
+            .is_some_and(|catalog| catalog.desktop().is_some() && catalog.session().is_some())
     }
 
     #[cfg(feature = "serial-console")]
@@ -574,10 +573,11 @@ pub unsafe fn start(
         #[cfg(feature = "serial-console")]
         Program::Desktop => {
             assert_eq!(count, 1);
+            // The session's init starts the desktop server as its child.
             programs
                 .ramfs
-                .and_then(crate::ram_programs::RamPrograms::desktop)
-                .expect("missing desktop ELF")
+                .and_then(crate::ram_programs::RamPrograms::session)
+                .expect("missing desktop session ELF")
         }
         #[cfg(feature = "serial-console")]
         Program::Domains
@@ -2257,19 +2257,18 @@ pub fn terminal_trap(
         report_observer(serial);
         // SAFETY: The active root is the bootstrap root and no user task remains.
         unsafe { x86::mask_timer() };
-        // The desktop parent's retirement cancels all its children above,
-        // so any desktop restart is decided on this final retirement.
-        use crate::console::DesktopFailure;
-        let desktop_failure = match (program, index, exited, marker) {
-            (Program::Desktop, children::PARENT_SLOT, false, _) => Some(DesktopFailure::Exception),
-            (Program::Desktop, children::PARENT_SLOT, true, nova_abi::user::DESKTOP_EXIT_RETRY) => {
-                Some(DesktopFailure::RetryRequested)
-            }
-            _ => None,
-        };
+        // The desktop session's init restarts its server and reports
+        // when it gives up (docs/adr/kernel-desktop-session-init.md).
+        let desktop_failed = (program, index, exited, marker)
+            == (
+                Program::Desktop,
+                children::PARENT_SLOT,
+                true,
+                nova_abi::user::DESKTOP_EXIT_FAILED,
+            );
         let outcome = crate::console::Outcome {
             clean: clients_clean,
-            desktop_failure,
+            desktop_failed,
         };
         crate::console::resume(runtime.programs, program, outcome);
     }

@@ -75,6 +75,8 @@ enum Role {
     /// A domain supervisor.
     Supervisor,
     Manager,
+    /// The desktop session's init, which starts the desktop server.
+    Session,
     /// A probe program's first task, whose policy its program names.
     Probe(Program),
 }
@@ -83,6 +85,8 @@ fn role(runtime: &super::Runtime, caller: usize) -> Role {
     let authority = runtime.authority(caller);
     if authority.contains(Authority::MANAGER) {
         Role::Manager
+    } else if authority.contains(Authority::SESSIONS) {
+        Role::Session
     } else if authority.contains(Authority::SHELL) {
         Role::Shell
     } else if authority.contains(Authority::DESKTOP) {
@@ -110,7 +114,8 @@ fn uses_paged_children(program: Program) -> bool {
 pub(super) fn capacity(program: Program) -> usize {
     match program {
         // Each window's client may run one program of its own.
-        Program::Desktop => DESKTOP_CHILDREN + OUTPUTS * NESTED_CHILDREN,
+        // The server, its clients and the program each window's client runs.
+        Program::Desktop => 1 + DESKTOP_CHILDREN + OUTPUTS * NESTED_CHILDREN,
         _ if program.supervises_domains() => PAGED_CHILDREN,
         _ if program.manages_children() => CHILD_CAPACITY,
         _ => 0,
@@ -574,6 +579,17 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64, caller: 
                     TASK_SPAWN_DISPLAY => Access::Display,
                     _ => Access::Ordinary,
                 },
+            },
+        ),
+        nova_abi::user::TASK_SPAWN_DESKTOP_SESSION => spawn(
+            &mut serial,
+            caller,
+            caller_root,
+            0,
+            SpawnPayload::Arguments {
+                address: 0,
+                length: 0,
+                access: Access::DesktopSession,
             },
         ),
         nova_abi::user::TASK_DESKTOP_SPAWN_TERMINAL | nova_abi::user::TASK_DESKTOP_SPAWN_FILES => {
@@ -1245,6 +1261,13 @@ fn spawn(
                     }
                 ) && runtime.domains.target.is_some()
             }
+            Role::Session => matches!(
+                payload,
+                SpawnPayload::Arguments {
+                    access: Access::DesktopSession,
+                    ..
+                }
+            ),
             Role::Probe(_) => matches!(payload, SpawnPayload::Legacy(_)),
         };
         if !allowed {
@@ -1266,7 +1289,10 @@ fn spawn(
                     .ramfs
                     .expect("desktop has a RAM filesystem");
                 let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
-                if index == 0 || fs.desktop_index() == Some(index) {
+                if index == 0
+                    || fs.desktop_index() == Some(index)
+                    || fs.session_index() == Some(index)
+                {
                     return Err(TASK_DENIED);
                 }
                 let template = fs.executable(index)?;
@@ -1295,6 +1321,19 @@ fn spawn(
             (Role::Shell, _) if matches!(payload, SpawnPayload::Disk { .. }) => (1, None, None),
             (Role::Manager, _) => (CHILD_CAPACITY, None, None),
             (Role::Desktop, _) if desktop_package => (DESKTOP_CHILDREN, None, None),
+            // The session's one desktop server.
+            (Role::Session, _) => {
+                let fs = runtime
+                    .programs
+                    .ramfs
+                    .expect("desktop has a RAM filesystem");
+                let index = fs.desktop_index().ok_or(TASK_NOT_FOUND)?;
+                let template = fs.executable(index)?;
+                let name = fs
+                    .executable_name(index)
+                    .expect("validated catalog executable");
+                (1, None, Some((template, name)))
+            }
             // Selection 0 is the server's own image; any other selection is
             // a catalog index, so the server can start window applications
             // but never the shell, which is catalog entry 0.
@@ -1307,6 +1346,9 @@ fn spawn(
                     0 => fs.desktop_index().ok_or(TASK_NOT_FOUND)?,
                     index => usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?,
                 };
+                if fs.session_index() == Some(index) {
+                    return Err(TASK_DENIED);
+                }
                 let template = fs.executable(index)?;
                 let name = fs
                     .executable_name(index)
@@ -1947,10 +1989,17 @@ fn wait(
     let (result, slot) = with_runtime_mut(|runtime| -> Result<(Wait, usize), u64> {
         let authority = runtime.authority(caller);
         // The desktop server polls its clients, and a nested parent its
-        // programs; only the shell blocks on a detailed wait.
+        // programs. Only the program's first task blocks, since the one
+        // waiter wakes that slot; the shell and the desktop session's init
+        // block on a detailed wait.
         let nested = !is_leader(runtime, caller);
-        let poll = nested || (detailed && authority.contains(Authority::DESKTOP));
-        if detailed && !authority.contains(Authority::SHELL) && !poll {
+        let poll =
+            nested || caller != PARENT_SLOT || (detailed && authority.contains(Authority::DESKTOP));
+        if detailed
+            && !authority.contains(Authority::SHELL)
+            && !authority.contains(Authority::SESSIONS)
+            && !poll
+        {
             return Err(TASK_DENIED);
         }
         let slot = slot_of(runtime, caller, id).ok_or(TASK_NOT_FOUND)?;

@@ -1,6 +1,6 @@
 use nova_abi::authority::{Authority, Grant};
 
-const GRANTS: [Grant; 8] = [
+const GRANTS: [Grant; 9] = [
     Grant::Ordinary,
     Grant::FileWriter,
     Grant::Udp,
@@ -9,16 +9,18 @@ const GRANTS: [Grant; 8] = [
     Grant::Display,
     Grant::DesktopTerminal,
     Grant::DesktopFiles,
+    Grant::DesktopSession,
 ];
 
 /// The shell's and the desktop server's own calls, which no child holds.
 /// Rights a child never holds. A session's leader comes from its role
 /// (docs/adr/kernel-session-roles.md), never from a spawn.
-const ROLE_ONLY: [Authority; 4] = [
+const ROLE_ONLY: [Authority; 5] = [
     Authority::SHELL,
     Authority::DESKTOP,
     Authority::MANAGER,
     Authority::LEADER,
+    Authority::SESSIONS,
 ];
 
 fn shell() -> Authority {
@@ -203,4 +205,42 @@ fn a_tenant_workload_holds_only_its_domain_and_console_output() {
     }
     assert!(!Authority::INHERITED.contains(Authority::MANAGER));
     assert!(!Authority::INHERITED.contains(Authority::FILE_WRITE));
+}
+
+/// The desktop session's init (docs/adr/kernel-desktop-session-init.md).
+fn session_init() -> Authority {
+    Authority::all(&[
+        Authority::CONSOLE_OUTPUT,
+        Authority::CHILDREN,
+        Authority::SESSIONS,
+        Authority::LEADER,
+    ])
+}
+
+#[test]
+fn only_the_session_init_starts_a_desktop_server_and_nothing_else() {
+    let init = session_init();
+    let server = init.child(Grant::DesktopSession).unwrap();
+    assert_eq!(server, desktop());
+    assert_eq!(server, Authority::DESKTOP_SERVER);
+    assert!(!server.contains(Authority::SESSIONS));
+    // The init holds none of the server's rights.
+    for own in [
+        Authority::DESKTOP,
+        Authority::DISPLAY,
+        Authority::BUFFERS,
+        Authority::VFS,
+    ] {
+        assert!(!init.contains(own));
+    }
+    // No other parent, and no child of the server, starts a server.
+    for parent in [shell(), desktop(), manager(), Authority::CHILDREN] {
+        assert_eq!(parent.child(Grant::DesktopSession), None);
+    }
+    for grant in GRANTS {
+        if let Some(child) = server.child(grant) {
+            assert_eq!(child.child(Grant::DesktopSession), None);
+            assert!(!child.contains(Authority::LEADER));
+        }
+    }
 }

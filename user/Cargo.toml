@@ -105,6 +105,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "nova-session"
+path = "src/session.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "nova-notes"
 path = "src/notes.rs"
 test = false

@@ -325,6 +325,24 @@ pub fn poll_child(id: u64) -> Result<Option<(u64, u64)>, u64> {
     }
 }
 
+/// Start the desktop server as this session's leader and return its child
+/// id. Only the desktop session's init may
+/// (docs/adr/kernel-desktop-session-init.md).
+pub fn spawn_desktop_session() -> Result<u64, u64> {
+    reply(control(user::TASK_SPAWN_DESKTOP_SESSION, 0, 0, 0))
+}
+
+/// Wait until child `id` ends and collect it: its outcome, such as
+/// `TASK_EXITED`, and its exit status or fault vector. Only a program's
+/// first task blocks here; any other parent sees `TASK_BUSY` while the
+/// child runs.
+pub fn wait_child(id: u64) -> Result<(u64, u64), u64> {
+    match control(user::TASK_WAIT_DETAIL, id, 0, 0) {
+        (TASK_OK, outcome, detail) => Ok((outcome, detail)),
+        (status, _, _) => Err(status),
+    }
+}
+
 /// Check and collect an exited desktop child without blocking the compositor.
 pub fn poll_client(id: u64) -> Result<Option<u64>, u64> {
     match reply(control(user::TASK_WAIT_DETAIL, id, 0, 0)) {

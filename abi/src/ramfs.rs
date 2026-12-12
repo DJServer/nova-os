@@ -2,7 +2,7 @@ use crate::elf::MAX_FILE_SIZE;
 
 const LEGACY_MAGIC: &[u8; 8] = b"NOVA-RF1";
 pub const MAGIC: &[u8; 8] = b"NOVA-RF2";
-pub const MAX_FILES: usize = 4;
+pub const MAX_FILES: usize = 5;
 pub const MAX_NAME: usize = 24;
 pub const MAX_IMAGE_SIZE: usize = MAGIC.len() + 1 + MAX_FILES * (5 + MAX_NAME + MAX_FILE_SIZE);
 

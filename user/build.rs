@@ -52,6 +52,7 @@ fn main() {
         "nova-https",
         "nova-desktop",
         "nova-notes",
+        "nova-session",
         "nova-domains",
         "nova-manager",
         "nova-workload",
@@ -73,6 +74,7 @@ fn main() {
                 | "nova-https"
                 | "nova-desktop"
                 | "nova-notes"
+                | "nova-session"
                 | "nova-domains"
                 | "nova-manager"
                 | "nova-workload"

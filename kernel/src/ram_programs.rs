@@ -66,6 +66,18 @@ impl RamPrograms {
             .position(|file| file.name == "desktop.elf")
     }
 
+    /// The desktop session's init, if the catalog carries `session.elf`
+    /// (docs/adr/kernel-desktop-session-init.md).
+    pub fn session(&self) -> Option<&TaskTemplate<'static>> {
+        self.executable(self.session_index()?).ok()
+    }
+
+    pub fn session_index(&self) -> Option<usize> {
+        self.mount
+            .files()
+            .position(|file| file.name == "session.elf")
+    }
+
     /// The domain supervisor, if the catalog carries `domains.elf`.
     pub fn domains(&self) -> Option<&TaskTemplate<'static>> {
         self.executable(self.domains_index()?).ok()

@@ -303,6 +303,10 @@ pub const TASK_CONSOLE_POLL: u64 = 88;
 pub const TASK_TERMINAL_HISTORY: u64 = 89;
 pub const TERMINAL_HISTORY_LOAD: u64 = 0;
 pub const TERMINAL_HISTORY_SAVE: u64 = 1;
+/// Start the desktop server as a session leader and return its child id.
+/// Only the desktop session's init may call it, and it may run one server
+/// at a time (docs/adr/kernel-desktop-session-init.md).
+pub const TASK_SPAWN_DESKTOP_SESSION: u64 = 90;
 /// Standard input a child may hold before its parent's writes return less.
 pub const CHILD_INPUT_BYTES: usize = 1024;
 /// Device requests, for TASK_DOMAIN_IO: calls that reached the device.
@@ -313,8 +317,13 @@ pub const IO_SECTORS: u64 = 1;
 pub const DISK_BLOCKS: u64 = 0;
 /// Records (files and directories) of the volume, for TASK_DOMAIN_DISK.
 pub const DISK_RECORDS: u64 = 1;
-/// Exit status requesting a fresh session from the boot-console desktop supervisor.
+/// Exit status requesting a fresh server from the desktop session's init.
 pub const DESKTOP_EXIT_RETRY: u64 = 2;
+/// Exit status of the desktop session's init when its server failed and
+/// used up its restarts; the console then returns to its prompt.
+pub const DESKTOP_EXIT_FAILED: u64 = 3;
+/// Restarts the desktop session's init allows its server.
+pub const DESKTOP_RESTART_LIMIT: u32 = 2;
 /// Mailbox send right (ADR 0104).
 pub const MAILBOX_SEND: u64 = 1;
 /// Mailbox receive right (ADR 0104).

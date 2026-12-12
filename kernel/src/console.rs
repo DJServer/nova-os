@@ -179,22 +179,9 @@ impl Write for Terminal<'_> {
 pub struct Outcome {
     /// Every task the program counts ended as expected.
     pub clean: bool,
-    pub desktop_failure: Option<DesktopFailure>,
-}
-
-#[derive(Clone, Copy)]
-pub enum DesktopFailure {
-    Exception,
-    RetryRequested,
-}
-
-impl DesktopFailure {
-    fn description(self) -> &'static str {
-        match self {
-            Self::Exception => "faulted",
-            Self::RetryRequested => "reported a recoverable error",
-        }
-    }
+    /// The desktop session's init gave up on its server after it had
+    /// reported why.
+    pub desktop_failed: bool,
 }
 
 struct ReturnedProgram {
@@ -202,12 +189,6 @@ struct ReturnedProgram {
     program: Program,
     outcome: Outcome,
 }
-
-/// Restarts of the desktop server since `run desktop`.
-static mut DESKTOP_RESTARTS: u32 = 0;
-
-/// Restarts the console allows within one desktop session.
-const DESKTOP_RESTART_LIMIT: u32 = 2;
 
 // Only the BSP uses this handoff. The trampoline abandons the old trap stack.
 static mut RETURNED_PROGRAM: MaybeUninit<ReturnedProgram> = MaybeUninit::uninit();
@@ -222,9 +203,6 @@ pub fn enter(serial: &mut Serial, programs: Programs, options: BootOptions) -> !
             terminal
                 .write_str("Boot option desktop. Starting desktop.\r\n")
                 .expect("serial console output failed");
-            // SAFETY: Only the BSP console touches the counter, with
-            // interrupts masked and no live task.
-            unsafe { (&raw mut DESKTOP_RESTARTS).write(0) };
             start(serial, programs, Program::Desktop);
         }
         terminal
@@ -261,7 +239,7 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         program,
         outcome: Outcome {
             clean,
-            desktop_failure,
+            desktop_failed,
         },
     } = unsafe { state.cast::<ReturnedProgram>().read() };
     assert_eq!(root, programs.kernel_root);
@@ -275,29 +253,10 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         crate::kernel_stack_peak()
     )
     .expect("serial console output failed");
-    if let Some(failure) = desktop_failure {
-        let description = failure.description();
-        let restarts = &raw mut DESKTOP_RESTARTS;
-        // SAFETY: Only the BSP console touches the counter, with interrupts
-        // masked and no live task.
-        let count = unsafe { restarts.read() };
-        if count < DESKTOP_RESTART_LIMIT {
-            // SAFETY: As above.
-            unsafe { restarts.write(count + 1) };
-            write!(
-                Terminal(&mut serial),
-                "\r\nDesktop {description}; restarting ({} of {DESKTOP_RESTART_LIMIT}).\r\n",
-                count + 1
-            )
+    if desktop_failed {
+        Terminal(&mut serial)
+            .write_str("Type help for console commands, or run desktop to try again.\r\n")
             .expect("serial console output failed");
-            start(&mut serial, programs, Program::Desktop);
-        }
-        write!(
-            Terminal(&mut serial),
-            "\r\nDesktop {description} and could not restart.\r\n\
-             Type help for console commands, or run desktop to try again.\r\n"
-        )
-        .expect("serial console output failed");
         read_and_start(&mut serial, programs)
     }
     let status = match (program, clean) {
@@ -347,11 +306,6 @@ fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
         programs.has_manager(),
     )
     .expect("serial console output failed");
-    if program == Program::Desktop {
-        // SAFETY: Only the BSP console touches the counter, with interrupts
-        // masked and no live task.
-        unsafe { (&raw mut DESKTOP_RESTARTS).write(0) };
-    }
     start(serial, programs, program)
 }
 

@@ -51,15 +51,17 @@ fn role(program: Program, first: bool) -> Authority {
             Authority::CATALOG,
             Authority::VFS,
         ]),
+        // The desktop session's init only starts and restarts the desktop
+        // server, which takes the server's authority as its child
+        // (docs/adr/kernel-desktop-session-init.md).
         #[cfg(feature = "serial-console")]
-        Program::Desktop => Authority::all(&[
+        Program::Desktop if first => Authority::all(&[
             Authority::CONSOLE_OUTPUT,
             Authority::CHILDREN,
-            Authority::DESKTOP,
-            Authority::CATALOG,
-            Authority::DISPLAY,
-            Authority::BUFFERS,
+            Authority::SESSIONS,
         ]),
+        #[cfg(feature = "serial-console")]
+        Program::Desktop => Authority::NONE,
         #[cfg(feature = "serial-console")]
         Program::Domains
         | Program::Tenants

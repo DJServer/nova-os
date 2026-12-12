@@ -22,9 +22,11 @@ pub fn image(
     // and the resource manager instead.
     let desktop = !probe && !domains && applications.is_empty();
     // A probe image carries two faulty programs; the desktop image the
-    // server and its notes; the domains image the supervisor and the
-    // resource manager.
-    let count = 2 + if probe || desktop || domains {
+    // server, its notes and the session's init; the domains image the
+    // supervisor and the resource manager.
+    let count = 2 + if desktop {
+        3
+    } else if probe || domains {
         2
     } else {
         applications.len()
@@ -64,6 +66,13 @@ pub fn image(
             &mut bytes,
             "notes.elf",
             &artifact("nova-notes", user_feature),
+        )?;
+        // Last, so the catalog keeps its other indices
+        // (docs/adr/kernel-desktop-session-init.md).
+        append_file(
+            &mut bytes,
+            "session.elf",
+            &artifact("nova-session", user_feature),
         )?;
     } else {
         for path in applications {

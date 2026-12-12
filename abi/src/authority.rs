@@ -58,6 +58,21 @@ impl Authority {
     /// packages, storage and console input. Never inherited
     /// (docs/adr/kernel-session-roles.md).
     pub const LEADER: Self = Self(1 << 18);
+    /// Start a desktop server as a session of its own: the desktop
+    /// session's init holds it (docs/adr/kernel-desktop-session-init.md).
+    /// Never inherited.
+    pub const SESSIONS: Self = Self(1 << 19);
+
+    /// The desktop server's authority, wherever it starts.
+    pub const DESKTOP_SERVER: Self = Self::all(&[
+        Self::CONSOLE_OUTPUT,
+        Self::CHILDREN,
+        Self::DESKTOP,
+        Self::CATALOG,
+        Self::DISPLAY,
+        Self::BUFFERS,
+        Self::LEADER,
+    ]);
 
     /// What every child inherits from its parent's authority.
     pub const INHERITED: Self = Self::all(&[
@@ -92,12 +107,21 @@ impl Authority {
 
     /// The authority of a child that a parent of authority `self` spawns
     /// with `grant`, or None if the parent cannot grant it. A child never
-    /// holds the shell's or the desktop server's own calls. Only the
-    /// desktop's Terminal may spawn, so it can run programs, and what it
-    /// runs may not spawn (docs/adr/kernel-session-parents.md).
+    /// holds the shell's or the desktop server's own calls, except the
+    /// desktop server that a session's init starts. Only that server and
+    /// the desktop's Terminal may spawn, and what the Terminal runs may not
+    /// (docs/adr/kernel-session-parents.md,
+    /// docs/adr/kernel-desktop-session-init.md).
     pub const fn child(self, grant: Grant) -> Option<Self> {
         if !self.contains(Self::CHILDREN) {
             return None;
+        }
+        if let Grant::DesktopSession = grant {
+            return if self.contains(Self::SESSIONS) {
+                Some(Self::DESKTOP_SERVER)
+            } else {
+                None
+            };
         }
         let shell = self.contains(Self::SHELL);
         let desktop = self.contains(Self::DESKTOP);
@@ -136,4 +160,6 @@ pub enum Grant {
     Display,
     DesktopTerminal,
     DesktopFiles,
+    /// The desktop server, started by a session's init.
+    DesktopSession,
 }

@@ -405,16 +405,16 @@ fn test_force_close(guest: &mut Guest, disk: &Path) -> Result<()> {
         .rsplit_once("Desktop: window 1 closing")
         .ok_or("missing close request")?
         .1;
-    if after_request.contains("Desktop client collected: id=2")
+    if after_request.contains("Desktop client collected: id=3")
         || after_request.contains("Desktop: window 1 closed")
     {
         return Err("the first close click collected the unresponsive client".into());
     }
     guest.keys(&["alt-f4"])?;
-    wait_for(guest, "Desktop client collected: id=2")?;
+    wait_for(guest, "Desktop client collected: id=3")?;
     wait_for(guest, "Desktop: window 1 closed\r\n")?;
     click_at(guest, &mut cursor, center(model.task_button(0)))?;
-    wait_for(guest, "Task spawn: id=4 executable=0 ")?;
+    wait_for(guest, "Task spawn: id=5 executable=0 ")?;
     wait_for(guest, "Desktop: window 1 opened\r\n")?;
     guest.keys(&["esc"])?;
     guest.prompt(11)?;
@@ -700,7 +700,7 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf, Pat
         .ok_or("missing desktop run")?
         .1;
     for line in [
-        "Display release: task=1",
+        "Display release: task=5",
         "Buffer destroy: ",
         "Task cancel: ",
         "\r\nDesktop closed.\r\n",
@@ -714,11 +714,13 @@ fn test_clients(guest: &mut Guest, disk: &Path) -> Result<(PathBuf, PathBuf, Pat
         }
     }
     check_painted(closed)?;
+    // The session's init starts the server (docs/adr/kernel-desktop-session-init.md).
     // Window 2 runs the notes application, catalog entry 3, with the window
     // library; window 1 runs a test client from the server's own image.
-    if closed.matches("Task spawn: ").count() != 2
+    if closed.matches("Task spawn: ").count() != 3
         || !closed.contains("Task spawn: id=2 executable=0 ")
-        || !closed.contains("Task spawn: id=3 executable=3 ")
+        || !closed.contains("Task spawn: id=3 executable=0 ")
+        || !closed.contains("Task spawn: id=4 executable=3 ")
     {
         return Err(format!(
             "the desktop did not start a test client and notes.elf. See {}",
@@ -1035,8 +1037,8 @@ fn test_restart(guest: &mut Guest) -> Result<()> {
         .1;
     // Every fault retires the server and frees what it held before the
     // next run, and nothing else ends.
-    let faults = runs.matches("User FAULT: task=1 vector=6").count();
-    let releases = runs.matches("Display release: task=1").count();
+    let faults = runs.matches("User FAULT: task=5 vector=6").count();
+    let releases = runs.matches("Display release: task=5").count();
     let cancels = runs.matches("Task cancel: ").count();
     let destroyed = runs.matches("Buffer destroy: ").count();
     if (faults, releases, cancels, destroyed) != (3, 3, 6, 6) {
@@ -1226,14 +1228,14 @@ fn test_window_controls(guest: &mut Guest, disk: &Path) -> Result<()> {
         .rsplit_once("Starting desktop.")
         .ok_or("missing desktop run")?;
     if ![
-        "Buffer release: id=3 ",
-        "Task cancel: id=3",
-        "Desktop client collected: id=3",
+        "Buffer release: id=4 ",
+        "Task cancel: id=4",
+        "Desktop client collected: id=4",
         "Buffer destroy: ",
     ]
     .into_iter()
     .all(|entry| latest.contains(entry))
-        || latest.contains("Task cancel: id=2")
+        || latest.contains("Task cancel: id=3")
     {
         return Err("closing Notes did not retire just its own task and surface".into());
     }
@@ -1252,7 +1254,7 @@ fn test_window_controls(guest: &mut Guest, disk: &Path) -> Result<()> {
         1,
         "Desktop: window 2 frame 1\r\n",
     )?;
-    wait_for(guest, "Task spawn: id=4 executable=3 ")?;
+    wait_for(guest, "Task spawn: id=5 executable=3 ")?;
     let reopened = disk.with_extension("desktop-window-reopened.ppm");
     capture(guest, &reopened)?;
     check(
@@ -1271,10 +1273,10 @@ fn test_window_controls(guest: &mut Guest, disk: &Path) -> Result<()> {
     click_at(guest, &mut cursor, center(model.task_button(0)))?;
     wait_for(guest, "Desktop: window 1 activated\r\n")?;
     guest.keys(&["shift-1"])?;
-    wait_for(guest, "Task child: id=2 faulted")?;
+    wait_for(guest, "Task child: id=3 faulted")?;
     click_at(guest, &mut cursor, center(model.control(0, Control::Close)))?;
     wait_for(guest, "Desktop: window 1 closed\r\n")?;
-    wait_for(guest, "Desktop client collected: id=2")?;
+    wait_for(guest, "Desktop client collected: id=3")?;
 
     guest.keys(&["esc"])?;
     guest.prompt(6)?;
@@ -1347,7 +1349,7 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
     guest.prompt_text("Desktop: launcher opened\r\n", 2)?;
     click_at(guest, &mut cursor, center(choice))?;
     wait_for(guest, "Desktop: window 3 opened\r\n")?;
-    wait_for(guest, "Task spawn: id=4 executable=3 ")?;
+    wait_for(guest, "Task spawn: id=5 executable=3 ")?;
     wait_for(guest, "Desktop: window 3 frame 1\r\n")?;
     let three = disk.with_extension("desktop-launcher-three.ppm");
     capture(guest, &three)?;
@@ -1404,7 +1406,8 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
     if guest
         .trace()?
         .rsplit_once("Starting desktop.")
-        .is_some_and(|(_, current)| current.matches("Task spawn: ").count() != desktop::WINDOWS)
+        // The session's init also spawned the server.
+        .is_some_and(|(_, current)| current.matches("Task spawn: ").count() != desktop::WINDOWS + 1)
     {
         return Err("the full launcher changed the client count".into());
     }
@@ -1452,8 +1455,8 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
 
     click_at(guest, &mut cursor, center(model.control(2, Control::Close)))?;
     wait_for(guest, "Desktop: window 3 closed\r\n")?;
-    wait_for(guest, "Buffer release: id=4 ")?;
-    wait_for(guest, "Desktop client collected: id=4")?;
+    wait_for(guest, "Buffer release: id=5 ")?;
+    wait_for(guest, "Desktop client collected: id=5")?;
     let closed = disk.with_extension("desktop-launcher-closed.ppm");
     capture(guest, &closed)?;
     check(
@@ -1472,7 +1475,7 @@ fn test_launcher(guest: &mut Guest, disk: &Path) -> Result<()> {
     click_at(guest, &mut cursor, button)?;
     guest.prompt_text("Desktop: launcher opened\r\n", 4 + opened)?;
     click_at(guest, &mut cursor, center(demo))?;
-    let reuse = 5 + opened;
+    let reuse = 6 + opened;
     wait_for(guest, &format!("Task spawn: id={reuse} executable=0 "))?;
     wait_after(
         guest,
@@ -1750,7 +1753,7 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
         center(model.launcher_item(App::Terminal)),
     )?;
     wait_for(guest, "Desktop: window 3 opened\r\n")?;
-    wait_for(guest, "Task spawn: id=4 executable=0 ")?;
+    wait_for(guest, "Task spawn: id=5 executable=0 ")?;
     wait_for(guest, "Desktop: window 3 frame 1\r\n")?;
     guest.keys(&["e", "c", "h", "o", "spc", "a", "b", "d"])?;
     let after_a = 4 + b"nova> echo a".len() as i64 * CELL_WIDTH as i64;
@@ -1849,11 +1852,11 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
 
     // Closing the Terminal cancels the program it runs.
     type_line(guest, "notes")?;
-    wait_for(guest, "Task spawn: id=10 executable=3 ")?;
+    wait_for(guest, "Task spawn: id=11 executable=3 ")?;
     click_at(guest, &mut cursor, center(model.control(2, Control::Close)))?;
     wait_for(guest, "Desktop: window 3 closed\r\n")?;
-    wait_for(guest, "Task cancel: id=10\n")?;
-    wait_for(guest, "Desktop client collected: id=4")?;
+    wait_for(guest, "Task cancel: id=11\n")?;
+    wait_for(guest, "Desktop client collected: id=5")?;
 
     // A new Terminal loads the saved history: Up recalls the last command
     // of the closed one (docs/adr/gui-terminal-history.md).
@@ -1927,9 +1930,9 @@ fn verify_terminal_programs(
 ) -> Result<()> {
     type_line(guest, "clear")?;
     type_line(guest, "hello")?;
-    wait_for(guest, "Task spawn: id=5 executable=1 ")?;
-    wait_for(guest, "Task child: id=5 exited\n")?;
-    wait_for(guest, "Task output: id=5 bytes=37 waits=0 input=0\n")?;
+    wait_for(guest, "Task spawn: id=6 executable=1 ")?;
+    wait_for(guest, "Task child: id=6 exited\n")?;
+    wait_for(guest, "Task output: id=6 bytes=37 waits=0 input=0\n")?;
     settle(guest)?;
     let ran = disk.with_extension("desktop-terminal-program.ppm");
     capture(guest, &ran)?;
@@ -1937,8 +1940,8 @@ fn verify_terminal_programs(
     check_terminal_row(&ran, origin, scale, 1, b"Hello from a RAM")?;
 
     type_line(guest, "hello flood")?;
-    wait_for(guest, "Task spawn: id=6 executable=1 ")?;
-    let marker = "Task output: id=6 bytes=7100 waits=";
+    wait_for(guest, "Task spawn: id=7 executable=1 ")?;
+    let marker = "Task output: id=7 bytes=7100 waits=";
     wait_for(guest, marker)?;
     let trace = guest.trace()?;
     let waits = trace
@@ -1950,7 +1953,7 @@ fn verify_terminal_programs(
         return Err("the flood never waited for the Terminal to read its output".into());
     }
     let since = trace
-        .rsplit_once("Task spawn: id=5 ")
+        .rsplit_once("Task spawn: id=6 ")
         .map_or("", |(_, rest)| rest);
     if since.contains("Hello from a RAM") || since.contains("Line 099: ") {
         return Err("a Terminal program's output reached the serial console".into());
@@ -1961,10 +1964,10 @@ fn verify_terminal_programs(
     // (docs/adr/kernel-terminal-input.md).
     type_line(guest, "clear")?;
     type_line(guest, "hello read")?;
-    wait_for(guest, "Task spawn: id=7 executable=1 ")?;
+    wait_for(guest, "Task spawn: id=8 executable=1 ")?;
     type_line(guest, "abc")?;
     type_line(guest, "quit")?;
-    wait_for(guest, "Task output: id=7 bytes=13 waits=0 input=9\n")?;
+    wait_for(guest, "Task output: id=8 bytes=13 waits=0 input=9\n")?;
     settle(guest)?;
     let read = disk.with_extension("desktop-terminal-input.ppm");
     capture(guest, &read)?;
@@ -1989,9 +1992,9 @@ fn verify_terminal_programs(
     guest.keys(&["up", "ret"])?;
     guest.keys(&["x", "y", "z", "ctrl-c"])?;
     type_line(guest, "hello read")?;
-    wait_for(guest, "Task spawn: id=8 executable=1 ")?;
+    wait_for(guest, "Task spawn: id=9 executable=1 ")?;
     guest.keys(&["a", "b", "ctrl-d"])?;
-    wait_for(guest, "Task output: id=8 bytes=13 waits=0 input=2\n")?;
+    wait_for(guest, "Task output: id=9 bytes=13 waits=0 input=2\n")?;
     guest.keys(&["l", "s"])?;
     settle(guest)?;
     let keys = disk.with_extension("desktop-terminal-keys.ppm");
@@ -2033,13 +2036,13 @@ fn verify_terminal_programs(
     wait_for(guest, "Desktop: layout EN\r\n")?;
     guest.keys(&["ret"])?;
     type_line(guest, "hello read")?;
-    wait_for(guest, "Task spawn: id=9 executable=1 ")?;
+    wait_for(guest, "Task spawn: id=10 executable=1 ")?;
     guest.keys(&["alt-shift"])?;
     wait_for(guest, "Desktop: layout RU\r\n")?;
     guest.keys(&["v", "b", "h", "ret", "alt-shift"])?;
     wait_for(guest, "Desktop: layout EN\r\n")?;
     type_line(guest, "quit")?;
-    wait_for(guest, "Task output: id=9 bytes=16 waits=0 input=12\n")?;
+    wait_for(guest, "Task output: id=10 bytes=16 waits=0 input=12\n")?;
     settle(guest)?;
     let russian = disk.with_extension("desktop-terminal-russian.ppm");
     capture(guest, &russian)?;
@@ -2442,7 +2445,8 @@ fn open_files_window(
     click_at(guest, &mut cursor, center(model.launcher_item(App::Files)))?;
     for marker in [
         "Desktop: window 3 opened\r\n",
-        "Task spawn: id=4 executable=0 ",
+        // Ids keep growing across the session's restarts.
+        " executable=0 reused=",
         "Files: package store writes and cross-directory rename denied.\r\n",
         "Files: heap buffer across a page read; code, guard and kernel buffers refused.\r\n",
         "Files: 48 KiB of stack in use.\r\n",
@@ -3019,7 +3023,7 @@ pub fn test_recovery(disk: &Path) -> Result<()> {
     const RETRY_FIRST: &str = "Desktop reported a recoverable error; restarting (1 of 2).";
     const RETRY_SECOND: &str = "Desktop reported a recoverable error; restarting (2 of 2).";
     const FALLBACK: &str = "Desktop reported a recoverable error and could not restart.";
-    const FAULT: &str = "User FAULT: task=1 vector=6";
+    const FAULT: &str = "User FAULT: task=5 vector=6";
     const EXIT: &str = " status=2 rsp0=verified";
     const CONTRAST: &str = "Desktop: appearance Contrast (saved to disk)";
 
@@ -3163,7 +3167,7 @@ fn check_recovery_boundary(
     let (before, _) = trace[start..]
         .split_once(report)
         .ok_or("missing desktop recovery report")?;
-    let released = before.matches("Display release: task=1").count();
+    let released = before.matches("Display release: task=5").count();
     let cancelled = before.matches("Task cancel: ").count();
     let destroyed = before.matches("Buffer destroy: ").count();
     if !before.contains(failure)
@@ -3264,7 +3268,7 @@ pub fn test_apps(disk: &Path) -> Result<()> {
     )?;
     let row = model.launcher_item(pocket);
     click_apps(&mut guest, &mut model, &mut cursor, row)?;
-    wait_for(&mut guest, "Task spawn: id=4 executable=disk ")?;
+    wait_for(&mut guest, "Task spawn: id=5 executable=disk ")?;
     wait_for(&mut guest, "Desktop: window 3 frame 1\r\n")?;
     guest.keys(&["p", "a", "c", "k"])?;
     move_to(&mut guest, &mut cursor, (20, 20))?;
@@ -3296,13 +3300,13 @@ pub fn test_apps(disk: &Path) -> Result<()> {
     )?;
     let close = model.control(2, Control::Close);
     click_apps(&mut guest, &mut model, &mut cursor, close)?;
-    wait_for(&mut guest, "Desktop client collected: id=4")?;
+    wait_for(&mut guest, "Desktop client collected: id=5")?;
 
     open_installed_apps(&mut guest, &mut model, &mut cursor, 2)?;
     let row = model.launcher_item(quiet);
     click_apps(&mut guest, &mut model, &mut cursor, row)?;
-    wait_for(&mut guest, "Task spawn: id=5 executable=disk ")?;
-    wait_for(&mut guest, "Task wait: id=5 collected")?;
+    wait_for(&mut guest, "Task spawn: id=6 executable=disk ")?;
+    wait_for(&mut guest, "Task wait: id=6 collected")?;
     wait_for(
         &mut guest,
         "Desktop: installed app quiet-tool ended (0)\r\n",
@@ -3715,7 +3719,8 @@ fn test_sdk_window_shortcuts(
         .rsplit_once("Starting desktop.")
         .ok_or("missing SDK desktop run")?
         .1;
-    if session.matches("Task spawn: ").count() != 2 {
+    // The server and both clients.
+    if session.matches("Task spawn: ").count() != 3 {
         return Err("window switching must reuse both client tasks".into());
     }
     Ok(())
@@ -3930,7 +3935,8 @@ fn test_session_start(
         .rsplit_once("Starting desktop.")
         .ok_or("missing desktop run")?
         .1;
-    if session.contains("Desktop: window 1 frame") || session.contains("Task spawn: ") {
+    // The session's init spawns only the server, child id 2.
+    if session.contains("Desktop: window 1 frame") || session.matches("Task spawn: ").count() != 1 {
         return Err("the session started a window before the user asked for one".into());
     }
     let reported = session
