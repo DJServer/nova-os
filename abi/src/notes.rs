@@ -83,7 +83,7 @@ impl Notes {
 
         let (line, column) = self.caret();
         let length = self.lengths[line];
-        let (line, column) = match key {
+        let (line, column) = match key.plain() {
             Left if column == 0 && line != 0 => (line - 1, self.lengths[line - 1]),
             Left => (line, column.saturating_sub(1)),
             Right if column == length && line + 1 < LINES => (line + 1, 0),
@@ -98,8 +98,7 @@ impl Notes {
                 self.remove_at(column);
                 return true;
             }
-            Delete | Menu | NextWindow | PreviousWindow | CloseWindow | WindowMenu
-            | LayoutLatin | LayoutCyrillic => return false,
+            _ => return false,
         };
         self.place_caret(line, column)
     }

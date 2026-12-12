@@ -21,7 +21,7 @@ fn surfaces_need_every_word() {
     assert!(Surface::new(&short).is_none());
     let words = words();
     assert!(Surface::new(&words).is_some());
-    assert_eq!(WORDS - surface::PIXELS, WIDTH * HEIGHT);
+    assert_eq!(surface::CLIPBOARD - surface::PIXELS, WIDTH * HEIGHT);
     assert!(WORDS * 4 <= surface::PAGES as usize * 4096);
 }
 
@@ -290,7 +290,7 @@ fn the_surface_canvas_clips_to_the_surface() {
     canvas.fill_rect(WIDTH, 0, 4, 4, 9);
     canvas.fill_rect(usize::MAX, usize::MAX, 4, 4, 9);
     draw_text(&mut canvas, WIDTH - 3, 0, 1, 5, b"W");
-    let pixels: Vec<u32> = words[surface::PIXELS..]
+    let pixels: Vec<u32> = words[surface::PIXELS..surface::CLIPBOARD]
         .iter()
         .map(|pixel| pixel.load(Ordering::Relaxed))
         .collect();

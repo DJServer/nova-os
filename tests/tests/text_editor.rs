@@ -199,3 +199,84 @@ fn russian_text_loads_from_utf8_and_types_as_cells() {
     assert_eq!(editor.text(), b"a??");
     assert!(!editor.load(b"what?").converted);
 }
+
+#[test]
+fn shift_moves_select_and_typing_replaces_the_selection() {
+    let mut buffer = [0; 64];
+    let mut editor = TextEditor::new(&mut buffer);
+    editor.set_viewport(4, 20);
+    type_text(&mut editor, "hello world");
+    editor.navigation_key(NavigationKey::Home);
+    for _ in 0..5 {
+        assert!(editor.navigation_key(NavigationKey::SelectRight));
+    }
+    assert_eq!(editor.selected(), b"hello");
+    assert_eq!(editor.selection_in_view(0), Some((0, 5)));
+    assert!(editor.key(b'J'));
+    assert_eq!(editor.text(), b"J world");
+    assert_eq!(editor.selection(), None);
+    // A plain Left after a selection goes to its start.
+    editor.navigation_key(NavigationKey::SelectEnd);
+    assert_eq!(editor.selected(), b" world");
+    assert!(editor.navigation_key(NavigationKey::Left));
+    assert_eq!(editor.caret(), (0, 1));
+    assert_eq!(editor.selection(), None);
+    // Backspace removes a selection, Delete too.
+    editor.navigation_key(NavigationKey::SelectHome);
+    assert!(editor.key(8));
+    assert_eq!(editor.text(), b" world");
+    editor.navigation_key(NavigationKey::SelectRight);
+    assert!(editor.navigation_key(NavigationKey::Delete));
+    assert_eq!(editor.text(), b"world");
+}
+
+#[test]
+fn select_all_spans_lines_and_shows_selected_line_breaks() {
+    let mut buffer = [0; 64];
+    let mut editor = TextEditor::new(&mut buffer);
+    editor.set_viewport(4, 20);
+    editor.load(b"ab\ncde\n\nf");
+    assert!(editor.select_all());
+    assert_eq!(editor.selected(), b"ab\ncde\n\nf");
+    assert_eq!(editor.selection_in_view(0), Some((0, 3)));
+    assert_eq!(editor.selection_in_view(1), Some((0, 4)));
+    assert_eq!(editor.selection_in_view(2), Some((0, 1)));
+    assert_eq!(editor.selection_in_view(3), Some((0, 1)));
+    // A drag from row 1 column 1 to row 0 column 1.
+    editor.place(1, 1);
+    assert_eq!(editor.selection(), None);
+    assert!(editor.select_to(0, 1));
+    assert_eq!(editor.selected(), b"b\nc");
+    assert_eq!(editor.selection_in_view(0), Some((1, 3)));
+    assert_eq!(editor.selection_in_view(1), Some((0, 1)));
+    assert_eq!(editor.selection_in_view(2), None);
+}
+
+#[test]
+fn paste_replaces_the_selection_with_normalized_utf8_up_to_the_capacity() {
+    let mut buffer = [0; 16];
+    let mut editor = TextEditor::new(&mut buffer);
+    editor.set_viewport(4, 20);
+    type_text(&mut editor, "abXYcd");
+    editor.navigation_key(NavigationKey::Home);
+    editor.navigation_key(NavigationKey::Right);
+    editor.navigation_key(NavigationKey::Right);
+    editor.navigation_key(NavigationKey::SelectRight);
+    editor.navigation_key(NavigationKey::SelectRight);
+    let report = editor.paste("1\r\nя\t".as_bytes());
+    assert_eq!(
+        report,
+        LoadReport {
+            truncated: false,
+            converted: true
+        }
+    );
+    assert_eq!(editor.text(), b"ab1\n\xff    cd");
+    assert_eq!(editor.caret(), (1, 5));
+    assert!(editor.is_modified());
+    // Only what fits goes in.
+    let report = editor.paste(b"0123456789");
+    assert!(report.truncated);
+    assert_eq!(editor.text().len(), 16);
+    assert_eq!(editor.text(), b"ab1\n\xff    01234cd");
+}

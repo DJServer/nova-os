@@ -32,6 +32,8 @@ const BODY: [u8; 3] = [0xe6, 0xec, 0xf2];
 const DESK: [u8; 3] = [0x20, 0x30, 0x40];
 const BORDER: [u8; 3] = [0x05, 0x08, 0x0c];
 const CONSOLE: [u8; 3] = [0x10, 0x18, 0x24];
+/// Selected text's background in the Terminal and the Files editor.
+const SELECTION: [u8; 3] = [0x35, 0x61, 0x69];
 
 /// The layout the desktop reports when it opens.
 struct Layout {
@@ -1810,6 +1812,7 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
         )],
     )?;
     verify_terminal_programs(guest, disk, origin, scale)?;
+    verify_terminal_clipboard(guest, disk, origin, scale, &mut cursor)?;
 
     // Closing the Terminal cancels the program it runs.
     type_line(guest, "notes")?;
@@ -1987,6 +1990,79 @@ fn verify_terminal_programs(
     );
     println!(
         "Desktop Terminal: Alt+Shift typed Russian, shown in the window and passed to a program as UTF-8."
+    );
+    Ok(())
+}
+
+/// Select Terminal output with the pointer, copy it with Ctrl+C and paste
+/// it with Shift+Insert (docs/adr/gui-clipboard.md).
+fn verify_terminal_clipboard(
+    guest: &mut Guest,
+    disk: &Path,
+    origin: (i64, i64),
+    scale: i64,
+    cursor: &mut (i64, i64),
+) -> Result<()> {
+    let cell = |column: i64, row: i64| {
+        (
+            origin.0 + (4 + column * CELL_WIDTH as i64 + 1) * scale,
+            origin.1 + (4 + row * 9 + 4) * scale,
+        )
+    };
+    type_line(guest, "echo clip me")?;
+    settle(guest)?;
+    move_to(guest, cursor, cell(0, 1))?;
+    guest.send(b"mouse_button 1\n")?;
+    move_to(guest, cursor, cell(7, 1))?;
+    guest.send(b"mouse_button 0\n")?;
+    move_to(guest, cursor, (20, 20))?;
+    settle(guest)?;
+    let selected = disk.with_extension("desktop-terminal-selection.ppm");
+    capture(guest, &selected)?;
+    check(
+        &selected,
+        &[
+            (
+                (
+                    origin.0 + (4 + 3 * CELL_WIDTH as i64) * scale,
+                    origin.1 + (4 + 9 - 1) * scale,
+                ),
+                SELECTION,
+                "the selected Terminal output",
+            ),
+            (
+                (
+                    origin.0 + (4 + 3 * CELL_WIDTH as i64) * scale,
+                    origin.1 + (4 - 1) * scale,
+                ),
+                CONSOLE,
+                "the unselected command row",
+            ),
+        ],
+    )?;
+    // Ctrl+C with a selection copies instead of interrupting.
+    guest.keys(&["ctrl-c"])?;
+    wait_for(guest, "Desktop: window 3 copied 7 bytes\r\n")?;
+    guest.keys(&["e", "c", "h", "o", "spc", "shift-insert"])?;
+    wait_for(guest, "Desktop: window 3 pasted 7 bytes\r\n")?;
+    guest.keys(&["ret"])?;
+    settle(guest)?;
+    let pasted = disk.with_extension("desktop-terminal-paste.ppm");
+    capture(guest, &pasted)?;
+    for (row, text) in [
+        b"nova> echo clip me".as_slice(),
+        b"clip me",
+        b"nova> echo clip me",
+        b"clip me",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        check_terminal_row(&pasted, origin, scale, row as i64, text)?;
+    }
+    guest.keys(&["ctrl-l"])?;
+    println!(
+        "Desktop Terminal: a pointer selection copied 7 bytes with Ctrl+C and Shift+Insert pasted them."
     );
     Ok(())
 }
@@ -2368,6 +2444,49 @@ fn exercise_text_editor(guest: &mut Guest, disk: &Path, scene: &mut FilesScene) 
         )],
     )?;
 
+    // The clipboard (docs/adr/gui-clipboard.md): Ctrl+A and Ctrl+C copy
+    // the text, Ctrl+V pastes it on a new line, Shift+Home and Ctrl+X cut
+    // the last word, and Shift+Left selects a line break.
+    guest.keys(&["ctrl-a", "ctrl-c"])?;
+    wait_for(guest, " copied 11 bytes\r\n")?;
+    guest.keys(&["end", "ret", "ctrl-v"])?;
+    wait_for(guest, " pasted 11 bytes\r\n")?;
+    guest.keys(&["shift-home", "ctrl-x"])?;
+    wait_for(guest, " copied 5 bytes\r\n")?;
+    guest.keys(&["shift-left"])?;
+    settle(guest)?;
+    let clipped = disk.with_extension("desktop-editor-clipboard.ppm");
+    capture(guest, &clipped)?;
+    for (row, text) in [b"hello".as_slice(), b"world", b"hello"]
+        .into_iter()
+        .enumerate()
+    {
+        scene.text(
+            &clipped,
+            (area.x + 1, area.y + row * ROW_HEIGHT + 2),
+            text,
+            BODY,
+            FILE_PANEL,
+        )?;
+    }
+    scene.footer(&clipped, b"Ln 3, Col 6  1 selected  Modified")?;
+    check(
+        &clipped,
+        &[
+            (
+                scene.point(area.x + 2 + 5 * CELL_WIDTH, area.y + 2 * ROW_HEIGHT),
+                SELECTION,
+                "the selected line break after the pasted hello",
+            ),
+            (
+                scene.point(area.x + 2 + 5 * CELL_WIDTH, area.y + ROW_HEIGHT),
+                FILE_PANEL,
+                "the unselected end of the first world",
+            ),
+        ],
+    )?;
+    guest.keys(&["right"])?;
+
     // Closing with unsaved changes asks for a second Close.
     scene.click(guest, scene.layout.close_text)?;
     let guarded = disk.with_extension("desktop-editor-unsaved.ppm");
@@ -2388,8 +2507,12 @@ fn exercise_text_editor(guest: &mut Guest, disk: &Path, scene: &mut FilesScene) 
     capture(guest, &preview)?;
     scene.check_row(&preview, 0, b"hello", CONSOLE)?;
     scene.check_row(&preview, 1, b"world", CONSOLE)?;
+    scene.check_row(&preview, 2, b"hello", CONSOLE)?;
     scene.click(guest, scene.layout.back)?;
     println!("Desktop editor: typing, caret, unsaved-close guard, save and reopen verified.");
+    println!(
+        "Desktop editor: select all, copy, paste, Shift selection and cut through the clipboard verified."
+    );
     Ok(())
 }
 
@@ -2481,7 +2604,7 @@ fn test_files_reboot(disk: &Path, backing: &Path) -> Result<()> {
     if created.kind != Kind::File || &actual[..count] != expected {
         return Err("the Files mutations did not preserve the expected volume contents".into());
     }
-    if &edited[..edited_count] != b"hello\nworld"
+    if &edited[..edited_count] != b"hello\nworld\nhello\n"
         || volume.lookup(["work", "new.txt.saving"])
             != Err(nova_abi::storage::data::Error::NotFound)
     {

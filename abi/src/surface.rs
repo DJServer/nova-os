@@ -22,6 +22,10 @@
 //!   through a dedicated word independently of the input ring.
 //! - **Opening.** A client can publish optional window metadata with its
 //!   first frame. The server remains in charge of the drawable extent.
+//! - **Clipboard.** After the payload, a mailbox carries one clipboard
+//!   request at a time from the client and the server's reply: a chunk of
+//!   text to copy, or a chunk of the clipboard to paste. Older clients
+//!   leave it zero, which is no request. See docs/adr/gui-clipboard.md.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -71,7 +75,27 @@ const TITLE_BYTES: usize = TITLE_WORDS * 4;
 pub const PIXELS: usize = 32;
 /// Words a surface buffer must hold.
 pub const PAYLOAD_WORDS: usize = WIDTH * HEIGHT;
-pub const WORDS: usize = PIXELS + PAYLOAD_WORDS;
+/// The clipboard mailbox follows the payload.
+pub const CLIPBOARD: usize = PIXELS + PAYLOAD_WORDS;
+/// Client: the request sequence in bits 31–4 and its operation in 3–0.
+const CLIP_REQUEST: usize = CLIPBOARD;
+/// Client: a put's length and flags, or a get's byte offset.
+const CLIP_ARGUMENT: usize = CLIPBOARD + 1;
+/// Server: the answered request sequence in bits 31–4, its status in 3–0.
+const CLIP_REPLY: usize = CLIPBOARD + 2;
+/// Server: a get's chunk length, and `CLIP_LAST`.
+const CLIP_RESULT: usize = CLIPBOARD + 3;
+const CLIP_DATA: usize = CLIPBOARD + 4;
+/// Bytes one clipboard request carries.
+pub const CLIP_CHUNK_BYTES: usize = 768;
+const CLIP_CHUNK_WORDS: usize = CLIP_CHUNK_BYTES / 4;
+const CLIP_PUT: u32 = 1;
+const CLIP_GET: u32 = 2;
+const CLIP_FIRST: u32 = 1 << 16;
+const CLIP_LAST: u32 = 1 << 17;
+const CLIP_LENGTH: u32 = 0xffff;
+/// Words a surface buffer must hold.
+pub const WORDS: usize = CLIP_DATA + CLIP_CHUNK_WORDS;
 /// Each drawing command takes three words.
 pub const MAX_COMMANDS: usize = (PAYLOAD_WORDS - 1) / 3;
 const RGB: u32 = 0xff_ffff;
@@ -271,6 +295,54 @@ impl Event {
     }
 }
 
+/// A clipboard request in a surface's mailbox.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClipRequest {
+    /// Copy: a chunk of UTF-8 text. The first chunk starts new text, and the
+    /// last one makes it the clipboard.
+    Put {
+        length: usize,
+        first: bool,
+        last: bool,
+    },
+    /// Paste: the clipboard's bytes from `offset`.
+    Get { offset: usize },
+}
+
+/// The server's answer to a clipboard request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClipStatus {
+    Done = 1,
+    /// Only the focused window may use the clipboard.
+    Denied = 2,
+    /// A malformed request, or a put that did not follow its first chunk.
+    Invalid = 3,
+    /// The text is larger than the clipboard.
+    Full = 4,
+}
+
+impl ClipStatus {
+    fn decode(code: u32) -> Option<Self> {
+        Some(match code {
+            1 => Self::Done,
+            2 => Self::Denied,
+            3 => Self::Invalid,
+            4 => Self::Full,
+            _ => return None,
+        })
+    }
+}
+
+/// A clipboard reply the client received.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClipReply {
+    pub status: ClipStatus,
+    /// Bytes of a get's chunk in the mailbox.
+    pub length: usize,
+    /// A get's chunk ends the clipboard.
+    pub last: bool,
+}
+
 /// A source of pixels for composition.
 pub trait Image {
     fn pixel(&self, x: usize, y: usize) -> u32;
@@ -301,7 +373,7 @@ impl<'a> Surface<'a> {
     }
 
     fn payload(&self) -> &'a [AtomicU32] {
-        &self.words[PIXELS..WORDS]
+        &self.words[PIXELS..CLIPBOARD]
     }
 
     /// A canvas over this frame's payload, for the client.
@@ -459,6 +531,87 @@ impl<'a> Surface<'a> {
         let word = self.words[event_word(tail)].load(Ordering::Relaxed);
         self.words[EVENT_TAIL].store(tail.wrapping_add(1), Ordering::Release);
         Some(Event::decode(word))
+    }
+
+    /// Client: ask the server to take `bytes`, at most `CLIP_CHUNK_BYTES`,
+    /// as the next chunk of copied text. `sequence` must differ from the
+    /// previous request's and fit in 28 bits.
+    pub fn clip_put(&self, sequence: u32, bytes: &[u8], first: bool, last: bool) {
+        let length = bytes.len().min(CLIP_CHUNK_BYTES);
+        self.write_clip_data(&bytes[..length]);
+        let flags = if first { CLIP_FIRST } else { 0 } | if last { CLIP_LAST } else { 0 };
+        self.words[CLIP_ARGUMENT].store(length as u32 | flags, Ordering::Relaxed);
+        self.words[CLIP_REQUEST].store(sequence << 4 | CLIP_PUT, Ordering::Release);
+    }
+
+    /// Client: ask for the clipboard's bytes from `offset`.
+    pub fn clip_get(&self, sequence: u32, offset: usize) {
+        self.words[CLIP_ARGUMENT].store(offset as u32, Ordering::Relaxed);
+        self.words[CLIP_REQUEST].store(sequence << 4 | CLIP_GET, Ordering::Release);
+    }
+
+    /// Client: the server's reply to request `sequence`, once it came.
+    pub fn clip_reply(&self, sequence: u32) -> Option<ClipReply> {
+        let reply = self.words[CLIP_REPLY].load(Ordering::Acquire);
+        if reply >> 4 != sequence & 0x0fff_ffff {
+            return None;
+        }
+        let result = self.words[CLIP_RESULT].load(Ordering::Relaxed);
+        Some(ClipReply {
+            status: ClipStatus::decode(reply & 0xf).unwrap_or(ClipStatus::Invalid),
+            length: ((result & CLIP_LENGTH) as usize).min(CLIP_CHUNK_BYTES),
+            last: result & CLIP_LAST != 0,
+        })
+    }
+
+    /// Copy the mailbox's first `out.len()` bytes, at most a chunk.
+    pub fn clip_data(&self, out: &mut [u8]) {
+        for (index, byte) in out.iter_mut().take(CLIP_CHUNK_BYTES).enumerate() {
+            let word = self.words[CLIP_DATA + index / 4].load(Ordering::Relaxed);
+            *byte = (word >> (index % 4 * 8)) as u8;
+        }
+    }
+
+    fn write_clip_data(&self, bytes: &[u8]) {
+        for (index, chunk) in bytes.chunks(4).enumerate() {
+            let mut word = [0; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.words[CLIP_DATA + index].store(u32::from_le_bytes(word), Ordering::Relaxed);
+        }
+    }
+
+    /// Server: the raw request word, which changes with each new request,
+    /// and its decoding. `None` in the second place is a malformed request.
+    pub fn clip_request(&self) -> (u32, Option<ClipRequest>) {
+        let word = self.words[CLIP_REQUEST].load(Ordering::Acquire);
+        let argument = self.words[CLIP_ARGUMENT].load(Ordering::Relaxed);
+        let request = match word & 0xf {
+            CLIP_PUT
+                if argument & !(CLIP_LENGTH | CLIP_FIRST | CLIP_LAST) == 0
+                    && (argument & CLIP_LENGTH) as usize <= CLIP_CHUNK_BYTES =>
+            {
+                Some(ClipRequest::Put {
+                    length: (argument & CLIP_LENGTH) as usize,
+                    first: argument & CLIP_FIRST != 0,
+                    last: argument & CLIP_LAST != 0,
+                })
+            }
+            CLIP_GET => Some(ClipRequest::Get {
+                offset: argument as usize,
+            }),
+            _ => None,
+        };
+        (word, request)
+    }
+
+    /// Server: answer the request whose word is `request`, with a get's
+    /// chunk in `data`.
+    pub fn clip_answer(&self, request: u32, status: ClipStatus, data: &[u8], last: bool) {
+        let length = data.len().min(CLIP_CHUNK_BYTES);
+        self.write_clip_data(&data[..length]);
+        let flag = if last { CLIP_LAST } else { 0 };
+        self.words[CLIP_RESULT].store(length as u32 | flag, Ordering::Relaxed);
+        self.words[CLIP_REPLY].store(request & !0xf | status as u32, Ordering::Release);
     }
 
     /// Server: the client's latest frame number.

@@ -20,13 +20,14 @@ use nova_abi::{
 use nova_user::{
     display,
     vfs::{Error, Handle, MAX_NAME, READ, TRAVERSE},
-    window::{self, Application},
+    window::{self, Application, ClipboardError},
 };
 
 const BACKGROUND: u32 = 0x10_18_24;
 const TEXT: u32 = 0xe6_ec_f2;
 const PROMPT_COLOR: u32 = 0x64_e8_bc;
 const CURSOR: u32 = PROMPT_COLOR;
+const SELECTION: u32 = 0x35_61_69;
 const PROMPT: &[u8] = b"nova> ";
 const PADDING: usize = 4;
 const CELL_HEIGHT: usize = 9;
@@ -47,7 +48,8 @@ const BUILTINS: [&str; 9] = [
 ];
 /// The most completions Tab gathers or lists.
 const MAX_MATCHES: usize = 32;
-const _: () = assert!(MAX_ROWS * (COLUMNS.div_ceil(4) + 1) + 2 <= MAX_COMMANDS);
+// Each row may also paint one selection rectangle.
+const _: () = assert!(MAX_ROWS * (COLUMNS.div_ceil(4) + 2) + 2 <= MAX_COMMANDS);
 
 #[inline(never)]
 pub fn run() -> u64 {
@@ -69,6 +71,8 @@ pub fn run() -> u64 {
         to_program: Vec::new(),
         history: History::default(),
         closing: false,
+        selection: None,
+        selecting: false,
     })
 }
 
@@ -87,7 +91,15 @@ struct Terminal<'a> {
     history: History,
     /// Ctrl+D ends the program's input once the typed bytes have gone.
     closing: bool,
+    /// Selected output, from the anchor to the end, as transcript rows and
+    /// columns at the current width (docs/adr/gui-clipboard.md).
+    selection: Option<(Cell, Cell)>,
+    /// A press in the output selects while the pointer moves.
+    selecting: bool,
 }
+
+/// A transcript row and column.
+type Cell = (usize, usize);
 
 impl Write for Terminal<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
@@ -517,6 +529,112 @@ impl Terminal<'_> {
         (first, (total - first).min(grid.output_rows))
     }
 
+    /// The transcript cell under a pointer position in the output, clamped
+    /// to the visible rows.
+    fn output_cell(&self, x: usize, y: usize) -> Option<Cell> {
+        let grid = self.grid();
+        let (first, rows) = self.visible_output(&grid);
+        if rows == 0 {
+            return None;
+        }
+        let row = (y.saturating_sub(PADDING) / CELL_HEIGHT).min(rows - 1);
+        let column = widgets::text_column(x, PADDING).min(grid.columns);
+        Some((first + row, column))
+    }
+
+    /// The selection's first and last cells in transcript order.
+    fn ordered_selection(&self) -> Option<(Cell, Cell)> {
+        let (anchor, end) = self.selection?;
+        (anchor != end).then(|| (anchor.min(end), anchor.max(end)))
+    }
+
+    /// Selected columns of transcript row `row` holding `length` cells; a
+    /// selected line end counts as one more column.
+    fn selected_columns(&self, row: usize, length: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.ordered_selection()?;
+        if row < start.0 || row > end.0 {
+            return None;
+        }
+        let from = if row == start.0 { start.1 } else { 0 };
+        let to = if row == end.0 { end.1 } else { length + 1 };
+        let to = to.min(length + 1).min(self.grid().columns);
+        (from < to).then_some((from, to))
+    }
+
+    /// Put the selected output on the clipboard as UTF-8, and drop the
+    /// selection.
+    #[inline(never)]
+    fn copy_selection(&mut self) -> bool {
+        let Some((start, end)) = self.ordered_selection() else {
+            return false;
+        };
+        let columns = self.grid().columns;
+        let mut cells = Vec::new();
+        for (index, row) in self
+            .transcript
+            .rows(columns)
+            .enumerate()
+            .skip(start.0)
+            .take(end.0 - start.0 + 1)
+        {
+            let text = row.text();
+            let from = if index == start.0 { start.1 } else { 0 }.min(text.len());
+            let to = if index == end.0 { end.1 } else { text.len() }.min(text.len());
+            let line_end = index != end.0 || end.1 > text.len();
+            let piece = &text[from..to.max(from)];
+            if cells.try_reserve(piece.len() + 1).is_err() {
+                break;
+            }
+            cells.extend_from_slice(piece);
+            if line_end && !row.continues() {
+                cells.push(b'\n');
+            }
+        }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(cells.len() * 2).is_ok() {
+            bytes.resize(cells.len() * 2, 0);
+            let length = nova_abi::text::encode_all(&cells, &mut bytes);
+            if let Err(error) = window::copy(&bytes[..length]) {
+                self.transcript.write(clipboard_message(error));
+            }
+        }
+        self.selection = None;
+        true
+    }
+
+    /// Type the clipboard's text. At the prompt only its first line goes
+    /// in, so a paste never runs a command by itself; a running program
+    /// gets every line.
+    #[inline(never)]
+    fn paste(&mut self) -> bool {
+        let mut bytes = Vec::new();
+        let result = window::paste(|chunk| {
+            let room = bytes.try_reserve(chunk.len()).is_ok();
+            if room {
+                bytes.extend_from_slice(chunk);
+            }
+            room
+        });
+        if let Err(error) = result {
+            self.transcript.write(clipboard_message(error));
+            return true;
+        }
+        let mut stop = false;
+        nova_abi::text::decode_all(&bytes, |cell| match cell {
+            _ if stop => {}
+            b'\r' => {}
+            b'\n' if self.running.is_some() => self.send_line(),
+            b'\n' => stop = true,
+            b'\t' => {
+                self.input.key(b' ');
+            }
+            cell => {
+                self.input.key(cell);
+            }
+        });
+        true
+    }
+
     fn click_input(&mut self, x: usize, y: usize) -> bool {
         let grid = self.grid();
         let (_, output_rows) = self.visible_output(&grid);
@@ -590,11 +708,23 @@ impl Application for Terminal<'_> {
             let _ = display::cancel(id);
             return false;
         }
+        if let Event::Key(byte) = event
+            && byte != ctrl(b'c')
+            && byte != ctrl(b'v')
+        {
+            self.selection = None;
+        }
         let changed = match event {
             Event::Key(b'\r' | b'\n') => {
                 self.submit();
                 true
             }
+            Event::Key(byte) if byte == ctrl(b'c') && self.ordered_selection().is_some() => {
+                self.copy_selection()
+            }
+            Event::Navigation(NavigationKey::Copy) => return self.copy_selection(),
+            Event::Key(byte) if byte == ctrl(b'v') => self.paste(),
+            Event::Navigation(NavigationKey::Paste) => self.paste(),
             Event::Key(byte) if byte == ctrl(b'c') => self.interrupt(),
             Event::Key(byte) if byte == ctrl(b'd') => self.end_input(),
             Event::Key(byte) if byte == ctrl(b'l') => {
@@ -613,7 +743,31 @@ impl Application for Terminal<'_> {
             Event::Navigation(NavigationKey::PageUp) => return self.scroll(true),
             Event::Navigation(NavigationKey::PageDown) => return self.scroll(false),
             Event::Navigation(key) => self.input.navigate(key),
-            Event::Press { x, y } => return self.click_input(x.into(), y.into()),
+            Event::Press { x, y } => {
+                let (x, y) = (x.into(), y.into());
+                let cleared = self.selection.take().is_some();
+                let grid = self.grid();
+                let (_, output_rows) = self.visible_output(&grid);
+                if y >= PADDING + output_rows * CELL_HEIGHT {
+                    return self.click_input(x, y) | cleared;
+                }
+                self.selection = self.output_cell(x, y).map(|cell| (cell, cell));
+                self.selecting = self.selection.is_some();
+                return cleared;
+            }
+            Event::Move { x, y } if self.selecting => {
+                let Some(cell) = self.output_cell(x.into(), y.into()) else {
+                    return false;
+                };
+                let Some((_, end)) = self.selection.as_mut() else {
+                    return false;
+                };
+                return core::mem::replace(end, cell) != cell;
+            }
+            Event::Release { .. } => {
+                self.selecting = false;
+                return false;
+            }
             Event::Focus(focused) => {
                 return core::mem::replace(&mut self.focused, focused) != focused;
             }
@@ -625,12 +779,14 @@ impl Application for Terminal<'_> {
     fn resize(&mut self, extent: Extent) {
         self.extent = extent;
         self.back = 0;
+        self.selection = None;
     }
 
     fn idle(&mut self) -> bool {
         let changed = self.follow();
         if changed {
             self.back = 0;
+            self.selection = None;
         }
         changed
     }
@@ -647,6 +803,15 @@ impl Application for Terminal<'_> {
             .take(output_rows)
             .enumerate()
         {
+            if let Some((from, to)) = self.selected_columns(first + row, line.text().len()) {
+                canvas.fill_rect(
+                    PADDING + from * CELL_WIDTH,
+                    PADDING + row * CELL_HEIGHT - 1,
+                    (to - from) * CELL_WIDTH,
+                    CELL_HEIGHT,
+                    SELECTION,
+                );
+            }
             let bounds = Rect::new(
                 PADDING,
                 PADDING + row * CELL_HEIGHT,
@@ -688,5 +853,13 @@ impl Application for Terminal<'_> {
                 }
             }
         }
+    }
+}
+
+fn clipboard_message(error: ClipboardError) -> &'static [u8] {
+    match error {
+        ClipboardError::Denied => b"[the clipboard is unavailable]\n",
+        ClipboardError::TooLarge => b"[too much text for the clipboard]\n",
+        ClipboardError::Failed => b"[the clipboard did not answer]\n",
     }
 }

@@ -64,7 +64,7 @@ fn navigation_has_a_separate_register_kind_from_text() {
         assert_eq!(event.encode(), 3 << 56 | u64::from(key as u8));
         assert_eq!(InputEvent::decode(event.encode()), Some(event));
     }
-    for word in [3 << 56, 3 << 56 | 17, 3 << 56 | 0x101] {
+    for word in [3 << 56, 3 << 56 | 26, 3 << 56 | 0x101] {
         assert_eq!(InputEvent::decode(word), None);
     }
 }

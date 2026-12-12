@@ -30,8 +30,9 @@ mod files_window;
 mod terminal;
 
 use alloc::vec::Vec;
-use core::{fmt::Write, sync::atomic::AtomicU32};
+use core::{cell::UnsafeCell, fmt::Write, sync::atomic::AtomicU32};
 use nova_abi::{
+    clipboard::{self, Served},
     desktop::{
         self, App, Content, Desktop, Event, Rect, SurfaceGrab, Target, ThemeStatus, Update,
         Visibility, WINDOWS, WindowAction,
@@ -70,6 +71,50 @@ nova_user::stack_size!(64 * 1024);
 /// 56 KiB of the 64 KiB task heap.
 const BAND_PIXELS: usize = 2048 * 7;
 
+/// The desktop clipboard (docs/adr/gui-clipboard.md).
+struct ClipboardCell(UnsafeCell<clipboard::Store>);
+
+// SAFETY: Only the server task's single thread touches the clipboard, through
+// the one reference `serve_clipboard` takes and drops before returning.
+// Window tasks share this image but never call `serve_clipboard`.
+unsafe impl Sync for ClipboardCell {}
+
+static CLIPBOARD: ClipboardCell = ClipboardCell(UnsafeCell::new(clipboard::Store::new()));
+
+/// Answer the windows' clipboard requests. Only the focused window may copy
+/// or paste; the log records sizes, never the text.
+fn serve_clipboard(clients: &mut Clients, focus: Option<usize>) {
+    // SAFETY: See `ClipboardCell`: this is the only reference, and it does
+    // not outlive this call.
+    let store = unsafe { &mut *CLIPBOARD.0.get() };
+    for (window, client) in clients.iter_mut().enumerate() {
+        let Some(client) = client else {
+            store.forget(window);
+            continue;
+        };
+        let mut seen = client.clip_seen;
+        let served = store.serve(&client.surface(), window, focus == Some(window), &mut seen);
+        client.clip_seen = seen;
+        match served {
+            Some(Served::Copied(bytes)) => {
+                let _ = writeln!(
+                    Console,
+                    "Desktop: window {} copied {bytes} bytes",
+                    window + 1
+                );
+            }
+            Some(Served::Pasted(bytes)) => {
+                let _ = writeln!(
+                    Console,
+                    "Desktop: window {} pasted {bytes} bytes",
+                    window + 1
+                );
+            }
+            Some(Served::Chunk) | None => {}
+        }
+    }
+}
+
 /// The server's copies of the last frame each client presented.
 static FRAMES: [[AtomicU32; surface::PAYLOAD_WORDS]; WINDOWS] =
     [const { [const { AtomicU32::new(0) }; surface::PAYLOAD_WORDS] }; WINDOWS];
@@ -104,6 +149,8 @@ struct Client {
     hover: Option<ClientEvent>,
     /// Moves queued during the current grab.
     moves: u32,
+    /// The last clipboard request word taken from the mailbox.
+    clip_seen: u32,
 }
 
 type Clients = [Option<Client>; WINDOWS];
@@ -485,6 +532,9 @@ fn run_server(session: &mut Session) -> u64 {
                         client.flush_hover();
                     }
                 }
+                if let Some(clients) = clients.as_mut() {
+                    serve_clipboard(clients, model.focus());
+                }
                 let presented = clients.as_mut().map_or([None; WINDOWS], |clients| {
                     collect_frames(model, clients, scale, &mut damage, hold_first_ack)
                 });
@@ -764,6 +814,7 @@ fn start_client(
         pending: None,
         hover: None,
         moves: 0,
+        clip_seen: 0,
     };
     if display::grant_buffer(id, address).is_err() {
         if matches!(app, App::Installed(_))

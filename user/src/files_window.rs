@@ -15,7 +15,7 @@ use nova_abi::{
 };
 use nova_user::{
     vfs::{self, Error, Handle, MAX_NAME, MAX_WRITE, READ, TRAVERSE, WRITE},
-    window::{self, Application},
+    window::{self, Application, ClipboardError},
 };
 
 const BACKGROUND: u32 = 0x10_18_24;
@@ -49,7 +49,8 @@ const FILE_BYTES: usize = 2 * EDITOR_BYTES;
 /// Rows and columns the editor paints, within the surface's command budget.
 const EDITOR_ROWS: usize = 32;
 const EDITOR_COLUMNS: usize = 120;
-const _: () = assert!(EDITOR_ROWS * EDITOR_COLUMNS.div_ceil(4) + 80 < MAX_COMMANDS);
+// Each row may also paint one selection rectangle.
+const _: () = assert!(EDITOR_ROWS * (EDITOR_COLUMNS.div_ceil(4) + 1) + 80 < MAX_COMMANDS);
 /// Suffix of the sibling file a save writes before replacing the original.
 const SAVE_SUFFIX: &str = ".saving";
 
@@ -98,6 +99,7 @@ fn new_files<'a>(preview: &'a mut [u8], text: &'a mut [u8]) -> Option<Vec<Files<
         editor: TextEditor::new(text),
         discard_armed: false,
         delete_armed: None,
+        dragging: false,
         extent: RASTER_EXTENT,
         pointer: Pointer::default(),
         focused: false,
@@ -367,6 +369,8 @@ struct Files<'a> {
     extent: Extent,
     pointer: Pointer<Click>,
     focused: bool,
+    /// A press in the editor text selects while the pointer moves.
+    dragging: bool,
 }
 
 impl Files<'_> {
@@ -819,6 +823,92 @@ impl Files<'_> {
         }
     }
 
+    /// Ctrl+C, or Ctrl+X with `cut`: put the selection on the clipboard as
+    /// UTF-8.
+    #[inline(never)]
+    fn copy_selection(&mut self, cut: bool) -> bool {
+        let cells = self.editor.selected();
+        if cells.is_empty() {
+            self.status = b"Nothing is selected";
+            return true;
+        }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(cells.len() * 2).is_err() {
+            self.status = b"Out of memory";
+            return true;
+        }
+        bytes.resize(cells.len() * 2, 0);
+        let length = nova_abi::text::encode_all(cells, &mut bytes);
+        self.status = match window::copy(&bytes[..length]) {
+            Ok(()) if cut => {
+                self.editor.delete_selection();
+                self.after_edit();
+                b"Cut to the clipboard"
+            }
+            Ok(()) => b"Copied to the clipboard",
+            Err(error) => clipboard_message(error),
+        };
+        true
+    }
+
+    /// Ctrl+V: insert the clipboard's text in place of the selection.
+    #[inline(never)]
+    fn paste_text(&mut self) -> bool {
+        let Some(bytes) = self.clipboard() else {
+            return true;
+        };
+        let report = self.editor.paste(&bytes);
+        self.after_edit();
+        if report.truncated {
+            self.status = b"The editor is full (8 KiB limit)";
+        }
+        true
+    }
+
+    /// Paste the clipboard's first line into a name, as printable ASCII.
+    fn paste_name(&mut self) -> bool {
+        let Some(bytes) = self.clipboard() else {
+            return true;
+        };
+        self.status = b"";
+        for &byte in bytes
+            .iter()
+            .take_while(|&&byte| byte != b'\n' && byte != b'\r')
+        {
+            if (b' '..=b'~').contains(&byte) {
+                if self.draft.text().len() >= MAX_NAME {
+                    self.status = b"Name is too long";
+                    break;
+                }
+                self.draft.key(byte);
+            }
+        }
+        true
+    }
+
+    /// The clipboard's text, or `None` with a status message.
+    fn clipboard(&mut self) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let result = window::paste(|chunk| {
+            let room = bytes.try_reserve(chunk.len()).is_ok();
+            if room {
+                bytes.extend_from_slice(chunk);
+            }
+            room
+        });
+        match result {
+            Ok(()) if bytes.is_empty() => {
+                self.status = b"The clipboard is empty";
+                None
+            }
+            Ok(()) => Some(bytes),
+            Err(error) => {
+                self.status = clipboard_message(error);
+                None
+            }
+        }
+    }
+
     fn after_edit(&mut self) {
         self.discard_armed = false;
         self.status = b"";
@@ -829,6 +919,17 @@ impl Files<'_> {
         self.paint_button(canvas, layout.close_text, b"CLOSE", Click::CloseText, true);
         let area = layout.list;
         canvas.fill_rect(area.x, area.y, area.width, area.height, PANEL);
+        for index in 0..layout.rows().min(EDITOR_ROWS) {
+            if let Some((from, to)) = self.editor.selection_in_view(index) {
+                canvas.fill_rect(
+                    area.x + 1 + from * CELL_WIDTH,
+                    area.y + index * ROW_HEIGHT,
+                    (to - from) * CELL_WIDTH,
+                    ROW_HEIGHT,
+                    SELECTED,
+                );
+            }
+        }
         for (index, row) in self.editor.visible_rows().enumerate() {
             canvas.text(area.x + 1, area.y + index * ROW_HEIGHT + 2, TEXT, row);
         }
@@ -859,11 +960,14 @@ impl Files<'_> {
         }
         let (line, column) = self.editor.caret();
         let mut cursor = Cursor(buffer, 0);
+        let _ = write!(cursor, "Ln {}, Col {}", line + 1, column + 1);
+        let selected = self.editor.selected().len();
+        if selected != 0 {
+            let _ = write!(cursor, "  {selected} selected");
+        }
         let _ = write!(
             cursor,
-            "Ln {}, Col {}{}",
-            line + 1,
-            column + 1,
+            "{}",
             if self.editor.is_modified() {
                 "  Modified"
             } else {
@@ -939,9 +1043,42 @@ impl Application for Files<'_> {
                 self.pointer = pointer;
                 if let Some((row, column)) = layout.cell_at(x.into(), y.into()) {
                     self.editor.place(row, column);
+                    self.dragging = true;
                     return true;
                 }
                 return update.changed;
+            }
+            Event::Move { x, y } if self.dragging && self.view == View::Text => {
+                let (row, column) = layout_cell_near(&Layout::new(self.extent), x.into(), y.into());
+                return self.editor.select_to(row, column);
+            }
+            Event::Key(byte) if self.view == View::Text && byte == ctrl(b'a') => {
+                return self.editor.select_all();
+            }
+            Event::Key(byte) if self.view == View::Text && byte == ctrl(b'c') => {
+                return self.copy_selection(false);
+            }
+            Event::Key(byte) if self.view == View::Text && byte == ctrl(b'x') => {
+                return self.copy_selection(true);
+            }
+            Event::Key(byte) if self.view == View::Text && byte == ctrl(b'v') => {
+                return self.paste_text();
+            }
+            Event::Key(byte) if self.view == View::Text && byte == ctrl(b's') => self.save_text(),
+            Event::Navigation(NavigationKey::Copy) if self.view == View::Text => {
+                return self.copy_selection(false);
+            }
+            Event::Navigation(NavigationKey::Cut) if self.view == View::Text => {
+                return self.copy_selection(true);
+            }
+            Event::Navigation(NavigationKey::Paste) if self.view == View::Text => {
+                return self.paste_text();
+            }
+            Event::Key(byte) if matches!(self.view, View::Edit(_)) && byte == ctrl(b'v') => {
+                return self.paste_name();
+            }
+            Event::Navigation(NavigationKey::Paste) if matches!(self.view, View::Edit(_)) => {
+                return self.paste_name();
             }
             Event::Key(ESCAPE) => match self.view {
                 View::Directory => return false,
@@ -964,6 +1101,9 @@ impl Application for Files<'_> {
             | Event::Move { .. }
             | Event::Press { .. }
             | Event::Release { .. } => {
+                if matches!(event, Event::Release { .. }) {
+                    self.dragging = false;
+                }
                 let mut pointer = self.pointer;
                 let update = pointer.event(event, |x, y| self.hit(x, y));
                 self.pointer = pointer;
@@ -1096,6 +1236,27 @@ impl Application for Files<'_> {
 
 /// Whether Files may change entries at `path`: below `/data`, outside the
 /// package store.
+const fn ctrl(letter: u8) -> u8 {
+    letter & 0x1f
+}
+
+/// The editor cell nearest a pointer position, for a drag that leaves the
+/// text area.
+fn layout_cell_near(layout: &Layout, x: usize, y: usize) -> (usize, usize) {
+    let area = layout.list;
+    let row = (y.saturating_sub(area.y) / ROW_HEIGHT).min(layout.rows().saturating_sub(1));
+    let column = (x.saturating_sub(area.x) + CELL_WIDTH / 2) / CELL_WIDTH;
+    (row, column)
+}
+
+fn clipboard_message(error: ClipboardError) -> &'static [u8] {
+    match error {
+        ClipboardError::Denied => b"The clipboard is unavailable",
+        ClipboardError::TooLarge => b"Too much text for the clipboard (16 KiB)",
+        ClipboardError::Failed => b"The clipboard did not answer",
+    }
+}
+
 fn writable(path: &AbsolutePath) -> bool {
     Path::parse(path.text())
         .ok()

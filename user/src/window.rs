@@ -12,11 +12,11 @@ use crate::{display, heap::HeapAllocator};
 use core::{
     alloc::{GlobalAlloc, Layout as Allocation},
     cell::OnceCell,
-    sync::atomic::AtomicU32,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 use nova_abi::{
-    buffers,
-    surface::{self, Layout, Surface},
+    buffers, clipboard,
+    surface::{self, CLIP_CHUNK_BYTES, ClipReply, ClipStatus, Layout, Surface},
     user::TASK_NOT_FOUND,
 };
 
@@ -83,6 +83,7 @@ pub fn open() -> Result<(Surface<'static>, Layout), OpenError> {
     // SAFETY: The grant maps the surface read-write until this task exits;
     // the server retires this task before destroying the surface.
     let surface = unsafe { surface_at(address) };
+    MAILBOX.store(address, Ordering::Relaxed);
     surface
         .initial_layout()
         .map(|layout| (surface, layout))
@@ -202,4 +203,96 @@ fn present(surface: &Surface<'_>, application: &impl Application, layout: Layout
     let mut canvas = surface.canvas(layout);
     application.paint(&mut canvas);
     surface.present(canvas);
+}
+
+/// The address of this task's surface, for the clipboard; zero until
+/// [`open`] maps it.
+static MAILBOX: AtomicU64 = AtomicU64::new(0);
+/// The last clipboard request's sequence number.
+static CLIP_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+/// Yields to wait for the server's clipboard reply before giving up.
+const CLIP_WAIT_YIELDS: usize = 100_000;
+
+/// Why a clipboard operation failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardError {
+    /// The window is not focused, or has no surface.
+    Denied,
+    /// The text is larger than the clipboard.
+    TooLarge,
+    /// The server did not answer, or the receiver refused a chunk.
+    Failed,
+}
+
+fn mailbox() -> Result<Surface<'static>, ClipboardError> {
+    match MAILBOX.load(Ordering::Relaxed) {
+        0 => Err(ClipboardError::Denied),
+        // SAFETY: `open` stored the address of the surface mapping, which
+        // lives until this task exits.
+        address => Ok(unsafe { surface_at(address) }),
+    }
+}
+
+/// Send one request and wait for its reply.
+fn exchange(surface: &Surface<'_>, send: impl Fn(u32)) -> Result<ClipReply, ClipboardError> {
+    let sequence = CLIP_SEQUENCE.load(Ordering::Relaxed) % 0x0fff_ffff + 1;
+    CLIP_SEQUENCE.store(sequence, Ordering::Relaxed);
+    send(sequence);
+    for _ in 0..CLIP_WAIT_YIELDS {
+        if let Some(reply) = surface.clip_reply(sequence) {
+            return match reply.status {
+                ClipStatus::Done => Ok(reply),
+                ClipStatus::Denied => Err(ClipboardError::Denied),
+                ClipStatus::Full => Err(ClipboardError::TooLarge),
+                ClipStatus::Invalid => Err(ClipboardError::Failed),
+            };
+        }
+        display::yield_now();
+    }
+    Err(ClipboardError::Failed)
+}
+
+/// Replace the desktop clipboard with UTF-8 `text`. Only the focused
+/// window may copy (docs/adr/gui-clipboard.md).
+pub fn copy(text: &[u8]) -> Result<(), ClipboardError> {
+    if text.len() > clipboard::CAPACITY {
+        return Err(ClipboardError::TooLarge);
+    }
+    let surface = mailbox()?;
+    let mut offset = 0;
+    loop {
+        let chunk = &text[offset..(offset + CLIP_CHUNK_BYTES).min(text.len())];
+        let last = offset + chunk.len() == text.len();
+        exchange(&surface, |sequence| {
+            surface.clip_put(sequence, chunk, offset == 0, last);
+        })?;
+        if last {
+            return Ok(());
+        }
+        offset += chunk.len();
+    }
+}
+
+/// Read the desktop clipboard's UTF-8 text and give it to `take` in chunks,
+/// which may split a character. `take` returns false to stop. Only the
+/// focused window may paste.
+pub fn paste(mut take: impl FnMut(&[u8]) -> bool) -> Result<(), ClipboardError> {
+    let surface = mailbox()?;
+    let mut offset = 0;
+    let mut chunk = [0; CLIP_CHUNK_BYTES];
+    loop {
+        let reply = exchange(&surface, |sequence| surface.clip_get(sequence, offset))?;
+        let chunk = &mut chunk[..reply.length];
+        surface.clip_data(chunk);
+        if !take(chunk) {
+            return Err(ClipboardError::Failed);
+        }
+        if reply.last {
+            return Ok(());
+        }
+        if reply.length == 0 {
+            return Err(ClipboardError::Failed);
+        }
+        offset += reply.length;
+    }
 }

@@ -160,3 +160,22 @@ fn the_transcript_decodes_utf8_and_keeps_typed_cells() {
     assert!(input.key(typed[0]));
     assert_eq!(input.text(), &typed[..1]);
 }
+
+#[test]
+fn transcript_rows_tell_a_wrapped_line_from_an_ended_one() {
+    let mut bytes = [0; 64];
+    let mut transcript = nova_abi::terminal::Transcript::new(&mut bytes);
+    transcript.write(b"abcdefg\nhi\n");
+    let rows: Vec<_> = transcript
+        .rows(4)
+        .map(|row| (row.text().to_vec(), row.continues()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (b"abcd".to_vec(), true),
+            (b"efg".to_vec(), false),
+            (b"hi".to_vec(), false),
+        ]
+    );
+}

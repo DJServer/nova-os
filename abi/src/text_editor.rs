@@ -1,7 +1,8 @@
 //! A multi-line plain-text editor over a caller-owned buffer, used by the
 //! Desktop Files editor. Text is printable ASCII and line feeds. The model
 //! keeps the caret visible in a viewport of rows and columns by scrolling
-//! vertically and horizontally; it does not wrap lines.
+//! vertically and horizontally; it does not wrap lines. A selection runs
+//! from an anchor to the caret; typing replaces it (docs/adr/gui-clipboard.md).
 
 use crate::keyboard::NavigationKey;
 
@@ -27,6 +28,8 @@ pub struct TextEditor<'a> {
     length: usize,
     /// Byte offset of the insertion point.
     caret: usize,
+    /// The other end of the selection, when one is being made.
+    anchor: Option<usize>,
     /// Column that vertical moves try to keep.
     goal: Option<usize>,
     /// First visible line and column.
@@ -43,6 +46,7 @@ impl<'a> TextEditor<'a> {
             buffer,
             length: 0,
             caret: 0,
+            anchor: None,
             goal: None,
             top: 0,
             left: 0,
@@ -60,52 +64,118 @@ impl<'a> TextEditor<'a> {
         let mut report = LoadReport::default();
         let buffer = &mut *self.buffer;
         let mut length = 0;
-        let mut previous = 0;
-        let mut marks = 0;
-        crate::text::decode_all(bytes, |cell| {
-            // The LF of a CR LF pair was already written for the CR.
-            if core::mem::replace(&mut previous, cell) == RETURN && cell == NEWLINE {
-                return;
+        normalize(bytes, &mut report, |piece| {
+            if length + piece.len() > buffer.len() {
+                return false;
             }
-            let single = [cell];
-            let normalized: &[u8] = match cell {
-                NEWLINE => b"\n",
-                RETURN => {
-                    report.converted = true;
-                    b"\n"
-                }
-                TAB => {
-                    report.converted = true;
-                    &b"    "[..TAB_WIDTH]
-                }
-                b'?' => {
-                    marks += 1;
-                    b"?"
-                }
-                cell if crate::text::is_printable(cell) => &single,
-                _ => {
-                    report.converted = true;
-                    b"?"
-                }
-            };
-            if report.truncated || length + normalized.len() > buffer.len() {
-                report.truncated = true;
-                return;
-            }
-            buffer[length..length + normalized.len()].copy_from_slice(normalized);
-            length += normalized.len();
+            buffer[length..length + piece.len()].copy_from_slice(piece);
+            length += piece.len();
+            true
         });
-        // A `?` the file did not hold stands for a character without a cell.
-        if marks > bytes.iter().filter(|&&byte| byte == b'?').count() {
-            report.converted = true;
-        }
         self.length = length;
         self.caret = 0;
+        self.anchor = None;
         self.goal = None;
         self.top = 0;
         self.left = 0;
         self.modified = false;
         report
+    }
+
+    /// Paste UTF-8 `bytes` at the caret in place of the selection,
+    /// normalized as `load` does. Text beyond the capacity is dropped.
+    pub fn paste(&mut self, bytes: &[u8]) -> LoadReport {
+        self.delete_selection();
+        let mut report = LoadReport::default();
+        let room = self.buffer.len() - self.length;
+        let mut count = 0;
+        normalize(bytes, &mut report, |piece| {
+            if count + piece.len() > room {
+                return false;
+            }
+            count += piece.len();
+            true
+        });
+        if count != 0 {
+            let at = self.caret;
+            self.buffer.copy_within(at..self.length, at + count);
+            let mut written = at;
+            let buffer = &mut *self.buffer;
+            normalize(bytes, &mut LoadReport::default(), |piece| {
+                if written + piece.len() > at + count {
+                    return false;
+                }
+                buffer[written..written + piece.len()].copy_from_slice(piece);
+                written += piece.len();
+                true
+            });
+            self.length += count;
+            self.caret += count;
+            self.modified = true;
+        }
+        self.goal = None;
+        self.reveal();
+        report
+    }
+
+    /// The selection's start and end offsets, when it holds something.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        (anchor != self.caret).then(|| (anchor.min(self.caret), anchor.max(self.caret)))
+    }
+
+    /// The selected cells and line feeds.
+    pub fn selected(&self) -> &[u8] {
+        self.selection()
+            .map_or(&[], |(start, end)| &self.buffer[start..end])
+    }
+
+    /// Select the whole text.
+    pub fn select_all(&mut self) -> bool {
+        let before = self.selection();
+        self.anchor = Some(0);
+        self.caret = self.length;
+        self.goal = None;
+        self.reveal();
+        self.selection() != before
+    }
+
+    /// Remove the selected text. Return whether there was any.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        self.buffer.copy_within(end..self.length, start);
+        self.length -= end - start;
+        self.caret = start;
+        self.anchor = None;
+        self.goal = None;
+        self.modified = true;
+        self.reveal();
+        true
+    }
+
+    /// The selected columns of a viewport row, from its first visible
+    /// column, end exclusive. A selected line break counts as one column
+    /// after the line's text.
+    pub fn selection_in_view(&self, row: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.selection()?;
+        let line = self.top + row;
+        if line >= self.lines() {
+            return None;
+        }
+        let first = self.offset(line, 0);
+        let last = self.line_end(first);
+        let with_break = if last < self.length { last + 1 } else { last };
+        let from = start.max(first);
+        let to = end.min(with_break);
+        if from >= to {
+            return None;
+        }
+        let from = (from - first).saturating_sub(self.left);
+        let to = (to - first).saturating_sub(self.left).min(self.columns);
+        (from < to).then_some((from, to))
     }
 
     /// The text as character cells and line feeds; see `crate::text` for
@@ -175,9 +245,11 @@ impl<'a> TextEditor<'a> {
     /// Apply a typed byte. Return whether the text or caret changed.
     pub fn key(&mut self, byte: u8) -> bool {
         match byte {
-            byte if crate::text::is_printable(byte) => self.insert(&[byte]),
-            NEWLINE | RETURN => self.insert(b"\n"),
+            BACKSPACE | DELETE if self.delete_selection() => true,
+            byte if crate::text::is_printable(byte) => self.replace_selection(&[byte]),
+            NEWLINE | RETURN => self.replace_selection(b"\n"),
             TAB => {
+                self.delete_selection();
                 let column = self.caret().1;
                 let spaces = TAB_WIDTH - column % TAB_WIDTH;
                 self.insert(&b"    "[..spaces])
@@ -191,8 +263,40 @@ impl<'a> TextEditor<'a> {
         }
     }
 
-    /// Move the caret, or delete the byte after it.
+    /// Move the caret, or delete the byte after it. A selecting key moves
+    /// the caret and keeps the selection's anchor; a plain move ends the
+    /// selection, and Left or Right then goes to its start or end.
     pub fn navigation_key(&mut self, key: NavigationKey) -> bool {
+        use NavigationKey::*;
+        if key.selects() {
+            let anchor = *self.anchor.get_or_insert(self.caret);
+            let moved = self.navigation_key_keeping(key.plain());
+            self.anchor = Some(anchor);
+            return moved;
+        }
+        if let Some((start, end)) = self.selection() {
+            match key {
+                Left | Right => {
+                    self.caret = if key == Left { start } else { end };
+                    self.anchor = None;
+                    self.goal = None;
+                    self.reveal();
+                    return true;
+                }
+                Delete => return self.delete_selection(),
+                Up | Down | Home | End => {
+                    self.anchor = None;
+                    self.navigation_key_keeping(key);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.anchor = None;
+        self.navigation_key_keeping(key)
+    }
+
+    fn navigation_key_keeping(&mut self, key: NavigationKey) -> bool {
         use NavigationKey::*;
         let before = self.caret;
         match key {
@@ -225,6 +329,7 @@ impl<'a> TextEditor<'a> {
 
     /// Move a viewport's height up or down.
     pub fn page(&mut self, down: bool) -> bool {
+        self.anchor = None;
         let rows = self.rows.saturating_sub(1).max(1);
         let before = self.top;
         if down {
@@ -239,6 +344,20 @@ impl<'a> TextEditor<'a> {
     /// Place the caret at a viewport row and column, capped at the line end
     /// and the last line.
     pub fn place(&mut self, row: usize, column: usize) -> bool {
+        self.anchor = None;
+        self.place_keeping(row, column)
+    }
+
+    /// Move the caret to a viewport cell as `place` does, selecting from
+    /// where it was: a pointer drag.
+    pub fn select_to(&mut self, row: usize, column: usize) -> bool {
+        let anchor = *self.anchor.get_or_insert(self.caret);
+        let moved = self.place_keeping(row, column);
+        self.anchor = Some(anchor);
+        moved
+    }
+
+    fn place_keeping(&mut self, row: usize, column: usize) -> bool {
         let line = (self.top + row).min(self.lines() - 1);
         let before = self.caret;
         self.caret = self.offset(line, self.left + column);
@@ -269,6 +388,11 @@ impl<'a> TextEditor<'a> {
         }
         self.reveal();
         self.caret != before
+    }
+
+    fn replace_selection(&mut self, bytes: &[u8]) -> bool {
+        let removed = self.delete_selection();
+        self.insert(bytes) || removed
     }
 
     fn insert(&mut self, bytes: &[u8]) -> bool {
@@ -336,5 +460,51 @@ impl<'a> TextEditor<'a> {
         } else if column >= self.left + self.columns {
             self.left = column + 1 - self.columns;
         }
+    }
+}
+
+/// Decode UTF-8 `bytes` to character cells and line feeds and give them to
+/// `emit` in pieces: CR LF and lone CR become LF, a tab becomes spaces and
+/// any other character without a cell becomes `?`. `emit` returns false when
+/// it is full, which marks the report truncated and stops.
+fn normalize(bytes: &[u8], report: &mut LoadReport, mut emit: impl FnMut(&[u8]) -> bool) {
+    let mut previous = 0;
+    let mut marks = 0;
+    crate::text::decode_all(bytes, |cell| {
+        if report.truncated {
+            return;
+        }
+        // The LF of a CR LF pair was already written for the CR.
+        if core::mem::replace(&mut previous, cell) == RETURN && cell == NEWLINE {
+            return;
+        }
+        let single = [cell];
+        let normalized: &[u8] = match cell {
+            NEWLINE => b"\n",
+            RETURN => {
+                report.converted = true;
+                b"\n"
+            }
+            TAB => {
+                report.converted = true;
+                &b"    "[..TAB_WIDTH]
+            }
+            b'?' => {
+                marks += 1;
+                b"?"
+            }
+            cell if crate::text::is_printable(cell) => &single,
+            _ => {
+                report.converted = true;
+                b"?"
+            }
+        };
+        if !emit(normalized) {
+            report.truncated = true;
+        }
+    });
+    // A `?` the text did not hold stands for a character without a cell.
+    if marks > bytes.iter().filter(|&&byte| byte == b'?').count() {
+        report.converted = true;
     }
 }

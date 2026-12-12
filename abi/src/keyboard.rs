@@ -30,6 +30,20 @@ pub enum NavigationKey {
     LayoutLatin = 15,
     /// Alt+Shift switched the keyboard to the Russian layout.
     LayoutCyrillic = 16,
+    /// Shift with a caret move extends the selection
+    /// (docs/adr/gui-clipboard.md).
+    SelectLeft = 17,
+    SelectRight = 18,
+    SelectUp = 19,
+    SelectDown = 20,
+    SelectHome = 21,
+    SelectEnd = 22,
+    /// Ctrl+Shift+C or Ctrl+Insert.
+    Copy = 23,
+    /// Ctrl+Shift+V or Shift+Insert.
+    Paste = 24,
+    /// Ctrl+Shift+X or Shift+Delete.
+    Cut = 25,
 }
 
 impl NavigationKey {
@@ -51,8 +65,36 @@ impl NavigationKey {
             14 => Some(Self::PageDown),
             15 => Some(Self::LayoutLatin),
             16 => Some(Self::LayoutCyrillic),
+            17 => Some(Self::SelectLeft),
+            18 => Some(Self::SelectRight),
+            19 => Some(Self::SelectUp),
+            20 => Some(Self::SelectDown),
+            21 => Some(Self::SelectHome),
+            22 => Some(Self::SelectEnd),
+            23 => Some(Self::Copy),
+            24 => Some(Self::Paste),
+            25 => Some(Self::Cut),
             _ => None,
         }
+    }
+
+    /// The caret move of a selecting key, and any other key unchanged, for
+    /// places that have no selection.
+    pub const fn plain(self) -> Self {
+        match self {
+            Self::SelectLeft => Self::Left,
+            Self::SelectRight => Self::Right,
+            Self::SelectUp => Self::Up,
+            Self::SelectDown => Self::Down,
+            Self::SelectHome => Self::Home,
+            Self::SelectEnd => Self::End,
+            key => key,
+        }
+    }
+
+    /// Whether the key extends a selection.
+    pub const fn selects(self) -> bool {
+        self.plain() as u8 != self as u8
     }
 
     /// Desktop commands have no encoding in the client surface protocol.
@@ -122,15 +164,11 @@ impl Keyboard {
                     self.right_ctrl = scan == 0x1d;
                     None
                 }
-                0x47 => Some(Key::Navigation(NavigationKey::Home)),
-                0x48 => Some(Key::Navigation(NavigationKey::Up)),
                 0x49 => Some(Key::PageUp),
-                0x4b => Some(Key::Navigation(NavigationKey::Left)),
-                0x4d => Some(Key::Navigation(NavigationKey::Right)),
-                0x4f => Some(Key::Navigation(NavigationKey::End)),
-                0x50 => Some(Key::Navigation(NavigationKey::Down)),
                 0x51 => Some(Key::PageDown),
-                0x53 => Some(Key::Navigation(NavigationKey::Delete)),
+                0x47 | 0x48 | 0x4b | 0x4d | 0x4f | 0x50 | 0x52 | 0x53 => {
+                    self.edit_key(scan).map(Key::Navigation)
+                }
                 _ => None,
             };
         }
@@ -197,8 +235,18 @@ impl Keyboard {
                 let shifted = self.left_shift || self.right_shift;
                 let (plain, upper) = keys(code)?;
                 // Ctrl with a letter gives its control byte, 1 to 26, in
-                // either layout.
+                // either layout. Ctrl+Shift with C, V or X is a clipboard
+                // key, which a terminal tells from Ctrl+C.
                 if self.left_ctrl || self.right_ctrl {
+                    let clipboard = match plain {
+                        b'c' => Some(NavigationKey::Copy),
+                        b'v' => Some(NavigationKey::Paste),
+                        b'x' => Some(NavigationKey::Cut),
+                        _ => None,
+                    };
+                    if shifted && let Some(key) = clipboard {
+                        return Some(Key::Navigation(key));
+                    }
                     return plain
                         .is_ascii_lowercase()
                         .then_some(Key::Byte(plain & 0x1f));
@@ -228,6 +276,33 @@ impl Keyboard {
 }
 
 impl Keyboard {
+    /// An extended editing key: a caret move, which Shift makes a selecting
+    /// move, Delete, or a clipboard key with Insert or Delete.
+    fn edit_key(&self, scan: u8) -> Option<NavigationKey> {
+        use NavigationKey::*;
+        let shifted = self.left_shift || self.right_shift;
+        let ctrl = self.left_ctrl || self.right_ctrl;
+        Some(match (scan, shifted) {
+            (0x47, false) => Home,
+            (0x47, true) => SelectHome,
+            (0x48, false) => Up,
+            (0x48, true) => SelectUp,
+            (0x4b, false) => Left,
+            (0x4b, true) => SelectLeft,
+            (0x4d, false) => Right,
+            (0x4d, true) => SelectRight,
+            (0x4f, false) => End,
+            (0x4f, true) => SelectEnd,
+            (0x50, false) => Down,
+            (0x50, true) => SelectDown,
+            (0x52, true) => Paste,
+            (0x52, false) if ctrl => Copy,
+            (0x53, true) => Cut,
+            (0x53, false) => Delete,
+            _ => return None,
+        })
+    }
+
     /// Track Alt+Shift: pressing the second of them starts a chord, and
     /// releasing either ends it and switches the layout, unless another key
     /// came between.

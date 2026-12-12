@@ -62,10 +62,12 @@ impl Input {
         true
     }
 
+    /// Move the caret, or delete after it. A selecting key moves the caret
+    /// as the plain key does: a line has no selection.
     pub fn navigate(&mut self, key: NavigationKey) -> bool {
         use NavigationKey::*;
 
-        let next = match key {
+        let next = match key.plain() {
             Left => self.caret.saturating_sub(1),
             Right => (self.caret + 1).min(self.length),
             Home => 0,
@@ -345,6 +347,7 @@ impl<'a> Transcript<'a> {
             let mut row = Row {
                 bytes: [b' '; COLUMNS],
                 length: 0,
+                continues: false,
             };
             while let Some(byte) = self.byte(index) {
                 if byte == b'\n' {
@@ -352,6 +355,7 @@ impl<'a> Transcript<'a> {
                     break;
                 }
                 if row.length == columns {
+                    row.continues = true;
                     break;
                 }
                 row.bytes[row.length] = byte;
@@ -366,10 +370,17 @@ impl<'a> Transcript<'a> {
 pub struct Row {
     bytes: [u8; COLUMNS],
     length: usize,
+    /// The line goes on in the next row: it was wrapped, not ended.
+    continues: bool,
 }
 
 impl Row {
     pub fn text(&self) -> &[u8] {
         &self.bytes[..self.length]
+    }
+
+    /// Whether the next row continues this row's line.
+    pub fn continues(&self) -> bool {
+        self.continues
     }
 }
