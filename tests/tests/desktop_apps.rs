@@ -42,12 +42,14 @@ fn click(desktop: &mut Desktop, bounds: Rect) -> Option<Event> {
         dx,
         dy,
         buttons: LEFT,
+        wheel: 0,
     });
     desktop
         .pointer(Packet {
             dx: 0,
             dy: 0,
             buttons: 0,
+            wheel: 0,
         })
         .event
 }
@@ -239,6 +241,7 @@ fn pointer_motion_cancels_keyboard_selection_without_activating_a_row() {
         dx: 1,
         dy: 0,
         buttons: 0,
+        wheel: 0,
     });
     assert_eq!(update.damage.intersect(row), row);
     assert_eq!(desktop.launcher_key(enter).event, None);

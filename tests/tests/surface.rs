@@ -582,6 +582,59 @@ fn hover_and_leave_round_trip_with_bounded_payloads() {
 }
 
 #[test]
+fn wheel_events_round_trip_with_clamped_signed_notches() {
+    for delta in [-8, -1, 1, 7] {
+        let wheel = Event::Wheel {
+            x: 60,
+            y: 30,
+            delta,
+        };
+        assert_eq!(Event::decode(wheel.encode()), Some(wheel));
+    }
+    assert_eq!(
+        Event::Wheel {
+            x: 1,
+            y: 2,
+            delta: 1
+        }
+        .encode(),
+        0xa100_1002
+    );
+    assert_eq!(
+        Event::decode(
+            Event::Wheel {
+                x: 1,
+                y: 2,
+                delta: 100
+            }
+            .encode()
+        ),
+        Some(Event::Wheel {
+            x: 1,
+            y: 2,
+            delta: 7
+        })
+    );
+    assert_eq!(
+        Event::decode(
+            Event::Wheel {
+                x: 1,
+                y: 2,
+                delta: -100
+            }
+            .encode()
+        ),
+        Some(Event::Wheel {
+            x: 1,
+            y: 2,
+            delta: -8
+        })
+    );
+    // No notches is not an event.
+    assert_eq!(Event::decode(0xa000_1002), None);
+}
+
+#[test]
 fn hover_follows_visible_surfaces_without_raising_the_window() {
     use nova_abi::pointer::{LEFT, Packet};
 
@@ -592,6 +645,7 @@ fn hover_follows_visible_surfaces_without_raising_the_window() {
             dx: x as i16 - old_x as i16,
             dy: y as i16 - old_y as i16,
             buttons,
+            wheel: 0,
         });
         desktop.hovered_surface(1, |_| Some(RASTER_EXTENT))
     };

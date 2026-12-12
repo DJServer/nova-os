@@ -30,14 +30,20 @@ pub enum InputEvent {
 
 impl InputEvent {
     /// Pack the event into one register: the kind in the top byte, then a
-    /// key byte, a navigation code, or the X and Y movement as 16-bit two's complement and the
-    /// buttons above them.
+    /// key byte, a navigation code, or the X and Y movement as 16-bit two's
+    /// complement with the buttons and the wheel movement above them.
     pub fn encode(self) -> u64 {
         match self {
             Self::Key(byte) => KEY << KIND_SHIFT | u64::from(byte),
             Self::Navigation(key) => NAVIGATION << KIND_SHIFT | u64::from(key as u8),
-            Self::Pointer(Packet { dx, dy, buttons }) => {
+            Self::Pointer(Packet {
+                dx,
+                dy,
+                buttons,
+                wheel,
+            }) => {
                 POINTER << KIND_SHIFT
+                    | u64::from(wheel as u8) << 40
                     | u64::from(buttons) << 32
                     | u64::from(dy as u16) << 16
                     | u64::from(dx as u16)
@@ -52,10 +58,11 @@ impl InputEvent {
             NAVIGATION if word >> 8 == NAVIGATION << (KIND_SHIFT - 8) => {
                 NavigationKey::decode(word as u8).map(Self::Navigation)
             }
-            POINTER if word >> 40 == POINTER << (KIND_SHIFT - 40) => Some(Self::Pointer(Packet {
+            POINTER if word >> 48 == POINTER << (KIND_SHIFT - 48) => Some(Self::Pointer(Packet {
                 dx: word as u16 as i16,
                 dy: (word >> 16) as u16 as i16,
                 buttons: (word >> 32) as u8,
+                wheel: (word >> 40) as u8 as i8,
             })),
             _ => None,
         }

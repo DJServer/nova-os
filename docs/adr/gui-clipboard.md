@@ -33,6 +33,6 @@ Limits:
 - The clipboard holds text only, at most 16 KiB of UTF-8, and only while the desktop runs; it is not shared with the boot console.
 - Notes, a two-line demonstration editor, has neither selection nor clipboard.
 - The Terminal selects only its output, not the line being typed. There is no double-click word selection, and a drag above the editor's first visible row does not scroll it.
-- There is no undo.
+- There is no undo; [Undo and wheel](gui-undo-wheel.md) later added it to the Files editor.
 - The clipboard's two 16 KiB buffers live in Desktop's image, whose window applications therefore carry 32 KiB more zeroed memory.
 - A window waits for the server's reply while it copies or pastes; a server that stops answering costs the window a bounded number of yields and an error message.

@@ -1811,7 +1811,7 @@ fn test_terminal(guest: &mut Guest, disk: &Path) -> Result<()> {
             "the key sent to Notes while Terminal was minimized",
         )],
     )?;
-    verify_terminal_programs(guest, disk, origin, scale)?;
+    verify_terminal_programs(guest, disk, origin, scale, &mut cursor)?;
     verify_terminal_clipboard(guest, disk, origin, scale, &mut cursor)?;
 
     // Closing the Terminal cancels the program it runs.
@@ -1843,6 +1843,7 @@ fn verify_terminal_programs(
     disk: &Path,
     origin: (i64, i64),
     scale: i64,
+    cursor: &mut (i64, i64),
 ) -> Result<()> {
     type_line(guest, "clear")?;
     type_line(guest, "hello")?;
@@ -1874,6 +1875,7 @@ fn verify_terminal_programs(
     if since.contains("Hello from a RAM") || since.contains("Line 099: ") {
         return Err("a Terminal program's output reached the serial console".into());
     }
+    verify_terminal_wheel(guest, disk, origin, scale, cursor)?;
 
     // Typed lines go to the running program's standard input
     // (docs/adr/kernel-terminal-input.md).
@@ -1996,6 +1998,111 @@ fn verify_terminal_programs(
 
 /// Select Terminal output with the pointer, copy it with Ctrl+C and paste
 /// it with Shift+Insert (docs/adr/gui-clipboard.md).
+/// Turn the wheel over the Terminal after the flood: one notch away from
+/// the user shows three older rows, one toward the user returns
+/// (docs/adr/gui-undo-wheel.md).
+fn verify_terminal_wheel(
+    guest: &mut Guest,
+    disk: &Path,
+    origin: (i64, i64),
+    scale: i64,
+    cursor: &mut (i64, i64),
+) -> Result<()> {
+    // Clear of the compared columns, so the cursor is not in them.
+    move_to(
+        guest,
+        cursor,
+        (origin.0 + 190 * scale, origin.1 + 50 * scale),
+    )?;
+    settle(guest)?;
+    let bottom = disk.with_extension("desktop-terminal-wheel-bottom.ppm");
+    capture(guest, &bottom)?;
+    // QEMU's positive dz is a turn away from the user, which scrolls up.
+    guest.send(
+        b"mouse_move 0 0 1
+",
+    )?;
+    wait_for(guest, "Desktop: window 3 wheel -1 at ")?;
+    settle(guest)?;
+    let back = disk.with_extension("desktop-terminal-wheel-back.ppm");
+    capture(guest, &back)?;
+    guest.send(
+        b"mouse_move 0 0 -1
+",
+    )?;
+    wait_for(guest, "Desktop: window 3 wheel 1 at ")?;
+    settle(guest)?;
+    let returned = disk.with_extension("desktop-terminal-wheel-returned.ppm");
+    capture(guest, &returned)?;
+    let rows = |row: i64, count: i64| {
+        let top = origin.1 + (4 + row * 9) * scale;
+        (
+            origin.0 + 4 * scale,
+            top,
+            origin.0 + (4 + 30 * CELL_WIDTH as i64) * scale,
+            top + count * 9 * scale,
+        )
+    };
+    same_pixels(
+        &bottom,
+        rows(0, 5),
+        &back,
+        rows(3, 5),
+        "rows scrolled back by the wheel",
+    )?;
+    same_pixels(
+        &bottom,
+        rows(0, 8),
+        &returned,
+        rows(0, 8),
+        "rows after the wheel returned",
+    )?;
+    if same_pixels(&bottom, rows(0, 8), &back, rows(0, 8), "").is_ok() {
+        return Err("the wheel did not scroll the Terminal".into());
+    }
+    move_to(guest, cursor, (20, 20))?;
+    println!("Desktop Terminal: the wheel scrolled the output three rows back and returned.");
+    Ok(())
+}
+
+/// Require a region of one capture to equal a region of the same size in
+/// another.
+fn same_pixels(
+    first: &Path,
+    (left, top, right, bottom): (i64, i64, i64, i64),
+    second: &Path,
+    (other_left, other_top, ..): (i64, i64, i64, i64),
+    what: &str,
+) -> Result<()> {
+    let (width, _, pixels) = release::read_screen(first)?;
+    let (other_width, _, other_pixels) = release::read_screen(second)?;
+    for y in 0..bottom - top {
+        for x in 0..right - left {
+            let pixel =
+                release::screen_pixel(width, &pixels, (left + x) as usize, (top + y) as usize);
+            let other = release::screen_pixel(
+                other_width,
+                &other_pixels,
+                (other_left + x) as usize,
+                (other_top + y) as usize,
+            );
+            if pixel != other {
+                return Err(format!(
+                    "{what}: {},{} in {} is {pixel:02x?}, {},{} in {} is {other:02x?}",
+                    left + x,
+                    top + y,
+                    first.display(),
+                    other_left + x,
+                    other_top + y,
+                    second.display()
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_terminal_clipboard(
     guest: &mut Guest,
     disk: &Path,
@@ -2190,6 +2297,21 @@ impl FilesScene {
             BODY,
             background,
         )
+    }
+
+    /// Check the editor's first rows of text.
+    fn check_editor_rows(&self, image: &Path, rows: &[&[u8]]) -> Result<()> {
+        let area = self.layout.list;
+        for (row, text) in rows.iter().enumerate() {
+            self.text(
+                image,
+                (area.x + 1, area.y + row * ROW_HEIGHT + 2),
+                text,
+                BODY,
+                FILE_PANEL,
+            )?;
+        }
+        Ok(())
     }
 
     fn footer(&self, image: &Path, status: &[u8]) -> Result<()> {
@@ -2485,7 +2607,30 @@ fn exercise_text_editor(guest: &mut Guest, disk: &Path, scene: &mut FilesScene) 
             ),
         ],
     )?;
-    guest.keys(&["right"])?;
+    // Undo and redo (docs/adr/gui-undo-wheel.md): Ctrl+Z brings back the
+    // cut word with the caret after it, Ctrl+Shift+Z cuts it again.
+    guest.keys(&["right", "ctrl-z"])?;
+    settle(guest)?;
+    let undone = disk.with_extension("desktop-editor-undo.ppm");
+    capture(guest, &undone)?;
+    scene.check_editor_rows(&undone, &[b"hello", b"world", b"hello", b"world"])?;
+    scene.footer(&undone, b"Ln 4, Col 6  Modified")?;
+    guest.keys(&["ctrl-shift-z"])?;
+    settle(guest)?;
+    let redone = disk.with_extension("desktop-editor-redo.ppm");
+    capture(guest, &redone)?;
+    scene.check_editor_rows(&redone, &[b"hello", b"world", b"hello"])?;
+    scene.footer(&redone, b"Ln 4, Col 1  Modified")?;
+    check(
+        &redone,
+        &[(
+            scene.point(area.x + 2, area.y + 3 * ROW_HEIGHT + 4),
+            FILE_PANEL,
+            "the empty fourth line after redo",
+        )],
+    )?;
+    // Ctrl+Y undid nothing new: it has nothing to redo.
+    guest.keys(&["ctrl-y"])?;
 
     // Closing with unsaved changes asks for a second Close.
     scene.click(guest, scene.layout.close_text)?;
@@ -2513,6 +2658,7 @@ fn exercise_text_editor(guest: &mut Guest, disk: &Path, scene: &mut FilesScene) 
     println!(
         "Desktop editor: select all, copy, paste, Shift selection and cut through the clipboard verified."
     );
+    println!("Desktop editor: Ctrl+Z undid the cut and Ctrl+Shift+Z redid it.");
     Ok(())
 }
 
@@ -3532,11 +3678,13 @@ fn test_sdk_window_menu(
         dx: (x - from_x as i64) as i16,
         dy: (y - from_y as i64) as i16,
         buttons: RIGHT,
+        wheel: 0,
     });
     model.pointer(Packet {
         dx: 0,
         dy: 0,
         buttons: 0,
+        wheel: 0,
     });
     guest.prompt_text(OPEN, 2)?;
     let taskbar = disk.with_extension("desktop-sdk-window-menu-taskbar.ppm");
@@ -3781,11 +3929,13 @@ fn click_apps(
         dx: (x - previous.0 as i64) as i16,
         dy: (y - previous.1 as i64) as i16,
         buttons: LEFT,
+        wheel: 0,
     });
     model.pointer(Packet {
         dx: 0,
         dy: 0,
         buttons: 0,
+        wheel: 0,
     });
     Ok(())
 }

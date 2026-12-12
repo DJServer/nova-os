@@ -232,6 +232,9 @@ pub enum Event {
     Leave,
     /// Apply a compositor resize before painting the next frame.
     Resize(Extent),
+    /// The wheel turned over a surface pixel without a press: notches toward
+    /// the user (scroll down) are positive, from -8 to 7.
+    Wheel { x: u16, y: u16, delta: i8 },
 }
 
 const KEY: u32 = 1;
@@ -243,13 +246,16 @@ const HOVER: u32 = 6;
 const LEAVE: u32 = 7;
 const NAVIGATION: u32 = 8;
 const RESIZE: u32 = 9;
+const WHEEL: u32 = 10;
 const COORDINATE: u32 = 0xfff;
 
 impl Event {
     /// The kind in bits 31–28. A key carries its byte or navigation code
     /// in bits 7–0, a focus
     /// change its state in bit 0. Pointer positions use X in bits 23–12
-    /// and Y in bits 11–0. Leave has no payload.
+    /// and Y in bits 11–0; a wheel event adds its notches, clamped to
+    /// -8..=7, as four-bit two's complement in bits 27–24. Leave has no
+    /// payload.
     pub fn encode(self) -> u32 {
         let point = |kind: u32, x: u16, y: u16| {
             kind << 28 | (u32::from(x) & COORDINATE) << 12 | u32::from(y) & COORDINATE
@@ -264,6 +270,9 @@ impl Event {
             Self::Hover { x, y } => point(HOVER, x, y),
             Self::Leave => LEAVE << 28,
             Self::Resize(extent) => point(RESIZE, extent.width, extent.height),
+            Self::Wheel { x, y, delta } => {
+                point(WHEEL, x, y) | (delta.clamp(-8, 7) as u8 as u32 & 0xf) << 24
+            }
         }
     }
 
@@ -280,6 +289,15 @@ impl Event {
             RESIZE if payload >> 24 == 0 => {
                 Extent::new((payload >> 12) as usize, (payload & COORDINATE) as usize)
                     .map(Self::Resize)
+            }
+            WHEEL => {
+                let notches = (payload >> 24) as u8;
+                let delta = ((notches << 4) as i8) >> 4;
+                (delta != 0).then_some(Self::Wheel {
+                    x: ((payload >> 12) & COORDINATE) as u16,
+                    y: (payload & COORDINATE) as u16,
+                    delta,
+                })
             }
             kind @ (PRESS | MOVE | RELEASE | HOVER) if payload >> 24 == 0 => {
                 let (x, y) = ((payload >> 12) as u16, (payload & COORDINATE) as u16);

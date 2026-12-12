@@ -17,6 +17,13 @@ fn input_events_round_trip_through_one_register() {
             dx: -255,
             dy: 127,
             buttons: LEFT | MIDDLE,
+            wheel: 0,
+        }),
+        InputEvent::Pointer(Packet {
+            dx: 3,
+            dy: -4,
+            buttons: 0,
+            wheel: -2,
         }),
         InputEvent::Pointer(Packet::default()),
     ] {
@@ -27,13 +34,14 @@ fn input_events_round_trip_through_one_register() {
         InputEvent::Pointer(Packet {
             dx: -1,
             dy: 2,
-            buttons: LEFT
+            buttons: LEFT,
+            wheel: 0
         })
         .encode(),
         2 << 56 | 1 << 32 | 2 << 16 | 0xffff
     );
     // Unknown kinds and stray bits are rejected.
-    for word in [0, 3 << 56, 1 << 56 | 1 << 8, 2 << 56 | 1 << 40, u64::MAX] {
+    for word in [0, 3 << 56, 1 << 56 | 1 << 8, 2 << 56 | 1 << 48, u64::MAX] {
         assert_eq!(InputEvent::decode(word), None, "{word:#x}");
     }
 }
@@ -64,7 +72,7 @@ fn navigation_has_a_separate_register_kind_from_text() {
         assert_eq!(event.encode(), 3 << 56 | u64::from(key as u8));
         assert_eq!(InputEvent::decode(event.encode()), Some(event));
     }
-    for word in [3 << 56, 3 << 56 | 26, 3 << 56 | 0x101] {
+    for word in [3 << 56, 3 << 56 | 27, 3 << 56 | 0x101] {
         assert_eq!(InputEvent::decode(word), None);
     }
 }

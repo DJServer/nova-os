@@ -59,12 +59,23 @@ impl Ps2Keyboard {
         }
         Some(Self {
             decoder: Keyboard::default(),
-            pointer: enable_pointer().then(PacketDecoder::default),
+            pointer: enable_pointer().map(|wheel| {
+                if wheel {
+                    PacketDecoder::with_wheel()
+                } else {
+                    PacketDecoder::default()
+                }
+            }),
         })
     }
 
     pub fn has_pointer(&self) -> bool {
         self.pointer.is_some()
+    }
+
+    /// Whether the mouse reports wheel movement.
+    pub fn has_wheel(&self) -> bool {
+        self.pointer.as_ref().is_some_and(PacketDecoder::has_wheel)
     }
 
     /// Bytes and packets the pointer decoder discarded.
@@ -120,19 +131,30 @@ impl Ps2Keyboard {
 }
 
 /// Enable the auxiliary port and put its mouse into stream mode with default
-/// settings. Return false, with the port disabled, when no mouse acknowledges.
-fn enable_pointer() -> bool {
-    let enabled = command(0xa8).is_some()
-        && [0xf6, 0xf4].into_iter().all(|value| {
-            command(0xd4).is_some()
-                && send(DATA, value).is_some()
-                && response(AUXILIARY) == Some(ACK)
-        });
-    if !enabled {
-        let _ = command(0xa7);
-        flush();
+/// settings. Ask for wheel reports with the IntelliMouse sequence: sample
+/// rates 200, 100 and 80, after which a wheel mouse reports device ID 3 and
+/// sends four-byte packets; the rate then returns to the default 100. Return
+/// whether the mouse has a wheel, or `None`, with the port disabled, when no
+/// mouse acknowledges.
+fn enable_pointer() -> Option<bool> {
+    let enabled = command(0xa8).is_some() && pointer_command(0xf6);
+    let wheel = enabled
+        && [200, 100, 80]
+            .into_iter()
+            .all(|rate| pointer_command(0xf3) && pointer_command(rate))
+        && pointer_command(0xf2)
+        && response(AUXILIARY) == Some(3);
+    if enabled && pointer_command(0xf3) && pointer_command(100) && pointer_command(0xf4) {
+        return Some(wheel);
     }
-    enabled
+    let _ = command(0xa7);
+    flush();
+    None
+}
+
+/// Send one byte to the mouse and wait for its acknowledgement.
+fn pointer_command(value: u8) -> bool {
+    command(0xd4).is_some() && send(DATA, value).is_some() && response(AUXILIARY) == Some(ACK)
 }
 
 fn flush() {

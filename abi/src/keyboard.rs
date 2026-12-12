@@ -44,6 +44,9 @@ pub enum NavigationKey {
     Paste = 24,
     /// Ctrl+Shift+X or Shift+Delete.
     Cut = 25,
+    /// Ctrl+Shift+Z; Ctrl+Y gives byte 25 and also redoes
+    /// (docs/adr/gui-undo-wheel.md).
+    Redo = 26,
 }
 
 impl NavigationKey {
@@ -74,6 +77,7 @@ impl NavigationKey {
             23 => Some(Self::Copy),
             24 => Some(Self::Paste),
             25 => Some(Self::Cut),
+            26 => Some(Self::Redo),
             _ => None,
         }
     }
@@ -236,12 +240,13 @@ impl Keyboard {
                 let (plain, upper) = keys(code)?;
                 // Ctrl with a letter gives its control byte, 1 to 26, in
                 // either layout. Ctrl+Shift with C, V or X is a clipboard
-                // key, which a terminal tells from Ctrl+C.
+                // key, which a terminal tells from Ctrl+C; with Z it redoes.
                 if self.left_ctrl || self.right_ctrl {
                     let clipboard = match plain {
                         b'c' => Some(NavigationKey::Copy),
                         b'v' => Some(NavigationKey::Paste),
                         b'x' => Some(NavigationKey::Cut),
+                        b'z' => Some(NavigationKey::Redo),
                         _ => None,
                     };
                     if shifted && let Some(key) = clipboard {

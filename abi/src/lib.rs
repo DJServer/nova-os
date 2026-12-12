@@ -13,6 +13,7 @@ pub mod desktop_apps;
 pub mod desktop_settings;
 pub mod display;
 pub mod domains;
+mod edit_history;
 pub mod elf;
 pub mod file_browser;
 pub mod framebuffer;

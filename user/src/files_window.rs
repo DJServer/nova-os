@@ -44,6 +44,10 @@ const PREVIEW_ROWS: usize = 40;
 const _: () = assert!(PREVIEW_ROWS * COLUMNS.div_ceil(4) + 80 < MAX_COMMANDS);
 /// The most character cells the editor holds.
 const EDITOR_BYTES: usize = 8192;
+/// Undo and redo records: enough to undo replacing the whole text.
+const JOURNAL_BYTES: usize = 3 * EDITOR_BYTES;
+/// Lines or rows one wheel notch scrolls.
+const WHEEL_LINES: isize = 3;
 /// The largest file the editor opens: UTF-8 takes up to two bytes a cell.
 const FILE_BYTES: usize = 2 * EDITOR_BYTES;
 /// Rows and columns the editor paints, within the surface's command budget.
@@ -66,14 +70,17 @@ pub fn run() -> u64 {
     }
     let mut buffer = Vec::new();
     let mut text = Vec::new();
+    let mut journal = Vec::new();
     if buffer.try_reserve_exact(PREVIEW_BYTES).is_err()
         || text.try_reserve_exact(EDITOR_BYTES).is_err()
+        || journal.try_reserve_exact(JOURNAL_BYTES).is_err()
     {
         return 1;
     }
     buffer.resize(PREVIEW_BYTES, 0);
     text.resize(EDITOR_BYTES, 0);
-    let Some(mut files) = new_files(&mut buffer, &mut text) else {
+    journal.resize(JOURNAL_BYTES, 0);
+    let Some(mut files) = new_files(&mut buffer, &mut text, &mut journal) else {
         return 1;
     };
     window::run(&mut files[0])
@@ -82,7 +89,11 @@ pub fn run() -> u64 {
 /// Build the window state on the heap: the event loop runs on a one-page
 /// user stack, which the deepest VFS actions nearly fill.
 #[inline(never)]
-fn new_files<'a>(preview: &'a mut [u8], text: &'a mut [u8]) -> Option<Vec<Files<'a>>> {
+fn new_files<'a>(
+    preview: &'a mut [u8],
+    text: &'a mut [u8],
+    journal: &'a mut [u8],
+) -> Option<Vec<Files<'a>>> {
     // Fallible allocation, as for the preview and editor buffers.
     let mut holder = Vec::new();
     holder.try_reserve_exact(1).ok()?;
@@ -96,7 +107,7 @@ fn new_files<'a>(preview: &'a mut [u8], text: &'a mut [u8]) -> Option<Vec<Files<
         preview: Transcript::new(preview),
         preview_path: AbsolutePath::default(),
         preview_first: 0,
-        editor: TextEditor::new(text),
+        editor: TextEditor::with_history(text, journal),
         discard_armed: false,
         delete_armed: None,
         dragging: false,
@@ -909,6 +920,47 @@ impl Files<'_> {
         }
     }
 
+    /// Undo the last edit, or redo the last undone one.
+    fn undo(&mut self, redo: bool) -> bool {
+        let changed = if redo {
+            self.editor.redo()
+        } else {
+            self.editor.undo()
+        };
+        if changed {
+            self.after_edit();
+        } else {
+            self.status = if redo {
+                b"Nothing to redo"
+            } else {
+                b"Nothing to undo"
+            };
+        }
+        true
+    }
+
+    /// Scroll the list, the preview or the text by wheel notches.
+    fn wheel(&mut self, delta: i8) -> bool {
+        let lines = isize::from(delta) * WHEEL_LINES;
+        let layout = Layout::new(self.extent);
+        let (first, maximum) = match self.view {
+            View::Text => return self.editor.scroll_lines(lines),
+            View::Preview => (
+                &mut self.preview_first,
+                self.preview
+                    .rows(columns(layout.list))
+                    .count()
+                    .saturating_sub(layout.rows().min(PREVIEW_ROWS)),
+            ),
+            View::Directory | View::Edit(_) => (
+                &mut self.selection.first,
+                self.entries.len().saturating_sub(layout.rows()),
+            ),
+        };
+        let next = first.saturating_add_signed(lines).min(maximum);
+        core::mem::replace(first, next) != next
+    }
+
     fn after_edit(&mut self) {
         self.discard_armed = false;
         self.status = b"";
@@ -1068,6 +1120,16 @@ impl Application for Files<'_> {
             Event::Navigation(NavigationKey::Copy) if self.view == View::Text => {
                 return self.copy_selection(false);
             }
+            Event::Key(byte) if self.view == View::Text && byte == ctrl(b'z') => {
+                return self.undo(false);
+            }
+            Event::Key(byte) if self.view == View::Text && byte == ctrl(b'y') => {
+                return self.undo(true);
+            }
+            Event::Navigation(NavigationKey::Redo) if self.view == View::Text => {
+                return self.undo(true);
+            }
+            Event::Wheel { delta, .. } => return self.wheel(delta),
             Event::Navigation(NavigationKey::Cut) if self.view == View::Text => {
                 return self.copy_selection(true);
             }

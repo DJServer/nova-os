@@ -214,6 +214,8 @@ fn shift_with_caret_keys_selects_and_clipboard_keys_have_their_own_codes() {
         0x1d, 0x2a, 0x2e, 0x2f, 0x2d, 0xaa, 0x2e,
         // Ctrl+Insert, then Shift+Insert and Shift+Delete.
         0xe0, 0x52, 0x9d, 0x2a, 0xe0, 0x52, 0xe0, 0x53, 0xaa,
+        // Ctrl+Shift+Z redoes; Ctrl+Z and Ctrl+Y stay control bytes.
+        0x1d, 0x2a, 0x2c, 0xaa, 0x2c, 0x15, 0x9d,
     ]
     .into_iter()
     .filter_map(|scan| keyboard.decode(scan))
@@ -231,6 +233,9 @@ fn shift_with_caret_keys_selects_and_clipboard_keys_have_their_own_codes() {
             Key::Navigation(Copy),
             Key::Navigation(Paste),
             Key::Navigation(Cut),
+            Key::Navigation(Redo),
+            Key::Byte(26),
+            Key::Byte(25),
         ]
     );
 }
@@ -243,7 +248,7 @@ fn selecting_keys_round_trip_and_name_their_plain_move() {
         assert_eq!(key as u8, code);
         assert!(!key.compositor_only());
     }
-    assert_eq!(NavigationKey::decode(26), None);
+    assert_eq!(NavigationKey::decode(27), None);
     for (select, plain) in [
         (SelectLeft, Left),
         (SelectRight, Right),

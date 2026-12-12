@@ -33,22 +33,26 @@ fn packets_decode_signed_screen_movement_and_buttons() {
             Packet {
                 dx: 5,
                 dy: -3,
-                buttons: 0
+                buttons: 0,
+                wheel: 0
             },
             Packet {
                 dx: -5,
                 dy: 3,
-                buttons: LEFT
+                buttons: LEFT,
+                wheel: 0
             },
             Packet {
                 dx: 0,
                 dy: 0,
-                buttons: RIGHT
+                buttons: RIGHT,
+                wheel: 0
             },
             Packet {
                 dx: 0,
                 dy: 127,
-                buttons: 0
+                buttons: 0,
+                wheel: 0
             },
         ]
     );
@@ -65,7 +69,8 @@ fn decoder_resynchronizes_and_drops_overflow() {
         [Packet {
             dx: 1,
             dy: -1,
-            buttons: LEFT
+            buttons: LEFT,
+            wheel: 0
         }]
     );
 
@@ -79,7 +84,8 @@ fn decoder_resynchronizes_and_drops_overflow() {
         Some(Packet {
             dx: 2,
             dy: 0,
-            buttons: LEFT
+            buttons: LEFT,
+            wheel: 0
         })
     );
 }
@@ -95,7 +101,12 @@ fn desktop() -> Desktop {
 }
 
 fn step(dx: i16, dy: i16, buttons: u8) -> Packet {
-    Packet { dx, dy, buttons }
+    Packet {
+        dx,
+        dy,
+        buttons,
+        wheel: 0,
+    }
 }
 
 #[test]
@@ -834,4 +845,66 @@ fn rectangles_union_and_intersect() {
     assert!(a.intersect(Rect::new(20, 10, 5, 5)).is_empty());
     assert_eq!(Rect::default().union(a), a);
     assert_eq!(a.union(Rect::default()), a);
+}
+
+#[test]
+fn a_wheel_mouse_sends_four_byte_packets_with_signed_notches() {
+    let mut decoder = PacketDecoder::with_wheel();
+    assert!(decoder.has_wheel());
+    let packets: Vec<_> = [
+        0x08, 0, 0, 0xff, // one notch away from the user
+        0x09, 2, 0, 3, // left button, right, three notches toward the user
+    ]
+    .into_iter()
+    .filter_map(|byte| decoder.push(byte))
+    .collect();
+    assert_eq!(
+        packets,
+        [
+            Packet {
+                dx: 0,
+                dy: 0,
+                buttons: 0,
+                wheel: -1,
+            },
+            Packet {
+                dx: 2,
+                dy: 0,
+                buttons: LEFT,
+                wheel: 3,
+            },
+        ]
+    );
+    // A three-byte decoder never reports the wheel.
+    assert!(!PacketDecoder::default().has_wheel());
+}
+
+#[test]
+fn the_wheel_over_a_body_reports_without_changing_focus_or_order() {
+    let mut desktop = desktop();
+    // Over the back window's body, clear of the front window.
+    desktop.pointer(step(-300, -100, 0));
+    assert_eq!(desktop.hit(100, 200), Target::Body(0));
+    let turn = |desktop: &mut Desktop, buttons, wheel| {
+        desktop
+            .pointer(Packet {
+                dx: 0,
+                dy: 0,
+                buttons,
+                wheel,
+            })
+            .event
+    };
+    assert_eq!(turn(&mut desktop, 0, 2), Some(Event::Wheel { delta: 2 }));
+    assert_eq!(desktop.focus(), Some(1));
+    assert_eq!(desktop.order().collect::<Vec<_>>(), [0, 1]);
+    // Not over a title, nor while the button is held.
+    desktop.pointer(step(0, -95, 0));
+    assert_eq!(desktop.hit(100, 105), Target::Title(0));
+    assert_eq!(turn(&mut desktop, 0, -1), None);
+    desktop.pointer(step(0, 95, 0));
+    turn(&mut desktop, LEFT, 0);
+    assert_eq!(turn(&mut desktop, LEFT, 1), None);
+    turn(&mut desktop, 0, 0);
+    assert_eq!(turn(&mut desktop, 0, -1), Some(Event::Wheel { delta: -1 }));
 }

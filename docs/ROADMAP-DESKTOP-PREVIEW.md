@@ -7,6 +7,7 @@ Planning baseline as of 2026-12-04: `main` at `a7541921f297101bc083c4573d82cfd53
 ## Parallel desktop development
 
 - [Clipboard and selection](milestones/gui-clipboard.md) selects text with Shift and the pointer, and copies, cuts and pastes between the Files editor, its name fields and the Terminal through a clipboard that only the focused window may use.
+- [Undo and the mouse wheel](milestones/gui-undo-wheel.md) undoes and redoes edits in the Files editor with Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z, and scrolls the window under the pointer with a PS/2 wheel mouse.
 - [Russian text](milestones/gui-cyrillic.md) switches layouts with Alt+Shift and types, shows and saves Russian in the Terminal, Notes and the Files editor.
 - [Terminal keys](milestones/gui-terminal-keys.md) add command history, Tab completion, Ctrl shortcuts, page scrolling and a block cursor to the Terminal.
 - [Desktop boot](milestones/gui-desktop-boot.md) starts the session from a loader option with `cargo xtask desktop`.

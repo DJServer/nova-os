@@ -507,19 +507,22 @@ impl Terminal<'_> {
         }
     }
 
+    /// Scroll the output a page back (older) or forward.
     fn scroll(&mut self, older: bool) -> bool {
+        let page = self.grid().output_rows.saturating_sub(1).max(1) as isize;
+        self.scroll_rows(if older { page } else { -page })
+    }
+
+    /// Scroll the output `rows` back into older lines, or forward when
+    /// negative.
+    fn scroll_rows(&mut self, rows: isize) -> bool {
         let grid = self.grid();
         let maximum = self
             .transcript
             .rows(grid.columns)
             .count()
             .saturating_sub(grid.output_rows);
-        let page = grid.output_rows.saturating_sub(1).max(1);
-        let next = if older {
-            self.back.saturating_add(page).min(maximum)
-        } else {
-            self.back.saturating_sub(page)
-        };
+        let next = self.back.saturating_add_signed(rows).min(maximum);
         core::mem::replace(&mut self.back, next) != next
     }
 
@@ -742,6 +745,8 @@ impl Application for Terminal<'_> {
             Event::Navigation(NavigationKey::Down) => self.history.newer(&mut self.input),
             Event::Navigation(NavigationKey::PageUp) => return self.scroll(true),
             Event::Navigation(NavigationKey::PageDown) => return self.scroll(false),
+            // A notch toward the user scrolls toward newer output.
+            Event::Wheel { delta, .. } => return self.scroll_rows(-3 * isize::from(delta)),
             Event::Navigation(key) => self.input.navigate(key),
             Event::Press { x, y } => {
                 let (x, y) = (x.into(), y.into());

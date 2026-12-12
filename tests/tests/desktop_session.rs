@@ -26,12 +26,14 @@ fn click(desktop: &mut Desktop, bounds: Rect) -> Option<Event> {
         dx,
         dy,
         buttons: LEFT,
+        wheel: 0,
     });
     desktop
         .pointer(Packet {
             dx: 0,
             dy: 0,
             buttons: 0,
+            wheel: 0,
         })
         .event
 }

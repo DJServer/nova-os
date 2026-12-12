@@ -931,6 +931,20 @@ fn route(
                 client.moves
             );
         }
+        (Some(Event::Wheel { delta }), None) => {
+            if let Some((window, (x, y))) =
+                model.hovered_surface(scale, |window| clients[window].as_ref()?.pointer_extent())
+                && let Some(client) = &mut clients[window]
+            {
+                let (x, y) = (x as u16, y as u16);
+                client.send(window, ClientEvent::Wheel { x, y, delta });
+                let _ = writeln!(
+                    Console,
+                    "Desktop: window {} wheel {delta} at {x},{y}",
+                    window + 1
+                );
+            }
+        }
         (_, Some(mut held)) => {
             let window = held.window();
             if let Some(point) = held.motion(model, cursor_x, cursor_y, scale) {
@@ -1158,7 +1172,7 @@ fn report(model: &Desktop, event: Event) {
                 model.focus().expect("the pressed window has focus") + 1
             )
         }
-        Event::Press { .. } => return,
+        Event::Press { .. } | Event::Wheel { .. } => return,
         Event::Launcher { open } => {
             let state = if open { "opened" } else { "dismissed" };
             writeln!(Console, "Desktop: launcher {state}")

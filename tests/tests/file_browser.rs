@@ -66,16 +66,19 @@ fn four_apps_and_capacity_message_fit_the_smallest_launcher() {
             dx: (target.x + target.width / 2) as i16 - x as i16,
             dy: (target.y + target.height / 2) as i16 - y as i16,
             buttons: 0,
+            wheel: 0,
         });
         desk.pointer(Packet {
             dx: 0,
             dy: 0,
             buttons: LEFT,
+            wheel: 0,
         });
         desk.pointer(Packet {
             dx: 0,
             dy: 0,
             buttons: 0,
+            wheel: 0,
         });
     };
     let launcher = desktop.launcher_button();

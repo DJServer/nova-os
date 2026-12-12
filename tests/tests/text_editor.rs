@@ -280,3 +280,167 @@ fn paste_replaces_the_selection_with_normalized_utf8_up_to_the_capacity() {
     assert_eq!(editor.text().len(), 16);
     assert_eq!(editor.text(), b"ab1\n\xff    01234cd");
 }
+
+fn text<'e>(editor: &'e TextEditor<'_>) -> &'e str {
+    core::str::from_utf8(editor.text()).unwrap()
+}
+
+#[test]
+fn undo_takes_back_typing_a_word_at_a_time_and_redo_restores_it() {
+    let (mut buffer, mut journal) = ([0; 64], [0; 256]);
+    let mut editor = TextEditor::with_history(&mut buffer, &mut journal);
+    editor.set_viewport(10, 40);
+    editor.load(b"x");
+    editor.navigation_key(NavigationKey::End);
+    assert!(!editor.can_undo());
+    type_text(&mut editor, " one two\nthree");
+    assert_eq!(text(&editor), "x one two\nthree");
+    assert!(editor.undo());
+    assert_eq!(text(&editor), "x one two\n");
+    assert!(editor.undo());
+    assert_eq!(text(&editor), "x one two");
+    assert!(editor.undo());
+    assert_eq!(text(&editor), "x one ");
+    assert!(editor.undo());
+    assert_eq!(text(&editor), "x ");
+    assert!(editor.undo());
+    assert_eq!(text(&editor), "x");
+    assert!(!editor.is_modified(), "back at the loaded text");
+    assert!(!editor.undo());
+    assert!(editor.redo());
+    assert!(editor.redo());
+    assert_eq!(text(&editor), "x one ");
+    assert_eq!(editor.caret(), (0, 6));
+    assert!(editor.is_modified());
+    while editor.redo() {}
+    assert_eq!(text(&editor), "x one two\nthree");
+    assert_eq!(editor.caret(), (1, 5));
+}
+
+#[test]
+fn a_caret_move_or_a_save_ends_a_typing_run() {
+    let (mut buffer, mut journal) = ([0; 64], [0; 256]);
+    let mut editor = TextEditor::with_history(&mut buffer, &mut journal);
+    editor.set_viewport(10, 40);
+    type_text(&mut editor, "ab");
+    editor.navigation_key(NavigationKey::Left);
+    type_text(&mut editor, "c");
+    editor.mark_saved();
+    type_text(&mut editor, "d");
+    assert_eq!(text(&editor), "acdb");
+    assert!(editor.undo());
+    assert_eq!(text(&editor), "acb");
+    assert!(!editor.is_modified(), "the saved text");
+    assert!(editor.undo());
+    assert_eq!(text(&editor), "ab");
+    assert!(editor.is_modified());
+    assert!(editor.undo());
+    assert_eq!(text(&editor), "");
+}
+
+#[test]
+fn backspace_and_delete_runs_undo_together_and_restore_the_caret() {
+    let (mut buffer, mut journal) = ([0; 64], [0; 256]);
+    let mut editor = TextEditor::with_history(&mut buffer, &mut journal);
+    editor.set_viewport(10, 40);
+    editor.load(b"hello world");
+    editor.place(0, 8);
+    for _ in 0..3 {
+        assert!(editor.key(8));
+    }
+    assert_eq!(text(&editor), "hellorld");
+    for _ in 0..2 {
+        assert!(editor.navigation_key(NavigationKey::Delete));
+    }
+    assert_eq!(text(&editor), "hellod");
+    assert!(editor.undo());
+    assert_eq!(text(&editor), "hellorld");
+    assert_eq!(editor.caret(), (0, 7));
+    assert!(editor.undo());
+    assert_eq!(text(&editor), "hello world");
+    assert_eq!(editor.caret(), (0, 8));
+    assert!(!editor.is_modified());
+}
+
+#[test]
+fn a_paste_over_a_selection_undoes_and_redoes_as_one_action() {
+    let (mut buffer, mut journal) = ([0; 64], [0; 256]);
+    let mut editor = TextEditor::with_history(&mut buffer, &mut journal);
+    editor.set_viewport(10, 40);
+    editor.load(b"one two three");
+    editor.place(0, 4);
+    editor.select_to(0, 7);
+    editor.paste(b"2\n2");
+    assert_eq!(text(&editor), "one 2\n2 three");
+    assert!(editor.undo());
+    assert_eq!(text(&editor), "one two three");
+    assert!(editor.redo());
+    assert_eq!(text(&editor), "one 2\n2 three");
+    // Typing over a selection is one action too.
+    editor.select_all();
+    type_text(&mut editor, "z");
+    assert_eq!(text(&editor), "z");
+    assert!(editor.undo());
+    assert_eq!(text(&editor), "one 2\n2 three");
+    // A new edit after an undo drops the redo records.
+    editor.place(0, 0);
+    type_text(&mut editor, "!");
+    assert!(!editor.can_redo());
+    assert!(!editor.redo());
+}
+
+#[test]
+fn a_full_journal_forgets_the_oldest_actions_and_an_oversized_one_clears_it() {
+    let (mut buffer, mut journal) = ([0; 64], [0; 64]);
+    let mut editor = TextEditor::with_history(&mut buffer, &mut journal);
+    editor.set_viewport(10, 40);
+    // Each word is one record of 18 bytes and its text: the last three fit.
+    type_text(&mut editor, "aa bb cc dd");
+    let mut undone = 0;
+    while editor.undo() {
+        undone += 1;
+    }
+    assert_eq!(undone, 3);
+    assert_eq!(text(&editor), "aa ");
+    assert!(editor.is_modified(), "the empty text is out of reach");
+    while editor.redo() {}
+    // Removing 43 bytes needs a record larger than the journal.
+    editor.paste(b"0123456789012345678901234567890123456789");
+    editor.select_all();
+    assert!(editor.delete_selection());
+    assert!(!editor.can_undo());
+    assert!(!editor.undo());
+    assert!(editor.is_modified());
+}
+
+#[test]
+fn an_editor_without_a_journal_still_tracks_changes() {
+    let mut buffer = [0; 16];
+    let mut editor = TextEditor::new(&mut buffer);
+    type_text(&mut editor, "ab");
+    assert!(editor.is_modified());
+    assert!(!editor.can_undo());
+    assert!(!editor.undo());
+}
+
+#[test]
+fn the_wheel_scrolls_the_view_without_moving_the_caret() {
+    let mut buffer = [0; 64];
+    let mut editor = TextEditor::new(&mut buffer);
+    editor.load(b"0\n1\n2\n3\n4\n5\n6\n7");
+    editor.set_viewport(3, 10);
+    assert!(editor.scroll_lines(3));
+    assert_eq!(editor.scroll(), (3, 0));
+    assert_eq!(editor.caret(), (0, 0));
+    assert_eq!(editor.caret_in_view(), None);
+    // The last line stops at the bottom row.
+    assert!(editor.scroll_lines(10));
+    assert_eq!(editor.scroll(), (5, 0));
+    assert!(!editor.scroll_lines(1));
+    assert!(editor.scroll_lines(-10));
+    assert_eq!(editor.scroll(), (0, 0));
+    // Typing brings the caret back into view.
+    editor.scroll_lines(4);
+    editor.key(b'x');
+    assert_eq!(editor.scroll(), (0, 0));
+}

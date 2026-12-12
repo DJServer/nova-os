@@ -66,7 +66,9 @@ impl Application for NotesWindow {
                 return self.hover(Some((usize::from(x), usize::from(y))));
             }
             Event::Leave => return self.hover(None),
-            Event::Move { .. } | Event::Release { .. } | Event::Resize(_) => return false,
+            Event::Move { .. } | Event::Release { .. } | Event::Resize(_) | Event::Wheel { .. } => {
+                return false;
+            }
         }
         true
     }

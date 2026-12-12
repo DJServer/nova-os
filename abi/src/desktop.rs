@@ -317,6 +317,12 @@ pub enum Event {
     },
     /// The operator chose to leave the session.
     ExitDesktop,
+    /// The wheel turned over a window's body: notches toward the user are
+    /// positive. The server sends it to the surface under the pointer
+    /// without changing the focus.
+    Wheel {
+        delta: i8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1527,6 +1533,14 @@ impl Desktop {
                     }
                 }
                 (None, None) => Event::Release { x, y, moved: None },
+            });
+        } else if packet.wheel != 0
+            && self.drag.is_none()
+            && self.buttons & LEFT == 0
+            && matches!(target, Target::Body(_))
+        {
+            event = Some(Event::Wheel {
+                delta: packet.wheel,
             });
         }
         let preview = self.snap_preview();
