@@ -2119,6 +2119,18 @@ fn namespaces() -> Result<(), &'static str> {
     for (slot, path, owner, what) in refusals {
         refused(domain::namespace(slot, path, owner), TASK_DENIED, what)?;
     }
+    // Only the resource manager starts packages in tenants and polls the
+    // console (ADR 0131).
+    refused(
+        domain::spawn_package(a, "workload", ""),
+        TASK_DENIED,
+        "the supervisor started a package",
+    )?;
+    refused(
+        domain::poll_console(),
+        TASK_DENIED,
+        "the supervisor polled the console",
+    )?;
     let root_a = expect(domain::namespace(a, "/data/tenants/a", OWNER_A), "bind A")?;
     refused(
         domain::namespace(a, "/data/tenants/other", OWNER_A),

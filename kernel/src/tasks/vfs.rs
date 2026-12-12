@@ -149,7 +149,17 @@ pub(super) fn control(
     let can_write = check_file_access(owner, true).is_ok();
     let (boot, view) = with_runtime(|runtime| {
         let authority = runtime.authority(owner);
-        let view = if authority.contains(Authority::DOMAINS) {
+        // The resource manager's own task keeps its configuration on the
+        // whole volume and removes destroyed tenants' records; its tenants
+        // see only their namespaces (ADR 0131).
+        let manager =
+            authority.contains(Authority::MANAGER) && owner == super::children::PARENT_SLOT;
+        let view = if manager {
+            View::Whole {
+                can_write,
+                metadata: false,
+            }
+        } else if authority.contains(Authority::DOMAINS) {
             View::Tenant(
                 runtime
                     .domains

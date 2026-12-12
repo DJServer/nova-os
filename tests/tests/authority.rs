@@ -12,7 +12,7 @@ const GRANTS: [Grant; 8] = [
 ];
 
 /// The shell's and the desktop server's own calls, which no child holds.
-const ROLE_ONLY: [Authority; 2] = [Authority::SHELL, Authority::DESKTOP];
+const ROLE_ONLY: [Authority; 3] = [Authority::SHELL, Authority::DESKTOP, Authority::MANAGER];
 
 fn shell() -> Authority {
     Authority::all(&[
@@ -120,7 +120,13 @@ fn no_child_holds_a_role_call_and_only_the_terminal_spawns() {
         Authority::BUFFERS,
         Authority::DOMAINS,
     ]);
-    for parent in [shell(), desktop(), supervisor, Authority::CHILDREN] {
+    for parent in [
+        shell(),
+        desktop(),
+        supervisor,
+        manager(),
+        Authority::CHILDREN,
+    ] {
         for grant in GRANTS {
             let Some(child) = parent.child(grant) else {
                 continue;
@@ -154,4 +160,38 @@ fn no_child_holds_a_role_call_and_only_the_terminal_spawns() {
         ]))
     );
     assert_eq!(Authority::NONE.child(Grant::Udp), None);
+}
+
+/// The resource manager's own authority (ADR 0131).
+fn manager() -> Authority {
+    Authority::all(&[
+        Authority::CONSOLE_OUTPUT,
+        Authority::CHILDREN,
+        Authority::DOMAINS,
+        Authority::FILE_WRITE,
+        Authority::MANAGER,
+    ])
+}
+
+#[test]
+fn a_tenant_workload_holds_only_its_domain_and_console_output() {
+    // A workload the resource manager starts keeps neither the manager's
+    // calls nor its write access to the whole volume: its files are those
+    // of its domain's namespace.
+    for grant in GRANTS {
+        let child = manager().child(grant);
+        if grant == Grant::Ordinary {
+            assert_eq!(
+                child,
+                Some(Authority::all(&[
+                    Authority::CONSOLE_OUTPUT,
+                    Authority::DOMAINS,
+                ]))
+            );
+        } else {
+            assert_eq!(child, None, "{grant:?}");
+        }
+    }
+    assert!(!Authority::INHERITED.contains(Authority::MANAGER));
+    assert!(!Authority::INHERITED.contains(Authority::FILE_WRITE));
 }

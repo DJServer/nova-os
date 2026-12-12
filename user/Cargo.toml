@@ -143,6 +143,18 @@ test = false
 bench = false
 
 [[bin]]
+name = "nova-manager"
+path = "src/manager.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "nova-workload"
+path = "src/workload.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "nova-bss"
 path = "src/bss.rs"
 test = false

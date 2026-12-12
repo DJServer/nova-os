@@ -62,5 +62,17 @@ pub(super) fn initial(program: Program, slot: usize) -> Authority {
             Authority::BUFFERS,
             Authority::DOMAINS,
         ]),
+        // The manager writes its configuration and starts packages; it
+        // shares no buffers with tenants (ADR 0131).
+        #[cfg(feature = "serial-console")]
+        Program::Manager if first => Authority::all(&[
+            Authority::CONSOLE_OUTPUT,
+            Authority::CHILDREN,
+            Authority::DOMAINS,
+            Authority::FILE_WRITE,
+            Authority::MANAGER,
+        ]),
+        #[cfg(feature = "serial-console")]
+        Program::Manager => Authority::NONE,
     }
 }

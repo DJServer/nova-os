@@ -77,24 +77,29 @@ fn devices<T>(use_devices: impl FnOnce(&mut Devices) -> T) -> T {
 
 pub fn read_byte(serial: &mut Serial) -> Result<u8, SerialReceiveError> {
     loop {
-        if let Some(byte) = devices(|devices| {
-            let key = devices.keyboard.as_mut()?.poll()?;
-            if let Some(screen) = &mut devices.screen {
-                screen.navigate(key);
-            }
-            match key {
-                Key::Byte(byte) => Some(byte),
-                Key::Navigation(NavigationKey::Delete) => Some(0x7f),
-                _ => None,
-            }
-        }) {
-            return Ok(byte);
-        }
-        if let Some(byte) = serial.poll_byte() {
+        if let Some(byte) = poll_byte(serial) {
             return byte;
         }
         core::hint::spin_loop();
     }
+}
+
+/// The next byte typed on the keyboard or received on COM1, if one waits.
+pub fn poll_byte(serial: &mut Serial) -> Option<Result<u8, SerialReceiveError>> {
+    if let Some(byte) = devices(|devices| {
+        let key = devices.keyboard.as_mut()?.poll()?;
+        if let Some(screen) = &mut devices.screen {
+            screen.navigate(key);
+        }
+        match key {
+            Key::Byte(byte) => Some(byte),
+            Key::Navigation(NavigationKey::Delete) => Some(0x7f),
+            _ => None,
+        }
+    }) {
+        return Some(Ok(byte));
+    }
+    serial.poll_byte()
 }
 
 /// Give the screen and the PS/2 input to a display-granted user task. The
@@ -324,6 +329,8 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         (Program::Disk, false) => "Disk quotas finished with errors.",
         (Program::Io, true) => "Disk I/O completed.",
         (Program::Io, false) => "Disk I/O finished with errors.",
+        (Program::Manager, true) => "Manager stopped.",
+        (Program::Manager, false) => "Manager finished with errors.",
     };
     write!(Terminal(&mut serial), "\r\n{status}\r\n").expect("serial console output failed");
     read_and_start(&mut serial, programs)
@@ -337,6 +344,7 @@ fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
         programs.has_shell(),
         programs.has_desktop(),
         programs.has_domains(),
+        programs.has_manager(),
     )
     .expect("serial console output failed");
     if program == Program::Desktop {
@@ -361,7 +369,8 @@ fn start(serial: &mut Serial, programs: Programs, program: Program) -> ! {
         | Program::Cpu
         | Program::Namespaces
         | Program::Disk
-        | Program::Io => 1,
+        | Program::Io
+        | Program::Manager => 1,
         Program::Increment(_) => 2,
     };
     // SAFETY: The console only runs under the bootstrap root, with the TSS
@@ -413,6 +422,7 @@ fn read_commands(
     has_shell: bool,
     has_desktop: bool,
     has_domains: bool,
+    has_manager: bool,
 ) -> Result<Program, fmt::Error> {
     let mut buffer = [0; LINE_LIMIT];
     let mut skip_lf = false;
@@ -552,6 +562,11 @@ fn read_commands(
                 return Ok(Program::Io);
             }
             "run io" => terminal.write_str("Domain programs are unavailable.\r\n")?,
+            "run manager" if has_manager => {
+                terminal.write_str("Starting manager.\r\n")?;
+                return Ok(Program::Manager);
+            }
+            "run manager" => terminal.write_str("The resource manager is unavailable.\r\n")?,
             command if command == "increment" || command.starts_with("increment ") => {
                 let argument = command["increment".len()..].trim_matches(' ');
                 if let Ok(value) = argument.parse::<u64>() {

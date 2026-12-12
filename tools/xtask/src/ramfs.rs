@@ -19,12 +19,13 @@ pub fn image(
 ) -> Result<PathBuf> {
     // Console images without other applications also carry the desktop and
     // its notes application. The domains image carries the domain supervisor
-    // instead.
+    // and the resource manager instead.
     let desktop = !probe && !domains && applications.is_empty();
-    let count = 2 + if probe || desktop {
+    // A probe image carries two faulty programs; the desktop image the
+    // server and its notes; the domains image the supervisor and the
+    // resource manager.
+    let count = 2 + if probe || desktop || domains {
         2
-    } else if domains {
-        1
     } else {
         applications.len()
     };
@@ -46,6 +47,12 @@ pub fn image(
             &mut bytes,
             "domains.elf",
             &artifact("nova-domains", user_feature),
+        )?;
+        // The resource manager (ADR 0131).
+        append_file(
+            &mut bytes,
+            "manager.elf",
+            &artifact("nova-manager", user_feature),
         )?;
     } else if desktop {
         append_file(

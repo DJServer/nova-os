@@ -16,7 +16,7 @@ use nova_abi::{
         data::{Kind, Volume},
         data_volume::{self, DataVolume},
         gpt::{self, Guid, Partition},
-        installed::Registry,
+        installed::{Registration, Registry},
         media::{self, VOLUME_SECTORS},
         v2,
         vfs_packages::{self, Packages},
@@ -282,6 +282,19 @@ fn image(file: File) -> Result<(HostDisk, media::Layout)> {
 
 pub fn put_binary(path: &Path, name: &str, bytes: &[u8]) -> Result<BinaryInfo> {
     with_packages(path, |packages| storage_result(packages.store(name, bytes)))
+}
+
+/// Store the package `bytes` as `source` in the volume's package store and
+/// register it, as `pkg install` does in NovaOS (ADR 0131).
+pub fn install_package(path: &Path, source: &str, bytes: &[u8]) -> Result<()> {
+    let package = Package::parse(bytes).map_err(|error| format!("invalid package: {error}"))?;
+    with_packages(path, |packages| {
+        let info = storage_result(packages.store(source, bytes))?;
+        let mut registration = Registration::new(package.name(), source, package.version(), info)
+            .map_err(|error| format!("invalid registration: {error:?}"))?;
+        registration.dependencies = package.dependencies();
+        storage_result(packages.register(registration, false))
+    })
 }
 
 pub fn remove_binary(path: &Path, name: &str) -> Result<()> {

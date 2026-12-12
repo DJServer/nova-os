@@ -345,3 +345,39 @@ pub fn io(slot: u64, unit: u64, guarantee: u64, limit: u64) -> Result<(), u64> {
 pub fn io_usage(slot: u64, unit: u64) -> Result<(u64, u64), u64> {
     result(control(user::TASK_DOMAIN_IO_USAGE, slot | unit << 8, 0, 0))
 }
+
+/// Start the installed package `name` with `arguments` in the tenant in
+/// `slot`, for the resource manager. Return the task ID (ADR 0131).
+pub fn spawn_package(slot: u64, name: &str, arguments: &str) -> Result<u64, u64> {
+    let mut packet = [0_u8; nova_abi::package::MAX_NAME + nova_abi::args::MAX_ARGUMENT_BYTES];
+    let (name, arguments) = (name.as_bytes(), arguments.as_bytes());
+    let length = name.len() + arguments.len();
+    if name.len() > nova_abi::package::MAX_NAME
+        || arguments.len() > nova_abi::args::MAX_ARGUMENT_BYTES
+    {
+        return Err(user::TASK_BAD_ARGUMENT);
+    }
+    packet[..name.len()].copy_from_slice(name);
+    packet[name.len()..length].copy_from_slice(arguments);
+    let lengths = name.len() as u64 | (arguments.len() as u64) << 16;
+    let address = packet.as_ptr().addr() as u64;
+    let result = result(control(
+        user::TASK_DOMAIN_SPAWN_PACKAGE,
+        slot,
+        address,
+        lengths,
+    ));
+    // Keep the bytes alive until the kernel has copied them.
+    core::hint::black_box(packet);
+    result.map(|(id, _)| id)
+}
+
+/// The next byte of console input, if one waits, for the resource manager
+/// (ADR 0131).
+pub fn poll_console() -> Result<Option<u8>, u64> {
+    match result(control(user::TASK_CONSOLE_POLL, 0, 0, 0)) {
+        Ok((byte, _)) => Ok(Some(byte as u8)),
+        Err(user::TASK_EMPTY) => Ok(None),
+        Err(status) => Err(status),
+    }
+}

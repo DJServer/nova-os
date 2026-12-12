@@ -53,6 +53,8 @@ fn main() {
         "nova-desktop",
         "nova-notes",
         "nova-domains",
+        "nova-manager",
+        "nova-workload",
         "nova-bss",
     ] {
         let layout = if bin == "nova-shell" {
@@ -72,6 +74,8 @@ fn main() {
                 | "nova-desktop"
                 | "nova-notes"
                 | "nova-domains"
+                | "nova-manager"
+                | "nova-workload"
                 | "nova-bss"
         ) || (bin == "nova-app"
             && (cfg!(feature = "shell-app-fault-probe") || cfg!(feature = "desktop-fault-probe")))

@@ -285,6 +285,16 @@ pub const TASK_CLOSE_INPUT: u64 = 85;
 /// and returns zero at its end. A task without a standard input gets
 /// TASK_DENIED. See docs/adr/kernel-terminal-input.md.
 pub const TASK_READ_INPUT: u64 = 86;
+/// Start the installed package whose name is the RDX bits 15–0 bytes at RSI
+/// in the domain in capability slot RDI, with the RDX bits 31–16 argument
+/// bytes that follow the name. Only the resource manager's first task may,
+/// with the spawn right; the child takes the domain's namespace and no
+/// authority beyond what every child inherits. Return its task ID. See ADR
+/// 0131.
+pub const TASK_DOMAIN_SPAWN_PACKAGE: u64 = 87;
+/// Return the next byte of console input, or TASK_EMPTY without waiting.
+/// Only the resource manager's first task may. See ADR 0131.
+pub const TASK_CONSOLE_POLL: u64 = 88;
 /// Standard input a child may hold before its parent's writes return less.
 pub const CHILD_INPUT_BYTES: usize = 1024;
 /// Device requests, for TASK_DOMAIN_IO: calls that reached the device.

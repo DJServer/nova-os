@@ -31,6 +31,7 @@ mod desktop;
 mod disk;
 mod domains;
 mod io;
+mod manager;
 mod namespaces;
 mod tenants;
 
@@ -43,6 +44,7 @@ pub use desktop::{
 pub use disk::test as test_disk_quotas;
 pub use domains::test as test_domains;
 pub use io::test as test_disk_io;
+pub use manager::test as test_manager;
 pub use namespaces::test as test_namespaces;
 pub use tenants::test as test_tenants;
 

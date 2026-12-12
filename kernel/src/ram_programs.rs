@@ -77,6 +77,17 @@ impl RamPrograms {
             .position(|file| file.name == "domains.elf")
     }
 
+    /// The resource manager, if the catalog carries `manager.elf` (ADR 0131).
+    pub fn manager(&self) -> Option<&TaskTemplate<'static>> {
+        self.executable(self.manager_index()?).ok()
+    }
+
+    pub fn manager_index(&self) -> Option<usize> {
+        self.mount
+            .files()
+            .position(|file| file.name == "manager.elf")
+    }
+
     pub fn mount(&self) -> &BootMount<'static> {
         &self.mount
     }

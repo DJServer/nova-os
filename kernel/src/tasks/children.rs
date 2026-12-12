@@ -1189,6 +1189,17 @@ fn spawn(
             | Program::Namespaces
             | Program::Disk
             | Program::Io => arguments,
+            // The resource manager starts installed packages, and only in
+            // a tenant's domain through TASK_DOMAIN_SPAWN_PACKAGE (ADR 0131).
+            Program::Manager => {
+                matches!(
+                    payload,
+                    SpawnPayload::Disk {
+                        installed: true,
+                        ..
+                    }
+                ) && runtime.domains.target.is_some()
+            }
             _ => matches!(payload, SpawnPayload::Legacy(_)),
         };
         if !allowed {
@@ -1231,6 +1242,7 @@ fn spawn(
                 (CHILD_CAPACITY, Some(BUFFER_WORKER_MODE), None)
             }
             (Program::Shell, _) if matches!(payload, SpawnPayload::Disk { .. }) => (1, None, None),
+            (Program::Manager, _) => (CHILD_CAPACITY, None, None),
             (Program::Desktop, _) if desktop_package => (DESKTOP_CHILDREN, None, None),
             // Selection 0 is the server's own image; any other selection is
             // a catalog index, so the server can start window applications
@@ -1511,6 +1523,30 @@ pub(super) fn spawn_arguments(
             address,
             length,
             access: Access::Ordinary,
+        },
+    )
+}
+
+/// Start the installed package named by the `name_length` bytes at `address`,
+/// with the `argument_length` argument bytes after them, for the resource
+/// manager. The caller set the target domain (ADR 0131).
+pub(super) fn spawn_package(
+    serial: &mut Serial,
+    caller_root: u64,
+    address: u64,
+    name_length: u64,
+    argument_length: u64,
+) -> Result<u64, u64> {
+    spawn(
+        serial,
+        PARENT_SLOT,
+        caller_root,
+        0,
+        SpawnPayload::Disk {
+            address,
+            name_length,
+            argument_length,
+            installed: true,
         },
     )
 }
@@ -1984,6 +2020,7 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
                 | Program::Namespaces
                 | Program::Disk
                 | Program::Io
+                | Program::Manager
         );
         // A yield also offers runnable tasks to idle APs (ADR 0112).
         Some((task_id, root, next, quiet, runtime.tasks.lend()))

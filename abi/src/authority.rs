@@ -49,6 +49,10 @@ impl Authority {
     /// IPC through the parent's child channels, for init and the buffer
     /// supervisor.
     pub const CHILD_IPC: Self = Self(1 << 16);
+    /// The resource manager's own calls: poll console input, start
+    /// installed packages in domains and use the whole data volume beside
+    /// the tenants' namespaces (ADR 0131). Never inherited.
+    pub const MANAGER: Self = Self(1 << 17);
 
     /// What every child inherits from its parent's authority.
     pub const INHERITED: Self = Self::all(&[

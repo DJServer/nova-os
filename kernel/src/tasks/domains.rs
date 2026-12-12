@@ -32,8 +32,9 @@ use nova_abi::{
         TASK_DOMAIN_CPU_QUOTAS, TASK_DOMAIN_CPU_SET, TASK_DOMAIN_CPU_WEIGHT, TASK_DOMAIN_CREATE,
         TASK_DOMAIN_DESTROY, TASK_DOMAIN_DISK, TASK_DOMAIN_DISK_USAGE, TASK_DOMAIN_IO,
         TASK_DOMAIN_IO_USAGE, TASK_DOMAIN_MEMORY, TASK_DOMAIN_NAMESPACE, TASK_DOMAIN_QUERY,
-        TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN, TASK_DOMAIN_TIME,
-        TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_OVER_LIMIT, TASK_OVERCOMMIT,
+        TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE, TASK_DOMAIN_SPAWN, TASK_DOMAIN_SPAWN_PACKAGE,
+        TASK_DOMAIN_TIME, TASK_NO_MEMORY, TASK_NOT_FOUND, TASK_OK, TASK_OVER_LIMIT,
+        TASK_OVERCOMMIT,
     },
 };
 use nova_hal::{Serial, x86};
@@ -244,7 +245,7 @@ pub(super) struct State {
     tree: Domains<Records>,
     /// The domain slot that the spawn in progress places its child in,
     /// instead of the spawner's.
-    target: Option<usize>,
+    pub(super) target: Option<usize>,
 }
 
 /// The frames the domain supervisor's tree may hold: a small machine, so
@@ -891,6 +892,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             | TASK_DOMAIN_DISK_USAGE
             | TASK_DOMAIN_IO
             | TASK_DOMAIN_IO_USAGE
+            | TASK_DOMAIN_SPAWN_PACKAGE
     ) {
         return false;
     }
@@ -905,6 +907,9 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
             TASK_DOMAIN_CREATE => create(&mut serial, index, slot, caller_root),
             TASK_DOMAIN_DESTROY => destroy(&mut serial, index, slot, caller_root),
             TASK_DOMAIN_SPAWN => spawn(&mut serial, index, slot, argument, length, caller_root),
+            TASK_DOMAIN_SPAWN_PACKAGE => {
+                spawn_package(&mut serial, index, slot, argument, length, caller_root)
+            }
             TASK_DOMAIN_QUERY => query(index, slot),
             TASK_DOMAIN_RELEASE => release(index, slot),
             TASK_DOMAIN_TIME => with_runtime(|runtime| time_in(runtime, index, slot)),
@@ -1145,6 +1150,57 @@ fn spawn(
     with_runtime_mut(|runtime| runtime.domains.target = None);
     let id = spawned?;
     writeln!(serial, "Domain spawn: task={id} domain={}", domain.index()).unwrap();
+    Ok((id, 0))
+}
+
+/// Start an installed package in a tenant's domain for the resource
+/// manager: `lengths` holds the name's length in bits 15–0 and the
+/// arguments' in bits 31–16 (ADR 0131).
+fn spawn_package(
+    serial: &mut Serial,
+    index: usize,
+    slot: u64,
+    address: u64,
+    lengths: u64,
+    caller_root: u64,
+) -> Result<(u64, u64), u64> {
+    if index != children::PARENT_SLOT
+        || !with_runtime(|runtime| runtime.authority(index).contains(Authority::MANAGER))
+    {
+        return Err(TASK_DENIED);
+    }
+    if lengths >> 32 != 0 {
+        return Err(TASK_BAD_ARGUMENT);
+    }
+    let domain = with_runtime(|runtime| {
+        let state = &runtime.domains;
+        state
+            .capabilities(index)
+            .check(&state.tree, slot, rights::SPAWN)
+            .map(|capability| capability.domain)
+            .map_err(status)
+    })?;
+    // A workload runs in a tenant, never beside the manager in the root or
+    // the system domain, whose tasks are not governed.
+    if matches!(domain.index(), ROOT | SYSTEM) {
+        return Err(TASK_DENIED);
+    }
+    with_runtime_mut(|runtime| runtime.domains.target = Some(domain.index()));
+    let spawned = children::spawn_package(
+        serial,
+        caller_root,
+        address,
+        lengths & 0xffff,
+        lengths >> 16,
+    );
+    with_runtime_mut(|runtime| runtime.domains.target = None);
+    let id = spawned?;
+    writeln!(
+        serial,
+        "Domain package: task={id} domain={}",
+        domain.index()
+    )
+    .unwrap();
     Ok((id, 0))
 }
 

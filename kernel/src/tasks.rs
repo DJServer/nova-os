@@ -105,6 +105,10 @@ pub enum Program {
     /// (ADR 0130).
     #[cfg(feature = "serial-console")]
     Io,
+    /// The resource manager from the RAM filesystem, which keeps tenants
+    /// from a configuration on the data volume (ADR 0131).
+    #[cfg(feature = "serial-console")]
+    Manager,
 }
 
 impl Program {
@@ -125,7 +129,8 @@ impl Program {
             | Self::Cpu
             | Self::Namespaces
             | Self::Disk
-            | Self::Io => false,
+            | Self::Io
+            | Self::Manager => false,
         }
     }
 
@@ -146,6 +151,7 @@ impl Program {
             Self::Namespaces => "Namespaces",
             Self::Disk => "Disk",
             Self::Io => "Io",
+            Self::Manager => "Manager",
         }
     }
 
@@ -154,7 +160,13 @@ impl Program {
     pub(crate) fn supervises_domains(self) -> bool {
         matches!(
             self,
-            Self::Domains | Self::Tenants | Self::Cpu | Self::Namespaces | Self::Disk | Self::Io
+            Self::Domains
+                | Self::Tenants
+                | Self::Cpu
+                | Self::Namespaces
+                | Self::Disk
+                | Self::Io
+                | Self::Manager
         )
     }
 
@@ -236,6 +248,13 @@ impl Programs {
     pub fn has_domains(&self) -> bool {
         self.ramfs
             .and_then(crate::ram_programs::RamPrograms::domains)
+            .is_some()
+    }
+
+    #[cfg(feature = "serial-console")]
+    pub fn has_manager(&self) -> bool {
+        self.ramfs
+            .and_then(crate::ram_programs::RamPrograms::manager)
             .is_some()
     }
 }
@@ -573,6 +592,14 @@ pub unsafe fn start(
                 .and_then(crate::ram_programs::RamPrograms::domains)
                 .expect("missing domains ELF")
         }
+        #[cfg(feature = "serial-console")]
+        Program::Manager => {
+            assert_eq!(count, 1);
+            programs
+                .ramfs
+                .and_then(crate::ram_programs::RamPrograms::manager)
+                .expect("missing manager ELF")
+        }
         Program::Hello => {
             assert_eq!(count, 1);
             programs.hello.as_ref().expect("missing hello ELF template")
@@ -841,6 +868,7 @@ pub(crate) fn serve_lent_call(
                 | Program::Namespaces
                 | Program::Disk
                 | Program::Io
+                | Program::Manager
         ) {
             return None;
         }
@@ -1211,6 +1239,29 @@ fn console_write(index: usize, root: u64, address: u64, length: u64) -> Result<u
     Ok(length as u64)
 }
 
+/// The resource manager's console input, without waiting: its tenants run
+/// while it waits for a command (ADR 0131).
+#[cfg(feature = "serial-console")]
+fn poll_console(index: usize) -> Result<u64, u64> {
+    let allowed = index == children::PARENT_SLOT
+        && with_runtime(|runtime| {
+            runtime
+                .authority(index)
+                .contains(nova_abi::authority::Authority::MANAGER)
+        });
+    if !allowed {
+        return Err(nova_abi::user::TASK_DENIED);
+    }
+    // SAFETY: The BSP is in a user interrupt gate with interrupts masked,
+    // and COM1 was configured at boot.
+    let mut serial = unsafe { Serial::use_initialized() };
+    match crate::console::poll_byte(&mut serial) {
+        Some(Ok(byte)) => Ok(u64::from(byte)),
+        Some(Err(_)) => Err(nova_abi::user::TASK_CONSOLE_ERROR),
+        None => Err(nova_abi::user::TASK_EMPTY),
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
@@ -1313,6 +1364,8 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
             }
         }
         #[cfg(feature = "serial-console")]
+        nova_abi::user::TASK_CONSOLE_POLL => Some(poll_console(index)),
+        #[cfg(feature = "serial-console")]
         nova_abi::user::TASK_READ_INPUT => {
             let (address, capacity) = context.arguments();
             match children::read_input(index, root, address, capacity) {
@@ -1392,6 +1445,7 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
                 | Program::Namespaces
                 | Program::Disk
                 | Program::Io
+                | Program::Manager
         ) && operation == nova_abi::user::TASK_YIELD
         {
             children::yield_task(context, index);
@@ -1588,7 +1642,9 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
         (0, Program::Init) => context.with_startup_argument(nova_abi::user::INIT_MODE, 0),
         (0, Program::Buffers) => context.with_startup_argument(nova_abi::user::BUFFERS_MODE, 0),
         // A Rust process without an argument vector expects a zero RSI.
-        (0, Program::Desktop | Program::Domains) => context.with_startup_argument(0, 0),
+        (0, Program::Desktop | Program::Domains | Program::Manager) => {
+            context.with_startup_argument(0, 0)
+        }
         // The scale and CPU scenarios' supervisor starts with its argument
         // vector on its stack (ADR 0105).
         (
@@ -2071,6 +2127,7 @@ pub fn terminal_trap(
             | Program::Namespaces
             | Program::Disk
             | Program::Io
+            | Program::Manager
     );
     #[cfg(not(feature = "serial-console"))]
     let shell = false;

@@ -80,6 +80,13 @@ Run `cargo xtask test-disk-quotas`, which `cargo xtask test` runs after `test-na
 
 Run `cargo xtask test-disk-io`, which `cargo xtask test` runs after `test-disk-quotas`. On one CPU, the domain supervisor's `run io` runs the writers of each phase in one window of 800 ms: the victim and the adversary's four writers alone, then together with 70% of the CPU guaranteed to the adversary. It then sets the device's capacity to three quarters of the adversary's rate, guarantees the victim half of it and runs both again, and runs a tenant limited to an eighth of the capacity. The host checks that the victim fell below its guarantee without settings and reached it with them, that the limited tenant's busiest period stayed within its limits, and that calls waited for a period. See the [Milestone 130 acceptance record](milestones/130-disk-io.md).
 
+Run `cargo xtask test-manager`, which `cargo xtask test` runs after `test-disk-io`. The host installs the workload package on an 8 MiB version-2 volume and boots the domains image three times on it:
+1. The resource manager creates two tenants, refuses 8 invalid commands, changes a setting and reports usage.
+2. It restores both tenants from its configuration and destroys one.
+3. Before the last boot, the host leaves only the configuration's replacement file. The manager then starts the remaining tenant from it and gives a new tenant an unused owner.
+
+The host checks the configuration, the owners and quota records of the tenants' records, the remaining workload's start count of 3 and the volume's consistency. See the [Milestone 131 acceptance record](milestones/131-resource-manager.md).
+
 Run `cargo xtask test-vfs-data` for six 128 MiB VFS guests. The writable Virtio guest covers an ungranted mutation, protected system paths, a cross-mount move and a nested binary file. Reboot verifies the exact bytes over Virtio and ATA. Damage to the newest catalog boots into the previous path and contents. Two further guests check an injected Virtio flush failure with retry and a read-only image. Each guest exits 59 after `halt`. See the [Milestone 069 acceptance record](milestones/069-virtio-block.md).
 
 Run `cargo xtask test-gpt` for four 128 MiB GPT guests. Verify Virtio writes and reboot, recovery from a corrupt primary header over ATA, and refusal of overlapping partitions with valid CRCs. The harness compares bytes outside the mounted extent and checks that the rejected disk stays byte for byte intact. Each guest exits 59 after `halt`. See the [Milestone 070 acceptance record](milestones/070-gpt-data-partition.md).
