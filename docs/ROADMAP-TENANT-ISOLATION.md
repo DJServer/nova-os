@@ -39,7 +39,7 @@ Work that can proceed in parallel without blocking this order: SMP correctness (
 
 ## Stabilization after Milestone 131
 
-The [12 December audit](audits/2026-12-12-tenant-isolation.md) found gaps in the accounting and lifecycle evidence for items 13–15. The [stabilization milestones](milestones/132-139-stabilization.md) address these gaps before final acceptance on the reference server. Milestone 132 addresses the two arithmetic failures in [local host and QEMU tests](milestones/132-resource-accounting.md). Multi-field updates and teardown remain open.
+The [12 December audit](audits/2026-12-12-tenant-isolation.md) found gaps in the accounting and lifecycle evidence for items 13–15. The [stabilization milestones](milestones/132-139-stabilization.md) address these gaps before final acceptance on the reference server. Milestone 132 addresses the two arithmetic failures in [local host and QEMU tests](milestones/132-resource-accounting.md). Milestone 133 makes multi-field updates, creation and configuration saves transactional in [local host and QEMU tests](milestones/133-transactional-manager.md). Teardown remains open.
 
 | Milestones | Required outcome |
 | --- | --- |

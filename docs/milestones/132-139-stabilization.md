@@ -1,6 +1,6 @@
 # Milestones 132–139 — Tenant isolation stabilization
 
-**Status** Milestone 132 has [local acceptance evidence](132-resource-accounting.md). Milestones 133–139 remain proposed pending agreement on acceptance tests. [Audit and reproduction evidence](../audits/2026-12-12-tenant-isolation.md) · [Active release roadmap](../ROADMAP-TENANT-ISOLATION.md)
+**Status** Milestones 132 and 133 have local acceptance evidence: [132](132-resource-accounting.md), [133](133-transactional-manager.md). Milestones 134–139 remain proposed pending agreement on acceptance tests. [Audit and reproduction evidence](../audits/2026-12-12-tenant-isolation.md) · [Active release roadmap](../ROADMAP-TENANT-ISOLATION.md)
 
 Each section names the audit IDs it addresses. Start regression coverage with the corresponding fix. Record the failing baseline, fixing commit, tests, serial evidence, exit status and any remaining limitations in each milestone's completion record. Keep the historical audit intact. Record changes to authority, storage formats, accounting or synchronization in an ADR before implementation. The release gates still apply to one candidate revision.
 
@@ -18,7 +18,7 @@ Each section names the audit IDs it addresses. Start regression coverage with th
 <a id="m133"></a>
 ## 133 — Transactional resource manager
 
-In progress under [ADR 0133](../adr/0133-manager-publication.md). The manager regression covers field refusals, live frame and weight readback, failed staging and an interrupted recovery. Open work includes atomic admission, persistent owner reconciliation, full media, short writes and interruption at every publication boundary.
+Implemented under [ADR 0133](../adr/0133-manager-publication.md). See the [acceptance record](133-transactional-manager.md).
 
 **P0-04, P1-01, P1-02, P1-06.** Build on 132. Define a commit point across live settings, manager state and persistent configuration. Validate all fields before making changes visible. Preserve a complete recoverable generation through the next successful commit. Support the existing tenants.conf and replacement-only recovery states.
 
