@@ -12,7 +12,14 @@ const GRANTS: [Grant; 8] = [
 ];
 
 /// The shell's and the desktop server's own calls, which no child holds.
-const ROLE_ONLY: [Authority; 3] = [Authority::SHELL, Authority::DESKTOP, Authority::MANAGER];
+/// Rights a child never holds. A session's leader comes from its role
+/// (docs/adr/kernel-session-roles.md), never from a spawn.
+const ROLE_ONLY: [Authority; 4] = [
+    Authority::SHELL,
+    Authority::DESKTOP,
+    Authority::MANAGER,
+    Authority::LEADER,
+];
 
 fn shell() -> Authority {
     Authority::all(&[
@@ -21,6 +28,7 @@ fn shell() -> Authority {
         Authority::SHELL,
         Authority::CATALOG,
         Authority::VFS,
+        Authority::LEADER,
     ])
 }
 
@@ -32,6 +40,7 @@ fn desktop() -> Authority {
         Authority::CATALOG,
         Authority::DISPLAY,
         Authority::BUFFERS,
+        Authority::LEADER,
     ])
 }
 

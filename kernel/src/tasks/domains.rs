@@ -1131,8 +1131,8 @@ fn spawn(
     length: u64,
     caller_root: u64,
 ) -> Result<(u64, u64), u64> {
-    // Only the program's first task manages children.
-    if index != children::PARENT_SLOT {
+    // Only a session's leader manages children.
+    if !with_runtime(|runtime| runtime.authority(index).contains(Authority::LEADER)) {
         return Err(TASK_DENIED);
     }
     let domain = with_runtime(|runtime| {
@@ -1164,9 +1164,11 @@ fn spawn_package(
     lengths: u64,
     caller_root: u64,
 ) -> Result<(u64, u64), u64> {
-    if index != children::PARENT_SLOT
-        || !with_runtime(|runtime| runtime.authority(index).contains(Authority::MANAGER))
-    {
+    if !with_runtime(|runtime| {
+        runtime
+            .authority(index)
+            .contains(Authority::MANAGER.union(Authority::LEADER))
+    }) {
         return Err(TASK_DENIED);
     }
     if lengths >> 32 != 0 {

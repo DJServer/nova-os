@@ -64,6 +64,42 @@ const _: () = assert!(FIRST_CHILD_SLOT + CHILD_CAPACITY <= super::TASK_COUNT);
 const PAGED_CHILDREN: usize = MAX_TASKS - super::TASK_COUNT;
 const _: () = assert!(DESKTOP_CHILDREN <= PAGED_CHILDREN);
 
+/// What a parent may start, from its own authority rather than from the
+/// program it belongs to or its slot (docs/adr/kernel-session-roles.md).
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Role {
+    Shell,
+    Desktop,
+    /// The desktop's Terminal: a parent that is not a session's leader.
+    Terminal,
+    /// A domain supervisor.
+    Supervisor,
+    Manager,
+    /// A probe program's first task, whose policy its program names.
+    Probe(Program),
+}
+
+fn role(runtime: &super::Runtime, caller: usize) -> Role {
+    let authority = runtime.authority(caller);
+    if authority.contains(Authority::MANAGER) {
+        Role::Manager
+    } else if authority.contains(Authority::SHELL) {
+        Role::Shell
+    } else if authority.contains(Authority::DESKTOP) {
+        Role::Desktop
+    } else if !authority.contains(Authority::LEADER) {
+        Role::Terminal
+    } else if authority.contains(Authority::DOMAINS) {
+        Role::Supervisor
+    } else {
+        Role::Probe(runtime.program)
+    }
+}
+
+fn is_leader(runtime: &super::Runtime, caller: usize) -> bool {
+    runtime.authority(caller).contains(Authority::LEADER)
+}
+
 /// Whether `program`'s children use paged slots: the domain supervisor's
 /// (ADR 0103) and the desktop server's.
 fn uses_paged_children(program: Program) -> bool {
@@ -505,7 +541,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64, caller: 
             | TASK_CLOSE_INPUT
             | TASK_CANCEL
     );
-    if caller != PARENT_SLOT && !nested_call {
+    if !nested_call && !with_runtime(|runtime| is_leader(runtime, caller)) {
         set_reply(context, TASK_DENIED, 0);
         return;
     }
@@ -569,17 +605,17 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64, caller: 
                 installed: operation == TASK_SPAWN_PACKAGE,
             },
         ),
-        TASK_PACKAGE => package_control(caller_root, selection, argument, context.value()),
+        TASK_PACKAGE => package_control(caller, caller_root, selection, argument, context.value()),
         TASK_GRANT_IPC => grant_ipc(&mut serial, selection),
         TASK_BUFFER_CREATE | TASK_BUFFER_GRANT | TASK_BUFFER_REVOKE | TASK_BUFFER_DESTROY => {
-            super::buffers::control(&mut serial, PARENT_SLOT, caller_root, operation, context)
+            super::buffers::control(&mut serial, caller, caller_root, operation, context)
         }
         nova_abi::user::TASK_DESKTOP_CLOSE_CLIENT => {
-            close_desktop_client(&mut serial, caller_root, selection)
+            close_desktop_client(&mut serial, caller, caller_root, selection)
         }
-        TASK_READ_CONSOLE => read_console(&mut serial),
+        TASK_READ_CONSOLE => read_console(&mut serial, caller),
         TASK_FILE_NAME => file_name(caller, selection, argument),
-        TASK_STORAGE => storage(selection, argument),
+        TASK_STORAGE => storage(caller, selection, argument),
         TASK_READ_OUTPUT => read_output(caller, caller_root, selection, context.value(), argument),
         TASK_WRITE_INPUT => write_input(caller, caller_root, selection, argument, context.value()),
         TASK_CLOSE_INPUT => close_input(caller, selection),
@@ -609,12 +645,17 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64, caller: 
     }
 }
 
-fn close_desktop_client(serial: &mut Serial, caller_root: u64, id: u64) -> Result<u64, u64> {
+fn close_desktop_client(
+    serial: &mut Serial,
+    caller: usize,
+    caller_root: u64,
+    id: u64,
+) -> Result<u64, u64> {
     let (slot, live) = with_runtime(|runtime| {
-        if !runtime.authority(PARENT_SLOT).contains(Authority::DESKTOP) {
+        if !runtime.authority(caller).contains(Authority::DESKTOP) {
             return Err(TASK_DENIED);
         }
-        let slot = slot_of(runtime, PARENT_SLOT, id).ok_or(TASK_NOT_FOUND)?;
+        let slot = slot_of(runtime, caller, id).ok_or(TASK_NOT_FOUND)?;
         let live = matches!(
             runtime.tasks.task(slot).child,
             State::Pending { .. } | State::Running { .. }
@@ -636,9 +677,9 @@ fn set_reply(context: &mut x86::UserContext, status: u64, value: u64) {
     context.set_value(value);
 }
 
-fn read_console(serial: &mut Serial) -> Result<u64, u64> {
+fn read_console(serial: &mut Serial, caller: usize) -> Result<u64, u64> {
     let allowed = with_runtime(|runtime| {
-        runtime.authority(PARENT_SLOT).contains(Authority::SHELL) && shell_alone(runtime)
+        runtime.authority(caller).contains(Authority::SHELL) && alone(runtime, caller)
     });
     if !allowed {
         return Err(TASK_DENIED);
@@ -649,9 +690,9 @@ fn read_console(serial: &mut Serial) -> Result<u64, u64> {
         .map_err(|_| TASK_CONSOLE_ERROR)
 }
 
-fn storage(operation: u64, argument: u64) -> Result<u64, u64> {
+fn storage(caller: usize, operation: u64, argument: u64) -> Result<u64, u64> {
     with_runtime_mut(|runtime| {
-        if !runtime.authority(PARENT_SLOT).contains(Authority::SHELL) || !shell_alone(runtime) {
+        if !runtime.authority(caller).contains(Authority::SHELL) || !alone(runtime, caller) {
             return Err(TASK_DENIED);
         }
         // SAFETY: The shell's gate runs on the BSP with interrupts masked.
@@ -775,8 +816,10 @@ pub(super) fn list_files(
 
 /// Whether the shell runs without children, as console input, storage and
 /// package management require.
-fn shell_alone(runtime: &super::Runtime) -> bool {
-    runtime.tasks.live().all(|slot| slot == PARENT_SLOT)
+/// Whether `caller` is the only live task: the shell's console input,
+/// storage and package changes need the machine to themselves.
+fn alone(runtime: &super::Runtime, caller: usize) -> bool {
+    runtime.tasks.live().all(|slot| slot == caller)
 }
 
 /// Require that task `index` holds `needed`.
@@ -1036,13 +1079,19 @@ pub(super) fn with_user_memory<T>(
     result
 }
 
-fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) -> Result<u64, u64> {
+fn package_control(
+    caller: usize,
+    caller_root: u64,
+    operation: u64,
+    address: u64,
+    size: u64,
+) -> Result<u64, u64> {
     let allowed = with_runtime(|runtime| {
-        let authority = runtime.authority(PARENT_SLOT);
-        (authority.contains(Authority::SHELL) && shell_alone(runtime))
+        let authority = runtime.authority(caller);
+        (authority.contains(Authority::SHELL) && alone(runtime, caller))
             || (authority.contains(Authority::DESKTOP)
                 && operation == PACKAGE_LIST
-                && runtime.display_owner == Some(PARENT_SLOT))
+                && runtime.display_owner == Some(caller))
     });
     if !allowed {
         return Err(TASK_DENIED);
@@ -1054,7 +1103,7 @@ fn package_control(caller_root: u64, operation: u64, address: u64, size: u64) ->
         let window = &mut runtime.programs.window;
         let parent = runtime
             .tasks
-            .space_mut(PARENT_SLOT)
+            .space_mut(caller)
             .expect("package caller must be live");
         match operation {
             PACKAGE_LIST if matches!(size, PACKAGE_LIST_BYTES | LEGACY_PACKAGE_LIST_BYTES) => {
@@ -1148,10 +1197,11 @@ fn spawn(
     executable: u64,
     payload: SpawnPayload,
 ) -> Result<u64, u64> {
-    // A parent other than the program's first task runs programs whose
-    // console output it reads (docs/adr/kernel-session-parents.md).
-    let nested = caller != PARENT_SLOT;
     let (id, slot, mode, file, authority, output) = with_runtime(|runtime| {
+        // A parent that does not lead its session runs programs whose
+        // console output it reads (docs/adr/kernel-session-parents.md).
+        let role = role(runtime, caller);
+        let nested = role == Role::Terminal;
         let arguments = matches!(
             payload,
             SpawnPayload::Arguments {
@@ -1167,10 +1217,10 @@ fn spawn(
                 argument_length: 0,
                 ..
             }
-        ) && runtime.display_owner == Some(PARENT_SLOT);
-        let allowed = match runtime.program {
+        ) && runtime.display_owner == Some(caller);
+        let allowed = match role {
             // The Terminal runs catalog programs and installed packages.
-            Program::Desktop if nested => {
+            Role::Terminal => {
                 arguments
                     || matches!(
                         payload,
@@ -1180,18 +1230,13 @@ fn spawn(
                         }
                     )
             }
-            Program::Shell => !desktop_mode,
-            Program::Desktop => arguments || desktop_package || (desktop_mode && executable == 0),
+            Role::Shell => !desktop_mode,
+            Role::Desktop => arguments || desktop_package || (desktop_mode && executable == 0),
             // The domain supervisor starts tenants from its own image.
-            Program::Domains
-            | Program::Tenants
-            | Program::Cpu
-            | Program::Namespaces
-            | Program::Disk
-            | Program::Io => arguments,
+            Role::Supervisor => arguments,
             // The resource manager starts installed packages, and only in
             // a tenant's domain through TASK_DOMAIN_SPAWN_PACKAGE (ADR 0131).
-            Program::Manager => {
+            Role::Manager => {
                 matches!(
                     payload,
                     SpawnPayload::Disk {
@@ -1200,7 +1245,7 @@ fn spawn(
                     }
                 ) && runtime.domains.target.is_some()
             }
-            _ => matches!(payload, SpawnPayload::Legacy(_)),
+            Role::Probe(_) => matches!(payload, SpawnPayload::Legacy(_)),
         };
         if !allowed {
             return Err(TASK_DENIED);
@@ -1210,12 +1255,12 @@ fn spawn(
             .authority(caller)
             .child(payload.access())
             .ok_or(TASK_DENIED)?;
-        let (limit, mode, file) = match (runtime.program, executable) {
-            (Program::Desktop, _) if nested && matches!(payload, SpawnPayload::Disk { .. }) => {
+        let (limit, mode, file) = match (role, executable) {
+            (Role::Terminal, _) if matches!(payload, SpawnPayload::Disk { .. }) => {
                 (NESTED_CHILDREN, None, None)
             }
             // Neither the shell, catalog entry 0, nor the desktop image.
-            (Program::Desktop, index) if nested => {
+            (Role::Terminal, index) => {
                 let fs = runtime
                     .programs
                     .ramfs
@@ -1230,24 +1275,30 @@ fn spawn(
                     .expect("validated catalog executable");
                 (NESTED_CHILDREN, None, Some((template, name)))
             }
-            (Program::Launcher, EXECUTABLE_HELLO) if runtime.programs.hello.is_some() => {
+            (Role::Probe(Program::Launcher), EXECUTABLE_HELLO)
+                if runtime.programs.hello.is_some() =>
+            {
                 (1, None, None)
             }
-            (Program::Init, EXECUTABLE_HEALTH) => (CHILD_CAPACITY, Some(HEALTH_SERVICE_MODE), None),
-            (Program::Init, EXECUTABLE_WORKER) => (CHILD_CAPACITY, Some(WORKER_SERVICE_MODE), None),
-            (Program::Buffers, EXECUTABLE_HEALTH) => {
+            (Role::Probe(Program::Init), EXECUTABLE_HEALTH) => {
                 (CHILD_CAPACITY, Some(HEALTH_SERVICE_MODE), None)
             }
-            (Program::Buffers, EXECUTABLE_WORKER) => {
+            (Role::Probe(Program::Init), EXECUTABLE_WORKER) => {
+                (CHILD_CAPACITY, Some(WORKER_SERVICE_MODE), None)
+            }
+            (Role::Probe(Program::Buffers), EXECUTABLE_HEALTH) => {
+                (CHILD_CAPACITY, Some(HEALTH_SERVICE_MODE), None)
+            }
+            (Role::Probe(Program::Buffers), EXECUTABLE_WORKER) => {
                 (CHILD_CAPACITY, Some(BUFFER_WORKER_MODE), None)
             }
-            (Program::Shell, _) if matches!(payload, SpawnPayload::Disk { .. }) => (1, None, None),
-            (Program::Manager, _) => (CHILD_CAPACITY, None, None),
-            (Program::Desktop, _) if desktop_package => (DESKTOP_CHILDREN, None, None),
+            (Role::Shell, _) if matches!(payload, SpawnPayload::Disk { .. }) => (1, None, None),
+            (Role::Manager, _) => (CHILD_CAPACITY, None, None),
+            (Role::Desktop, _) if desktop_package => (DESKTOP_CHILDREN, None, None),
             // Selection 0 is the server's own image; any other selection is
             // a catalog index, so the server can start window applications
             // but never the shell, which is catalog entry 0.
-            (Program::Desktop, selection) => {
+            (Role::Desktop, selection) => {
                 let fs = runtime
                     .programs
                     .ramfs
@@ -1262,15 +1313,7 @@ fn spawn(
                     .expect("validated catalog executable");
                 (DESKTOP_CHILDREN, None, Some((template, name)))
             }
-            (
-                Program::Domains
-                | Program::Tenants
-                | Program::Cpu
-                | Program::Namespaces
-                | Program::Disk
-                | Program::Io,
-                0,
-            ) => {
+            (Role::Supervisor, 0) => {
                 // The domain supervisor's children use paged slots.
                 let fs = runtime
                     .programs
@@ -1283,7 +1326,7 @@ fn spawn(
                     .expect("validated catalog executable");
                 (CHILD_CAPACITY, None, Some((template, name)))
             }
-            (Program::Shell, index) => {
+            (Role::Shell, index) => {
                 let index = usize::try_from(index).map_err(|_| TASK_NOT_FOUND)?;
                 let fs = runtime.programs.ramfs.expect("shell has a RAM filesystem");
                 let template = fs.executable(index)?;
@@ -1302,7 +1345,7 @@ fn spawn(
             // The desktop's clients count against its window limit, and a
             // Terminal's program against its own, until the parent collects
             // them; domain quotas bound the supervisor's.
-            if !runtime.program.supervises_domains()
+            if !matches!(role, Role::Supervisor | Role::Manager)
                 && children_of(runtime, caller).count() >= limit
             {
                 return Err(TASK_BUSY);
@@ -1905,7 +1948,7 @@ fn wait(
         let authority = runtime.authority(caller);
         // The desktop server polls its clients, and a nested parent its
         // programs; only the shell blocks on a detailed wait.
-        let nested = caller != PARENT_SLOT;
+        let nested = !is_leader(runtime, caller);
         let poll = nested || (detailed && authority.contains(Authority::DESKTOP));
         if detailed && !authority.contains(Authority::SHELL) && !poll {
             return Err(TASK_DENIED);

@@ -6,9 +6,19 @@ pub(super) use nova_abi::authority::Authority;
 
 use super::Program;
 
-/// The authority of task `slot`, which starts with `program`.
+/// The authority of task `slot`, which starts with `program`. A first task
+/// that may have children leads its session.
 pub(super) fn initial(program: Program, slot: usize) -> Authority {
     let first = slot == 0;
+    let role = role(program, first);
+    if first && role.contains(Authority::CHILDREN) {
+        role.union(Authority::LEADER)
+    } else {
+        role
+    }
+}
+
+fn role(program: Program, first: bool) -> Authority {
     match program {
         Program::Demo => Authority::NONE,
         Program::Hello if first => Authority::CONSOLE_OUTPUT,

@@ -53,6 +53,11 @@ impl Authority {
     /// installed packages in domains and use the whole data volume beside
     /// the tenants' namespaces (ADR 0131). Never inherited.
     pub const MANAGER: Self = Self(1 << 17);
+    /// A session's first task: beyond a nested parent's calls, it makes
+    /// every task-control call its role allows, such as shared buffers,
+    /// packages, storage and console input. Never inherited
+    /// (docs/adr/kernel-session-roles.md).
+    pub const LEADER: Self = Self(1 << 18);
 
     /// What every child inherits from its parent's authority.
     pub const INHERITED: Self = Self::all(&[

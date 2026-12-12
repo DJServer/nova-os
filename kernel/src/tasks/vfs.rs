@@ -233,8 +233,7 @@ pub(super) fn control(
         // The resource manager's own task keeps its configuration on the
         // whole volume and removes destroyed tenants' records; its tenants
         // see only their namespaces (ADR 0131).
-        let manager =
-            authority.contains(Authority::MANAGER) && owner == super::children::PARENT_SLOT;
+        let manager = authority.contains(Authority::MANAGER.union(Authority::LEADER));
         let view = if manager {
             View::Whole {
                 can_write,

@@ -1243,12 +1243,11 @@ fn console_write(index: usize, root: u64, address: u64, length: u64) -> Result<u
 /// while it waits for a command (ADR 0131).
 #[cfg(feature = "serial-console")]
 fn poll_console(index: usize) -> Result<u64, u64> {
-    let allowed = index == children::PARENT_SLOT
-        && with_runtime(|runtime| {
-            runtime
-                .authority(index)
-                .contains(nova_abi::authority::Authority::MANAGER)
-        });
+    let allowed = with_runtime(|runtime| {
+        runtime.authority(index).contains(
+            nova_abi::authority::Authority::MANAGER.union(nova_abi::authority::Authority::LEADER),
+        )
+    });
     if !allowed {
         return Err(nova_abi::user::TASK_DENIED);
     }
