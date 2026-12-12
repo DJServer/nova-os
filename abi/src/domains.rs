@@ -363,6 +363,15 @@ fn difference(new: u64, old: u64) -> i128 {
     i128::from(new) - i128::from(old)
 }
 
+/// Replace a child's share without ever forming an unrepresentable total.
+fn replace_share(carved: u64, old: u64, new: u64, budget: u64) -> Result<u64, QuotaError> {
+    carved
+        .checked_sub(old)
+        .and_then(|siblings| siblings.checked_add(new))
+        .filter(|&total| total <= budget)
+        .ok_or(QuotaError::Overcommit)
+}
+
 impl<S: Store> Domains<S> {
     /// The root and the system domain in `store`. Each resource's capacity
     /// is the root's guarantee and limit. The system domain is guaranteed
@@ -665,8 +674,8 @@ impl<S: Store> Domains<S> {
         let parent = usize::from(self.record(index).parent);
         let above = self.record(parent).cpu;
         let own = self.record(index).cpu;
+        let carved = replace_share(above.carved, own.guarantee, guarantee, above.guarantee)?;
         if limit > above.limit
-            || above.carved - own.guarantee + guarantee > above.guarantee
             || own.carved > guarantee
             || own.dedicated > guarantee
             || self
@@ -675,8 +684,7 @@ impl<S: Store> Domains<S> {
         {
             return Err(QuotaError::Overcommit);
         }
-        let carved = &mut self.record_mut(parent).cpu.carved;
-        *carved = *carved - own.guarantee + guarantee;
+        self.record_mut(parent).cpu.carved = carved;
         let cpu = &mut self.record_mut(index).cpu;
         cpu.guarantee = guarantee;
         cpu.limit = limit;
@@ -748,8 +756,13 @@ impl<S: Store> Domains<S> {
         let parent = usize::from(self.record(index).parent);
         let above = self.record(parent).io;
         let own = self.record(index).io;
+        let carved = replace_share(
+            above.carved[unit],
+            own.guarantee[unit],
+            guarantee,
+            above.guarantee[unit],
+        )?;
         if limit > above.limit[unit]
-            || above.carved[unit] - own.guarantee[unit] + guarantee > above.guarantee[unit]
             || own.carved[unit] > guarantee
             || self
                 .children(index)
@@ -757,8 +770,7 @@ impl<S: Store> Domains<S> {
         {
             return Err(QuotaError::Overcommit);
         }
-        let carved = &mut self.record_mut(parent).io.carved[unit];
-        *carved = *carved - own.guarantee[unit] + guarantee;
+        self.record_mut(parent).io.carved[unit] = carved;
         let io = &mut self.record_mut(index).io;
         io.guarantee[unit] = guarantee;
         io.limit[unit] = limit;
@@ -1081,6 +1093,10 @@ impl<S: Store> Domains<S> {
     /// capacity.
     pub fn fits(&self, resource: Resource, at: usize, extra: u64) -> bool {
         let capacity = self.capacity(resource);
+        // This bounds every subtree's own demand plus spill by capacity.
+        if extra > capacity - self.used(resource) {
+            return false;
+        }
         let mut current = at;
         let mut unused_below = 0_i128;
         let mut spill_below = 0_i128;
@@ -1089,13 +1105,15 @@ impl<S: Store> Domains<S> {
             let mut reserved = account.reserved_below;
             adjust(&mut reserved, unused_below);
             if current == ROOT {
-                return self.used(resource) + extra + reserved <= capacity;
+                return reserved <= capacity - self.used(resource) - extra;
             }
             let own = account.own + if current == at { extra } else { 0 };
             let mut spilled = account.spilled;
             adjust(&mut spilled, spill_below);
             let (spill, unused) = account.split(own, spilled);
-            if account.limit < capacity && account.total + extra + reserved + unused > account.limit
+            if account.limit < capacity
+                && u128::from(account.total + extra) + u128::from(reserved) + u128::from(unused)
+                    > u128::from(account.limit)
             {
                 return false;
             }
@@ -1117,7 +1135,7 @@ impl<S: Store> Domains<S> {
         let mut current = index;
         while current != ROOT {
             let account = self.account(resource, current);
-            if account.limit < capacity && account.total + units > account.limit {
+            if account.limit < capacity && units > account.limit - account.total {
                 return Err(QuotaError::Limit);
             }
             current = usize::from(self.record(current).parent);
@@ -1147,9 +1165,8 @@ impl<S: Store> Domains<S> {
         let parent = usize::from(self.record(index).parent);
         let above = *self.account(resource, parent);
         let account = *self.account(resource, index);
-        let siblings = above.carved - account.guarantee;
+        let carved = replace_share(above.carved, account.guarantee, guarantee, above.guarantee)?;
         if limit > above.limit
-            || siblings + guarantee > above.guarantee
             || account.carved > guarantee
             || self
                 .children(index)
@@ -1158,22 +1175,27 @@ impl<S: Store> Domains<S> {
         {
             return Err(QuotaError::Overcommit);
         }
-        self.set(resource, index, guarantee, limit);
+        self.set(resource, index, guarantee, limit, carved);
         if !self.fits(resource, index, 0) {
-            self.set(resource, index, account.guarantee, account.limit);
+            self.set(
+                resource,
+                index,
+                account.guarantee,
+                account.limit,
+                above.carved,
+            );
             return Err(QuotaError::Overcommit);
         }
         Ok(())
     }
 
-    fn set(&mut self, resource: Resource, index: usize, guarantee: u64, limit: u64) {
+    fn set(&mut self, resource: Resource, index: usize, guarantee: u64, limit: u64, carved: u64) {
         let parent = usize::from(self.record(index).parent);
         let account = self.account_mut(resource, index);
-        let old = account.guarantee;
         account.guarantee = guarantee;
         account.limit = limit;
         let above = self.account_mut(resource, parent);
-        above.carved = above.carved - old + guarantee;
+        above.carved = carved;
         self.refresh(resource, index);
         self.refresh(resource, parent);
     }

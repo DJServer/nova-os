@@ -35,6 +35,8 @@ jobs:
       - run: cargo xtask check
       - run: cargo xtask build
       - run: cargo xtask image
+      - name: Check accounting with release arithmetic
+        run: cargo test --locked --release -p nova-tests --test domains --test volume_v2 accounting_
       - run: cargo xtask test
       - run: cargo xtask release
       - name: Compare the release with a clean source archive

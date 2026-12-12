@@ -48,6 +48,9 @@ pub fn test(disk: &Path) -> Result<()> {
     let victim = quota(volume, 301)?;
     let capped = quota(volume, 302)?;
     let filler = quota(volume, 303)?;
+    if capped.guarantee != 0 || volume.reserved_blocks() != victim.reservation() {
+        return Err("a refused disk guarantee changed the reservation".into());
+    }
     if victim.guarantee != 64 || victim.used < 64 || victim.records != 2 {
         return Err(format!("victim quota {victim:?}").into());
     }
@@ -109,7 +112,7 @@ fn verify(trace: &str) -> Result<u64> {
         .0
         .parse()?;
     // The filler's last write may have started a block it did not finish.
-    if !(whole..=whole + 1).contains(&filled) || !summary.ends_with("8 settings refused.") {
+    if !(whole..=whole + 1).contains(&filled) || !summary.ends_with("9 settings refused.") {
         return Err(format!("unexpected summary {summary:?} after {whole} whole blocks").into());
     }
     if filled < 100 {

@@ -956,3 +956,94 @@ fn disk_io_guarantees_and_limits_follow_the_tree() {
         .configure_io(adversary, IO_REQUESTS, 100, u64::MAX)
         .unwrap();
 }
+
+#[test]
+fn accounting_rejects_wrapped_sibling_guarantees() {
+    let mut domains = tree_of(u64::MAX, 0);
+    domains.set_cpu_capacity(u64::MAX, 0);
+    let a = create(&mut domains, ROOT).index();
+    let b = create(&mut domains, ROOT).index();
+    for unit in [IO_REQUESTS, IO_SECTORS] {
+        domains.set_io_capacity(unit, 100).unwrap();
+        domains.configure_io(a, unit, 40, u64::MAX).unwrap();
+        let root = domains.io_quota(ROOT);
+        let child = domains.io_quota(b);
+        assert_eq!(
+            domains.configure_io(b, unit, u64::MAX, u64::MAX),
+            Err(QuotaError::Overcommit)
+        );
+        assert_eq!(domains.io_quota(ROOT), root);
+        assert_eq!(domains.io_quota(b), child);
+    }
+    domains.configure_cpu(a, 1, u64::MAX).unwrap();
+    assert_eq!(
+        domains.configure_cpu(b, u64::MAX, u64::MAX),
+        Err(QuotaError::Overcommit)
+    );
+    let frames = Resource::Frames;
+    domains.configure(frames, a, 1, u64::MAX).unwrap();
+    assert_eq!(
+        domains.configure(frames, b, u64::MAX, u64::MAX),
+        Err(QuotaError::Overcommit)
+    );
+    domains.charge(frames, a, 1);
+    assert_eq!(
+        domains.admit(frames, b, u64::MAX),
+        Err(QuotaError::Unavailable)
+    );
+}
+
+#[test]
+fn accounting_sibling_updates_match_wide_model() {
+    let mut seed = 0x8c04_5a11_783b_1302_u64;
+    for capacity in [100, u64::MAX] {
+        let mut domains = tree_of(capacity, 0);
+        domains.set_cpu_capacity(capacity, 0);
+        domains.set_io_capacity(IO_SECTORS, capacity).unwrap();
+        let slots: [usize; 4] = std::array::from_fn(|_| create(&mut domains, ROOT).index());
+        let mut shares = [0_u64; 4];
+        for step in 0..2048 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let child = (seed >> 32) as usize % slots.len();
+            let slot = slots[child];
+            let siblings =
+                shares.iter().map(|&v| u128::from(v)).sum::<u128>() - u128::from(shares[child]);
+            let available = capacity - siblings as u64;
+            let new = match step % 6 {
+                0 => 0,
+                1 => available,
+                2 => available.saturating_add(1),
+                3 => u64::MAX,
+                4 => seed % 101,
+                _ => seed,
+            };
+            let expected = if siblings + u128::from(new) <= u128::from(capacity) {
+                shares[child] = new;
+                Ok(())
+            } else {
+                Err(QuotaError::Overcommit)
+            };
+            assert_eq!(
+                domains.configure_io(slot, IO_SECTORS, new, u64::MAX),
+                expected
+            );
+            assert_eq!(
+                domains.configure_cpu(slot, new, capacity.max(new)),
+                expected
+            );
+            assert_eq!(
+                domains.configure(Resource::Frames, slot, new, capacity.max(new)),
+                expected
+            );
+            for (&id, &share) in slots.iter().zip(&shares) {
+                assert_eq!(domains.io_quota(id).guarantee[IO_SECTORS], share);
+                assert_eq!(domains.cpu_quota(id).guarantee, share);
+                assert_eq!(domains.guarantee(Resource::Frames, id), share);
+            }
+            assert_eq!(
+                domains.reserved(Resource::Frames),
+                shares.iter().sum::<u64>()
+            );
+        }
+    }
+}

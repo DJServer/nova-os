@@ -227,7 +227,9 @@ impl Quota {
         if self.guarantee == 0 {
             0
         } else {
-            self.guarantee.saturating_sub(self.used) + TREE_RESERVE
+            self.guarantee
+                .saturating_sub(self.used)
+                .saturating_add(TREE_RESERVE)
         }
     }
 }
@@ -761,6 +763,11 @@ impl<'b, S: Store> Volume<'b, S> {
             let Some(committed) = supers[slot] else {
                 continue;
             };
+            // A sealed but impossible budget is an accounting error. Do not
+            // silently roll back to a previous generation and discard files.
+            if committed.reserved > layout.data_blocks() - committed.used {
+                return Err(Error::Invalid);
+            }
             let mut volume = Self::with(store, buffers, layout, committed, slot);
             if volume.height == 0 {
                 return Err(Error::Invalid);
@@ -992,7 +999,10 @@ impl<'b, S: Store> Volume<'b, S> {
         let floor = if self.privileged {
             0
         } else {
-            RESERVED_BLOCKS + self.reserved - own
+            self.reserved
+                .checked_sub(own)
+                .and_then(|others| others.checked_add(RESERVED_BLOCKS))
+                .ok_or(Error::Invalid)?
         };
         if self.free_now <= floor {
             return Err(Error::Full);
@@ -1433,7 +1443,11 @@ impl<'b, S: Store> Volume<'b, S> {
         let old = self.quota(owner)?;
         let mut quota = old;
         change(&mut quota)?;
-        self.reserved = self.reserved - old.reservation() + quota.reservation();
+        self.reserved = self
+            .reserved
+            .checked_sub(old.reservation())
+            .and_then(|others| others.checked_add(quota.reservation()))
+            .ok_or(Error::Invalid)?;
         if let Some((context, reservation)) = &mut self.context
             && *context == owner
         {
@@ -1498,7 +1512,7 @@ impl<'b, S: Store> Volume<'b, S> {
     pub fn quota(&mut self, owner: u64) -> Result<Quota, Error> {
         let mut value = [0; MAX_VALUE];
         let legacy = self.committed.revision == 0;
-        match self.get(Key::new(owner, QUOTA, 0), &mut value)? {
+        let quota = match self.get(Key::new(owner, QUOTA, 0), &mut value)? {
             None => Ok(Quota::default()),
             Some(QUOTA_BYTES) if !legacy && value[40..48] == [0; 8] => Ok(Quota {
                 guarantee: le64(&value, 0),
@@ -1515,7 +1529,16 @@ impl<'b, S: Store> Volume<'b, S> {
                 record_limit: 0,
             }),
             Some(_) => Err(Error::Invalid),
+        }?;
+        if quota.guarantee > self.layout.data_blocks()
+            || quota.used > self.layout.data_blocks()
+            || (quota.limit != 0 && quota.guarantee.max(quota.used) > quota.limit)
+            || (quota.record_limit != 0 && quota.records > quota.record_limit)
+            || (!legacy && quota.reservation() > self.reserved)
+        {
+            return Err(Error::Invalid);
         }
+        Ok(quota)
     }
 
     /// Set `owner`'s data block guarantee and limit; a limit of zero is
@@ -1526,42 +1549,68 @@ impl<'b, S: Store> Volume<'b, S> {
         if limit != 0 && guarantee > limit {
             return Err(Error::Invalid);
         }
-        self.mutate(|volume| {
-            let old = volume.quota(owner)?;
-            if limit != 0 && old.used > limit {
+        if guarantee > self.layout.data_blocks() {
+            return Err(Error::Overcommit);
+        }
+        let old = self.quota_for_update(owner)?;
+        if limit != 0 && old.used > limit {
+            return Err(Error::Overcommit);
+        }
+        let new = Quota {
+            guarantee,
+            limit,
+            ..old
+        };
+        let others = self
+            .reserved
+            .checked_sub(old.reservation())
+            .ok_or(Error::Invalid)?;
+        let reserved = others
+            .checked_add(new.reservation())
+            .ok_or(Error::Overcommit)?;
+        let growing = new.reservation() > old.reservation();
+        let floor = reserved
+            .checked_add(RESERVED_BLOCKS)
+            .ok_or(Error::Overcommit)?;
+        if growing && floor > self.free_blocks() {
+            return Err(Error::Overcommit);
+        }
+        self.transaction(|volume| {
+            // Copy the quota path using the old floor. A split may consume
+            // additional blocks, so check the final cost before committing.
+            volume.context = Some((owner, old.reservation()));
+            volume.set_quota_record(owner, new)?;
+            if growing && floor > volume.layout.data_blocks() - volume.used {
                 return Err(Error::Overcommit);
             }
-            let new = Quota {
-                guarantee,
-                limit,
-                ..old
-            };
-            let others = volume.reserved - old.reservation();
-            let free = volume.layout.data_blocks() - volume.used;
-            if new.reservation() > old.reservation()
-                && free < RESERVED_BLOCKS + others + new.reservation()
-            {
-                return Err(Error::Overcommit);
-            }
-            volume.update_quota(owner, |quota| {
-                *quota = new;
-                Ok(())
-            })
+            volume.reserved = reserved;
+            Ok(())
         })
     }
 
     /// Set the most records `owner` may hold; zero is none. It must cover
     /// the records the owner holds.
     pub fn set_record_limit(&mut self, owner: u64, limit: u64) -> Result<(), Error> {
-        self.mutate(|volume| {
-            volume.update_quota(owner, |quota| {
-                if limit != 0 && quota.records > limit {
-                    return Err(Error::Overcommit);
-                }
-                quota.record_limit = limit;
-                Ok(())
-            })
-        })
+        let mut quota = self.quota_for_update(owner)?;
+        if limit != 0 && quota.records > limit {
+            return Err(Error::Overcommit);
+        }
+        quota.record_limit = limit;
+        self.transaction(|volume| volume.set_quota_record(owner, quota))
+    }
+
+    // Validate the source before a transaction invalidates its fallback
+    // superblock. Reaping pending orphans can change this owner's usage.
+    fn quota_for_update(&mut self, owner: u64) -> Result<Quota, Error> {
+        if self.committed.revision < REVISION {
+            return Err(Error::OldRevision);
+        }
+        let quota = self.quota(owner)?;
+        if self.orphans {
+            self.reap()?;
+            return self.quota(owner);
+        }
+        Ok(quota)
     }
 
     // ---- The namespace ----
@@ -2032,7 +2081,9 @@ impl<'b, S: Store> Volume<'b, S> {
                             return Err(Error::Invalid);
                         }
                     }
-                    owners_used += inode.charged;
+                    owners_used = owners_used
+                        .checked_add(inode.charged)
+                        .ok_or(Error::Invalid)?;
                     let blocks = self.check_chunks(found.id, inode, &mut visit)?;
                     stats.data_blocks += blocks;
                     referenced += blocks;
@@ -2051,9 +2102,13 @@ impl<'b, S: Store> Volume<'b, S> {
                 CHUNK => {}
                 QUOTA => {
                     let quota = self.quota(found.id)?;
-                    quotas_used += quota.used;
-                    quota_records += quota.records;
-                    reserved += quota.reservation();
+                    quotas_used = quotas_used.checked_add(quota.used).ok_or(Error::Invalid)?;
+                    quota_records = quota_records
+                        .checked_add(quota.records)
+                        .ok_or(Error::Invalid)?;
+                    reserved = reserved
+                        .checked_add(quota.reservation())
+                        .ok_or(Error::Invalid)?;
                 }
                 ORPHAN if found.id == ORPHANS && length == 0 => {
                     if self.inode(found.offset)?.parent != ORPHANS {

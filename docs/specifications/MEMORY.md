@@ -19,3 +19,7 @@ In console builds, boot also builds user-accessible page tables that map the fra
 The restart path selects the service's recorded frame addresses from the returned-frame pool and rebuilds the service page tables, zeroed stack and initial data from the kernel-owned ELF bytes through the scratch window. Selecting by address preserves free-frame order for other tasks and leaves the untouched-frame cursor independent. Initial boot and restart use the same page-table layout and begin with an empty heap.
 
 In the console image, final retirement returns the allocator, scratch window and shared user text template to the console. The four legacy demo tasks return 24 scrubbed frames. A later run builds its task page tables, data and stacks from that pool while retaining the same shared text frames.
+
+## Budget arithmetic
+
+[ADR 0132](../adr/0132-resource-accounting.md) applies the same replacement rule to frame, object, CPU and I/O guarantees. Subtract the previous child share from the parent allocation and check the new sum before changing either record. A hypothetical frame request must fit the remaining machine capacity and every applicable ancestor limit. A refused request preserves existing charges and reservations.

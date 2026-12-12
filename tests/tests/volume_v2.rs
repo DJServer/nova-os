@@ -1018,3 +1018,150 @@ fn a_guarantee_survives_an_owner_that_fills_the_volume_body() {
     assert!(volume.set_quota(3, 100, 0).is_ok());
     check(&mut volume);
 }
+
+#[test]
+fn accounting_refusal_preserves_disk_state() {
+    big_stack(|| {
+        let mut buffers = Box::new(Buffers::new());
+        let mut disk = Memory::new(2048);
+        let mut volume = Volume::format(&mut disk, &mut buffers).unwrap();
+        assert_eq!(volume.set_quota(1000, u64::MAX, 0), Err(Error::Overcommit));
+        volume.set_quota(1, 100, 0).unwrap();
+        volume.set_quota(2, 10, 0).unwrap();
+        let snapshot = (
+            volume.generation(),
+            volume.free_blocks(),
+            volume.reserved_blocks(),
+            volume.quota(2).unwrap(),
+        );
+        for value in [
+            u64::MAX,
+            u64::MAX - 32,
+            u64::MAX - 100,
+            volume.data_blocks(),
+        ] {
+            assert_eq!(volume.set_quota(2, value, 0), Err(Error::Overcommit));
+        }
+        let mut volume = Volume::open(volume.into_store(), &mut buffers).unwrap();
+        assert_eq!(
+            (
+                volume.generation(),
+                volume.free_blocks(),
+                volume.reserved_blocks(),
+                volume.quota(2).unwrap()
+            ),
+            snapshot
+        );
+        check(&mut volume);
+    });
+}
+
+#[test]
+fn accounting_disk_updates_match_wide_model() {
+    big_stack(|| {
+        use nova_abi::storage::v2::{RESERVED_BLOCKS, TREE_RESERVE};
+        let mut disk = Memory::new(512);
+        let mut buffers = Box::new(Buffers::new());
+        let mut volume = Volume::format(&mut disk, &mut buffers).unwrap();
+        let mut random = Random(0x7531_ae90_4bca_f112);
+        let mut model = [0_u64; 3];
+        let reserve = |value: u64| {
+            if value == 0 {
+                0
+            } else {
+                u128::from(value) + u128::from(TREE_RESERVE)
+            }
+        };
+        // These records fit in one leaf, so a replacement costs no net blocks.
+        let budget = u128::from(volume.free_blocks() - RESERVED_BLOCKS);
+        for step in 0..256 {
+            let index = random.next(3) as usize;
+            let owner = index as u64 + 1;
+            let others = model.iter().copied().map(reserve).sum::<u128>() - reserve(model[index]);
+            let remaining = (budget - others).saturating_sub(u128::from(TREE_RESERVE)) as u64;
+            let value = match step % 7 {
+                0 => remaining,
+                1 => remaining + 1,
+                2 => u64::MAX - random.next(128),
+                3 => 0,
+                _ => random.next(450),
+            };
+            let generation = volume.generation();
+            let result = volume.set_quota(owner, value, 0);
+            if others + reserve(value) <= budget {
+                result.unwrap();
+                model[index] = value;
+            } else {
+                assert_eq!(result, Err(Error::Overcommit));
+                assert_eq!(volume.generation(), generation);
+            }
+            assert_eq!(volume.quota(owner).unwrap().guarantee, model[index]);
+            assert_eq!(
+                u128::from(volume.reserved_blocks()),
+                model.iter().copied().map(reserve).sum::<u128>()
+            );
+        }
+        check(&mut volume);
+    });
+}
+
+#[test]
+fn accounting_refuses_sealed_wrapped_quota_without_rewriting_it() {
+    big_stack(|| {
+        use nova_abi::storage::v2::crc32c;
+        let mut buffers = Box::new(Buffers::new());
+        let mut disk = Memory::new(512);
+        let mut volume = Volume::format(&mut disk, &mut buffers).unwrap();
+        volume.set_quota(7, 123, 456).unwrap();
+        let generation = volume.generation();
+        volume.into_store();
+        // Recreate the old release writer's wrapped reservation. Both the
+        // superblock and its single leaf have valid checksums.
+        let seal = |block: &mut Block| {
+            let crc = crc32c(&block[..BLOCK_BYTES - 4]);
+            block[BLOCK_BYTES - 4..].copy_from_slice(&crc.to_le_bytes());
+        };
+        let sb = disk.blocks[1..=2]
+            .iter_mut()
+            .find(|block| block[8..16] == generation.to_le_bytes())
+            .unwrap();
+        let root = u64::from_le_bytes(sb[16..24].try_into().unwrap()) as usize;
+        sb[336..344].copy_from_slice(&31_u64.to_le_bytes());
+        seal(sb);
+        let leaf = &mut disk.blocks[root];
+        let marker = [123_u64.to_le_bytes(), 456_u64.to_le_bytes()].concat();
+        let offset = leaf
+            .windows(marker.len())
+            .position(|bytes| bytes == marker)
+            .unwrap();
+        leaf[offset..offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        leaf[offset + 8..offset + 16].fill(0);
+        seal(leaf);
+        let original = disk.blocks.clone();
+        let mut volume = Volume::open(&mut disk, &mut buffers).unwrap();
+        assert_eq!(volume.generation(), generation);
+        assert_eq!(volume.quota(7), Err(Error::Invalid));
+        assert_eq!(volume.check(|_, _| {}), Err(Error::Invalid));
+        assert_eq!(volume.set_quota(7, 0, 0), Err(Error::Invalid));
+        assert_eq!(volume.set_record_limit(7, 1), Err(Error::Invalid));
+        assert!(
+            disk.blocks == original,
+            "an invalid quota caused a disk write"
+        );
+
+        // A sealed aggregate larger than the device must not select the
+        // older fallback generation, even if the fallback is readable.
+        let sb = disk.blocks[1..=2]
+            .iter_mut()
+            .find(|block| block[8..16] == generation.to_le_bytes())
+            .unwrap();
+        sb[336..344].copy_from_slice(&u64::MAX.to_le_bytes());
+        seal(sb);
+        let writes = disk.writes;
+        assert!(matches!(
+            Volume::open(&mut disk, &mut buffers),
+            Err(Error::Invalid)
+        ));
+        assert_eq!(disk.writes, writes);
+    });
+}

@@ -4,7 +4,7 @@ The [design principles](DESIGN_PRINCIPLES.md) govern all new milestones; long-te
 
 NovaOS is a server operating system for hosting, built to control and isolate each tenant's CPU, memory and disk resources ([Vision](VISION.md)). See the [NovaOS 0.2.0 Tenant Isolation Preview roadmap](ROADMAP-TENANT-ISOLATION.md) for planned work and release acceptance criteria. The superseded [Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) records Milestones 067 to 092.
 
-The [December 2026 engineering audit](audits/2026-12-12-tenant-isolation.md) records open findings at 699a092. See [proposed milestones 132–139](milestones/132-139-stabilization.md) for fixes and acceptance tests. The table below records delivered work.
+The [December 2026 engineering audit](audits/2026-12-12-tenant-isolation.md) records open findings at 699a092. See [stabilization milestones 132–139](milestones/132-139-stabilization.md) for fixes and acceptance tests. The table below records delivered work.
 
 | Milestone | Scope and evidence |
 | --- | --- |
@@ -139,6 +139,7 @@ The [December 2026 engineering audit](audits/2026-12-12-tenant-isolation.md) rec
 | 129 Disk quotas | Enforce each volume owner's block and record limits, keep its unused guarantee free from other owners, set them with `TASK_DOMAIN_DISK`, and migrate earlier version-2 volumes. See the [acceptance record](milestones/129-disk-quotas.md). |
 | 130 Disk I/O | Count each domain's device requests and sectors per period, admit storage calls against limits and other tenants' unused guarantees of a stated capacity, throttle the rest until the next period, and set them with `TASK_DOMAIN_IO`. See the [acceptance record](milestones/130-disk-io.md). |
 | 131 Resource manager | Keep tenants in a configuration on the data volume. Recreate their domains, settings and namespaces at each start, and start their workloads from the package store. Create, change, destroy and report them on console commands. See the [acceptance record](milestones/131-resource-manager.md). |
+| 132 Resource accounting hardening | Reject wrapped domain and volume guarantees and preserve previous quotas. Check both arithmetic profiles and verify victim reservations after overcommit refusals. [ADR 0132](adr/0132-resource-accounting.md) · [Acceptance](milestones/132-resource-accounting.md) |
 | Following milestones | Implement kernel object scale and per-domain CPU and disk control in the order of the [Tenant Isolation Preview roadmap](ROADMAP-TENANT-ISOLATION.md). |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.

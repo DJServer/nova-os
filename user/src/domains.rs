@@ -2537,6 +2537,11 @@ fn disk() -> Result<(), &'static str> {
         domain::disk(victim, DISK_BLOCKS, VICTIM_BLOCKS, 0),
         "guarantee the victim blocks",
     )?;
+    refused(
+        domain::disk(capped, DISK_BLOCKS, u64::MAX, 0),
+        TASK_OVERCOMMIT,
+        "a wrapped disk reservation",
+    )?;
     expect(
         domain::disk(capped, DISK_BLOCKS, 0, CAPPED_BLOCKS),
         "limit the capped tenant's blocks",
@@ -2579,7 +2584,7 @@ fn disk() -> Result<(), &'static str> {
     }
     writeln!(
         Console,
-        "Disk quotas: the capped tenant held {CAPPED_BLOCKS} blocks and {CAPPED_RECORDS} records, the filler took {filled} blocks, and the victim then wrote {claimed}; 8 settings refused."
+        "Disk quotas: the capped tenant held {CAPPED_BLOCKS} blocks and {CAPPED_RECORDS} records, the filler took {filled} blocks, and the victim then wrote {claimed}; 9 settings refused."
     )
     .map_err(|_| "console")
 }
@@ -2858,6 +2863,13 @@ fn io() -> Result<(), &'static str> {
         domain::io(victim, IO_SECTORS, guarantee.sectors, 0),
         "guarantee the victim sectors",
     )?;
+    for unit in [IO_REQUESTS, IO_SECTORS] {
+        refused(
+            domain::io(adversary, unit, u64::MAX, 0),
+            TASK_OVERCOMMIT,
+            "a wrapped sibling I/O guarantee",
+        )?;
+    }
     let [kept, held] = io_phase([(victim, 1, "v"), (adversary, IO_ADVERSARIES, "a")])?;
     writeln!(
         Console,
@@ -2899,7 +2911,7 @@ fn io() -> Result<(), &'static str> {
     // period.
     writeln!(
         Console,
-        "Disk I/O result: capacity {} {}; starved {} {}; guarantee {} {}; kept {} {}; held {} {}; limit {} {}; peak {} {}; refused 5.",
+        "Disk I/O result: capacity {} {}; starved {} {}; guarantee {} {}; kept {} {}; held {} {}; limit {} {}; peak {} {}; refused 7.",
         capacity.requests,
         capacity.sectors,
         starved.requests,

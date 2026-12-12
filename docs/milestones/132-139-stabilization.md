@@ -1,6 +1,6 @@
-# Proposed milestones 132–139 — Tenant isolation stabilization
+# Milestones 132–139 — Tenant isolation stabilization
 
-**Status** Planned as of 12 December 2026. The numbers are proposals pending agreement on acceptance tests. Milestone 131 remains the latest completed numbered milestone. [Audit and reproduction evidence](../audits/2026-12-12-tenant-isolation.md) · [Active release roadmap](../ROADMAP-TENANT-ISOLATION.md)
+**Status** Milestone 132 has [local acceptance evidence](132-resource-accounting.md). Milestones 133–139 remain proposed pending agreement on acceptance tests. [Audit and reproduction evidence](../audits/2026-12-12-tenant-isolation.md) · [Active release roadmap](../ROADMAP-TENANT-ISOLATION.md)
 
 Each section names the audit IDs it addresses. Start regression coverage with the corresponding fix. Record the failing baseline, fixing commit, tests, serial evidence, exit status and any remaining limitations in each milestone's completion record. Keep the historical audit intact. Record changes to authority, storage formats, accounting or synchronization in an ADR before implementation. The release gates still apply to one candidate revision.
 

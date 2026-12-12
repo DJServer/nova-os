@@ -39,9 +39,9 @@ Work that can proceed in parallel without blocking this order: SMP correctness (
 
 ## Stabilization after Milestone 131
 
-The [12 December audit](audits/2026-12-12-tenant-isolation.md) found gaps in the accounting and lifecycle evidence for items 13–15. The [proposed stabilization milestones](milestones/132-139-stabilization.md) address these gaps before final acceptance on the reference server. Earlier milestone records describe the scenarios tested at the time.
+The [12 December audit](audits/2026-12-12-tenant-isolation.md) found gaps in the accounting and lifecycle evidence for items 13–15. The [stabilization milestones](milestones/132-139-stabilization.md) address these gaps before final acceptance on the reference server. Milestone 132 addresses the two arithmetic failures in [local host and QEMU tests](milestones/132-resource-accounting.md). Multi-field updates and teardown remain open.
 
-| Proposed milestones | Required outcome |
+| Milestones | Required outcome |
 | --- | --- |
 | [132](milestones/132-139-stabilization.md#m132)–[134](milestones/132-139-stabilization.md#m134) | Reject unbacked guarantees, keep policy consistent through failures and reclaim deleted tenants' reservations. |
 | [135](milestones/132-139-stabilization.md#m135)–[137](milestones/132-139-stabilization.md#m137) | Test isolation and privacy, measure contention and enforce hierarchical I/O guarantees under load. |

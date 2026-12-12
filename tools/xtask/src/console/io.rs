@@ -52,7 +52,7 @@ struct Result130 {
 fn parse(line: &str) -> Result<Result130> {
     let body = line
         .strip_prefix("Disk I/O result: ")
-        .and_then(|body| body.strip_suffix("; refused 5."))
+        .and_then(|body| body.strip_suffix("; refused 7."))
         .ok_or("an unexpected result line")?;
     let mut result = Result130::default();
     for part in body.split("; ") {
@@ -133,8 +133,8 @@ fn verify(trace: &str) -> Result<String> {
     if (0..2).any(|unit| result.kept[unit] < result.guarantee[unit]) {
         return Err(format!("the victim missed its guarantee: {result:?}").into());
     }
-    // A limited domain never passes its request limit in a period, and its
-    // sector limit by at most one request.
+    // Requests have a hard cap. The last call can overshoot the sector
+    // budget. This scenario allows twice the estimated mean request size.
     let request_sectors = result.capacity[1].div_ceil(result.capacity[0].max(1));
     if result.peak[0] > result.limit[0] || result.peak[1] > result.limit[1] + 2 * request_sectors {
         return Err(format!("the capped tenant passed its limit: {result:?}").into());
@@ -143,7 +143,7 @@ fn verify(trace: &str) -> Result<String> {
         return Err("no call waited for a period".into());
     }
     Ok(format!(
-        "Disk I/O: capacity {} requests and {} sectors per period; the victim made {} and {} without settings and {} and {} with a guarantee of {} and {}, against the adversary's {} and {}; the capped tenant peaked at {} and {} under limits of {} and {}; calls waited {waited} times.",
+        "Disk I/O: capacity {} requests and {} sectors per period; the victim made {} and {} without settings and {} and {} with a guarantee of {} and {}, against the adversary's {} and {}; the capped tenant peaked at {} and {} with configured limits of {} and {}; calls waited {waited} times.",
         result.capacity[0],
         result.capacity[1],
         result.starved[0],
