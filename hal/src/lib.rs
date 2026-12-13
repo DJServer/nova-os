@@ -1,15 +1,12 @@
 #![no_std]
-use core::{
-    arch::asm,
-    fmt,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use core::{arch::asm, fmt};
 
 pub mod ata;
 pub mod framebuffer;
 pub mod keyboard;
 mod pci;
 pub mod rtc;
+mod transmit;
 pub mod virtio_blk;
 pub mod virtio_net;
 pub mod x86;
@@ -18,14 +15,12 @@ const COM1: u16 = 0x3f8;
 const DATA_READY: u8 = 1;
 const RECEIVE_ERRORS: u8 = 0x1e;
 const TRANSMIT_READY: u8 = 0x20;
-/// Polls of a writer for another CPU's formatted write to finish: far longer
-/// than any line takes. A writer that waits this long writes anyway, so that
-/// a panic in the middle of a line cannot silence the panic report.
+/// Bound the wait even when the interrupted writer cannot resume.
 const TRANSMIT_LOCK_POLLS: u32 = 1 << 24;
 
 /// Set while one formatted write to COM1 is in progress, so that the
 /// formatted writes of different CPUs never interleave (ADR 0111).
-static TRANSMITTING: AtomicBool = AtomicBool::new(false);
+static TRANSMITTING: transmit::Transmitter = transmit::Transmitter::new();
 
 // Byte port accesses omit `nomem`: device resets and status writes start or
 // stop DMA, so the compiler must not move memory accesses across them.
@@ -86,22 +81,17 @@ impl Serial {
     }
 }
 impl Serial {
+    pub fn panic_line(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+        self.transmit(|serial| transmit::diagnostic(serial, args))
+    }
+
     /// Run `write` while holding the transmit lock, so that another CPU's
     /// formatted message cannot land inside what it writes. `write` must not
     /// use `write_fmt`, which takes the lock again.
-    pub fn transmit<R>(&mut self, write: impl FnOnce(&mut Self) -> R) -> R {
-        let mut polls = 0;
-        while TRANSMITTING
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-            && polls < TRANSMIT_LOCK_POLLS
-        {
-            polls += 1;
-            core::hint::spin_loop();
-        }
-        let result = write(self);
-        TRANSMITTING.store(false, Ordering::Release);
-        result
+    pub fn transmit(&mut self, write: impl FnOnce(&mut Self) -> fmt::Result) -> fmt::Result {
+        TRANSMITTING
+            .try_with(TRANSMIT_LOCK_POLLS, || write(self))
+            .unwrap_or(Err(fmt::Error))
     }
 }
 

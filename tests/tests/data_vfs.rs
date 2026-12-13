@@ -124,7 +124,7 @@ fn terminal_history_round_trips_shrinks_and_rejects_damage() {
     let mut volume = DataVolume::from(Volume::open(&mut disk).unwrap());
     assert_eq!(terminal_history::load(&mut volume, &mut out), Ok(17));
     assert_eq!(&out[..17], b"ls /data\necho \xef\xf0\n");
-    // A shorter history leaves the longer file's tail unused.
+    // A shorter history clears the old logical tail.
     terminal_history::save(&mut volume, b"pwd\n").unwrap();
     assert_eq!(terminal_history::load(&mut volume, &mut out), Ok(4));
     terminal_history::save(&mut volume, b"").unwrap();
@@ -641,4 +641,36 @@ fn namespaces_resolve_below_a_directory_and_record_owners() {
         volume.lookup_from(directory, []).map(|node| node.id),
         Err(Error::NotFound)
     );
+}
+
+#[test]
+fn history_replacement_clears_logical_tail_and_failed_write_keeps_old_record() {
+    use nova_abi::{
+        terminal::HISTORY_BYTES,
+        terminal_history::{self as history, HISTORY_FILE, RECORD_BYTES},
+    };
+    let mut disk = Disk::new();
+    let mut v = DataVolume::from(Volume::format(&mut disk).unwrap());
+    v.create(0, SYSTEM, Kind::Directory).unwrap();
+    let original = b"example-private-line\n".as_slice();
+    history::save(&mut v, original).unwrap();
+    disk.fail_at = Some(disk.writes);
+    let mut v = DataVolume::from(Volume::open(&mut disk).unwrap());
+    assert!(history::save(&mut v, b"").is_err());
+    disk.fail_at = None;
+    let mut v = DataVolume::from(Volume::open(&mut disk).unwrap());
+    let mut out = [0; HISTORY_BYTES];
+    assert_eq!(history::load(&mut v, &mut out), Ok(original.len()));
+    assert_eq!(&out[..original.len()], original);
+    for replacement in [b"ls\n".as_slice(), b""] {
+        let mut v = DataVolume::from(Volume::open(&mut disk).unwrap());
+        history::save(&mut v, replacement).unwrap();
+        let mut v = DataVolume::from(Volume::open(&mut disk).unwrap());
+        let file = v.lookup([SYSTEM, HISTORY_FILE]).unwrap();
+        let mut raw = [1; RECORD_BYTES];
+        assert_eq!(v.read_at(file.id, 0, &mut raw), Ok(RECORD_BYTES));
+        let payload = &raw[RECORD_BYTES - HISTORY_BYTES..];
+        assert_eq!(&payload[..replacement.len()], replacement);
+        assert!(payload[replacement.len()..].iter().all(|&b| b == 0));
+    }
 }

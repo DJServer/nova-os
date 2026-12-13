@@ -4,8 +4,8 @@
 //!
 //! The record is a version tag, the length of the history bytes as two
 //! little-endian bytes, their FNV-1a checksum as four, and then the history:
-//! command lines of `crate::text` cells, each ended by a line feed. The file
-//! keeps the length of its longest history, at most `RECORD_BYTES`. A torn
+//! command lines of `crate::text` cells, each ended by a line feed. New saves
+//! zero-pad the entire record. Legacy shorter records remain readable. A torn
 //! or foreign record fails its checks and loads as an empty history.
 
 use crate::{
@@ -69,29 +69,14 @@ pub fn save<D: BlockDevice>(volume: &mut DataVolume<'_, D>, bytes: &[u8]) -> Res
         Ok(_) => return Err(Error::Invalid),
         Err(error) => return Err(error),
     };
-    // The file keeps its longest length; the header says how much counts.
-    let mut header = [0; HEADER_BYTES];
-    header[..VERSION.len()].copy_from_slice(VERSION);
-    header[7..9].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
-    header[9..13].copy_from_slice(&fnv(bytes).to_le_bytes());
-    write_all(volume, id, 0, &header)?;
-    write_all(volume, id, HEADER_BYTES, bytes)
-}
-
-fn write_all<D: BlockDevice>(
-    volume: &mut DataVolume<'_, D>,
-    id: u64,
-    mut offset: usize,
-    mut bytes: &[u8],
-) -> Result<(), Error> {
-    while !bytes.is_empty() {
-        match volume.write_at(id, offset as u64, bytes)? {
-            0 => return Err(Error::Invalid),
-            count => {
-                offset += count;
-                bytes = &bytes[count..];
-            }
-        }
+    // Publish the header and payload together, covering any previous tail.
+    let mut record = [0u8; RECORD_BYTES];
+    record[..VERSION.len()].copy_from_slice(VERSION);
+    record[7..9].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+    record[9..13].copy_from_slice(&fnv(bytes).to_le_bytes());
+    record[HEADER_BYTES..HEADER_BYTES + bytes.len()].copy_from_slice(bytes);
+    if volume.write_at(id, 0, &record)? != record.len() {
+        return Err(Error::Invalid);
     }
     Ok(())
 }

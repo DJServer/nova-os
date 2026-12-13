@@ -1,5 +1,7 @@
 # GUI decision — Terminal history across sessions
 
+Updated by [ADR 0135](0135-isolation-regressions.md). The current writer publishes one zero-padded record per save and blocks ordinary opens of the system history.
+
 ## Context
 
 The desktop Terminal kept its command history only while its window was open. Closing the window, leaving the desktop or restarting lost it, unlike the shells users know. The Terminal reads `/data` but may not write it, and the programs it runs inherit that read access.

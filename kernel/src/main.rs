@@ -718,9 +718,10 @@ extern "C" fn nova_exception_handler(
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    // SAFETY: Panic terminates the sole CPU's current execution. The interrupted writer never resumes.
-    let mut serial = unsafe { Serial::init() };
-    let _ = writeln!(serial, "PANIC: {info}");
+    // SAFETY: Boot has configured COM1. Do not reset another CPU's UART
+    // state during a panic. A busy transmitter can drop this diagnostic.
+    let mut serial = unsafe { Serial::use_initialized() };
+    let _ = serial.panic_line(format_args!("PANIC: {info}\n"));
     // SAFETY: Test features run only under QEMU with isa-debug-exit at 0xf4.
     #[cfg(feature = "smoke")]
     unsafe {

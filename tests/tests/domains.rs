@@ -1121,3 +1121,52 @@ fn manager_publication_rolls_back_every_account() {
     );
     assert_eq!(read(&d), after);
 }
+
+#[test]
+fn sibling_admission_and_delivery_baseline() {
+    for unit in [IO_REQUESTS, IO_SECTORS] {
+        let mut d = tree();
+        let parent = create(&mut d, ROOT).index();
+        d.set_io_capacity(unit, 100).unwrap();
+        d.configure_io(parent, unit, 100, 100).unwrap();
+        let a = create(&mut d, parent).index();
+        let b = create(&mut d, parent).index();
+        for child in [a, b] {
+            d.configure_io(child, unit, 50, 100).unwrap();
+        }
+        for active in [true, false] {
+            for _ in 0..=IO_ACTIVE_PERIODS {
+                d.roll_io();
+            }
+            let serve = |d: &mut Tree, child| {
+                if matches!(
+                    d.admit_io(child),
+                    IoAdmission::Entitled | IoAdmission::Shared
+                ) {
+                    d.charge_io(child, 1);
+                }
+            };
+            if active {
+                serve(&mut d, b);
+            }
+            for _ in 0..50 {
+                serve(&mut d, a);
+            }
+            let admission = d.admit_io(a);
+            for _ in 0..50 {
+                serve(&mut d, a);
+            }
+            if active {
+                for _ in 0..49 {
+                    serve(&mut d, b);
+                }
+            }
+            let delivery = [d.io_quota(a).used[unit], d.io_quota(b).used[unit]];
+            println!("unit={unit} active={active} after50={admission:?} delivered={delivery:?}");
+            assert_eq!(d.io_quota(parent).used[unit], 100);
+            // Pin the observed gap until the dispatch change in 137.
+            assert_eq!(admission, IoAdmission::Entitled);
+            assert_eq!(delivery, if active { [99, 1] } else { [100, 0] });
+        }
+    }
+}

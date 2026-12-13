@@ -57,3 +57,9 @@ Guest registry publication also reclaims verified sources referenced only by the
 ## Imported archive
 
 The importer creates `legacy/note.txt` when a note exists and copies saved text and named binaries into `legacy/files` and `legacy/binaries`. It keeps readable current and previous package metadata in `legacy/registry`, including the version, source length and checksum, and the minimum version of each dependency. The current and previous registries are also activated under `system` on the new image. A 1 MiB pre-binary source carries only the note and text data. The `legacy/source-id` file holds the 32-byte SHA-256 hash of the entire original image. A retry verifies the archived contents and leaves any subsequent live package changes in place.
+
+## History and sibling admission
+
+A Terminal history save writes the header, payload and zero-filled remainder together. Only the dedicated Terminal gate can open the system history for content. A tenant's own relative path with the same spelling remains local. A successful clear removes prior bytes from the current logical file. Raw media, older generations and another Terminal's memory can retain them. A failed save can leave the previous record readable.
+
+Under [ADR 0135](../adr/0135-isolation-regressions.md), each active sibling retains its unspent guarantee in each unit. The current admission logic can violate this below the root. The measured host baseline remains open through Milestone 137.

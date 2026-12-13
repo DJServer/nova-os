@@ -285,6 +285,14 @@ fn desktop_probe(args: nova_user::process::Args<'_>) -> u64 {
     if !parent_calls.into_iter().all(denied) {
         return 96;
     }
+    let mut history = [0; nova_abi::terminal::HISTORY_BYTES];
+    if nova_user::display::load_history(&mut history) != Err(user::TASK_DENIED)
+        || nova_user::display::save_history(&[]) != Err(user::TASK_DENIED)
+        || nova_user::vfs::Handle::open("/data/system/terminal-history", nova_user::vfs::READ).err()
+            != Some(nova_user::vfs::Error::Denied)
+    {
+        return 97;
+    }
     match args.arguments() {
         // Answer each line of standard input until `quit` or its end.
         ["read"] => {

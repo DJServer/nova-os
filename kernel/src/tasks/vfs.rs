@@ -599,6 +599,11 @@ fn may_change(volume: &mut DataVolume<'_, VolumeDisk<'_>>, view: View, id: u64) 
 }
 
 fn open_data(gate: &mut Gate<'_>, view: View, relative: &str, rights: u64) -> Result<u64, u64> {
+    if matches!(view, View::Whole { .. })
+        && relative.split_once('/') == Some((SYSTEM, terminal_history::HISTORY_FILE))
+    {
+        return Err(TASK_DENIED);
+    }
     if rights & vfs::WRITE != 0 {
         match view {
             View::Whole {
