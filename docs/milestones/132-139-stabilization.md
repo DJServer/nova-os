@@ -1,6 +1,6 @@
 # Milestones 132–139 — Tenant isolation stabilization
 
-**Status** Milestones 132–134 have local acceptance evidence: [132](132-resource-accounting.md), [133](133-transactional-manager.md). [134](134-tenant-cleanup.md) covers teardown. Milestones 135–139 remain proposed pending agreement on acceptance tests. [Audit and reproduction evidence](../audits/2026-12-12-tenant-isolation.md) · [Active release roadmap](../ROADMAP-TENANT-ISOLATION.md)
+**Status** Milestones 132–134 have local acceptance evidence: [132](132-resource-accounting.md), [133](133-transactional-manager.md). [134](134-tenant-cleanup.md) covers teardown. [135 Isolation regressions](135-isolation-regressions.md) records local results and limitations. Milestones 136–139 remain proposed pending agreement on acceptance tests. [Audit and reproduction evidence](../audits/2026-12-12-tenant-isolation.md) · [Active release roadmap](../ROADMAP-TENANT-ISOLATION.md)
 
 Each section names the audit IDs it addresses. Start regression coverage with the corresponding fix. Record the failing baseline, fixing commit, tests, serial evidence, exit status and any remaining limitations in each milestone's completion record. Keep the historical audit intact. Record changes to authority, storage formats, accounting or synchronization in an ADR before implementation. The release gates still apply to one candidate revision.
 

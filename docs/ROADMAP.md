@@ -142,6 +142,7 @@ The [December 2026 engineering audit](audits/2026-12-12-tenant-isolation.md) rec
 | 132 Resource accounting hardening | Reject wrapped domain and volume guarantees and preserve previous quotas. Check both arithmetic profiles and verify victim reservations after overcommit refusals. [ADR 0132](adr/0132-resource-accounting.md) · [Acceptance](milestones/132-resource-accounting.md) |
 | 133 Transactional resource manager | Validate every tenant field first, publish the configuration, disk limits and a new tenant's namespace in one volume transaction, start a created workload only after publication, and recover one complete generation after interruptions, short writes and full media. [ADR 0133](adr/0133-manager-publication.md) · [Acceptance](milestones/133-transactional-manager.md) |
 | 134 Tenant teardown and recovery | Persist owner-specific cleanup, bound work per call, release quota with the final directory and review historical reservations. [Evidence](milestones/134-tenant-cleanup.md). |
+| 135 Isolation regressions | Check history privacy and serial ownership. Keep sibling delivery open through 137. [Evidence](milestones/135-isolation-regressions.md). |
 | Following milestones | Implement kernel object scale and per-domain CPU and disk control in the order of the [Tenant Isolation Preview roadmap](ROADMAP-TENANT-ISOLATION.md). |
 
 SMP work requires per-CPU ownership and interrupt-safe primitives. Dynamic ELF loading and transferable capabilities remain open.
