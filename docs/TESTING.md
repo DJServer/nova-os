@@ -98,6 +98,10 @@ The first boot repeatedly refuses a pending workload with an impossible disk res
 
 Run `cargo test --locked --test domains --test volume_v2 manager_` and repeat with `--release`. The tests cover refused admission, failed publication, short writes, zero progress, full media and consecutive failed writes starting with only a replacement. Each interrupted volume is reopened and checked for a complete generation, matching directory and matching owner limits. These tests use an in-memory v2 block store. The QEMU staging error uses a nonempty directory.
 
+Three further boots use a separate copy with 55 nested directories and a foreign file at the 128-byte path limit. Two forced stops leave the same cleanup marker. The host checks the six original bytes and moves the file into the system root. The third boot finishes removal while web reaches its fourth start. The primary volume exercises three create/destroy cycles and explicit reconciliation of a historical reservation. The host reopens the volumes to compare owner quotas, total reservations and available blocks.
+
+Run `cargo test --locked --test volume_v2 cleanup_` and repeat with `--release` for busy handles, mixed owners, empty roots, chunk limits, reopening after every step and torn final writes.
+
 The host checks the configuration, the owners and quota records of the tenants' records, the remaining workload's start count of 3 and the volume's consistency. See the [Milestone 131 acceptance record](milestones/131-resource-manager.md).
 
 Run `cargo xtask test-vfs-data` for six 128 MiB VFS guests. The writable Virtio guest covers an ungranted mutation, protected system paths, a cross-mount move and a nested binary file. Reboot verifies the exact bytes over Virtio and ATA. Damage to the newest catalog boots into the previous path and contents. Two further guests check an injected Virtio flush failure with retry and a read-only image. Each guest exits 59 after `halt`. See the [Milestone 069 acceptance record](milestones/069-virtio-block.md).

@@ -337,6 +337,14 @@ pub(super) fn control(
             // destination must be writable before the call acts.
             user_memory(runtime, owner).check(range, true)?;
         }
+        let cleanup = operation == TASK_VFS_REMOVE && value != 0;
+        if cleanup
+            && !runtime
+                .authority(owner)
+                .contains(Authority::MANAGER.union(Authority::LEADER))
+        {
+            return Err(TASK_DENIED);
+        }
         let count = with_gate(runtime, owner, |gate| {
             if path_input {
                 let (first, second) = buffer.split_at(length as usize);
@@ -357,6 +365,7 @@ pub(super) fn control(
                     }
                     TASK_VFS_RENAME => rename(gate, view, path, packet_path(second)?),
                     TASK_VFS_CREATE => create(gate, view, path, value),
+                    TASK_VFS_REMOVE if cleanup => cleanup_step(gate, path, value),
                     TASK_VFS_REMOVE => remove(gate, view, path),
                     _ => unreachable!("dispatched VFS path"),
                 };
@@ -751,6 +760,28 @@ fn rename(gate: &mut Gate<'_>, view: View, source: Path<'_>, target: Path<'_>) -
             .rename(source.id, parent.id, name)
             .map(|()| 0)
             .map_err(data_status)
+    })
+}
+
+fn cleanup_step(gate: &mut Gate<'_>, path: Path<'_>, owner: u64) -> Result<u64, u64> {
+    let relative = path.relative_to(DATA).ok_or(TASK_DENIED)?;
+    if owner < 1000 {
+        return Err(TASK_DENIED);
+    }
+    with_data(gate, |gate, volume| {
+        let DataVolume::V2(v) = volume else {
+            return Err(TASK_DENIED);
+        };
+        let result = if relative == "manager" {
+            v.release_empty_owner(owner).map(|()| 0)
+        } else {
+            let name = relative
+                .strip_prefix("tenants/")
+                .filter(|s| !s.contains('/'))
+                .ok_or(TASK_DENIED)?;
+            v.reclaim_tenant(name, owner, |id| gate.keeps_data_node(id))
+        };
+        result.map_err(|e| data_status(data_volume::error(e)))
     })
 }
 

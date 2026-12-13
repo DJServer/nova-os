@@ -1,4 +1,4 @@
-//! Milestone 131: the resource manager and the tenant lifecycle (ADR 0131).
+//! Manager lifecycle, publication and teardown (ADRs 0131, 0133 and 0134).
 //! The host installs the workload package on a version-2 volume. In three
 //! boots of the domains image on that volume, the manager creates two
 //! tenants from console commands, refuses invalid ones, changes a setting,
@@ -73,14 +73,24 @@ pub fn test(disk: &Path) -> Result<()> {
             return Err(format!("a refused tenant left records: {owners:?}").into());
         }
     }
+    let before = capacity(&backing, &[WEB, DB])?;
+    interrupted_cleanup(disk, &backing)?;
     recovery(disk, &backing, &config)?;
     second_boot(disk, &backing)?;
+    let released = capacity(&backing, &[WEB])?;
+    if released < before + 40 {
+        return Err(format!("insufficient release {before} -> {released}").into());
+    }
     let config = configuration(&backing)?;
     if config.contains("tenant db") || !config.contains("tenant web") {
         return Err(format!("db was not removed from the configuration:\n{config}").into());
     }
     {
         let mut volume = vfs_disk::open(&backing)?;
+        let quota = volume.quota(DB).map_err(|e| format!("{e:?}"))?;
+        if quota != nova_abi::storage::v2::Quota::default() {
+            return Err(format!("owner {DB} survived destroy: {quota:?}").into());
+        }
         let owners = vfs_disk::owners(&mut volume)?;
         if owners
             .iter()
@@ -107,7 +117,13 @@ pub fn test(disk: &Path) -> Result<()> {
             .rename(file.id, directory.id, "tenants.new")
             .map_err(|error| format!("renaming the configuration: {error:?}"))?;
     }
+    // Reproduce a historical empty owner left behind by the old manager.
+    {
+        let mut volume = vfs_disk::open_writable(&backing)?;
+        volume.set_quota(DB, 8, 32).map_err(|e| format!("{e:?}"))?;
+    }
     third_boot(disk, &backing)?;
+    capacity(&backing, &[WEB, CACHE])?;
 
     let mut volume = vfs_disk::open(&backing)?;
     let owners = vfs_disk::owners(&mut volume)?;
@@ -224,6 +240,7 @@ fn recovery(disk: &Path, original: &Path, config: &str) -> Result<()> {
         if configuration(&copy)? != expected {
             return Err("recovery changed configuration bytes".into());
         }
+        capacity(&copy, &[WEB, DB])?;
         let mut volume = vfs_disk::open(&copy)?;
         if vfs_disk::owners(&mut volume)?
             .iter()
@@ -484,14 +501,34 @@ fn third_boot(disk: &Path, backing: &Path) -> Result<()> {
         return Err(format!("db started again. See {}", log.display()).into());
     }
     wait_for(&mut guest, "Workload web: start 3.", 1)?;
+    let output = manager(&mut guest, "reconcile 1000", &mut prompts)?;
+    expect(&output, "Refused: owner is active", &log)?;
+    for _ in 0..2 {
+        let output = manager(&mut guest, "reconcile 1001", &mut prompts)?;
+        expect(
+            &output,
+            "Owner 1001: no records or reservation remain.",
+            &log,
+        )?;
+    }
     // Owners are never reused: db's went with it.
     let output = manager(
         &mut guest,
-        "create cache workload frames=32:128",
+        "create cache workload frames=32:128 blocks=8:32",
         &mut prompts,
     )?;
     expect(&output, "Tenant cache started: owner 1002", &log)?;
     wait_for(&mut guest, "Workload cache: start 1.", 1)?;
+    for owner in CACHE + 1..=CACHE + 3 {
+        let out = manager(
+            &mut guest,
+            "create churn workload blocks=8:32 records=8",
+            &mut prompts,
+        )?;
+        expect(&out, &format!("Tenant churn started: owner {owner}"), &log)?;
+        let out = manager(&mut guest, "destroy churn", &mut prompts)?;
+        expect(&out, "Tenant churn destroyed:", &log)?;
+    }
     stop(&mut guest, &mut prompts)
 }
 
@@ -542,4 +579,109 @@ fn configuration(backing: &Path) -> Result<String> {
         .and_then(|(_, bytes)| bytes)
         .ok_or("the configuration is missing")?;
     Ok(String::from_utf8(bytes)?)
+}
+/// Read counters from a reopened volume independently of the manager.
+fn capacity(backing: &Path, owners: &[u64]) -> Result<u64> {
+    let mut disk = vfs_disk::open(backing)?;
+    let nova_abi::storage::data_volume::DataVolume::V2(v) = &mut disk else {
+        return Err("expected v2".into());
+    };
+    v.check(|_, _| {})
+        .map_err(|e| format!("volume check: {e:?}"))?;
+    let mut sum = 0;
+    for owner in WEB..=CACHE + 3 {
+        let quota = v.quota(owner).map_err(|e| format!("{e:?}"))?;
+        if owners.contains(&owner) {
+            if quota.guarantee != if owner == WEB { 16 } else { 8 } {
+                return Err(format!("unexpected guarantee for {owner}: {quota:?}").into());
+            }
+            sum += quota.reservation();
+        } else if quota != Default::default() {
+            return Err(format!("unexpected quota for {owner}: {quota:?}").into());
+        }
+    }
+    if v.reserved_blocks() != sum {
+        return Err("inconsistent reservation total".into());
+    }
+    let available = v
+        .free_blocks()
+        .checked_sub(sum + nova_abi::storage::v2::RESERVED_BLOCKS)
+        .ok_or("overcommitted volume")?;
+    println!("Manager volume: owners {owners:?}, reserved {sum}, available {available} blocks.");
+    Ok(available)
+}
+
+fn interrupted_cleanup(disk: &Path, original: &Path) -> Result<()> {
+    use nova_abi::storage::data::Kind;
+    let copy = original.with_extension("cleanup.img");
+    let _scratch = Scratch::new(&copy);
+    std::fs::copy(original, &copy)?;
+    let foreign = {
+        let mut v = vfs_disk::open_writable(&copy)?;
+        let mut dir = v
+            .lookup(["tenants", "db"])
+            .map_err(|e| format!("{e:?}"))?
+            .id;
+        for _ in 0..55 {
+            dir = v
+                .create_owned(dir, "d", Kind::Directory, DB)
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        let id = v
+            .create_owned(dir, "x", Kind::File, 0)
+            .map_err(|e| format!("{e:?}"))?;
+        v.write_at(id, 0, b"retain").map_err(|e| format!("{e:?}"))?;
+        id
+    };
+    let mut prompts = 0;
+    for (i, case) in ["cleanup-stop", "cleanup-retry"].into_iter().enumerate() {
+        let mut guest = boot(disk, &copy, case)?;
+        let trace = start(&mut guest, &mut prompts)?;
+        if i == 0 {
+            let out = manager(&mut guest, "destroy db", &mut prompts)?;
+            expect(&out, "Cleanup pending: db owner 1001.", &guest.log)?;
+        } else {
+            expect(&trace, "Manager: 1 of 1 tenants started", &guest.log)?;
+            if trace.contains("Tenant db started") {
+                return Err("destroyed tenant restarted".into());
+            }
+        }
+        let out = manager(&mut guest, "retry", &mut prompts)?;
+        expect(&out, "cleanup pending, check owner", &guest.log)?;
+        let out = manager(&mut guest, "reconcile 1001", &mut prompts)?;
+        expect(&out, "cleanup pending, use retry", &guest.log)?;
+        wait_for(&mut guest, &format!("Workload web: start {}.", i + 2), 1)?;
+        guest.child.kill()?;
+        println!("Interrupted cleanup: {}", guest.child.wait()?);
+        drop(guest);
+        let config = configuration(&copy)?;
+        if !config.lines().any(|line| line == "cleanup db 1001") || config.contains("tenant db ") {
+            return Err("missing removal intent".into());
+        }
+        capacity(&copy, &[WEB, DB])?;
+    }
+    {
+        // An operator moves the ambiguous record to safety.
+        let mut v = vfs_disk::open_writable(&copy)?;
+        let mut data = [0; 6];
+        if v.read_at(foreign, 0, &mut data)
+            .map_err(|e| format!("{e:?}"))?
+            != 6
+            || &data != b"retain"
+        {
+            return Err("foreign data changed".into());
+        }
+        v.rename(foreign, 0, "retained")
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    let mut guest = boot(disk, &copy, "cleanup-finish")?;
+    let trace = start(&mut guest, &mut prompts)?;
+    expect(&trace, "Tenant db destroyed:", &guest.log)?;
+    wait_for(&mut guest, "Workload web: start 4.", 1)?;
+    stop(&mut guest, &mut prompts)?;
+    capacity(&copy, &[WEB])?;
+    if configuration(&copy)?.contains("cleanup ") {
+        return Err("cleanup marker survived".into());
+    }
+    Ok(())
 }

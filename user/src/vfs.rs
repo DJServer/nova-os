@@ -112,6 +112,14 @@ pub fn create_directory(path: &str) -> Result<(), Error> {
     path_call(TASK_VFS_CREATE, path, TASK_VFS_CREATE_DIRECTORY).map(|_| ())
 }
 
+/// Manager leader only. Advance tenant removal or release a reviewed quota.
+pub fn cleanup_step(path: &str, owner: u64) -> Result<u64, Error> {
+    if owner == 0 {
+        return Err(Error::Denied);
+    }
+    path_call(TASK_VFS_REMOVE, path, owner)
+}
+
 pub fn remove(path: &str) -> Result<(), Error> {
     path_call(TASK_VFS_REMOVE, path, 0).map(|_| ())
 }

@@ -1814,6 +1814,79 @@ impl<'b, S: Store> Volume<'b, S> {
         self.set_inode(id, &inode)
     }
 
+    /// Release a reviewed historical reservation only when it has no data.
+    pub fn release_empty_owner(&mut self, owner: u64) -> Result<(), Error> {
+        if owner == SYSTEM_OWNER || self.committed.revision < REVISION {
+            return Err(Error::Invalid);
+        }
+        let q = self.quota(owner)?;
+        if q.records != 0 || q.used != 0 {
+            return Err(Error::NotEmpty);
+        }
+        if q == Quota::default() {
+            return Ok(());
+        }
+        self.transaction(|v| {
+            v.privileged = true;
+            v.update_quota(owner, |q| {
+                *q = Quota::default();
+                Ok(())
+            })
+        })
+    }
+
+    /// Return zero on completion, one after unlinking a descendant and two
+    /// after truncating one chunk. Three means an already completed removal.
+    pub fn reclaim_tenant(
+        &mut self,
+        name: &str,
+        owner: u64,
+        mut busy: impl FnMut(u64) -> bool,
+    ) -> Result<u64, Error> {
+        if owner == SYSTEM_OWNER || self.committed.revision < REVISION {
+            return Err(Error::Invalid);
+        }
+        let root = match self.lookup(["tenants", name]) {
+            Err(Error::NotFound) if self.quota(owner)? == Quota::default() => return Ok(3),
+            other => other?,
+        };
+        if root.kind != Kind::Directory {
+            return Err(Error::NotDirectory);
+        }
+        let mut current = root;
+        for _ in 0..=MAX_PATH_BYTES {
+            if current.owner != owner || busy(current.id) {
+                return Err(Error::NotEmpty);
+            }
+            if current.kind == Kind::Directory
+                && let Some((_, child, _)) = self.next(current.id, None, &mut [0; MAX_NAME])?
+            {
+                current = self.node(child)?;
+                continue;
+            }
+            return self.transaction(|v| {
+                v.privileged = true;
+                if current.charged != 0 {
+                    v.free_chunks(current.id, true)?;
+                    return Ok(2);
+                }
+                v.unlink(current.id)?;
+                if current.id != root.id {
+                    return Ok(1);
+                }
+                v.update_quota(owner, |q| {
+                    if q.records != 0 || q.used != 0 {
+                        return Err(Error::NotEmpty);
+                    }
+                    *q = Quota::default();
+                    Ok(())
+                })?;
+                Ok(0)
+            });
+        }
+        Err(Error::TooLong)
+    }
+
     /// Remove `id`, an empty directory or a file. The name goes in one
     /// transaction; a file's data is freed in further transactions, each
     /// within [`MAX_DIRTY`] bitmap blocks, and an interruption leaves an
@@ -1899,7 +1972,7 @@ impl<'b, S: Store> Volume<'b, S> {
             };
             self.transaction(|volume| {
                 volume.privileged = true;
-                volume.free_chunks(orphan)
+                volume.free_chunks(orphan, false)
             })?;
         }
         Ok(())
@@ -1907,7 +1980,7 @@ impl<'b, S: Store> Volume<'b, S> {
 
     /// Free chunks of orphan `id` from its last while the transaction has
     /// room, and drop the orphan once none remain.
-    fn free_chunks(&mut self, id: u64) -> Result<(), Error> {
+    fn free_chunks(&mut self, id: u64, linked: bool) -> Result<(), Error> {
         let mut inode = self.inode(id)?;
         let mut value = [0; MAX_VALUE];
         loop {
@@ -1938,6 +2011,9 @@ impl<'b, S: Store> Volume<'b, S> {
             self.charge(inode.owner, -(chunk.count as i64))?;
             inode.charged -= chunk.count as u64;
             inode.len = (chunks - 1) * CHUNK_BYTES;
+            if linked {
+                return self.set_inode(id, &inode);
+            }
         }
     }
 

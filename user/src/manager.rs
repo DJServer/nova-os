@@ -11,6 +11,8 @@
 //! - `create NAME PACKAGE [SETTING ...]` adds a tenant and starts it.
 //! - `set NAME SETTING ...` changes a running tenant's settings.
 //! - `destroy NAME` stops a tenant and removes its records.
+//! - `retry` resumes pending removal.
+//! - `reconcile OWNER` releases an explicitly reviewed empty reservation.
 //! - `quit` stops the manager and every tenant; the configuration stays.
 //!
 //! A setting is `frames=G:L`, `cpu=G:L` (microseconds per period),
@@ -35,8 +37,7 @@ use nova_user::{
 };
 
 nova_user::entry!(main);
-// The configuration's text, the tenant table and the path buffers of a
-// recursive removal live on the stack.
+// The configuration's text, the tenant table and fixed path buffers live on the stack.
 nova_user::stack_size!(64 * 1024);
 
 /// The manager's capability slot for the root domain.
@@ -60,8 +61,6 @@ const LINE_BYTES: usize = 160;
 /// The first owner the manager assigns; lower owners belong to the system
 /// and to the supervisor's scenarios.
 const FIRST_OWNER: u64 = 1000;
-/// The deepest directory a tenant's removal descends into.
-const MAX_DEPTH: usize = 8;
 
 fn main(_: Args<'_>) -> u64 {
     match run() {
@@ -134,6 +133,8 @@ struct Tenant {
 
 #[derive(Clone, Copy)]
 struct Manager {
+    review_required: bool,
+    cleanup: Option<(Name<MAX_TENANT_NAME>, u64)>,
     tenants: [Option<Tenant>; MAX_TENANTS],
     /// The device's I/O capacity per period, in requests and sectors.
     capacity: Option<Pair>,
@@ -178,6 +179,8 @@ fn run() -> Result<(), &'static str> {
         tenants: [None; MAX_TENANTS],
         capacity: None,
         next_owner: FIRST_OWNER,
+        review_required: false,
+        cleanup: None,
     };
     for path in [DIRECTORY, TENANTS] {
         match vfs::create_directory(path) {
@@ -216,6 +219,11 @@ fn run() -> Result<(), &'static str> {
     say(format_args!(
         "Manager: {started} of {loaded} tenants started from {CONFIGURATION}."
     ));
+    if manager.cleanup.is_some()
+        && let Err(reason) = manager.resume_cleanup(0)
+    {
+        say(format_args!("Manager: {reason}."));
+    }
     manager.serve()
 }
 
@@ -249,6 +257,20 @@ impl Manager {
             let mut words = line.split(' ').filter(|word| !word.is_empty());
             let parsed = match words.next() {
                 None => Ok(()),
+                Some("cleanup") => {
+                    let name = words
+                        .next()
+                        .and_then(Name::new)
+                        .ok_or("invalid cleanup name")?;
+                    let owner = words
+                        .next()
+                        .and_then(|w| w.parse().ok())
+                        .ok_or("invalid cleanup owner")?;
+                    if words.next().is_some() || self.cleanup.replace((name, owner)).is_some() {
+                        return Err("ambiguous cleanup");
+                    }
+                    Ok(())
+                }
                 Some("owners") => words
                     .next()
                     .and_then(|word| word.parse().ok())
@@ -264,11 +286,20 @@ impl Manager {
                 Some(_) => Err(()),
             };
             if parsed.is_err() {
+                self.review_required = true;
                 say(format_args!(
                     "Manager: configuration line {} ignored.",
                     number + 2
                 ));
             }
+        }
+        if let Some((name, owner)) = self.cleanup
+            && (self.review_required
+                || !(FIRST_OWNER..self.next_owner).contains(&owner)
+                || self.find(name.text()).is_some()
+                || self.tenants.iter().flatten().any(|t| t.spec.owner == owner))
+        {
+            return Err("conflicting cleanup identity");
         }
         Ok(count)
     }
@@ -307,6 +338,9 @@ impl Manager {
     fn format(&self, text: &mut impl Write) -> fmt::Result {
         writeln!(text, "{HEADER}")?;
         writeln!(text, "owners {}", self.next_owner)?;
+        if let Some((name, owner)) = self.cleanup {
+            writeln!(text, "cleanup {} {owner}", name.text())?;
+        }
         if let Some(capacity) = self.capacity {
             writeln!(text, "capacity {} {}", capacity.guarantee, capacity.limit)?;
         }
@@ -319,6 +353,14 @@ impl Manager {
     }
 
     fn insert(&mut self, spec: Spec) -> Result<usize, &'static str> {
+        if self
+            .tenants
+            .iter()
+            .flatten()
+            .any(|t| t.spec.owner == spec.owner)
+        {
+            return Err("duplicate owner");
+        }
         if self.find(spec.name.text()).is_some() {
             return Err("the tenant exists");
         }
@@ -394,7 +436,7 @@ impl Manager {
             Some("help") => {
                 say(format_args!(
                     "Commands: list, usage, create NAME PACKAGE [SETTING ...], set NAME SETTING ..., \
-                     destroy NAME, capacity REQUESTS SECTORS, quit."
+                     destroy NAME, retry, reconcile OWNER, capacity REQUESTS SECTORS, quit."
                 ));
                 Ok(())
             }
@@ -406,6 +448,12 @@ impl Manager {
                 self.usage();
                 Ok(())
             }
+            Some("retry") => self.resume_cleanup(0),
+            Some(_) if self.cleanup.is_some() => Err("cleanup pending, use retry"),
+            Some("destroy" | "reconcile") if self.review_required => {
+                Err("review invalid configuration before removal")
+            }
+            Some("reconcile") => self.reconcile(words),
             Some("create") => self.create(words),
             Some("set") => self.set(words),
             Some("destroy") => self.destroy(words),
@@ -418,6 +466,12 @@ impl Manager {
     }
 
     fn list(&self) {
+        if let Some((name, owner)) = self.cleanup {
+            say(format_args!(
+                "Cleanup pending: {} owner {owner}.",
+                name.text()
+            ));
+        }
         let mut any = false;
         for tenant in self.tenants.iter().flatten() {
             any = true;
@@ -578,33 +632,85 @@ impl Manager {
         let name = words.next().ok_or("destroy needs a name")?;
         let index = self.find(name).ok_or("no such tenant")?;
         let tenant = self.tenants[index].ok_or("no such tenant")?;
+        if words.next().is_some() {
+            return Err("destroy needs one name");
+        }
         let mut candidate = *self;
         candidate.tenants[index] = None;
-        candidate.stage()?;
+        candidate.cleanup = Some((tenant.spec.name, tenant.spec.owner));
+        candidate.save_table()?;
+        *self = candidate;
         let mut cancelled = 0;
         if let Some(live) = tenant.live {
-            let (tasks, _) =
-                domain::destroy(live.slot).map_err(|_| "the domain cannot be destroyed")?;
-            cancelled = tasks;
-            // The wait collects the workload's record: cancelled, or its
-            // exit if it ended before.
-            let _ = domain::wait(live.task);
-        }
-        domain::manager_commit(ROOT, 0, &[0; nova_abi::user::MANAGER_WORDS])
-            .unwrap_or_else(|_| abort_manager());
-        *self = candidate;
-        let mut path = Text::<{ vfs::MAX_PATH }>::new();
-        write!(path, "{TENANTS}/{name}").map_err(|_| "the tenant's path is too long")?;
-        let removed = match remove_tree(&mut path, 0) {
-            Ok(removed) => removed,
-            Err(vfs::Error::NotFound) => 0,
-            Err(error) => {
-                say(format_args!("Tenant {name}: removal stopped: {error:?}."));
-                return Err("the tenant's records cannot be removed");
+            cancelled = domain::destroy(live.slot)
+                .unwrap_or_else(|_| abort_manager())
+                .0;
+            // Destroy may already have collected a cancelled child.
+            match domain::wait(live.task) {
+                Ok(_) | Err(nova_abi::user::TASK_NOT_FOUND) => {}
+                Err(_) => abort_manager(),
             }
-        };
+        }
+        say(format_args!(
+            "Cleanup pending: {name} owner {}.",
+            tenant.spec.owner
+        ));
+        self.resume_cleanup(cancelled)
+    }
+
+    fn save_table(&self) -> Result<(), &'static str> {
+        self.stage()?;
+        domain::manager_commit(ROOT, 0, &[0; nova_abi::user::MANAGER_WORDS])
+            .map_err(|_| "cannot publish cleanup state")
+    }
+
+    #[inline(never)]
+    fn resume_cleanup(&mut self, cancelled: u64) -> Result<(), &'static str> {
+        let (name, owner) = self.cleanup.ok_or("no pending cleanup")?;
+        let name = name.text();
+        let mut path = Text::<{ vfs::MAX_PATH }>::new();
+        write!(path, "{TENANTS}/{name}").map_err(|_| "invalid cleanup path")?;
+        let path = core::str::from_utf8(path.as_bytes()).map_err(|_| "invalid cleanup path")?;
+        let mut removed = 0u64;
+        loop {
+            match vfs::cleanup_step(path, owner) {
+                Ok(0) => {
+                    removed += 1;
+                    break;
+                }
+                Ok(1) => removed += 1,
+                Ok(2) => {}
+                Ok(3) => break,
+                _ => return Err("cleanup pending, check owner and volume before retry"),
+            }
+            domain::yield_now();
+        }
+        let mut candidate = *self;
+        candidate.cleanup = None;
+        candidate.save_table()?;
+        *self = candidate;
         say(format_args!(
             "Tenant {name} destroyed: {cancelled} tasks cancelled, {removed} records removed."
+        ));
+        Ok(())
+    }
+
+    fn reconcile<'a>(&self, mut words: impl Iterator<Item = &'a str>) -> Result<(), &'static str> {
+        let owner = words
+            .next()
+            .and_then(|word| word.parse::<u64>().ok())
+            .ok_or("reconcile needs an owner")?;
+        if words.next().is_some()
+            || !(FIRST_OWNER..self.next_owner).contains(&owner)
+            || self.tenants.iter().flatten().any(|t| t.spec.owner == owner)
+            || self.cleanup.is_some()
+        {
+            return Err("owner is active, pending or outside the allocation history");
+        }
+        vfs::cleanup_step(DIRECTORY, owner)
+            .map_err(|_| "review owner records before reconciliation")?;
+        say(format_args!(
+            "Owner {owner}: no records or reservation remain."
         ));
         Ok(())
     }
@@ -907,39 +1013,6 @@ fn read_file<const N: usize>(path: &str, text: &mut Text<N>) -> Result<(), vfs::
         }
         text.length += read;
     }
-}
-
-/// Remove the record at `path` and, for a directory, every record below
-/// it. Return the records removed.
-fn remove_tree(path: &mut Text<{ vfs::MAX_PATH }>, depth: usize) -> Result<u64, vfs::Error> {
-    let text = core::str::from_utf8(path.as_bytes()).map_err(|_| vfs::Error::InvalidPath)?;
-    match vfs::remove(text) {
-        Ok(()) => return Ok(1),
-        Err(vfs::Error::NotEmpty) if depth < MAX_DEPTH => {}
-        Err(error) => return Err(error),
-    }
-    let mut removed = 0;
-    loop {
-        let mut name = [0_u8; vfs::MAX_NAME];
-        let length = {
-            let text =
-                core::str::from_utf8(path.as_bytes()).map_err(|_| vfs::Error::InvalidPath)?;
-            let mut directory = Handle::open(text, vfs::TRAVERSE)?;
-            match directory.next(&mut name)? {
-                Some(entry) => entry.len(),
-                None => break,
-            }
-        };
-        let saved = path.length;
-        let entry = core::str::from_utf8(&name[..length]).map_err(|_| vfs::Error::InvalidPath)?;
-        write!(path, "/{entry}").map_err(|_| vfs::Error::InvalidPath)?;
-        let below = remove_tree(path, depth + 1);
-        path.length = saved;
-        removed += below?;
-    }
-    let text = core::str::from_utf8(path.as_bytes()).map_err(|_| vfs::Error::InvalidPath)?;
-    vfs::remove(text)?;
-    Ok(removed + 1)
 }
 
 #[panic_handler]

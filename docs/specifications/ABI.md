@@ -160,3 +160,7 @@ TASK_MANAGER_COMMIT (91) uses RDI for a configure capability, RSI for a readable
 | 13–15 | Name length followed by up to 16 name bytes for creation. Other requests use zero length. |
 
 Root calls publish configuration with optional capacity changes. Tenant calls require a direct child domain with a bound namespace. Creation additionally requires the caller's pending child in that domain. The call returns TASK_OK after the v2 commit and scheduler update. A refusal preserves the previous policy. See [ADR 0133](../adr/0133-manager-publication.md).
+
+## Tenant cleanup
+
+TASK_VFS_REMOVE with RDX zero retains ordinary single-record semantics. A nonzero RDX is an expected owner number of at least 1000 and requires the manager leader. With the exact path /data/tenants/NAME it advances one step for that owner. Success returns zero for root removal with quota release, one for a descendant removed, two for a file chunk reclaimed and three for an already absent root with no quota. The path /data/manager requests an empty-owner quota release after operator review. Other paths are denied. See [ADR 0134](../adr/0134-tenant-cleanup.md).

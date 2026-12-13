@@ -1,0 +1,7 @@
+# ADR 0134 — Recoverable tenant removal
+
+A manager destroy first publishes a cleanup record containing the exact name and numeric owner in place of the tenant. It then cancels the domain and collects the workload. A reboot drops the volatile tasks and resumes the same record. Owner allocation stays monotonic. Only one removal is pending. A failed cancellation stops the manager. A storage failure keeps the record available for retry.
+
+The manager leader uses TASK_VFS_REMOVE with a nonzero expected owner for one cleanup step under /data/tenants/NAME. The kernel checks handles and the volume checks the owner of every visited node. Walk from the root with constant stack space and at most the path byte budget in iterations. Each step frees one file chunk or removes one node. Truncated files remain linked to the doomed directory until empty. Yield between steps. Root removal and quota release share a v2 transaction and require no other records for the owner. A missing root with a zero quota is the completed state. Only then publish a configuration without the cleanup record.
+
+An explicit reconcile command for a historical owner uses the same manager-only gate on /data/manager. It can release limits only when both usage counters are zero. Reject configured, pending, system and unallocated identities. Never delete data as part of reconciliation. The manager is the trusted configuration authority. This protocol assumes a consistent volume and the v2 ordered block store. It does not establish a wall-clock bound for storage calls.

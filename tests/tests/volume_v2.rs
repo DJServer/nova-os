@@ -1314,3 +1314,109 @@ fn manager_full_media_preserves_configuration() {
         check(&mut v);
     });
 }
+
+#[test]
+fn cleanup_checks_ownership_and_releases_only_empty_quotas() {
+    big_stack(|| {
+        let mut b = Box::new(Buffers::new());
+        let mut disk = Memory::new(512);
+        let mut v = Volume::format(&mut disk, &mut b).unwrap();
+        let tenants = v.create(0, "tenants", Kind::Directory, 0).unwrap();
+        let root = v.create(tenants, "db", Kind::Directory, 1001).unwrap();
+        v.set_quota(1001, 8, 32).unwrap();
+        v.set_record_limit(1001, 7).unwrap();
+        let foreign = v.create(root, "foreign", Kind::File, 1000).unwrap();
+        let old = v.quota(1001).unwrap();
+        assert!(v.release_empty_owner(1001).is_err());
+        assert!(v.reclaim_tenant("db", 1001, |_| false).is_err());
+        assert!(v.reclaim_tenant("db", 1000, |_| false).is_err());
+        assert_eq!(v.node(foreign).unwrap().owner, 1000);
+        v.rename(foreign, 0, "saved").unwrap();
+        assert!(v.reclaim_tenant("db", 1001, |_| true).is_err());
+        assert_eq!(v.quota(1001).unwrap(), old);
+        let extra = v.create(0, "unrelated", Kind::File, 1001).unwrap();
+        assert!(v.reclaim_tenant("db", 1001, |_| false).is_err());
+        assert_eq!(v.lookup(["tenants", "db"]).unwrap().id, root);
+        v.remove(extra).unwrap();
+        assert_eq!(v.reclaim_tenant("db", 1001, |_| false), Ok(0));
+        assert_eq!(v.reclaim_tenant("db", 1001, |_| false), Ok(3));
+        assert_eq!(v.quota(1001).unwrap(), Quota::default());
+        assert_eq!(v.reserved_blocks(), 0);
+        v.set_quota(1002, 8, 32).unwrap();
+        assert_eq!(v.reserved_blocks(), 40);
+        v.release_empty_owner(1002).unwrap();
+        v.release_empty_owner(1002).unwrap();
+        assert_eq!(v.reserved_blocks(), 0);
+        check(&mut v);
+    })
+}
+
+#[test]
+fn cleanup_reopens_each_step_and_survives_torn_root_removal() {
+    big_stack(|| {
+        let mut b = Box::new(Buffers::new());
+        let mut disk = Memory::new(512);
+        let mut v = Volume::format(&mut disk, &mut b).unwrap();
+        let tenants = v.create(0, "tenants", Kind::Directory, 0).unwrap();
+        let mut dir = v.create(tenants, "db", Kind::Directory, 1001).unwrap();
+        let mut length = "/data/tenants/db".len();
+        while length + 4 <= nova_abi::vfs::MAX_PATH {
+            dir = v.create(dir, "d", Kind::Directory, 1001).unwrap();
+            length += 2;
+        }
+        let file = v.create(dir, "x", Kind::File, 1001).unwrap();
+        assert_eq!(length + 2, nova_abi::vfs::MAX_PATH);
+        for i in 0..3 {
+            v.write_at(file, i * CHUNK_BYTES, &[1; MAX_WRITE]).unwrap();
+        }
+        v.set_quota(1001, 64, 128).unwrap();
+        v.set_record_limit(1001, 100).unwrap();
+        v.into_store();
+        for step in 0..100 {
+            let mut v = Volume::open(&mut disk, &mut b).unwrap();
+            let q = v.quota(1001).unwrap();
+            if q.records == 1 {
+                break;
+            }
+            let result = v.reclaim_tenant("db", 1001, |_| false).unwrap();
+            let after = v.quota(1001).unwrap();
+            if step < 3 {
+                assert_eq!(result, 2);
+                assert_eq!(q.used - after.used, CHUNK_BYTES / BLOCK_BYTES as u64);
+            } else {
+                assert_eq!(result, 1);
+                assert_eq!(after.records + 1, q.records);
+            }
+            check(&mut v);
+        }
+        let mut clean = disk.clone();
+        let mut v = Volume::open(&mut clean, &mut b).unwrap();
+        assert_eq!(v.reclaim_tenant("db", 1001, |_| false), Ok(0));
+        v.into_store();
+        for fail in disk.writes..clean.writes {
+            let mut copy = disk.clone();
+            copy.fail_at = Some(fail);
+            copy.torn = 4;
+            let mut v = Volume::open(&mut copy, &mut b).unwrap();
+            assert!(v.reclaim_tenant("db", 1001, |_| false).is_err());
+            v.into_store();
+            copy.fail_at = None;
+            let mut v = Volume::open(&mut copy, &mut b).unwrap();
+            let q = v.quota(1001).unwrap();
+            if v.lookup(["tenants", "db"]).is_ok() {
+                assert_eq!(
+                    (q.records, q.guarantee, q.limit, q.record_limit),
+                    (1, 64, 128, 100)
+                );
+            } else {
+                assert_eq!(q, Quota::default());
+            }
+            assert_eq!(
+                v.reclaim_tenant("db", 1001, |_| false),
+                Ok(if q.records == 0 { 3 } else { 0 })
+            );
+            assert_eq!(v.reserved_blocks(), 0);
+            check(&mut v);
+        }
+    })
+}
