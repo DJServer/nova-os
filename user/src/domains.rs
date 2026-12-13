@@ -50,7 +50,12 @@ use nova_user::{
     vfs::{self, Handle},
 };
 
+#[cfg(feature = "benchmark")]
+#[path = "domains/benchmark.rs"]
+mod benchmark;
 nova_user::entry!(main);
+#[cfg(feature = "benchmark")]
+nova_user::stack_size!(32 * 1024);
 
 /// The supervisor's capability slot for the root domain.
 const ROOT: u64 = 0;
@@ -87,6 +92,12 @@ fn main(args: Args<'_>) -> u64 {
         ["capped"] => capped(),
         ["filler"] => filler(),
         ["claimer"] => claimer(),
+        #[cfg(feature = "benchmark")]
+        ["io"] if cfg!(feature = "benchmark") => benchmark::run(),
+        #[cfg(feature = "benchmark")]
+        ["latency", input, output] => benchmark::relay(input, output),
+        #[cfg(feature = "benchmark")]
+        ["storage"] => benchmark::storage(),
         ["io"] => io(),
         ["writer", path, start, end] => writer(path, start, end),
         ["remover"] => remover(),

@@ -340,6 +340,10 @@ enum Report {
 
 impl Report {
     fn write(self, serial: &mut Serial) {
+        // Exclude per-message UART cost and mailbox payloads in both arms.
+        if cfg!(feature = "benchmark") {
+            return;
+        }
         match self {
             Self::Create {
                 handle,
@@ -523,6 +527,9 @@ fn wait(runtime: &mut Runtime, caller: usize, handle: u64) -> Result<Option<(u64
     }
     mailbox.waiter = Some(caller);
     runtime.tasks.wait_on(caller, entry);
+    if cfg!(feature = "benchmark") {
+        return Ok(None);
+    }
     // SAFETY: The caller is in ring zero with interrupts masked, and
     // formatted writes hold COM1's transmit lock on any CPU.
     writeln!(

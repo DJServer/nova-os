@@ -178,7 +178,9 @@ pub(crate) fn take_idle() -> Option<usize> {
     if !ENABLED.load(Ordering::Relaxed) {
         return None;
     }
-    super::queue_probe::IDLE.take_any()
+    // An AP can announce between checking for an offer and checking
+    // again before sleep. Only the kernel lock holder can leave FREE.
+    super::queue_probe::IDLE.take_eligible(|&cpu| LOANS[cpu].state.load(Ordering::Acquire) == FREE)
 }
 
 /// The APs announced idle now.

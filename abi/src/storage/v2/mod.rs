@@ -1892,6 +1892,11 @@ impl<'b, S: Store> Volume<'b, S> {
     /// within [`MAX_DIRTY`] bitmap blocks, and an interruption leaves an
     /// orphan that the next mutation finishes.
     pub fn remove(&mut self, id: u64) -> Result<(), Error> {
+        self.remove_observed(id, || ())
+    }
+
+    /// Keep an observer alive for the post-unlink orphan drain only.
+    pub fn remove_observed<T>(&mut self, id: u64, begin: impl FnOnce() -> T) -> Result<(), Error> {
         if id == ROOT {
             return Err(Error::InvalidName);
         }
@@ -1899,6 +1904,7 @@ impl<'b, S: Store> Volume<'b, S> {
             volume.privileged = true;
             volume.unlink(id)
         })?;
+        let _observer = begin();
         self.reap()
     }
 

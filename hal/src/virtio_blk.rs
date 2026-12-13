@@ -219,6 +219,8 @@ impl Disk {
         }
         fence(Ordering::SeqCst);
         self.io.write16(QUEUE_NOTIFY, 0);
+        #[cfg(feature = "benchmark")]
+        let _poll = crate::metrics::Timer::new(crate::metrics::POLL);
 
         for _ in 0..POLL_BUDGET {
             // SAFETY: The checked queue layout aligns the device-written used index.

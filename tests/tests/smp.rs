@@ -1150,3 +1150,16 @@ fn cpu_masks_intersect_and_subtract() {
     assert_eq!(a.and(&b).iter().collect::<Vec<_>>(), [64]);
     assert_eq!(a.without(&b).iter().collect::<Vec<_>>(), [1, 200]);
 }
+
+#[test]
+fn stale_idle_announcement_cannot_reserve_a_busy_cpu_twice() {
+    let idle = IdleSet::new();
+    idle.announce(1);
+    assert_eq!(idle.take_eligible(|_| true), Some(1));
+    idle.announce(1);
+    idle.announce(2);
+    assert_eq!(idle.take_eligible(|&cpu| cpu != 1), Some(2));
+    assert_eq!(idle.take_any(), None);
+    idle.announce(1);
+    assert_eq!(idle.take_eligible(|_| true), Some(1));
+}

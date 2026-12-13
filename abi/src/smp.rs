@@ -646,6 +646,12 @@ impl IdleSet {
         self.cpus.take_lowest(Ordering::SeqCst)
     }
 
+    /// Consume stale announcements until a currently eligible CPU is found.
+    /// The caller must serialize reservations through the subsequent handoff.
+    pub fn take_eligible(&self, eligible: impl FnMut(&usize) -> bool) -> Option<usize> {
+        core::iter::from_fn(|| self.take_any()).find(eligible)
+    }
+
     pub fn cpus(&self) -> CpuMask {
         self.cpus.load(Ordering::SeqCst)
     }

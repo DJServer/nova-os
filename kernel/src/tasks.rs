@@ -287,6 +287,9 @@ struct Runtime {
     clients_clean: bool,
 }
 
+#[cfg(feature = "benchmark")]
+use nova_hal::metrics;
+
 /// The ordinary task runtime, from program startup until the last task
 /// retires. Every CPU that reads or changes it holds the kernel lock, with
 /// interrupts masked, for one short access at a time. See ADR 0111.
@@ -384,6 +387,8 @@ impl Runtime {
     /// only an ordinary task that `current` does not run before by weight
     /// replaces an ordinary one (ADR 0124).
     fn take_next_for(&mut self, current: Option<usize>) -> Option<(usize, u64, x86::UserContext)> {
+        #[cfg(feature = "benchmark")]
+        let _select = metrics::Timer::new(metrics::SELECT);
         let entitled_only = current.is_some_and(|current| self.tasks.is_entitled(current));
         let (index, context) = self.tasks.pop_runnable(entitled_only, current)?;
         Some((index, self.task(index).root(), context))
@@ -710,7 +715,13 @@ pub unsafe fn start(
 /// Read the runtime under the kernel lock. `access` must not reach the
 /// runtime again: the lock panics on a nested acquisition.
 fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
+    #[cfg(feature = "benchmark")]
+    let wait = metrics::Timer::new(metrics::WAIT);
     RUNTIME.with(this_cpu(), |slot| {
+        #[cfg(feature = "benchmark")]
+        drop(wait);
+        #[cfg(feature = "benchmark")]
+        let _hold = metrics::Timer::new(metrics::HOLD);
         let _objects = ObjectView::enter();
         access(slot.0.as_ref().expect("missing task runtime"))
     })
@@ -718,7 +729,13 @@ fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
 
 /// Change the runtime under the kernel lock, under the same rule.
 fn with_runtime_mut<T>(access: impl FnOnce(&mut Runtime) -> T) -> T {
+    #[cfg(feature = "benchmark")]
+    let wait = metrics::Timer::new(metrics::WAIT);
     RUNTIME.with(this_cpu(), |slot| {
+        #[cfg(feature = "benchmark")]
+        drop(wait);
+        #[cfg(feature = "benchmark")]
+        let _hold = metrics::Timer::new(metrics::HOLD);
         let _objects = ObjectView::enter();
         access(slot.0.as_mut().expect("missing task runtime"))
     })
@@ -780,7 +797,13 @@ pub(crate) fn check_runtime(
     cpu: usize,
     enter: impl FnOnce(),
 ) -> Option<Result<RuntimeView, &'static str>> {
+    #[cfg(feature = "benchmark")]
+    let wait = metrics::Timer::new(metrics::WAIT);
     RUNTIME.with(cpu, |slot| {
+        #[cfg(feature = "benchmark")]
+        drop(wait);
+        #[cfg(feature = "benchmark")]
+        let _hold = metrics::Timer::new(metrics::HOLD);
         enter();
         slot.0.as_ref().map(Runtime::check)
     })
@@ -789,7 +812,13 @@ pub(crate) fn check_runtime(
 /// Queue the task that AP `cpu` returned after a lent slice, under the
 /// kernel lock. `enter` runs first under the lock, as in `check_runtime`.
 pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
+    #[cfg(feature = "benchmark")]
+    let wait = metrics::Timer::new(metrics::WAIT);
     RUNTIME.with(cpu, |slot| {
+        #[cfg(feature = "benchmark")]
+        drop(wait);
+        #[cfg(feature = "benchmark")]
+        let _hold = metrics::Timer::new(metrics::HOLD);
         enter();
         // The runtime recalls every lent task before its program ends.
         if let Some(runtime) = slot.0.as_mut() {
@@ -837,6 +866,8 @@ pub(crate) fn serve_lent_call(
     ) {
         return None;
     }
+    #[cfg(feature = "benchmark")]
+    let wait = metrics::Timer::new(metrics::AP_WAIT);
     let mut guard = loop {
         if let Some(guard) = RUNTIME.try_lock(cpu) {
             break guard;
@@ -846,6 +877,10 @@ pub(crate) fn serve_lent_call(
         }
         core::hint::spin_loop();
     };
+    #[cfg(feature = "benchmark")]
+    drop(wait);
+    #[cfg(feature = "benchmark")]
+    let _hold = metrics::Timer::new(metrics::HOLD);
     enter();
     let runtime = guard.0.as_mut()?;
     // A lent task stays lent until the lock holder takes it back, and this
@@ -927,6 +962,8 @@ pub(crate) fn serve_lent_exit(
     enter: impl FnOnce(),
 ) -> bool {
     use nova_abi::user::{TASK_EXITED, TASK_FAILED};
+    #[cfg(feature = "benchmark")]
+    let wait = metrics::Timer::new(metrics::AP_WAIT);
     let mut guard = loop {
         if let Some(guard) = RUNTIME.try_lock(cpu) {
             break guard;
@@ -936,6 +973,10 @@ pub(crate) fn serve_lent_exit(
         }
         core::hint::spin_loop();
     };
+    #[cfg(feature = "benchmark")]
+    drop(wait);
+    #[cfg(feature = "benchmark")]
+    let _hold = metrics::Timer::new(metrics::HOLD);
     enter();
     let Some(runtime) = guard.0.as_mut() else {
         return false;
@@ -1281,6 +1322,8 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
         nova_abi::user::TASK_HEAP_GROW | nova_abi::user::TASK_HEAP_SHRINK => Some(
             change_user_heap(index, root, operation, context.first_argument()),
         ),
+        #[cfg(feature = "benchmark")]
+        92 => Some(profile(index, context.first_argument())),
         nova_abi::user::TASK_SECURE_RANDOM => {
             Some(x86::secure_random().ok_or(nova_abi::user::TASK_PLATFORM_UNAVAILABLE))
         }
@@ -2382,4 +2425,24 @@ pub fn current_task(frame_rsp: u64) -> (usize, u64) {
         index
     });
     (index, root)
+}
+
+/// Probe-image control. Only the I/O scenario leader owns the epochs.
+#[cfg(feature = "benchmark")]
+fn profile(index: usize, start: u64) -> Result<u64, u64> {
+    use nova_abi::user::{TASK_BAD_ARGUMENT, TASK_DENIED};
+    if index != 0 || !with_runtime(|r| r.program == Program::Io) {
+        return Err(TASK_DENIED);
+    }
+    match start {
+        1 if crate::cputime::hz() != 0 && metrics::start() => Ok(0),
+        0 => {
+            // SAFETY: The BSP has configured the UART and the task gate
+            // masks interrupts. Formatted writes serialize transmission.
+            let mut serial = unsafe { Serial::use_initialized() };
+            metrics::finish(&mut serial, crate::cputime::hz()).map_err(|_| TASK_BAD_ARGUMENT)?;
+            Ok(0)
+        }
+        _ => Err(TASK_BAD_ARGUMENT),
+    }
 }

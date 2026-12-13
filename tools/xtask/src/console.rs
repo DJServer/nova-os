@@ -26,6 +26,8 @@ use crate::{
     verify_reclaimed_frames, verify_task_launch, verify_task_launch_at,
 };
 
+mod benchmark;
+pub use benchmark::benchmark;
 mod cpu;
 mod desktop;
 mod disk;

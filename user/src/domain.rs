@@ -404,3 +404,8 @@ pub fn poll_console() -> Result<Option<u8>, u64> {
         Err(status) => Err(status),
     }
 }
+
+#[cfg(feature = "benchmark")]
+pub fn profile(enabled: bool) -> Result<(), u64> {
+    result(control(92, u64::from(enabled), 0, 0)).map(|_| ())
+}

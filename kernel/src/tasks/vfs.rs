@@ -799,6 +799,15 @@ fn remove(gate: &mut Gate<'_>, view: View, path: Path<'_>) -> Result<u64, u64> {
         if gate.keeps_data_node(node.id) {
             return Err(TASK_BUSY);
         }
+        #[cfg(feature = "benchmark")]
+        if let DataVolume::V2(v) = volume {
+            return v
+                .remove_observed(node.id, || {
+                    nova_hal::metrics::Timer::new(nova_hal::metrics::ORPHAN)
+                })
+                .map(|()| 0)
+                .map_err(|e| data_status(data_volume::error(e)));
+        }
         volume.remove(node.id).map(|()| 0).map_err(data_status)
     })
 }
@@ -819,6 +828,8 @@ fn with_data<T>(
     gate: &mut Gate<'_>,
     operation: impl FnOnce(&mut Gate<'_>, &mut DataVolume<'_, VolumeDisk<'_>>) -> Result<T, u64>,
 ) -> Result<T, u64> {
+    #[cfg(feature = "benchmark")]
+    let _storage = nova_hal::metrics::Timer::new(nova_hal::metrics::STORAGE);
     // SAFETY: The BSP exclusively owns this controller for the duration of
     // the task gate. The caller drops the volume before returning to user space.
     unsafe {

@@ -76,6 +76,8 @@ pub(super) fn admit(context: &mut x86::UserContext, index: usize) -> Result<Opti
         return Ok(None);
     };
     let admitted = with_runtime_mut(|runtime| {
+        #[cfg(feature = "benchmark")]
+        let _admit = nova_hal::metrics::Timer::new(nova_hal::metrics::ADMIT);
         match runtime.domains.admit_io(domain) {
             IoAdmission::Entitled | IoAdmission::Shared => true,
             IoAdmission::Limited | IoAdmission::Reserved => {

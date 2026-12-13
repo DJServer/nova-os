@@ -133,3 +133,6 @@ pub fn halt() -> ! {
         unsafe { asm!("cli", "hlt", options(nomem, nostack)) }
     }
 }
+
+#[cfg(feature = "benchmark")]
+pub mod metrics;

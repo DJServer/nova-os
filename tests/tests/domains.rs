@@ -1170,3 +1170,44 @@ fn sibling_admission_and_delivery_baseline() {
         }
     }
 }
+
+/// Wall time on the host. All non-permanent domains have an active share.
+#[test]
+#[ignore = "run with --release --ignored --nocapture for the admission baseline"]
+fn admission_cost() {
+    use std::{hint::black_box, time::Instant};
+    for count in [8, 64, 256, 1024] {
+        let mut tree = tree();
+        for unit in [IO_REQUESTS, IO_SECTORS] {
+            tree.set_io_capacity(unit, 2 * count).unwrap();
+        }
+        let mut probe = 0;
+        for _ in 2..count {
+            probe = create(&mut tree, ROOT).index();
+            for unit in [IO_REQUESTS, IO_SECTORS] {
+                tree.configure_io(probe, unit, 2, u64::MAX).unwrap();
+            }
+            tree.charge_io(probe, 1);
+        }
+        tree.charge_io(probe, 1);
+        assert_eq!(tree.admit_io(probe), IoAdmission::Shared);
+        for _ in 0..1000 {
+            black_box(tree.admit_io(black_box(probe)));
+        }
+        for trial in 0..3 {
+            let mut samples = Vec::with_capacity(10000);
+            let window = Instant::now();
+            for _ in 0..10000 {
+                let start = Instant::now();
+                black_box(tree.admit_io(black_box(probe)));
+                samples.push(start.elapsed().as_nanos());
+            }
+            let elapsed = window.elapsed().as_nanos();
+            samples.sort_unstable();
+            println!(
+                "MODEL,{count},{trial},{elapsed},10000,{},{},{},{}",
+                samples[4999], samples[9499], samples[9899], samples[9999]
+            );
+        }
+    }
+}
