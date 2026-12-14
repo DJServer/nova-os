@@ -1,5 +1,7 @@
 # Proposed NovaOS 0.3.0 — Hosting Services Preview
 
+See [M140–144 local results and remaining work](milestones/140-144-local.md) before scheduling the next release.
+
 Planning proposal after M139. The active release is still
 [0.2.0 Tenant Isolation Preview](ROADMAP-TENANT-ISOLATION.md).
 Numbers below are proposed work packages. No release date, ABI or

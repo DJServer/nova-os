@@ -1,5 +1,7 @@
 # Roadmap
 
+[Local M140–144 implementation and open gates](milestones/140-144-local.md) covers the 0.2.0 follow-up on 14 December. The server candidate remains a preview.
+
 See the [post-M139 readiness review](audits/2026-12-14-release-readiness.md) and [proposed 0.3.0 Hosting Services plan](ROADMAP-HOSTING-SERVICES.md). The 0.2.0 release gates remain active.
 
 The [design principles](DESIGN_PRINCIPLES.md) govern all new milestones; long-term AI, desktop and compatibility research is described in the vision and does not supersede the active hosting release criteria.

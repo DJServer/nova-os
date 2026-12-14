@@ -1,0 +1,167 @@
+Selected guest lines and host summaries, 14 December 2026. See ../milestones/140-144-local.md
+
+[First period run on f1b48de]
+Error: "CPU minimum 130050 below 140000 or short run (14)"
+
+[Period rerun]
+Period writer v
+Periods: 7 110386 101419 46 2208 23552 9182373 760380236 30437391 800000000 760377
+Period writer a
+Periods: 6 110007 100951 45 2160 23040 98074898 630745422 71179680 800000000 630801
+Period writer v
+Periods: 6 110049 0 0 0 0 56242211 649798054 93959735 800000000 0
+Period writer a
+Periods: 6 110049 101004 45 2160 23040 56242211 649798054 93959735 800000000 649856
+Period writer v
+Periods: 7 110222 62993 28 1392 14336 20262587 740088243 39649170 800000000 477224
+Period writer a
+Periods: 7 110222 37219 17 812 8192 20262587 740088243 39649170 800000000 262919
+Period writer c
+Periods: 7 108760 9036 4 192 2048 9409584 708766711 81823705 800000000 63947
+Disk I/O result: capacity 33 1623; starved 0 1; guarantee 16 811; kept 27 1345; held 18 874; limit 4 202; peak 4 200; refused 7.
+Period writer left
+Periods: 6 100001 4598 2 96 1024 108387169 600006583 91606248 800000000 27713
+Period writer right
+Periods: 6 100001 4584 2 96 1024 108387169 600006583 91606248 800000000 27588
+Period writer left
+Periods: 7 109457 4582 2 96 1024 4715059 709464046 85820895 800000000 32328
+Period writer right
+Periods: 7 109457 4590 2 96 1024 4715059 709464046 85820895 800000000 32495
+QEMU exit status: 59
+Periods: 13 110551 98611 0 0 0 79653289 1358776748 61569963 1500000000 1330102
+Periods: 13 110551 98611 0 0 0 79653289 1358776748 61569963 1500000000 1330102
+QEMU exit status: 59
+Periods: 14 102750 168036 0 0 0 64188290 1411349167 24462543 1500000000 2391517
+Periods: 14 102750 168036 0 0 0 64188290 1411349167 24462543 1500000000 2391517
+QEMU exit status: 59
+Periods: 14 103352 204953 0 0 0 57247189 1418291472 24461339 1500000000 3604602
+Periods: 14 103352 204953 0 0 0 57247189 1418291472 24461339 1500000000 3604602
+QEMU exit status: 59
+
+[Host clock]
+Period writer v
+Periods: 6 111862 100553 24 1152 12288 86543496 641568808 71887696 800000000 641564
+Period writer a
+Periods: 6 113122 101267 17 816 8704 59388672 651651861 88959467 800000000 652324
+Period writer v
+Periods: 7 110524 0 0 0 0 9449844 738261238 52288918 800000000 12250
+Period writer a
+Periods: 7 110524 98485 19 912 9728 9449844 738261238 52288918 800000000 726672
+Period writer v
+Periods: 7 113361 67102 13 624 6656 60564279 737184513 2251208 800000000 510510
+Period writer a
+Periods: 7 113361 30797 8 384 4096 60564279 737184513 2251208 800000000 227090
+Period writer c
+Periods: 7 109620 8412 2 99 512 6694110 736235637 57070253 800000000 94369
+Disk I/O result: capacity 16 799; starved 0 25; guarantee 8 399; kept 16 769; held 9 412; limit 2 99; peak 2 99; refused 7.
+Period writer left
+Periods: 6 110557 9712 2 96 1024 91930114 639126701 68943185 800000000 76094
+Period writer right
+Periods: 6 110557 8409 2 96 1024 91930114 639126701 68943185 800000000 63473
+Period writer left
+Periods: 7 110663 10409 2 96 1024 13631890 752559295 33808815 800000000 82128
+Period writer right
+Periods: 7 110663 8693 2 96 1024 13631890 752559295 33808815 800000000 69704
+QEMU exit status: 59
+
+[Cold V2]
+Cold I/O: 409600 bytes written, 96 calls, p95 5978688 ns, max 6383735 ns.
+QEMU exit status: 59
+Cold I/O: 409600 bytes verified, 96 calls, p95 1059896 ns, max 2035959 ns.
+QEMU exit status: 59
+
+[Forced timeout]
+Progress drain before=0 timeout=23644 delete=23797 service=126
+QEMU exit status: 59
+Progress recover before=32 timeout=0 delete=0 service=458
+QEMU exit status: 59
+
+[Worker population]
+Scale: 1025 tasks including supervisor, 2048 grants.
+Scale: 64 peak replies in 334765673 ns.
+Scale: 1024 cancelled, 18 frames restored to baseline.
+QEMU exit status: 59
+Scale: 1025 tasks including supervisor, 2048 grants.
+Scale: 64 peak replies in 889381669 ns.
+Scale: 1024 cancelled, 18 frames restored to baseline.
+Runtime lock: AP 1 checked 128831 snapshots of up to 1025 live and 1011 runnable tasks; the kernel lock was taken 756109 times, 485054 after waiting.
+QEMU exit status: 59
+Scale: 1025 tasks including supervisor, 2048 grants.
+Scale: 64 peak replies in 4329522131 ns.
+Scale: 1024 cancelled, 18 frames restored to baseline.
+Runtime lock: AP 1 checked 66897 snapshots of up to 1025 live and 995 runnable tasks; the kernel lock was taken 654464 times, 451953 after waiting.
+QEMU exit status: 59
+
+[Idle shell]
+CPU time: tasks were charged 119930 us on the BSP and 0 us on 0 APs, at most 0 us on one, of 30070721 us elapsed; retired tasks held 119930 us and their domains 119930 us; a 10 ms PIT window measured 10038 us.
+CPU limits: 284 periods of 100 ms rolled, tasks were throttled 0 times and entitled tasks were moved ahead 0 times.
+Shell closed.
+
+[Server from clean archive]
+QEMU exit status: 0
+Manager scale: live=true config=4925 reserved=2240
+QEMU exit status: 0
+Manager scale: live=false config=27 reserved=0
+Acceptance: 1280x800 NovaOS screen captured at target/genesis/release-screen.ppm
+Acceptance: four tasks retired, replies 42 and 118, CPL=0 HLT=1 IF=0
+
+[Initial suite failure]
+Error: Os { code: 35, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+[Full suite rerun]
+CPU comparison: 1 CPUs fixed 212559/579278 in 793679 us, reversed 1456202/543629 in 2011031 us.
+CPU weights: on 1 CPUs tenants weighted 100 and 300 used 533516 us and 1447337 us in 2001981 us, a share of 73% for the heavier.
+CPU comparison: 4 CPUs fixed 953813/2533187 in 1187417 us, reversed 2944158/1010413 in 2000086 us.
+CPU weights: on 4 CPUs tenants weighted 100 and 300 used 1002624 us and 2940293 us in 2000138 us, a share of 74% for the heavier.
+CPU comparison: 16 CPUs fixed 10115708/16028146 in 2585724 us, reversed 14751126/5243385 in 2129382 us.
+CPU weights: on 16 CPUs tenants weighted 100 and 300 used 4835705 us and 13882157 us in 2020339 us, a share of 74% for the heavier.
+CPU sets: on 16 CPUs a tenant held APIC IDs [2, 3, 4, 5, 6, 7, 8, 9], used 3250466 us with 4 tasks in 952119 us beside 64 spinning tasks, which used 6018568 us; tasks started on its CPUs 628 times and other domains' tasks 0 times.
+TCP reply: from host
+Acceptance: four tasks retired, replies 42 and 118, CPL=0 HLT=1 IF=0
+
+[First period run, matching CPU parent and child rows from the 16-vCPU guest before rerun]
+Transcribed before the serial file was reused.
+Periods: 14 104080 130050 0 0 0 37961202 1420567268 41471530 1500000000 3613590
+Periods: 14 104080 130050 0 0 0 37961202 1420567268 41471530 1500000000 3613590
+
+[Image manifests]
+image=novaos.img
+kernel=default
+user=default
+loader=boot/limine.conf
+sha256=e1f5bb0fec0da8bd214a68ff8f8eedc2418c5636f90d01058972d85354e0848b
+image=server.img
+kernel=serial-console
+user=default
+loader=boot/limine-console.conf
+sha256=f2c21e08206514bac573ba04296594a263b9cae5ab64107446104412af115aa4
+image=period-probe.img
+kernel=period-probe
+user=period-probe
+loader=boot/limine-console.conf
+sha256=05d7806d52549f9e9b1ed93a9d9723e23a1f3cbc0ff3beab12c20e6a12f665c4
+image=serial-console-domains-probe.img
+kernel=serial-console-probe
+user=default
+loader=boot/limine-console.conf
+sha256=7ae1f6edca0ccdbbb8de93ae9946bb953d18ffb92ac1ee3d64de1ef8af11e796
+image=serial-console-probe.img
+kernel=serial-console-probe
+user=default
+loader=boot/limine-console.conf
+sha256=4b61d1869d36f076f226fd043c00d8c38f923cd369cb1c093407b2232c34d631
+image=task-scale.img
+kernel=serial-console-probe
+user=task-scale
+loader=boot/limine-console.conf
+sha256=5bf6ef9b195d24bcb0780cf49abcadc1d1c8db0c31767f06288acfd6c101e14a
+image=cold-io.img
+kernel=serial-console-probe
+user=cold-io
+loader=boot/limine-console.conf
+sha256=024beedcfe51ff856718ea623ccbd8150b432fa4d3a1a47d1b641b83fb74dc9f
+image=storage-progress.img
+kernel=storage-progress
+user=storage-progress
+loader=boot/limine-console.conf
+sha256=894a9ca5ec615eecf1d3e43833439d814f34e3f192072bda6507d82f26894f3c
