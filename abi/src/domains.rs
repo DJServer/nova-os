@@ -242,6 +242,7 @@ pub struct IoQuota {
     pub guarantee: [u64; IO_UNITS],
     pub limit: [u64; IO_UNITS],
     carved: [u64; IO_UNITS],
+    reserved: [u64; IO_UNITS],
     pub used: [u64; IO_UNITS],
     /// Periods since the subtree last reached the device, up to
     /// [`IO_ACTIVE_PERIODS`].
@@ -256,6 +257,7 @@ impl Default for IoQuota {
             guarantee: [0; IO_UNITS],
             limit: [u64::MAX; IO_UNITS],
             carved: [0; IO_UNITS],
+            reserved: [0; IO_UNITS],
             used: [0; IO_UNITS],
             idle: IO_ACTIVE_PERIODS,
             total: [0; IO_UNITS],
@@ -774,6 +776,8 @@ impl<S: Store> Domains<S> {
         let io = &mut self.record_mut(index).io;
         io.guarantee[unit] = guarantee;
         io.limit[unit] = limit;
+        let new = io.unused(unit);
+        self.record_mut(parent).io.reserved[unit] = above.reserved[unit] - own.unused(unit) + new;
         Ok(())
     }
 
@@ -787,49 +791,64 @@ impl<S: Store> Domains<S> {
         })
     }
 
-    /// Whether the next disk request of a task of slot `index` may start
-    /// this period (ADR 0130).
-    ///
-    /// - A domain on its path below the root that reached a limit in any
-    ///   unit stops it.
-    /// - A domain on that path within its guarantee lets it start.
-    /// - Otherwise it starts only if, in every unit, the root's use and the
-    ///   unused guarantees of the other children of the root stay below the
-    ///   capacity, or no such guarantee is unused. Only a child that reached
-    ///   the device in this period or the previous [`IO_ACTIVE_PERIODS`]
-    ///   holds its unused guarantee.
-    ///
-    /// A request is charged after it is served, so one request may pass a
-    /// bound by its own size.
+    /// Admit a call that needs at least one device sector.
     pub fn admit_io(&self, index: usize) -> IoAdmission {
+        self.admit_io_cost(index, 1)
+    }
+
+    /// Check the full cost before issuing a known-size request (ADR 0137).
+    pub fn admit_io_cost(&self, index: usize, sectors: u64) -> IoAdmission {
         let mut entitled = false;
-        let mut top = index;
+        let mut child = [0; IO_UNITS];
+        let mut reserved = false;
         for current in self.path_up(index) {
-            if current == ROOT {
-                break;
-            }
-            top = current;
             let io = self.record(current).io;
-            if (0..IO_UNITS).any(|unit| io.used[unit] >= io.limit[unit]) {
-                return IoAdmission::Limited;
+            for (unit, cost) in [1, sectors].into_iter().enumerate() {
+                if current != ROOT && cost > io.limit[unit].saturating_sub(io.used[unit]) {
+                    return IoAdmission::Limited;
+                }
+                let other = io.reserved[unit] - child[unit];
+                if other != 0
+                    && cost
+                        > io.guarantee[unit]
+                            .saturating_sub(other)
+                            .saturating_sub(io.used[unit])
+                {
+                    reserved = true;
+                }
+                child[unit] = io.unused(unit);
             }
-            entitled |= io.within_guarantee();
+            entitled |= current != ROOT && io.within_guarantee();
         }
-        if entitled {
-            return IoAdmission::Entitled;
+        if reserved {
+            IoAdmission::Reserved
+        } else if entitled {
+            IoAdmission::Entitled
+        } else {
+            IoAdmission::Shared
         }
-        let root = self.record(ROOT).io;
-        for unit in 0..IO_UNITS {
-            let reserved: u64 = self
-                .children(ROOT)
-                .filter(|&child| child != top)
-                .map(|child| self.record(child).io.unused(unit))
-                .sum();
-            if reserved != 0 && root.used[unit].saturating_add(reserved) >= root.guarantee[unit] {
-                return IoAdmission::Reserved;
+    }
+
+    /// Exclusive sector allowance for the sole device issuer. Reserve only
+    /// after request admission, then settle actual transfers before reuse.
+    pub fn io_sector_budget(&self, index: usize) -> u64 {
+        let mut left = u64::MAX;
+        let mut own = 0;
+        for current in self.path_up(index) {
+            let io = self.record(current).io;
+            let used = io.used[IO_SECTORS];
+            left = left.min(io.limit[IO_SECTORS].saturating_sub(used));
+            let other = io.reserved[IO_SECTORS] - own;
+            if other != 0 {
+                left = left.min(
+                    io.guarantee[IO_SECTORS]
+                        .saturating_sub(other)
+                        .saturating_sub(used),
+                );
             }
+            own = io.unused(IO_SECTORS);
         }
-        IoAdmission::Shared
+        left
     }
 
     /// Charge one request of `sectors` to slot `index` and every domain
@@ -838,6 +857,7 @@ impl<S: Store> Domains<S> {
         let charge = [1, sectors];
         let mut current = index;
         loop {
+            let old = self.record(current).io;
             let io = &mut self.record_mut(current).io;
             for unit in 0..IO_UNITS {
                 io.used[unit] = io.used[unit].saturating_add(charge[unit]);
@@ -846,7 +866,12 @@ impl<S: Store> Domains<S> {
             if current == ROOT {
                 break;
             }
+            let new = *io;
             current = usize::from(self.record(current).parent);
+            let above = &mut self.record_mut(current).io;
+            for (unit, reserved) in above.reserved.iter_mut().enumerate() {
+                *reserved = *reserved - old.unused(unit) + new.unused(unit);
+            }
         }
     }
 
@@ -864,6 +889,17 @@ impl<S: Store> Domains<S> {
                 for unit in 0..IO_UNITS {
                     io.peak[unit] = io.peak[unit].max(io.used[unit]);
                     io.used[unit] = 0;
+                    io.reserved[unit] = 0;
+                }
+            }
+        }
+        for index in 1..MAX_DOMAINS {
+            if let Some(record) = self.store.get(index).filter(|r| r.live) {
+                let io = record.io;
+                let parent = usize::from(record.parent);
+                let above = &mut self.record_mut(parent).io;
+                for (unit, reserved) in above.reserved.iter_mut().enumerate() {
+                    *reserved += io.unused(unit);
                 }
             }
         }
@@ -926,6 +962,9 @@ impl<S: Store> Domains<S> {
         self.record_mut(parent).cpu.carved -= record.cpu.guarantee;
         // So does its disk I/O guarantee (ADR 0130).
         let above = &mut self.record_mut(parent).io;
+        for (unit, reserved) in above.reserved.iter_mut().enumerate() {
+            *reserved -= record.io.unused(unit);
+        }
         for (carved, guarantee) in above.carved.iter_mut().zip(record.io.guarantee) {
             *carved -= guarantee;
         }

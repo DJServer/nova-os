@@ -1466,6 +1466,11 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     #[cfg(feature = "serial-console")]
     if let Some((domain, before)) = io {
         diskio::charge(domain, before);
+        if crate::storage::take_exhausted() && result.is_some_and(|r| r.is_err()) {
+            context.set_status(nova_abi::user::TASK_BUSY);
+            context.set_value(0);
+            return;
+        }
     }
     if let Some(result) = result {
         match result {

@@ -2938,7 +2938,57 @@ fn io() -> Result<(), &'static str> {
         peak_requests,
         peak_sectors
     )
-    .map_err(|_| "console")
+    .map_err(|_| "console")?;
+    expect(domain::destroy(victim), "release old shares")?;
+    let (parent, _) = expect(domain::create(ROOT), "sibling parent")?;
+    expect(
+        domain::namespace(parent, "/data/tenants/siblings", 476),
+        "sibling directory",
+    )?;
+    sibling_io(parent)
+}
+
+/// Saturate a common parent through two independent child domains. Both
+/// inherit the same namespace but write distinct files.
+#[inline(never)]
+fn sibling_io(parent: u64) -> Result<(), &'static str> {
+    expect(
+        domain::io(parent, IO_REQUESTS, 4, 4),
+        "parent request ceiling",
+    )?;
+    expect(
+        domain::io(parent, IO_SECTORS, 256, 256),
+        "parent sector ceiling",
+    )?;
+    let (a, _) = expect(domain::create(parent), "first child")?;
+    let (b, _) = expect(domain::create(parent), "second child")?;
+    for child in [a, b] {
+        expect(domain::io(child, IO_REQUESTS, 2, 4), "child requests")?;
+        expect(domain::io(child, IO_SECTORS, 64, 256), "child sectors")?;
+    }
+    // Use a dedicated parent. Counters include warm-up, so its historical
+    // peak must also stay inside both caps.
+    let pair = [(a, 1, "left"), (b, 1, "right")];
+    io_phase(pair)?;
+    let [left, right] = io_phase(pair)?;
+    let (_, requests) = expect(domain::io_usage(parent, IO_REQUESTS), "request peak")?;
+    let (_, sectors) = expect(domain::io_usage(parent, IO_SECTORS), "sector peak")?;
+    writeln!(
+        Console,
+        "Sibling I/O: left {} {}, right {} {}, parent peak {} {}.",
+        left.requests, left.sectors, right.requests, right.sectors, requests, sectors
+    )
+    .map_err(|_| "console")?;
+    if requests > 4
+        || sectors > 256
+        || left.requests < 2
+        || right.requests < 2
+        || left.sectors < 64
+        || right.sectors < 64
+    {
+        return Err("sibling delivery");
+    }
+    Ok(())
 }
 
 /// Overwrite the first 512 bytes of `path` from clock time `start` until
@@ -2960,7 +3010,13 @@ fn writer(path: &str, start: &str, end: &str) -> Result<(), &'static str> {
     }
     while expect(domain::clock(), "read the clock")? < end {
         vfs_expect(file.seek(0), "seek a writer's file")?;
-        vfs_expect(file.write(&block), "write a writer's file")?;
+        match file.write(&block) {
+            Ok(PIECE) => {}
+            // A transaction that could not fit the remaining sector window
+            // leaves the cursor unchanged. Recheck the phase deadline.
+            Err(vfs::Error::Busy) => domain::yield_now(),
+            _ => return Err("write a writer's file"),
+        }
     }
     Ok(())
 }

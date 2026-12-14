@@ -133,10 +133,7 @@ fn verify(trace: &str) -> Result<String> {
     if (0..2).any(|unit| result.kept[unit] < result.guarantee[unit]) {
         return Err(format!("the victim missed its guarantee: {result:?}").into());
     }
-    // Requests have a hard cap. The last call can overshoot the sector
-    // budget. This scenario allows twice the estimated mean request size.
-    let request_sectors = result.capacity[1].div_ceil(result.capacity[0].max(1));
-    if result.peak[0] > result.limit[0] || result.peak[1] > result.limit[1] + 2 * request_sectors {
+    if result.peak[0] > result.limit[0] || result.peak[1] > result.limit[1] {
         return Err(format!("the capped tenant passed its limit: {result:?}").into());
     }
     if waited == 0 {

@@ -1123,7 +1123,7 @@ fn manager_publication_rolls_back_every_account() {
 }
 
 #[test]
-fn sibling_admission_and_delivery_baseline() {
+fn sibling_guarantees_survive_parent_entitlement() {
     for unit in [IO_REQUESTS, IO_SECTORS] {
         let mut d = tree();
         let parent = create(&mut d, ROOT).index();
@@ -1164,9 +1164,15 @@ fn sibling_admission_and_delivery_baseline() {
             let delivery = [d.io_quota(a).used[unit], d.io_quota(b).used[unit]];
             println!("unit={unit} active={active} after50={admission:?} delivered={delivery:?}");
             assert_eq!(d.io_quota(parent).used[unit], 100);
-            // Pin the observed gap until the dispatch change in 137.
-            assert_eq!(admission, IoAdmission::Entitled);
-            assert_eq!(delivery, if active { [99, 1] } else { [100, 0] });
+            assert_eq!(
+                admission,
+                if active {
+                    IoAdmission::Reserved
+                } else {
+                    IoAdmission::Entitled
+                }
+            );
+            assert_eq!(delivery, if active { [50, 50] } else { [100, 0] });
         }
     }
 }
@@ -1210,4 +1216,58 @@ fn admission_cost() {
             );
         }
     }
+}
+
+#[test]
+fn sector_window_matches_active_siblings_at_each_depth() {
+    let mut d = tree();
+    d.set_io_capacity(IO_SECTORS, 160).unwrap();
+    let parent = create(&mut d, ROOT).index();
+    d.configure_io(parent, IO_SECTORS, 120, 150).unwrap();
+    let mut children = Vec::new();
+    for g in [10, 20, 30, 60] {
+        let id = create(&mut d, parent);
+        d.configure_io(id.index(), IO_SECTORS, g, 150).unwrap();
+        children.push(id);
+    }
+    for period in 0..16 {
+        for n in 0..50 {
+            let a = children[(n + period) % children.len()].index();
+            let other: u64 = children
+                .iter()
+                .map(|id| id.index())
+                .filter(|&b| b != a)
+                .map(|b| {
+                    let q = d.io_quota(b);
+                    if period == 0 && q.used[0] == 0 {
+                        0
+                    } else {
+                        q.guarantee[1].saturating_sub(q.used[1])
+                    }
+                })
+                .sum();
+            let left = (if other == 0 { 150 } else { 120 - other })
+                .saturating_sub(d.io_quota(parent).used[1]);
+            assert_eq!(d.io_sector_budget(a), left);
+            for cost in [1, 7, 31, left + 1] {
+                assert_eq!(
+                    matches!(
+                        d.admit_io_cost(a, cost),
+                        IoAdmission::Shared | IoAdmission::Entitled
+                    ),
+                    cost <= left
+                );
+            }
+            if left > 0 {
+                d.charge_io(a, left.min((n % 9 + 1) as u64));
+            }
+        }
+        d.roll_io();
+    }
+    d.destroy(children[3]).unwrap();
+    d.roll_io();
+    assert_eq!(d.io_sector_budget(parent), 60);
+    d.configure_io(children[2].index(), IO_SECTORS, 10, 150)
+        .unwrap();
+    assert_eq!(d.io_sector_budget(parent), 80);
 }

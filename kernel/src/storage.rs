@@ -166,8 +166,31 @@ pub fn device_sectors() -> u64 {
     DEVICE_SECTORS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-fn count_sector() {
+// Only the BSP issues transfers. The gate installs a reservation before
+// entering the filesystem and releases unused sectors even on an error.
+// APs can roll a period but cannot dispatch or alter this reservation.
+static REMAINING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+pub(crate) fn sector_budget(sectors: u64) {
+    REMAINING.store(sectors, core::sync::atomic::Ordering::Relaxed);
+}
+
+// BSP-only outcome flag. Consume once after the filesystem unwinds.
+static EXHAUSTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub(crate) fn take_exhausted() -> bool {
+    EXHAUSTED.swap(false, core::sync::atomic::Ordering::Relaxed)
+}
+
+fn count_sector() -> Result<(), BlockError> {
+    let left = REMAINING.load(core::sync::atomic::Ordering::Relaxed);
+    if left == 0 {
+        EXHAUSTED.store(true, core::sync::atomic::Ordering::Relaxed);
+        return Err(BlockError::Device);
+    }
+    if left != u64::MAX {
+        sector_budget(left - 1);
+    }
     DEVICE_SECTORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 
 pub enum WritableDisk<'a> {
@@ -177,7 +200,7 @@ pub enum WritableDisk<'a> {
 
 impl BlockDevice for WritableDisk<'_> {
     fn read(&mut self, sector: u64) -> Result<Sector, BlockError> {
-        count_sector();
+        count_sector()?;
         match self {
             Self::Ata(disk) => disk.read(sector),
             Self::Virtio(disk) => disk.read(sector),
@@ -185,7 +208,7 @@ impl BlockDevice for WritableDisk<'_> {
     }
 
     fn write(&mut self, sector: u64, bytes: &Sector) -> Result<(), BlockError> {
-        count_sector();
+        count_sector()?;
         match self {
             Self::Ata(disk) => disk.write(sector, bytes),
             Self::Virtio(disk) => disk.write(sector, bytes),

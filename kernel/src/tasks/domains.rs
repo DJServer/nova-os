@@ -222,6 +222,10 @@ impl State {
         self.tree.admit_io(index)
     }
 
+    pub(super) fn sector_budget(&self, index: usize) -> u64 {
+        self.tree.io_sector_budget(index)
+    }
+
     /// Charge one request of `sectors` to domain `index` and those above.
     pub(super) fn charge_io(&mut self, index: usize, sectors: u64) {
         self.tree.charge_io(index, sectors);

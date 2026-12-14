@@ -79,7 +79,10 @@ pub(super) fn admit(context: &mut x86::UserContext, index: usize) -> Result<Opti
         #[cfg(feature = "benchmark")]
         let _admit = nova_hal::metrics::Timer::new(nova_hal::metrics::ADMIT);
         match runtime.domains.admit_io(domain) {
-            IoAdmission::Entitled | IoAdmission::Shared => true,
+            IoAdmission::Entitled | IoAdmission::Shared => {
+                crate::storage::sector_budget(runtime.domains.sector_budget(domain));
+                true
+            }
             IoAdmission::Limited | IoAdmission::Reserved => {
                 // The call executes again when the task runs next.
                 let mut waiting = *context;
@@ -105,6 +108,7 @@ pub(super) fn charge(domain: Option<usize>, before: u64) {
     let Some(domain) = domain else {
         return;
     };
+    crate::storage::sector_budget(u64::MAX);
     let sectors = crate::storage::device_sectors() - before;
     if sectors != 0 {
         with_runtime_mut(|runtime| runtime.domains.charge_io(domain, sectors));

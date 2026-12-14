@@ -41,9 +41,8 @@ const _: () = assert!(nova_abi::domains::SYSTEM_OWNER == v2::SYSTEM_OWNER);
 /// (docs/adr/kernel-vfs-transfer.md).
 struct Transfer(core::cell::UnsafeCell<[u8; MAX_WRITE]>);
 
-// SAFETY: Only `control` touches the buffer, and only inside
-// `with_runtime_mut`, whose lock admits one CPU at a time; nothing it calls
-// re-enters `control`.
+// SAFETY: Only the BSP enters control and terminal_history. Both run
+// with interrupts masked and neither can reenter the other.
 unsafe impl Sync for Transfer {}
 
 static TRANSFER: Transfer = Transfer(core::cell::UnsafeCell::new([0; MAX_WRITE]));
@@ -71,7 +70,7 @@ enum View {
 struct Gate<'r> {
     handles: &'r mut Handles,
     row: &'r mut Row<'static>,
-    tasks: &'r Tasks,
+    tasks: Option<&'r Tasks>,
     /// The data mount went back to an older generation during the call:
     /// every other row's data handles must go when the call ends.
     revoke: bool,
@@ -79,7 +78,11 @@ struct Gate<'r> {
 
 impl Gate<'_> {
     fn keeps_data_node(&self, id: u64) -> bool {
-        self.row.keeps_data_node(id) || self.tasks.keeps_data_node(id)
+        self.row.keeps_data_node(id)
+            || match self.tasks {
+                Some(tasks) => tasks.keeps_data_node(id),
+                None => with_runtime(|r| r.tasks.keeps_data_node(id)),
+            }
     }
 }
 
@@ -95,7 +98,7 @@ fn with_gate<T>(
     let mut gate = Gate {
         handles: &mut runtime.vfs,
         row: &mut row,
-        tasks: &runtime.tasks,
+        tasks: Some(&runtime.tasks),
         revoke: false,
     };
     let result = operation(&mut gate);
@@ -326,26 +329,38 @@ pub(super) fn control(
     } as usize;
     let range = UserRange::new(packet, byte_count).ok_or(TASK_BAD_ARGUMENT)?;
     enter_bootstrap_root();
-    let result = with_runtime_mut(|runtime| {
-        // SAFETY: The runtime lock is held, so this is the only reference
-        // to the buffer until the closure returns (see `Transfer`).
+    let result = (|| {
+        // SAFETY: This BSP gate is non-reentrant until the root is restored.
+        // APs have no access to either VFS entry that uses TRANSFER.
         let buffer = &mut unsafe { &mut *TRANSFER.0.get() }[..byte_count];
-        if input {
-            user_memory(runtime, owner).read(range, buffer)?;
-        } else {
-            // The call advances a cursor before it copies out, so the
-            // destination must be writable before the call acts.
-            user_memory(runtime, owner).check(range, true)?;
-        }
         let cleanup = operation == TASK_VFS_REMOVE && value != 0;
-        if cleanup
-            && !runtime
-                .authority(owner)
-                .contains(Authority::MANAGER.union(Authority::LEADER))
-        {
-            return Err(TASK_DENIED);
-        }
-        let count = with_gate(runtime, owner, |gate| {
+        let (mut handles, mut row) = with_runtime_mut(|runtime| {
+            if input {
+                user_memory(runtime, owner).read(range, buffer)?;
+            } else {
+                // The call advances a cursor before it copies out, so the
+                // destination must be writable before the call acts.
+                user_memory(runtime, owner).check(range, true)?;
+            }
+            if cleanup
+                && !runtime
+                    .authority(owner)
+                    .contains(Authority::MANAGER.union(Authority::LEADER))
+            {
+                return Err(TASK_DENIED);
+            }
+            Ok((
+                core::mem::replace(&mut runtime.vfs, Handles::new()),
+                runtime.tasks.take_vfs_row(owner),
+            ))
+        })?;
+        let mut detached = Gate {
+            handles: &mut handles,
+            row: &mut row,
+            tasks: None,
+            revoke: false,
+        };
+        let mut service = |gate: &mut Gate<'_>| {
             if path_input {
                 let (first, second) = buffer.split_at(length as usize);
                 let path = packet_path(first)?;
@@ -371,19 +386,26 @@ pub(super) fn control(
                 };
             }
             transfer(gate, value, operation, buffer).map(|count| count as u64)
-        })?;
-        if !input {
-            user_memory(runtime, owner)
-                .write(
-                    range
-                        .prefix(count as usize)
-                        .expect("count within the packet"),
-                    &buffer[..count as usize],
-                )
-                .expect("packet checked before advancing the cursor");
-        }
-        Ok(count)
-    });
+        };
+        let served = service(&mut detached);
+        let revoke = detached.revoke;
+        with_runtime_mut(|runtime| {
+            runtime.vfs = handles;
+            runtime.tasks.put_vfs_row(owner, row, revoke);
+            let count = served?;
+            if !input {
+                user_memory(runtime, owner)
+                    .write(
+                        range
+                            .prefix(count as usize)
+                            .expect("count within the packet"),
+                        &buffer[..count as usize],
+                    )
+                    .expect("packet checked before advancing the cursor");
+            }
+            Ok(count)
+        })
+    })();
     switch_tracked_root(caller_root);
     result
 }
