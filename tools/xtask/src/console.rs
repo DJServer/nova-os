@@ -2040,7 +2040,11 @@ fn accept_tcp(listener: &TcpListener) -> Result<TcpStream> {
             Err(error) => return Err(format!("did not accept guest TCP: {error}").into()),
         }
     };
+    // macOS can inherit nonblocking mode from the polling listener.
+    // A timeout alone does not make read_to_end wait for the guest FIN.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     Ok(stream)
 }
 
