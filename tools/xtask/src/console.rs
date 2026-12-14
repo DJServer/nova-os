@@ -40,7 +40,7 @@ mod tenants;
 pub use cpu::test as test_cpu_isolation;
 mod periods;
 pub fn test_periods(disk: &Path) -> Result<()> {
-    io::run(disk, true)?;
+    io::run(disk, true, false)?;
     cpu::run(disk, true)
 }
 pub use desktop::{
@@ -50,7 +50,10 @@ pub use desktop::{
 };
 pub use disk::test as test_disk_quotas;
 pub use domains::test as test_domains;
-pub use io::test as test_disk_io;
+pub use io::{reopen as test_disk_reopen, test as test_disk_io};
+pub fn test_disk_wall(disk: &Path) -> Result<()> {
+    io::run(disk, true, true)
+}
 pub use manager::test as test_manager;
 pub use manager::test_scale as test_manager_scale;
 pub use namespaces::test as test_namespaces;

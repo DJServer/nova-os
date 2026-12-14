@@ -169,7 +169,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         Some("invalid-user-elf-probe") => (Some("smoke"), None),
         // The regular console image whose loader entry asks for the desktop.
         Some(DESKTOP_BOOT) => (Some("serial-console"), None),
-        Some("task-scale") => (Some("serial-console-probe"), feature),
+        Some("task-scale" | "cold-io") => (Some("serial-console-probe"), feature),
         Some("benchmark" | "storage-progress" | "period-probe") => (feature, feature),
         _ => (feature, None),
     };
@@ -250,6 +250,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
                 Some(
                     "serial-console-domains-probe"
                         | "period-probe"
+                        | "cold-io"
                         | "task-scale"
                         | "benchmark"
                         | "storage-progress"
@@ -1340,6 +1341,8 @@ fn main() -> Result<()> {
             "test-settings" => console::test_settings(&image(Some("serial-console-desktop-probe"))?),
             "test-shell" => console::test_shell(&image(Some("serial-console-probe"))?),
             "test-domains" => console::test_domains(&image(Some("serial-console-domains-probe"))?),
+            "test-disk-wall" => console::test_disk_wall(&image(Some("period-probe"))?),
+            "test-disk-reopen" => console::test_disk_reopen(&image(Some("cold-io"))?),
             "test-periods" => console::test_periods(&image(Some("period-probe"))?),
             "test-task-scale" => console::test_task_scale(&image(Some("task-scale"))?),
             "test-tenants" => console::test_tenants(&image(Some("serial-console-domains-probe"))?),
@@ -1412,6 +1415,7 @@ fn main() -> Result<()> {
                     None,
                     Some("benchmark"),
                     Some("task-scale"),
+                    Some("cold-io"),
                     Some("period-probe"),
                     Some("storage-progress"),
                     Some("user-kernel-read-probe"),
@@ -1535,7 +1539,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, benchmark, test-storage-progress, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-task-scale, test-periods, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
+            _ => Err("expected build, image, benchmark, test-storage-progress, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-task-scale, test-periods, test-disk-wall, test-disk-reopen, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
         },
         [task, path] if task == "sdk-init" => {
             let destination = invoked_from.join(path);

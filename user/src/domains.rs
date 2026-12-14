@@ -54,7 +54,10 @@ use nova_user::{
 #[path = "domains/benchmark.rs"]
 mod benchmark;
 nova_user::entry!(main);
-#[cfg(feature = "benchmark")]
+#[cfg(feature = "cold-io")]
+#[path = "domains/cold_io.rs"]
+mod cold_io;
+#[cfg(any(feature = "benchmark", feature = "cold-io"))]
 nova_user::stack_size!(32 * 1024);
 
 /// The supervisor's capability slot for the root domain.
@@ -110,6 +113,10 @@ fn main(args: Args<'_>) -> u64 {
         ["latency", input, output] => benchmark::relay(input, output),
         #[cfg(feature = "benchmark")]
         ["storage"] => benchmark::storage(),
+        #[cfg(feature = "cold-io")]
+        ["io"] if cfg!(feature = "cold-io") => cold_io::run(),
+        #[cfg(feature = "cold-io")]
+        ["cold"] => cold_io::exercise(),
         ["io"] => io(),
         ["writer", path, start, end] => writer(path, start, end),
         ["remover"] => remover(),

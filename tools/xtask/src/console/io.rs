@@ -16,10 +16,10 @@ use crate::vfs_disk::{self, Format, Version};
 const VOLUME_BYTES: u64 = 4 << 20;
 
 pub fn test(disk: &Path) -> Result<()> {
-    run(disk, false)
+    run(disk, false, false)
 }
 
-pub(super) fn run(disk: &Path, periods: bool) -> Result<()> {
+pub(super) fn run(disk: &Path, periods: bool, wall: bool) -> Result<()> {
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_nanos();
@@ -29,9 +29,16 @@ pub(super) fn run(disk: &Path, periods: bool) -> Result<()> {
     let mut command = crate::qemu(disk, 128)?;
     // Use the guest instruction clock on this single-CPU workload so host
     // descheduling between calibration and competition does not consume a budget.
-    command.args(["-icount", "shift=2,align=off,sleep=off"]);
+    if !wall {
+        command.args(["-icount", "shift=2,align=off,sleep=off"]);
+    }
     crate::storage::attach_vfs(&mut command, &backing)?;
-    let mut guest = Guest::start_configured(command, disk, "disk-io", false)?;
+    let mut guest = Guest::start_configured(
+        command,
+        disk,
+        if wall { "disk-wall" } else { "disk-io" },
+        false,
+    )?;
     guest.deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     guest.prompt(1)?;
     let trace = guest.command(b"run io\r", 1)?;
@@ -170,4 +177,41 @@ fn verify(trace: &str) -> Result<String> {
         result.limit[0],
         result.limit[1],
     ))
+}
+
+pub fn reopen(disk: &Path) -> Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let backing = disk.with_extension(format!("cold-{nonce}.img"));
+    let _scratch = Scratch::new(&backing);
+    vfs_disk::create_version(&backing, Format::Raw, Version::V2(VOLUME_BYTES))?;
+    for mode in ["written", "verified"] {
+        let mut command = crate::qemu(disk, 128)?;
+        crate::storage::attach_vfs(&mut command, &backing)?;
+        let mut guest = Guest::start_configured(command, disk, mode, false)?;
+        guest.deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+        guest.prompt(1)?;
+        let trace = guest.command(b"run io\r", 1)?;
+        if !trace.contains(&format!("Cold I/O: 409600 bytes {mode}, 96 calls,"))
+            || !trace.contains("Disk I/O completed.")
+            || trace.contains("FAILED")
+        {
+            return Err(format!("cold {mode} failed: {}", guest.log.display()).into());
+        }
+        guest.send(b"halt\r")?;
+        guest.exit(59)?;
+        let mut volume = vfs_disk::open(&backing)?;
+        let data = vfs_disk::tree(&mut volume)?
+            .into_iter()
+            .find(|(p, _)| p == "/tenants/cold/pattern")
+            .and_then(|(_, bytes)| bytes)
+            .ok_or("missing pattern")?;
+        let expected = (0..96usize)
+            .flat_map(|n| (0..[512, 4096, 8192][n % 3]).map(move |i| ((i * 37) ^ n) as u8));
+        if data.into_iter().ne(expected) {
+            return Err("V2 host readback mismatch".into());
+        }
+    }
+    Ok(())
 }

@@ -46,6 +46,7 @@ jobs:
       - run: cargo xtask test-manager-scale
       - run: cargo xtask test-task-scale
       - run: cargo xtask test-periods
+      - run: cargo xtask test-disk-reopen
       - run: cargo xtask release
       - name: Compare the release with a clean source archive
         shell: bash

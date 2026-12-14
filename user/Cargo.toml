@@ -45,6 +45,7 @@ bench = false
 [features]
 period-probe = []
 task-scale = []
+cold-io = []
 benchmark = []
 storage-progress = ["benchmark"]
 repository = ["https", "dep:ed25519-dalek"]
