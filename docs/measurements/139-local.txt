@@ -1,0 +1,66 @@
+[n1392-suite.log]
+Error: "the victim missed its guarantee: Result130 { capacity: [21, 1051], starved: [0, 19], guarantee: [10, 525], kept: [5, 283], held: [9, 441], limit: [2, 131], peak: [2, 112] }. See target/genesis/serial-console-domains-probe.disk-io.serial"
+[p3]
+Error: "left window 7 missed 2 writes or 64 sectors: [6, 113999, 8242, 1, 48, 512]"
+[n1393-suite.log]
+CPU comparison: 1 CPUs fixed 233163/599084 in 833850 us, reversed 1451699/548243 in 2008255 us.
+CPU weights: on 1 CPUs tenants weighted 100 and 300 used 538692 us and 1458632 us in 2007331 us, a share of 73% for the heavier.
+CPU sets: on 1 CPU no core could be dedicated.
+CPU comparison: 4 CPUs fixed 821722/2329429 in 1064674 us, reversed 2900087/1054113 in 2000079 us.
+CPU weights: on 4 CPUs tenants weighted 100 and 300 used 998047 us and 2955661 us in 2000289 us, a share of 74% for the heavier.
+CPU sets: on 4 CPUs a tenant held APIC IDs [2, 3], used 582810 us with 1 tasks in 598498 us beside 32 spinning tasks, which used 588279 us; tasks started on its CPUs 114 times and other domains' tasks 0 times.
+CPU comparison: 16 CPUs fixed 8753553/14404862 in 2228021 us, reversed 14808910/5071414 in 2000149 us.
+CPU weights: on 16 CPUs tenants weighted 100 and 300 used 5302508 us and 15052069 us in 2039517 us, a share of 73% for the heavier.
+CPU sets: on 16 CPUs a tenant held APIC IDs [2, 3, 4, 5, 6, 7, 8, 9], used 3166381 us with 4 tasks in 913487 us beside 64 spinning tasks, which used 5894466 us; tasks started on its CPUs 547 times and other domains' tasks 0 times.
+Disk I/O result: capacity 33 1623; starved 0 1; guarantee 16 811; kept 27 1351; held 18 880; limit 4 202; peak 4 200; refused 7.
+Sibling I/O: left 2 103, right 2 115, parent peak 4 208.
+Acceptance: four tasks retired, replies 42 and 118, CPL=0 HLT=1 IF=0
+[p4]
+Period writer v
+Periods: 6 110381 101315 46 2208 23552
+Period writer a
+Periods: 6 110750 101031 45 2160 23040
+Period writer v
+Periods: 7 110178 0 0 0 0
+Period writer a
+Periods: 7 110178 100125 44 2112 22528
+Period writer v
+Periods: 7 109433 62958 28 1392 14336
+Period writer a
+Periods: 7 109433 37193 17 809 8192
+Period writer c
+Periods: 7 100001 8170 4 202 1536
+Disk I/O result: capacity 33 1618; starved 1 43; guarantee 16 809; kept 26 1333; held 18 877; limit 4 202; peak 4 202; refused 7.
+Period writer left
+Periods: 7 107840 4586 2 96 1024
+Period writer right
+Periods: 7 107840 4582 2 96 1024
+Period writer left
+Periods: 7 109540 4582 2 96 1024
+Period writer right
+Periods: 7 109540 4597 2 96 1024
+Sibling I/O: left 2 115, right 2 103, parent peak 4 200.
+QEMU exit status: 59
+CPU weights: on 1 CPUs tenants weighted 100 and 300 used 535036 us and 1465159 us in 2009507 us, a share of 73% for the heavier.
+Periods: 13 110024 100007 0 0 0
+QEMU exit status: 59
+CPU weights: on 4 CPUs tenants weighted 100 and 300 used 1014127 us and 2940807 us in 2000172 us, a share of 74% for the heavier.
+Periods: 14 104884 165599 0 0 0
+QEMU exit status: 59
+CPU weights: on 16 CPUs tenants weighted 100 and 300 used 5047077 us and 13951898 us in 2046818 us, a share of 73% for the heavier.
+Periods: 14 102832 171966 0 0 0
+QEMU exit status: 59
+[fin139-test-task-scale]
+Scale: 1025 tasks including supervisor, 2048 grants.
+Scale: 1024 cancelled, 11 frames restored to baseline.
+QEMU exit status: 59
+[fin139-test-storage-progress]
+Progress drain before=0 timeout=22600 delete=22727 service=118
+QEMU exit status: 59
+Progress recover before=32 timeout=0 delete=0 service=484
+QEMU exit status: 59
+[fin139-test-manager-scale]
+QEMU exit status: 59
+Manager scale: live=true config=4925 reserved=2240
+QEMU exit status: 59
+Manager scale: live=false config=27 reserved=0

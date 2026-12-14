@@ -1,6 +1,10 @@
 # 139 — Reference hardware and release acceptance
 
-**Release blocked.** Local evidence from 14 December 2026 applies to candidate `01320de922f64ead8838eab65d2855bc6a57bb9b`. This record does not authorize publication of NovaOS 0.2.0. The [release gates](../ROADMAP-TENANT-ISOLATION.md#novaos-020-acceptance-criteria) are cumulative. Do not transfer results across candidate changes.
+**Release blocked.** The [local follow-up](139-local-verification.md) supersedes the CPU, disk and scale observations below for candidate `233687b`. Physical acceptance and independent review remain outstanding.
+
+## Historical baseline
+
+Local evidence from 14 December 2026 applies to candidate `01320de922f64ead8838eab65d2855bc6a57bb9b`. This record does not authorize publication of NovaOS 0.2.0. The [release gates](../ROADMAP-TENANT-ISOLATION.md#novaos-020-acceptance-criteria) are cumulative. Do not transfer results across candidate changes.
 
 ## Machines
 

@@ -62,6 +62,11 @@ The [12 December audit](audits/2026-12-12-tenant-isolation.md) found gaps in the
 
 ## NovaOS 0.2.0 acceptance criteria
 
+The [M139 local follow-up](milestones/139-local-verification.md) records
+the 1,024-worker, bidirectional weight and period delivery tests. Keep
+dynamic object capacity, independent isolation review and physical
+acceptance open. No release has been authorized.
+
 Complete each gate on the same release candidate commit. Attach the results, logs and the machine configuration to its acceptance record.
 
 | Gate | Required evidence |
