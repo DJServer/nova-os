@@ -132,3 +132,8 @@ pub(super) fn report(serial: &mut Serial) {
         .unwrap();
     }
 }
+
+#[cfg(feature = "storage-progress")]
+pub(super) fn waits() -> u64 {
+    THROTTLED.load(Ordering::Relaxed)
+}

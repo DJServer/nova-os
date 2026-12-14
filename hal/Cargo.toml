@@ -12,3 +12,4 @@ nova-abi = { path = "../abi" }
 
 [features]
 benchmark = []
+storage-progress = ["benchmark"]

@@ -44,6 +44,7 @@ bench = false
 
 [features]
 benchmark = []
+storage-progress = ["benchmark"]
 repository = ["https", "dep:ed25519-dalek"]
 https = ["dep:embedded-io", "dep:embedded-tls", "dep:p256", "dep:rand_core", "dep:rustls-pki-types", "dep:webpki", "dep:sha2"]
 user-kernel-read-probe = []

@@ -95,3 +95,37 @@ pub fn benchmark(disk: &Path) -> Result<()> {
     std::fs::write(disk.with_extension("csv"), csv)?;
     Ok(())
 }
+
+pub fn progress(disk: &Path) -> Result<()> {
+    let path = disk.with_extension(format!("timeout-{}.img", std::process::id()));
+    let _scratch = Scratch::new(&path);
+    vfs_disk::create_version(&path, Format::Raw, Version::V2(8 << 20))?;
+    for phase in ["drain", "recover"] {
+        let mut cmd = crate::qemu_with_cpus(disk, 256, "none", 4)?;
+        storage::attach_vfs(&mut cmd, &path)?;
+        let mut guest = Guest::start_configured(cmd, disk, phase, false)?;
+        guest.deadline = Instant::now() + Duration::from_secs(120);
+        guest.prompt(1)?;
+        let trace = guest.command(b"run io\r", 1)?;
+        if !trace.contains("Disk I/O completed.")
+            || !trace.contains(&format!("Progress {phase} "))
+            || trace.contains("FAILED")
+        {
+            return Err(format!("progress failed: {}", guest.log.display()).into());
+        }
+        guest.send(b"halt\r")?;
+        guest.exit(59)?;
+        let mut disk = vfs_disk::open(&path)?;
+        let nova_abi::storage::data_volume::DataVolume::V2(v) = &mut disk else {
+            return Err("expected v2".into());
+        };
+        let q = v.quota(481).map_err(|e| format!("{e:?}"))?;
+        if q.used != if phase == "drain" { 32 } else { 0 } {
+            return Err(format!("unexpected quota {q:?}").into());
+        }
+        if phase == "recover" {
+            v.check(|_, _| {}).map_err(|e| format!("{e:?}"))?;
+        }
+    }
+    Ok(())
+}

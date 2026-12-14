@@ -169,7 +169,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         Some("invalid-user-elf-probe") => (Some("smoke"), None),
         // The regular console image whose loader entry asks for the desktop.
         Some(DESKTOP_BOOT) => (Some("serial-console"), None),
-        Some("benchmark") => (feature, feature),
+        Some("benchmark" | "storage-progress") => (feature, feature),
         _ => (feature, None),
     };
     freestanding("build", "nova-kernel", kernel_feature)?;
@@ -187,6 +187,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         Some(
             "serial-console"
                 | "benchmark"
+                | "storage-progress"
                 | DESKTOP_BOOT
                 | "serial-console-probe"
                 | "serial-console-no-rsdp-probe"
@@ -242,7 +243,10 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
             user_feature,
             applications,
             feature == Some("serial-console-probe"),
-            matches!(feature, Some("serial-console-domains-probe" | "benchmark")),
+            matches!(
+                feature,
+                Some("serial-console-domains-probe" | "benchmark" | "storage-progress")
+            ),
         )?;
         mtool(
             "mcopy",
@@ -1333,6 +1337,7 @@ fn main() -> Result<()> {
             "test-namespaces" => console::test_namespaces(&image(Some("serial-console-domains-probe"))?),
             "test-disk-quotas" => console::test_disk_quotas(&image(Some("serial-console-domains-probe"))?),
             "test-disk-io" => console::test_disk_io(&image(Some("serial-console-domains-probe"))?),
+            "test-storage-progress" => console::progress(&image(Some("storage-progress"))?),
             "benchmark" => console::benchmark(&image(Some("benchmark"))?),
             "test-manager" => console::test_manager(&image(Some("serial-console-domains-probe"))?),
             "test-manager-scale" => console::test_manager_scale(&image(Some("serial-console-domains-probe"))?),
@@ -1370,6 +1375,7 @@ fn main() -> Result<()> {
                 for feature in [
                     None,
                     Some("benchmark"),
+                    Some("storage-progress"),
                     Some("smoke"),
                     Some("panic-probe"),
                     Some("fault-write-probe"),
@@ -1394,6 +1400,7 @@ fn main() -> Result<()> {
                 for feature in [
                     None,
                     Some("benchmark"),
+                    Some("storage-progress"),
                     Some("user-kernel-read-probe"),
                     Some("user-text-write-probe"),
                     Some("user-data-execute-probe"),
@@ -1515,7 +1522,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, benchmark, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
+            _ => Err("expected build, image, benchmark, test-storage-progress, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
         },
         [task, path] if task == "sdk-init" => {
             let destination = invoked_from.join(path);

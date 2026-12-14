@@ -136,3 +136,6 @@ pub fn halt() -> ! {
 
 #[cfg(feature = "benchmark")]
 pub mod metrics;
+
+#[cfg(feature = "storage-progress")]
+pub mod progress;

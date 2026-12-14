@@ -222,6 +222,16 @@ impl Disk {
         #[cfg(feature = "benchmark")]
         let _poll = crate::metrics::Timer::new(crate::metrics::POLL);
 
+        #[cfg(feature = "storage-progress")]
+        if crate::progress::EXPIRE.swap(false, Ordering::SeqCst) {
+            // Real submitted request. Withhold completion observation for
+            // one entire poll budget, then use the normal stop path.
+            let _window = crate::progress::Window::new(&crate::progress::DURING_TIMEOUT);
+            for _ in 0..POLL_BUDGET {
+                spin_loop();
+            }
+            return self.stop(Error::Timeout);
+        }
         for _ in 0..POLL_BUDGET {
             // SAFETY: The checked queue layout aligns the device-written used index.
             let used = unsafe {

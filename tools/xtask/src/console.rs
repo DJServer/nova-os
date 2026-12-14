@@ -27,7 +27,7 @@ use crate::{
 };
 
 mod benchmark;
-pub use benchmark::benchmark;
+pub use benchmark::{benchmark, progress};
 mod cpu;
 mod desktop;
 mod disk;

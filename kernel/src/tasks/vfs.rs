@@ -387,7 +387,19 @@ pub(super) fn control(
             }
             transfer(gate, value, operation, buffer).map(|count| count as u64)
         };
+        #[cfg(feature = "storage-progress")]
+        let window = match operation {
+            TASK_VFS_REMOVE => Some(nova_hal::progress::Window::new(
+                &nova_hal::progress::DURING_DELETE,
+            )),
+            TASK_VFS_CREATE => Some(nova_hal::progress::Window::new(
+                &nova_hal::progress::DURING_SERVICE,
+            )),
+            _ => None,
+        };
         let served = service(&mut detached);
+        #[cfg(feature = "storage-progress")]
+        drop(window);
         let revoke = detached.revoke;
         with_runtime_mut(|runtime| {
             runtime.vfs = handles;
@@ -825,6 +837,11 @@ fn remove(gate: &mut Gate<'_>, view: View, path: Path<'_>) -> Result<u64, u64> {
         if let DataVolume::V2(v) = volume {
             return v
                 .remove_observed(node.id, || {
+                    #[cfg(feature = "storage-progress")]
+                    if nova_hal::progress::ARM.swap(false, core::sync::atomic::Ordering::SeqCst) {
+                        nova_hal::progress::EXPIRE
+                            .store(true, core::sync::atomic::Ordering::SeqCst);
+                    }
                     nova_hal::metrics::Timer::new(nova_hal::metrics::ORPHAN)
                 })
                 .map(|()| 0)

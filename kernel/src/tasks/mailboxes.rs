@@ -269,6 +269,10 @@ pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index
             _ => reported(receive(runtime, index, first)),
         }
     };
+    #[cfg(feature = "storage-progress")]
+    if context.operation() == TASK_MAILBOX_RECEIVE && status == TASK_OK {
+        nova_hal::progress::RECEIVES.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
     context.set_status(status);
     context.set_value(value);
     false

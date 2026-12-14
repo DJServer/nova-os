@@ -94,6 +94,14 @@ fn main(args: Args<'_>) -> u64 {
         ["claimer"] => claimer(),
         #[cfg(feature = "benchmark")]
         ["io"] if cfg!(feature = "benchmark") => benchmark::run(),
+        #[cfg(feature = "storage-progress")]
+        ["pulse", slot] => benchmark::pulse(slot),
+        #[cfg(feature = "storage-progress")]
+        ["cancel-io"] => benchmark::cancel_writer(),
+        #[cfg(feature = "storage-progress")]
+        ["drain"] => benchmark::drain(),
+        #[cfg(feature = "storage-progress")]
+        ["recover"] => benchmark::recover(),
         #[cfg(feature = "benchmark")]
         ["latency", input, output] => benchmark::relay(input, output),
         #[cfg(feature = "benchmark")]

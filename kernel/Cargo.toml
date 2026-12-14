@@ -20,6 +20,7 @@ nova-hal = { path = "../hal" }
 
 [features]
 benchmark = ["serial-console-probe", "nova-hal/benchmark"]
+storage-progress = ["benchmark","nova-hal/storage-progress"]
 smoke = []
 panic-probe = ["smoke"]
 fault-write-probe = ["smoke"]

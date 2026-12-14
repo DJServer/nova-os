@@ -11,7 +11,7 @@ Revision `b260afa`, [ADR 0137](../adr/0137-storage-dispatch.md), [guest CSV](../
 
 ## Remaining release evidence
 
-The timeout path and simultaneous victim progress during device failure, large deletes and recovery still need a combined test. Existing crash tests and steady-state IPC measurements exercise these separately. No isolated storage process, DMA protection or asynchronous cancellation is claimed. A BSP-only caller still waits behind another BSP device operation. Keep C2 and C6 open for release review.
+The additional [fault probe](../TESTING.md#storage-interruption-and-cancellation) on four CPUs reported 22,584 successful AP mailbox receives during a 128 KiB removal, including 22,450 during the forced completion timeout. A reboot recovered the 32 outstanding blocks on the next create with 423 concurrent receives. The stopped controller refused a further mutation before reboot. Both boots exited 59. The host reopened the volume independently and checked the final tree. A throttled task was cancelled and domain 2 reused without a late charge over the next 220 ms. An initial test incorrectly expected a regranted numeric capability slot to stay invalid. Check revocation before the new grant and test the new domain separately. No isolated storage process, DMA protection or asynchronous cancellation is claimed. A BSP-only caller still waits behind another BSP device operation. Keep C2 and C6 open for release review.
 
 ## Host admission
 

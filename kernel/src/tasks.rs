@@ -2439,6 +2439,22 @@ fn profile(index: usize, start: u64) -> Result<u64, u64> {
     if index != 0 || !with_runtime(|r| r.program == Program::Io) {
         return Err(TASK_DENIED);
     }
+    #[cfg(feature = "storage-progress")]
+    if start >= 2 {
+        use core::sync::atomic::Ordering::SeqCst;
+        use nova_hal::progress::*;
+        return match start {
+            2 => {
+                ARM.store(true, SeqCst);
+                Ok(0)
+            }
+            3 => Ok(DURING_TIMEOUT.load(SeqCst)),
+            4 => Ok(DURING_DELETE.load(SeqCst)),
+            5 => Ok(DURING_SERVICE.load(SeqCst)),
+            6 => Ok(diskio::waits()),
+            _ => Err(TASK_BAD_ARGUMENT),
+        };
+    }
     match start {
         1 if crate::cputime::hz() != 0 && metrics::start() => Ok(0),
         0 => {

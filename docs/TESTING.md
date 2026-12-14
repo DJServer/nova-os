@@ -195,3 +195,7 @@ Run `cargo xtask benchmark` alone on an idle host. This boots a dedicated image 
 ## Manager release scale
 
 Run `cargo xtask test-manager-scale` separately from timing-sensitive suites. Two 128 MiB QEMU boots use the same fresh 16 MiB V2 virtio disk. Create 64 tenants, reject a 65th, verify every running task and serialized setting on both boots, then remove 63 while sampling the survivor's CPU counter. Remove the survivor last. Reopen the volume after each boot, check the tree, configuration, directory owners, quotas and reservations. Both guests must exit 59.
+
+## Storage interruption and cancellation
+
+Run `cargo xtask test-storage-progress` with four emulated CPUs. The dedicated probe forces one missed completion after a 128 KiB unlink. Verify nonzero successful AP mailbox receives during the poll deadline and recovery create, two exits of 59, 32 blocks before recovery and zero afterwards. Check the reopened tree and a cancelled throttled task across domain reuse. Never use the fault image for persistent data. `cargo xtask test-disk-io` separately checks active siblings and strict peak limits.
