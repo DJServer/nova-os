@@ -32,8 +32,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, authority::Authority, enter_bootstrap_root, reclaim, report_task, switch_tracked_root,
-    switch_user_frame, with_runtime, with_runtime_mut,
+    Program, authority::Authority, enter_bootstrap_root, reclaim, report_snapshot,
+    switch_tracked_root, switch_user_frame, with_runtime, with_runtime_mut,
 };
 
 mod channel;
@@ -1412,7 +1412,7 @@ fn spawn(
         Ok((id, slot, mode, file, authority, output))
     })?;
     enter_bootstrap_root();
-    let result = with_runtime_mut(|runtime| -> Result<(usize, Option<Grant>), u64> {
+    let result = with_runtime_mut(|runtime| -> Result<_, u64> {
         let programs = &mut runtime.programs;
         let recycled = programs.allocator.recycled_frames();
         let launch = (|| {
@@ -1547,6 +1547,9 @@ fn spawn(
         let pending = runtime.domains.defer_package
             || (runtime.program == Program::Init && executable == EXECUTABLE_WORKER);
         let record = runtime.tasks.task_mut(slot);
+        // Snapshot by value before publication. A short-lived child can
+        // finish on an AP before the BSP prints the spawn diagnostic.
+        let snapshot = super::task_snapshot(&task);
         record.space = Some(task);
         // Loans to APs serve only the domain supervisor's tasks (ADR 0112),
         // so desktop clients stay on the BSP.
@@ -1570,10 +1573,10 @@ fn spawn(
         }
         runtime.expected_returned_frames += owned + extra - reused;
         let old_grant = take_grant(&mut runtime.children, slot);
-        Ok((reused, old_grant))
+        Ok((reused, old_grant, snapshot))
     });
     switch_tracked_root(caller_root);
-    let (reused, old_grant) = result?;
+    let (reused, old_grant, snapshot) = result?;
     report_revocation(serial, old_grant);
     if matches!(payload, SpawnPayload::Disk { .. }) {
         writeln!(
@@ -1588,7 +1591,7 @@ fn spawn(
         )
         .unwrap();
     }
-    report_task(serial, slot);
+    report_snapshot(serial, slot, snapshot);
     Ok(id)
 }
 

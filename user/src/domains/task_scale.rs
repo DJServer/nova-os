@@ -18,6 +18,7 @@ pub(super) fn worker(reply: &str, park: &str, index: &str) -> Result<(), &'stati
     loop {
         match domain::wait_receive(park) {
             Err(TASK_BUSY | TASK_EMPTY) => domain::yield_now(),
+            Ok(token) => expect(domain::send(reply, token), "peak reply")?,
             _ => return Err("unexpected wakeup"),
         }
     }
@@ -26,8 +27,9 @@ pub(super) fn worker(reply: &str, park: &str, index: &str) -> Result<(), &'stati
 pub(super) fn run() -> Result<(), &'static str> {
     let start = memory(ROOT, "initial memory")?;
     let mut slots = [0; TENANTS];
-    let mut next = 2;
-    for slot in &mut slots {
+    let mut identities = [[0u64; PER_TENANT as usize]; TENANTS];
+    let mut handles = [(0, 0); TENANTS];
+    for (tenant, slot) in slots.iter_mut().enumerate() {
         *slot = expect(domain::create(ROOT), "create tenant")?.0;
         expect(
             domain::configure_resource(Resource::Tasks, *slot, PER_TENANT, PER_TENANT),
@@ -35,6 +37,12 @@ pub(super) fn run() -> Result<(), &'static str> {
         )?;
         let park = expect(domain::create_mailbox(*slot), "park mailbox")?;
         let reply = expect(domain::create_mailbox(*slot), "reply mailbox")?;
+        handles[tenant] = (park, reply);
+        // Force identity gaps and slot reuse while previous tenants stay live.
+        let retired = expect(domain::spawn(*slot, "retire"), "temporary task")?;
+        if expect(domain::wait(retired), "temporary exit")? != TASK_EXITED {
+            return Err("temporary task status");
+        }
         for index in 0..PER_TENANT {
             let mut line = Line {
                 bytes: [0; 64],
@@ -42,10 +50,7 @@ pub(super) fn run() -> Result<(), &'static str> {
             };
             write!(line, "ready {reply} {park} {index}").map_err(|_| "worker arguments")?;
             let id = expect(domain::spawn(*slot, line.as_str()), "spawn worker")?;
-            if id != next {
-                return Err("unexpected task identity");
-            }
-            next += 1;
+            identities[tenant][index as usize] = id;
             expect(
                 domain::grant_mailbox(park, id, MAILBOX_RECEIVE),
                 "grant park",
@@ -81,14 +86,25 @@ pub(super) fn run() -> Result<(), &'static str> {
         Console,
         "Scale: {peak} tasks including supervisor, {grants} grants."
     );
+    let start_time = expect(domain::clock(), "peak clock")?;
+    for (i, (park, _)) in handles.iter().copied().enumerate() {
+        expect(domain::send(park, 1000 + i as u64), "peak request")?;
+    }
+    for (i, (_, reply)) in handles.iter().copied().enumerate() {
+        if wait_value(reply)? != 1000 + i as u64 {
+            return Err("wrong tenant reply");
+        }
+    }
+    let elapsed = expect(domain::clock(), "peak clock")? - start_time;
+    let _ = writeln!(Console, "Scale: {TENANTS} peak replies in {elapsed} ns.");
     let mut cancelled = 0;
-    for slot in slots {
+    for (tenant, slot) in slots.into_iter().enumerate() {
         let result = expect(domain::destroy(slot), "destroy tenant")?;
         if result != (PER_TENANT, 1) {
             return Err("tenant teardown");
         }
         cancelled += result.0;
-        for id in 2 + cancelled - PER_TENANT..2 + cancelled {
+        for &id in &identities[tenant] {
             if expect(domain::wait(id), "reap worker")? != TASK_CANCELLED {
                 return Err("worker not cancelled");
             }

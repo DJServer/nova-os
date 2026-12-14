@@ -1347,18 +1347,31 @@ fn task_context(entry: u64, index: usize) -> x86::UserContext {
 }
 
 fn report_task(serial: &mut Serial, index: usize) -> (u64, u64) {
-    let (root, frame, data, entry) = with_runtime(|runtime| {
-        let task = runtime
-            .tasks
-            .space(index)
-            .expect("missing task address space");
-        (
-            task.root(),
-            task.stack_frame(),
-            task.data_frame(),
-            task.entry,
+    let snapshot = with_runtime(|runtime| {
+        task_snapshot(
+            runtime
+                .tasks
+                .space(index)
+                .expect("missing task address space"),
         )
     });
+    report_snapshot(serial, index, snapshot)
+}
+
+fn task_snapshot(task: &crate::paging::TaskAddressSpace) -> (u64, u64, u64, u64) {
+    (
+        task.root(),
+        task.stack_frame(),
+        task.data_frame(),
+        task.entry,
+    )
+}
+
+fn report_snapshot(
+    serial: &mut Serial,
+    index: usize,
+    (root, frame, data, entry): (u64, u64, u64, u64),
+) -> (u64, u64) {
     let id = index + 1;
     writeln!(
         serial,

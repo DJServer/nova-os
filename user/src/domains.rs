@@ -57,7 +57,7 @@ nova_user::entry!(main);
 #[cfg(feature = "cold-io")]
 #[path = "domains/cold_io.rs"]
 mod cold_io;
-#[cfg(any(feature = "benchmark", feature = "cold-io"))]
+#[cfg(any(feature = "task-scale", feature = "benchmark", feature = "cold-io"))]
 nova_user::stack_size!(32 * 1024);
 
 /// The supervisor's capability slot for the root domain.
@@ -77,6 +77,8 @@ fn main(args: Args<'_>) -> u64 {
         ["echo", request, reply] => echo(request, reply),
         #[cfg(feature = "task-scale")]
         ["tenants"] if cfg!(feature = "task-scale") => task_scale::run(),
+        #[cfg(feature = "task-scale")]
+        ["retire"] => Ok(()),
         #[cfg(feature = "task-scale")]
         ["ready", reply, park, index] => task_scale::worker(reply, park, index),
         ["tenants"] => tenants(),

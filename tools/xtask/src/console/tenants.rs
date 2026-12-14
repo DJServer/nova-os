@@ -244,19 +244,25 @@ fn number_after(trace: &str, prefix: &str, key: &str) -> Result<u64> {
 }
 
 pub fn test_task_scale(disk: &Path) -> Result<()> {
-    let command = crate::qemu_with_cpus(disk, 256, "none", 1)?;
-    let mut guest = Guest::start_configured(command, disk, "task-scale", false)?;
-    guest.deadline = std::time::Instant::now() + Duration::from_secs(600);
-    guest.prompt(1)?;
-    let trace = guest.command(b"run tenants\r", 1)?;
-    if trace.matches("Domain spawn: task=").count() != 1024
-        || trace.matches("Task cancel: id=").count() != 1024
-        || !trace.contains("Scale: 1025 tasks including supervisor, 2048 grants.")
-        || !trace.contains("Scale: 1024 cancelled,")
-    {
-        return Err(format!("task scale failed, see {}", guest.log.display()).into());
+    for cpus in [1, 4, 16] {
+        let command = crate::qemu_with_cpus(disk, 256, "none", cpus)?;
+        let mut guest =
+            Guest::start_configured(command, disk, &format!("task-scale-{cpus}"), false)?;
+        guest.deadline = std::time::Instant::now() + Duration::from_secs(600);
+        guest.prompt(1)?;
+        let trace = guest.command(b"run tenants\r", 1)?;
+        if trace.matches("Domain spawn: task=").count() != 1024 + TENANTS
+            || !trace.contains("Scale: 64 peak replies in ")
+            || trace.contains("FAILED")
+            || !trace.contains("Tenants completed.")
+            || trace.matches("Task cancel: id=").count() != 1024
+            || !trace.contains("Scale: 1025 tasks including supervisor, 2048 grants.")
+            || !trace.contains("Scale: 1024 cancelled,")
+        {
+            return Err(format!("task scale failed, see {}", guest.log.display()).into());
+        }
+        guest.send(b"halt\r")?;
+        guest.exit(59)?;
     }
-    guest.send(b"halt\r")?;
-    guest.exit(59)?;
     Ok(())
 }
