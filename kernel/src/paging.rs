@@ -241,6 +241,19 @@ impl TaskAddressSpace {
         crate::cputime::charge_domain(self.domain.load(Ordering::Relaxed), cycles);
     }
 
+    /// Exclude only time halted in a synchronous console gate. Execution
+    /// ownership stays on the BSP. No user timer handler can switch this
+    /// claim while the CPU is in the ring-zero interrupt return path.
+    #[cfg(feature = "serial-console")]
+    pub(crate) fn exclude_halt(&self, cpu: usize, cycles: u64) {
+        assert_eq!(self.residency.execution_cpu(), Some(cpu));
+        let start = self.claimed.load(Ordering::Relaxed);
+        if start != 0 {
+            self.claimed
+                .store(start.saturating_add(cycles), Ordering::Relaxed);
+        }
+    }
+
     /// The TSC cycles the task was charged up to its last release.
     pub(crate) fn cycles(&self) -> u64 {
         self.cycles.load(Ordering::Relaxed)

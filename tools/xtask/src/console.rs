@@ -1414,6 +1414,30 @@ pub fn test_shell(disk: &Path) -> Result<()> {
     }
     guest.send(b"halt\r")?;
     guest.exit(59)?;
+    test_idle_shell(disk)
+}
+
+pub fn test_idle_shell(disk: &Path) -> Result<()> {
+    let mut guest = Guest::start(disk, "idle-shell")?;
+    guest.prompt(1)?;
+    guest.send(b"run shell\r")?;
+    guest.prompt_text(SHELL_PROMPT, 1)?;
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    let response = guest.command_at_prompt(SHELL_PROMPT, b"ls\r", 1)?;
+    if !response.contains("hello.elf") {
+        return Err("serial input after halt".into());
+    }
+    let closed = guest.command(b"exit\r", 1)?;
+    let values = domains::numbers_after(&closed, "CPU time: tasks were charged ")?;
+    let [charged, 0, 0, 0, elapsed, ..] = values[..] else {
+        return Err("idle shell accounting".into());
+    };
+    let rolls = domains::numbers_after(&closed, "CPU limits: ")?;
+    if elapsed < 20_000_000 || charged > elapsed / 20 || rolls.first().copied().unwrap_or(0) < 100 {
+        return Err(format!("idle shell charged {charged}/{elapsed} us, periods {rolls:?}").into());
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
     Ok(())
 }
 

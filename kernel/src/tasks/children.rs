@@ -701,9 +701,23 @@ fn read_console(serial: &mut Serial, caller: usize) -> Result<u64, u64> {
         return Err(TASK_DENIED);
     }
     // There is no other live task to schedule while the shell waits for input.
-    crate::console::read_byte(serial)
-        .map(u64::from)
-        .map_err(|_| TASK_CONSOLE_ERROR)
+    loop {
+        if let Some(input) = crate::console::poll_byte(serial) {
+            return input.map(u64::from).map_err(|_| TASK_CONSOLE_ERROR);
+        }
+        let before = crate::cputime::now();
+        // SAFETY: The BSP task gate masks interrupts. No runtime or device
+        // lock is held. The PIT and wake gates return to this ring-zero
+        // frame. The 100 Hz PIT bounds the wait for polling-only input.
+        unsafe { x86::wait_for_interrupt() };
+        let slept = crate::cputime::now().saturating_sub(before);
+        with_runtime_mut(|runtime| {
+            let task = runtime.task(caller);
+            task.exclude_halt(super::BOOTSTRAP_CPU_SLOT, slept);
+            task.charge_running(super::BOOTSTRAP_CPU_SLOT);
+            runtime.roll_cpu_period();
+        });
+    }
 }
 
 fn storage(caller: usize, operation: u64, argument: u64) -> Result<u64, u64> {
