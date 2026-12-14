@@ -279,7 +279,7 @@ fn verify_weights(trace: &str, cpus: u64) -> Result<(u64, u64, u64)> {
 fn balanced(light: u64, heavy: u64, time: u64) -> bool {
     let sum = u128::from(light) + u128::from(heavy);
     let scaled = 6 * u128::from(heavy);
-    light > 0 && heavy > 0 && time >= 2_000_000 && (4 * sum..=5 * sum).contains(&scaled)
+    sum * 2 >= u128::from(time) && time >= 2_000_000 && (4 * sum..=5 * sum).contains(&scaled)
 }
 
 fn parse_weights(trace: &str, cpus: u64, prefix: &str) -> Result<(u64, u64, u64)> {
@@ -301,12 +301,19 @@ fn parse_weights(trace: &str, cpus: u64, prefix: &str) -> Result<(u64, u64, u64)
 
 #[test]
 fn weighted_windows_reject_stalls_task_count_bias_and_unreversed_shares() {
-    assert!(balanced(1, 3, 2_000_000));
+    assert!(!balanced(1, 3, 2_000_000));
+    assert!(balanced(500000, 1500000, 2000000));
     for (low, high) in [(0, 0), (0, 8), (2, 1), (3, 1), (1, 6), (u64::MAX, u64::MAX)] {
         assert!(!balanced(low, high, 2_000_000));
     }
     assert!(!balanced(1, 3, 1_999_999));
-    let sample = "CPU fixed: tenants weighted 100 300 80 40 2000000 32 16 16\nCPU: tenants weighted 100 300 100 300 2000000 32 16 16\nCPU reverse: 300 100 2000000";
+    let sample = "CPU fixed: tenants weighted 100 300 80 40 2000000 32 16 16\nCPU: tenants weighted 100 300 500000 1500000 2000000 32 16 16\nCPU reverse: 1500000 500000 2000000";
     assert!(verify_weights(sample, 16).is_ok());
-    assert!(verify_weights(&sample.replace("reverse: 300 100", "reverse: 100 300"), 16).is_err());
+    assert!(
+        verify_weights(
+            &sample.replace("reverse: 1500000 500000", "reverse: 500000 1500000"),
+            16
+        )
+        .is_err()
+    );
 }

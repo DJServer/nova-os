@@ -11,6 +11,10 @@ pub(super) struct Sample {
     count: u64,
     minimum: [u64; 4],
     longest: u64,
+    first: u64,
+    last: u64,
+    covered: u64,
+    service: u64,
 }
 
 impl State {
@@ -31,6 +35,14 @@ impl State {
             }
             let [requests, sectors] = self.tree.io_quota(index).used;
             let cpu = crate::cputime::period_us(index);
+            if sample.count == 0 {
+                sample.first = from;
+            } else {
+                assert_eq!(sample.last, from, "non-contiguous sample");
+            }
+            sample.last = to;
+            sample.covered += to - from;
+            sample.service += cpu;
             sample.count += 1;
             sample.longest = sample.longest.max(to - from);
             for (min, value) in sample
@@ -67,6 +79,10 @@ pub(in crate::tasks) fn observe(index: usize, slot: u64, start: u64, end: u64) -
                 count: 0,
                 minimum: [u64::MAX; 4],
                 longest: 0,
+                first: 0,
+                last: 0,
+                covered: 0,
+                service: 0,
             });
             return Ok(0);
         }
@@ -76,14 +92,24 @@ pub(in crate::tasks) fn observe(index: usize, slot: u64, start: u64, end: u64) -
             .find(|s| s.is_some_and(|s| s.id == id))
             .ok_or(TASK_NOT_FOUND)?;
         let sample = entry.take().ok_or(TASK_NOT_FOUND)?;
+        if sample.count == 0
+            || crate::cputime::clock_nanoseconds().is_none_or(|now| now < sample.end)
+        {
+            return Err(TASK_BUSY);
+        }
         let [cpu, requests, sectors, bytes] = sample.minimum;
         // SAFETY: The BSP entered a privileged task gate after serial initialization.
         // The transmitter serializes formatted output across CPUs.
         let _ = writeln!(
             unsafe { Serial::use_initialized() },
-            "Periods: {} {} {cpu} {requests} {sectors} {bytes}",
+            "Periods: {} {} {cpu} {requests} {sectors} {bytes} {} {} {} {} {}",
             sample.count,
-            sample.longest / 1000
+            sample.longest / 1000,
+            sample.first - sample.start,
+            sample.covered,
+            sample.end - sample.last,
+            sample.end - sample.start,
+            sample.service
         );
         Ok(sample.count)
     })

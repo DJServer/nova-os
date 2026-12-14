@@ -47,9 +47,13 @@ static RETIRED: AtomicU64 = AtomicU64::new(0);
 pub const NO_DOMAIN: u16 = u16::MAX;
 /// The TSC when the current period started.
 static PERIOD_START: AtomicU64 = AtomicU64::new(0);
-/// Cycles each domain's subtree was charged in the current period. Any CPU
-/// adds at a release; the CPU that rolls the period clears them under the
-/// kernel lock, so a release racing the roll may land in either period.
+/// Serialize a whole ancestor charge against sampling and reset. Interrupts
+/// stay masked. Runtime lock (when held) precedes this leaf lock. Its owner
+/// never calls the scheduler, accesses devices or acquires the runtime.
+static LEDGER: nova_abi::smp::SpinLock<()> = nova_abi::smp::SpinLock::new(());
+/// Root cycles closed by rollover, read at quiescence.
+static CLOSED: AtomicU64 = AtomicU64::new(0);
+/// Atomic reads let the scheduler inspect counters without a nested lock.
 static USED: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(0) }; MAX_DOMAINS];
 /// Each domain's parent, or [`NO_DOMAIN`] for the root. Written under the
 /// kernel lock when a domain is created, read at releases.
@@ -148,6 +152,7 @@ pub fn begin_program() {
     RETIRED.store(0, Ordering::Relaxed);
     PROGRAM_START.store(now(), Ordering::Relaxed);
     PERIOD_START.store(now(), Ordering::Relaxed);
+    CLOSED.store(0, Ordering::Relaxed);
     PERIODS.store(0, Ordering::Relaxed);
     THROTTLES.store(0, Ordering::Relaxed);
     PROMOTIONS.store(0, Ordering::Relaxed);
@@ -288,12 +293,14 @@ pub fn set_limit(index: usize, us: Option<u64>) {
 /// Add `cycles` to the period counters of `domain` and every domain above
 /// it. Any CPU calls this as it releases a task of `domain`.
 pub fn charge_domain(domain: u16, cycles: u64) {
-    let mut current = domain;
-    while current != NO_DOMAIN {
-        let index = usize::from(current);
-        USED[index].fetch_add(cycles, Ordering::Relaxed);
-        current = PARENT[index].load(Ordering::Relaxed);
-    }
+    LEDGER.with(|_| {
+        let mut current = domain;
+        while current != NO_DOMAIN {
+            let index = usize::from(current);
+            USED[index].fetch_add(cycles, Ordering::Relaxed);
+            current = PARENT[index].load(Ordering::Relaxed);
+        }
+    });
 }
 
 /// Whether `domain` or a domain above it reached its limit this period,
@@ -320,20 +327,27 @@ pub fn roll_period(#[cfg(feature = "period-probe")] sample: impl FnOnce(u64, u64
     if hz() == 0 || now.wrapping_sub(start) < period {
         return false;
     }
-    #[cfg(feature = "period-probe")]
-    {
-        let base = CLOCK_START.load(Ordering::Relaxed);
-        sample(
-            as_nanoseconds(start.wrapping_sub(base)),
-            as_nanoseconds(now.wrapping_sub(base)),
+    LEDGER.with(|_| {
+        let now = self::now();
+        CLOSED.fetch_add(
+            USED[nova_abi::domains::ROOT].load(Ordering::Relaxed),
+            Ordering::Relaxed,
         );
-    }
-    // Skipped periods are not owed: the next one starts now.
-    PERIOD_START.store(now, Ordering::Relaxed);
-    for used in &USED {
-        used.store(0, Ordering::Relaxed);
-    }
-    PERIODS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "period-probe")]
+        {
+            let base = CLOCK_START.load(Ordering::Relaxed);
+            sample(
+                as_nanoseconds(start.wrapping_sub(base)),
+                as_nanoseconds(now.wrapping_sub(base)),
+            );
+        }
+        // Skipped periods are not owed: the next one starts now.
+        PERIOD_START.store(now, Ordering::Relaxed);
+        for used in &USED {
+            used.store(0, Ordering::Relaxed);
+        }
+        PERIODS.fetch_add(1, Ordering::Relaxed);
+    });
     true
 }
 
@@ -393,6 +407,11 @@ pub unsafe fn report(serial: &mut Serial, domains: Option<u64>) {
         "CPUs charged other cycles than tasks retired with"
     );
     if let Some(domains) = domains {
+        assert_eq!(
+            CLOSED.load(Ordering::Relaxed) + USED[nova_abi::domains::ROOT].load(Ordering::Relaxed),
+            retired,
+            "period ledger drift"
+        );
         assert_eq!(
             domains, retired,
             "domains hold other cycles than tasks retired with"

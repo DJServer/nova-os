@@ -720,10 +720,12 @@ fn cpu() -> Result<(), &'static str> {
         let start = expect(domain::clock(), "start")? + 200_000_000;
         let end = start + 1_500_000_000;
         expect(domain::observe(victim, start, end), "arm CPU")?;
+        expect(domain::observe(below, start, end), "arm CPU child")?;
         while expect(domain::clock(), "load time")? < end {
             domain::yield_now();
         }
-        if expect(domain::observe(victim, 0, 0), "CPU periods")? < 10 {
+        let count = expect(domain::observe(victim, 0, 0), "CPU periods")?;
+        if count < 10 || expect(domain::observe(below, 0, 0), "child periods")? != count {
             return Err("short CPU run");
         }
         if expect(domain::destroy(below), "stop period load")? != (4, 1) {

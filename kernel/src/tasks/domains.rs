@@ -348,6 +348,11 @@ impl State {
         for (slot, frames) in frames.into_iter().enumerate() {
             if let Some(frames) = frames {
                 state.place(tasks, slot, SYSTEM, frames);
+                // Bootstrap tasks can enter user mode directly without a ready-queue insertion.
+                tasks
+                    .space(slot)
+                    .expect("boot task")
+                    .set_domain(SYSTEM as u16);
             }
         }
         if program.supervises_domains() {
