@@ -3,9 +3,10 @@
 //! guaranteed seven tenths of one CPU per task runs one task in a
 //! subdomain, two with more than one CPU, beside an adversary tenant that
 //! spins eight tasks per CPU, at most 64, and must get its guarantee in
-//! each period. Milestone 124: a tenant with three times the CPU weight of
+//! the measured interval. Milestone 124: a tenant with three times the CPU weight of
 //! another, running half as many tasks, must get the larger share of the
-//! time on 1 and 4 vCPUs; the 16-vCPU share is reported. Milestone 125:
+//! time on 1 and 4 vCPUs. All topologies also check steady-state shares
+//! in both directions. Milestone 125:
 //! with two hardware threads per core, a tenant given a quarter of the
 //! cores while another spins on every AP must hold every thread of its
 //! cores, and no other domain's task may start on them.
@@ -240,14 +241,42 @@ fn verify(trace: &str, cpus: u64) -> Result<(u64, u64, u64)> {
     Ok((used, elapsed, rival))
 }
 
-/// Return the light and the heavy tenant's CPU time and the window, in
-/// microseconds (ADR 0124). The heavy tenant has three times the weight
-/// and half the tasks, so by weight it gets three quarters of the time and
-/// by task count a third. On 1 and 4 vCPUs it must get at least two thirds. With
-/// 16 vCPUs on a smaller host most kernel lock acquisitions wait, and the
-/// share is only reported.
+/// Compare like-for-like runnable demand. Include the original fixed-work
+/// launch-to-drain numbers separately so tail latency remains visible.
 fn verify_weights(trace: &str, cpus: u64) -> Result<(u64, u64, u64)> {
-    let numbers = super::domains::numbers_after(trace, "CPU: tenants weighted ")?;
+    let (a, b, elapsed) = parse_weights(trace, cpus, "CPU fixed: tenants weighted ")?;
+    if cpus <= 4 && 3 * u128::from(b) < 2 * (u128::from(a) + u128::from(b)) {
+        return Err("fixed work below prior share threshold".into());
+    }
+    let forward = parse_weights(trace, cpus, "CPU: tenants weighted ")?;
+    let reverse = super::domains::numbers_after(trace, "CPU reverse: ")?;
+    let [first, second, window] = reverse[..] else {
+        return Err("invalid reverse sample".into());
+    };
+    for (light, heavy, time) in [forward, (second, first, window)] {
+        if !balanced(light, heavy, time) {
+            return Err(format!(
+                "weight regression on {cpus} CPUs: {light} vs {heavy} us in {time} us"
+            )
+            .into());
+        }
+    }
+    println!(
+        "CPU comparison: {cpus} CPUs fixed {a}/{b} in {elapsed} us, reversed {first}/{second} in {window} us."
+    );
+    Ok(forward)
+}
+
+// A 3:1 weight targets 75%, allowing the original 1/12 deviation
+// symmetrically. Reject stalled competitors and truncated windows.
+fn balanced(light: u64, heavy: u64, time: u64) -> bool {
+    let sum = u128::from(light) + u128::from(heavy);
+    let scaled = 6 * u128::from(heavy);
+    light > 0 && heavy > 0 && time >= 2_000_000 && (4 * sum..=5 * sum).contains(&scaled)
+}
+
+fn parse_weights(trace: &str, cpus: u64, prefix: &str) -> Result<(u64, u64, u64)> {
+    let numbers = super::domains::numbers_after(trace, prefix)?;
     let [100, 300, light, heavy, window, spinners, workers, reported] = numbers[..] else {
         return Err(format!("unexpected CPU weights line: {numbers:?}").into());
     };
@@ -257,11 +286,20 @@ fn verify_weights(trace: &str, cpus: u64) -> Result<(u64, u64, u64)> {
         )
         .into());
     }
-    if cpus <= 4 && 3 * heavy < 2 * (heavy + light) {
-        return Err(format!(
-            "the heavier tenant used {heavy} us beside {light} us, under its share by weight"
-        )
-        .into());
+    if light == 0 || heavy == 0 || window == 0 {
+        return Err("missing CPU progress".into());
     }
     Ok((light, heavy, window))
+}
+
+#[test]
+fn weighted_windows_reject_stalls_task_count_bias_and_unreversed_shares() {
+    assert!(balanced(1, 3, 2_000_000));
+    for (low, high) in [(0, 0), (0, 8), (2, 1), (3, 1), (1, 6), (u64::MAX, u64::MAX)] {
+        assert!(!balanced(low, high, 2_000_000));
+    }
+    assert!(!balanced(1, 3, 1_999_999));
+    let sample = "CPU fixed: tenants weighted 100 300 80 40 2000000 32 16 16\nCPU: tenants weighted 100 300 100 300 2000000 32 16 16\nCPU reverse: 300 100 2000000";
+    assert!(verify_weights(sample, 16).is_ok());
+    assert!(verify_weights(&sample.replace("reverse: 300 100", "reverse: 100 300"), 16).is_err());
 }

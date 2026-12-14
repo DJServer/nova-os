@@ -737,6 +737,7 @@ fn cpu() -> Result<(), &'static str> {
     if 4 * used < 3 * periods.saturating_sub(1) * guarantee * 1000 {
         return Err("the victim did not get its CPU guarantee");
     }
+    fixed_work_weights(cpus)?;
     weights(cpus)?;
     sets(cpus)
 }
@@ -745,12 +746,8 @@ fn cpu() -> Result<(), &'static str> {
 const LIGHT_WEIGHT: u64 = 100;
 const HEAVY_WEIGHT: u64 = 300;
 
-/// Let a light tenant spin two tasks per CPU and a heavy tenant with three
-/// times its weight run one task of fixed work per CPU in a subdomain of
-/// the default weight, while the supervisor waits for the heavy tasks.
-/// The harness checks that the heavy tenant got most of the time although
-/// it ran fewer tasks (ADR 0124).
-fn weights(cpus: u64) -> Result<(), &'static str> {
+/// Set up the same two competing groups for each weight measurement.
+fn weighted_groups(cpus: u64, ids: &mut [u64]) -> Result<(u64, u64, u64, u64, u64), &'static str> {
     let (light, _) = expect(domain::create(ROOT), "create the light tenant")?;
     let (heavy, _) = expect(domain::create(ROOT), "create the heavy tenant")?;
     refused(
@@ -775,12 +772,19 @@ fn weights(cpus: u64) -> Result<(), &'static str> {
     }
     let spinners = (2 * cpus).min(MAX_SPINNERS as u64);
     let workers = cpus.min(MAX_SPINNERS as u64 / 2);
-    let mut ids = [0; MAX_SPINNERS];
     for id in &mut ids[..spinners as usize] {
         *id = expect(domain::spawn(light, "churn"), "spawn a light spinning task")?;
     }
     // The weights compare the tenants, where the tasks' paths part.
     let (below, _) = expect(domain::create(heavy), "create the heavy subdomain")?;
+    Ok((light, heavy, below, spinners, workers))
+}
+
+/// Keep the original launch-to-last-exit interval for comparison.
+#[inline(never)]
+fn fixed_work_weights(cpus: u64) -> Result<(), &'static str> {
+    let mut ids = [0; MAX_SPINNERS];
+    let (light, heavy, below, spinners, workers) = weighted_groups(cpus, &mut ids)?;
     let light_before = expect(domain::time(light), "read the light tenant's time")?.total;
     let start = expect(domain::clock(), "read the clock")?;
     let mut tasks = [0; MAX_SPINNERS / 2];
@@ -808,12 +812,79 @@ fn weights(cpus: u64) -> Result<(), &'static str> {
     }
     let _ = writeln!(
         Console,
+        "CPU fixed: tenants weighted {LIGHT_WEIGHT} and {HEAVY_WEIGHT} used {} us and {} us of CPU time in {} us with {spinners} and {workers} tasks on {cpus} CPUs.",
+        light_used / 1000,
+        heavy_used / 1000,
+        elapsed / 1000,
+    );
+    Ok(())
+}
+
+/// Sample continuously runnable groups twice with their weights reversed.
+/// Keep the original fixed-work latency scenario as a separate observation.
+#[inline(never)]
+fn weights(cpus: u64) -> Result<(), &'static str> {
+    let mut ids = [0; MAX_SPINNERS];
+    let (light, heavy, below, spinners, workers) = weighted_groups(cpus, &mut ids)?;
+    let mut tasks = [0; MAX_SPINNERS / 2];
+    for task in &mut tasks[..workers as usize] {
+        *task = expect(domain::spawn(below, "churn"), "spawn a heavy task")?;
+    }
+    // Both groups stay runnable throughout the measured interval. Fixed
+    // work includes a serial launch ramp and a tail of idle workers.
+    let sample = || -> Result<(u64, u64, u64), &'static str> {
+        let wait = |duration| -> Result<(), &'static str> {
+            let start = expect(domain::clock(), "weight clock")?;
+            while expect(domain::clock(), "weight clock")? - start < duration {
+                domain::yield_now();
+            }
+            Ok(())
+        };
+        wait(300_000_000)?;
+        let read = || -> Result<(u64, u64, u64), &'static str> {
+            Ok((
+                expect(domain::time(light), "light time")?.total,
+                expect(domain::time(heavy), "heavy time")?.total,
+                expect(domain::clock(), "weight clock")?,
+            ))
+        };
+        let (l, h, t) = read()?;
+        wait(2_000_000_000)?;
+        let (ll, hh, tt) = read()?;
+        Ok((ll - l, hh - h, tt - t))
+    };
+    let (light_used, heavy_used, elapsed) = sample()?;
+    expect(domain::cpu_weight(light, HEAVY_WEIGHT), "reverse light")?;
+    expect(domain::cpu_weight(heavy, LIGHT_WEIGHT), "reverse heavy")?;
+    let (first, second, window) = sample()?;
+    writeln!(
+        Console,
+        "CPU reverse: {} {} {}.",
+        first / 1000,
+        second / 1000,
+        window / 1000
+    )
+    .map_err(|_| "console")?;
+    if expect(domain::destroy(light), "destroy the light tenant")? != (spinners, 1)
+        || expect(domain::destroy(heavy), "destroy the heavy tenant")? != (workers, 2)
+    {
+        return Err("the weighted tenants were not torn down");
+    }
+    for &id in ids[..spinners as usize]
+        .iter()
+        .chain(&tasks[..workers as usize])
+    {
+        if expect(domain::wait(id), "collect a weighted task")? != TASK_CANCELLED {
+            return Err("a light spinning task was not cancelled");
+        }
+    }
+    let _ = writeln!(
+        Console,
         "CPU: tenants weighted {LIGHT_WEIGHT} and {HEAVY_WEIGHT} used {} us and {} us of CPU time in {} us with {spinners} and {workers} tasks on {cpus} CPUs.",
         light_used / 1000,
         heavy_used / 1000,
         elapsed / 1000,
     );
-    // The harness checks the shares, which depend on the CPUs.
     Ok(())
 }
 
