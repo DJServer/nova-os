@@ -26,9 +26,7 @@
 #![no_main]
 
 use core::fmt::{self, Write};
-use nova_abi::user::{
-    CONSOLE_WRITE_MAX, DISK_BLOCKS, DISK_RECORDS, IO_REQUESTS, IO_SECTORS, TASK_DENIED,
-};
+use nova_abi::user::{DISK_BLOCKS, DISK_RECORDS, IO_REQUESTS, IO_SECTORS, TASK_DENIED};
 use nova_user::{
     console::Console,
     domain,
@@ -38,7 +36,7 @@ use nova_user::{
 
 nova_user::entry!(main);
 // The configuration's text, the tenant table and fixed path buffers live on the stack.
-nova_user::stack_size!(64 * 1024);
+nova_user::stack_size!(256 * 1024);
 
 /// The manager's capability slot for the root domain.
 const ROOT: u64 = 0;
@@ -50,14 +48,14 @@ const REPLACEMENT: &str = "/data/manager/tenants.new";
 const TENANTS: &str = "/data/tenants";
 const HEADER: &str = "nova-tenants 1";
 /// Tenants the manager keeps.
-const MAX_TENANTS: usize = 8;
+const MAX_TENANTS: usize = 64;
 /// The longest tenant name, so that `/data/tenants/NAME` stays short.
 const MAX_TENANT_NAME: usize = 16;
 const MAX_PACKAGE_NAME: usize = nova_abi::package::MAX_NAME;
 /// The configuration's largest size: a header, a capacity line, an owner
 /// line and one line per tenant.
-const TEXT_BYTES: usize = 4096;
-const LINE_BYTES: usize = 160;
+const TEXT_BYTES: usize = (MAX_TENANTS + 1) * LINE_BYTES;
+const LINE_BYTES: usize = 512;
 /// The first owner the manager assigns; lower owners belong to the system
 /// and to the supervisor's scenarios.
 const FIRST_OWNER: u64 = 1000;
@@ -108,6 +106,7 @@ impl<const N: usize> Name<N> {
 struct Spec {
     name: Name<MAX_TENANT_NAME>,
     package: Name<MAX_PACKAGE_NAME>,
+    subdomain: bool,
     owner: u64,
     frames: Option<Pair>,
     cpu: Option<Pair>,
@@ -476,7 +475,20 @@ impl Manager {
         for tenant in self.tenants.iter().flatten() {
             any = true;
             let mut line = Text::<LINE_BYTES>::new();
-            let _ = write_spec(&mut line, &tenant.spec);
+            if write_spec(&mut line, &tenant.spec).is_err() {
+                say(format_args!("Manager: FAILED: record too long."));
+                continue;
+            }
+            if tenant.spec.subdomain
+                && let Some(live) = tenant.live
+                && let Ok(q) = domain::query(live.slot)
+            {
+                say(format_args!(
+                    "Subtree {} domains={}",
+                    tenant.spec.name.text(),
+                    q.domains
+                ));
+            }
             let line = core::str::from_utf8(line.as_bytes()).unwrap_or("?");
             if let Some(live) = tenant.live
                 && let (Ok(q), Ok(weight)) =
@@ -537,6 +549,7 @@ impl Manager {
         let mut spec = Spec {
             name: Name::new(name).ok_or("the tenant name is invalid")?,
             package: Name::new(package).ok_or("the package name is invalid")?,
+            subdomain: false,
             owner: self.next_owner,
             frames: None,
             cpu: None,
@@ -606,6 +619,9 @@ impl Manager {
         };
         let mut any = false;
         for word in words {
+            if word.starts_with("subdomain=") {
+                return Err("subdomain is a creation setting");
+            }
             apply_word(&mut changed, word).map_err(|_| "a setting is invalid")?;
             any = true;
         }
@@ -734,16 +750,22 @@ impl Manager {
     }
 }
 
-/// Print one line in a single console call, so that no kernel report or
-/// tenant output splits it.
+/// Short records fit one call. Longer records use bounded console writes.
 fn say(arguments: fmt::Arguments<'_>) {
-    let mut line = Text::<{ CONSOLE_WRITE_MAX }>::new();
+    let mut line = Text::<{ LINE_BYTES + 96 }>::new();
     if line.write_fmt(arguments).is_err() {
         line.length = 0;
         let _ = line.write_str("Manager: a line was too long.");
     }
-    let _ = line.write_str("\n");
-    let _ = nova_user::console::write(core::str::from_utf8(line.as_bytes()).unwrap_or("?"));
+    if line.write_str("\n").is_err() {
+        abort_manager();
+    }
+    // The console library splits the complete record into bounded writes.
+    if nova_user::console::write(core::str::from_utf8(line.as_bytes()).expect("formatted UTF-8"))
+        .is_err()
+    {
+        nova_user::process::exit(1);
+    }
 }
 
 fn prompt() {
@@ -837,11 +859,29 @@ fn start(spec: &Spec, creating: bool) -> Result<Live, Refusal> {
         // quota is in place before the workload's image is charged.
         domain::namespace(slot, if creating { PENDING } else { path }, spec.owner)?;
         bound = true;
-        if creating {
-            return domain::spawn_pending(slot, spec.package.text(), spec.name.text());
+        if !creating {
+            configure(slot, spec)?;
+        } else if spec.subdomain {
+            // Establish inheritable limits before creating the child. The
+            // pending parent is destroyed on any failed publication.
+            configure(
+                slot,
+                &Spec {
+                    blocks: None,
+                    records: None,
+                    ..*spec
+                },
+            )?;
         }
-        configure(slot, spec)?;
-        domain::spawn_package(slot, spec.package.text(), spec.name.text())
+        let target = if spec.subdomain {
+            domain::create(slot)?.0
+        } else {
+            slot
+        };
+        if creating {
+            return domain::spawn_pending(target, spec.package.text(), spec.name.text());
+        }
+        domain::spawn_package(target, spec.package.text(), spec.name.text())
     };
     match started() {
         Ok(task) => Ok(Live { slot, task }),
@@ -904,6 +944,9 @@ fn write_spec(text: &mut impl Write, spec: &Spec) -> fmt::Result {
         spec.package.text(),
         spec.owner
     )?;
+    if spec.subdomain {
+        write!(text, " subdomain=1")?;
+    }
     let pairs = [
         ("frames", spec.frames),
         ("cpu", spec.cpu),
@@ -932,6 +975,7 @@ fn parse_tenant<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<Spec, ()
     let mut spec = Spec {
         name,
         package: Name::new("none").ok_or(())?,
+        subdomain: false,
         owner: 0,
         frames: None,
         cpu: None,
@@ -965,6 +1009,7 @@ fn apply_word(spec: &mut Spec, word: &str) -> Result<(), ()> {
         })
     };
     match key {
+        "subdomain" if value == "1" => spec.subdomain = true,
         "frames" => spec.frames = Some(pair(value)?),
         "cpu" => spec.cpu = Some(pair(value)?),
         "weight" => {

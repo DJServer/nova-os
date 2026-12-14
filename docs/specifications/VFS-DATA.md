@@ -63,3 +63,7 @@ The importer creates `legacy/note.txt` when a note exists and copies saved text 
 A Terminal history save writes the header, payload and zero-filled remainder together. Only the dedicated Terminal gate can open the system history for content. A tenant's own relative path with the same spelling remains local. A successful clear removes prior bytes from the current logical file. Raw media, older generations and another Terminal's memory can retain them. A failed save can leave the previous record readable.
 
 Under [ADR 0135](../adr/0135-isolation-regressions.md), each active sibling retains its unspent guarantee in each unit. The current admission logic can violate this below the root. The measured host baseline remains open through Milestone 137.
+
+## Manager workload placement
+
+The manager keeps 64 tenants and accepts lines up to 512 bytes. `create web workload subdomain=1` places the workload in a direct child of the tenant. This optional configuration key is creation-only. The workload inherits its tenant's namespace, and reporting and teardown cover the subtree. Existing flat records retain their encoding. Earlier managers do not support this new key. See [ADR 0138](../adr/0138-manager-scale.md).

@@ -1719,10 +1719,12 @@ fn manager_commit(
         } else {
             let child = children::live_slot(runtime, task).ok_or(TASK_NOT_FOUND)?;
             let record = runtime.tasks.task(child);
-            if record.parent != Some(index)
-                || domain == ROOT
-                || domain_of(&runtime.tasks, child) != domain
-            {
+            let target = domain_of(&runtime.tasks, child);
+            // A pending workload can also live one level below the tenant.
+            // The direct child must inherit exactly the published namespace.
+            let nested = runtime.domains.tree.parent_index(target) == Some(domain)
+                && runtime.domains.tree.namespace(target) == ns;
+            if record.parent != Some(index) || domain == ROOT || (target != domain && !nested) {
                 return Err(TASK_DENIED);
             }
             let children::State::Pending { id, context } = record.child else {

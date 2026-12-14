@@ -1,0 +1,5 @@
+# ADR 0138 — Manager scale and workload placement
+
+Bound admission at 64 tenant records. Retain the version 1 line grammar and allow an optional creation setting subdomain=1. This creates one child below the configured tenant and places its workload there. It inherits the namespace and ceilings. The manager keeps the parent as the unit of management and teardown. The pending publication check allows only the tenant or its direct child with the same namespace. No syscall layout changes. Older managers cannot understand that optional field. Keep the legacy format for all flat records.
+
+Use a 256 KiB user stack for the manager. A bounded 512-byte line and 65 lines of configuration leave space for 64 records and the header, capacity, cleanup and owner metadata. The manager keeps its live and candidate tables on this stack. At most 128 domain capabilities are needed beyond the root for the tenant and workload pairs, within the 256-slot table. The kernel still charges object frames. Report malformed or over-capacity input explicitly. Never silently drop a setting when listing.

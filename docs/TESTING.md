@@ -191,3 +191,7 @@ Use `cargo test --locked --test domains sibling_admission_and_delivery_baseline 
 ## Milestone 136 performance probes
 
 Run `cargo xtask benchmark` alone on an idle host. This boots a dedicated image with 1, 4 and 16 vCPUs, verifies the paired windows and writes `target/genesis/benchmark.csv` on success. Check the exit status before using that file. Allow up to 300 seconds per VM. For the independent host series run `cargo test --locked --release --test domains admission_cost -- --ignored --nocapture`. Keep the MODEL rows and record the environment alongside the results. See [ADR 0136](adr/0136-kernel-timing.md).
+
+## Manager release scale
+
+Run `cargo xtask test-manager-scale` separately from timing-sensitive suites. Two 128 MiB QEMU boots use the same fresh 16 MiB V2 virtio disk. Create 64 tenants, reject a 65th, verify every running task and serialized setting on both boots, then remove 63 while sampling the survivor's CPU counter. Remove the survivor last. Reopen the volume after each boot, check the tree, configuration, directory owners, quotas and reservations. Both guests must exit 59.

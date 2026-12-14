@@ -685,3 +685,6 @@ fn interrupted_cleanup(disk: &Path, original: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+mod scale;
+pub use scale::test as test_scale;
