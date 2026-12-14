@@ -164,3 +164,14 @@ Root calls publish configuration with optional capacity changes. Tenant calls re
 ## Tenant cleanup
 
 TASK_VFS_REMOVE with RDX zero retains ordinary single-record semantics. A nonzero RDX is an expected owner number of at least 1000 and requires the manager leader. With the exact path /data/tenants/NAME it advances one step for that owner. Success returns zero for root removal with quota release, one for a descendant removed, two for a file chunk reclaimed and three for an already absent root with no quota. The path /data/manager requests an empty-owner quota release after operator review. Other paths are denied. See [ADR 0134](../adr/0134-tenant-cleanup.md).
+
+## Source boundaries after 138
+
+| Boundary | Contract source | Private implementation examples |
+| --- | --- | --- |
+| Loader and task entry | Boot records in abi/src/lib.rs, ELF and argument encodings, user memory ranges in abi/src/user.rs | Limine adapter in boot, paging and ELF placement in kernel |
+| Task calls | Operation numbers, packet widths and return values in abi/src/user.rs, with typed wrappers under user/src | kernel/src/tasks/dispatch.rs, scheduling.rs, domains/accounting.rs and the domain tree algorithms |
+| Persistent storage | VFS packet constants and rights, separately versioned V2 disk encodings | Cache replacement, tree traversal, allocator, orphan handling and storage/v2/entries.rs |
+| Display and input | Published display, event and surface formats | Desktop layout, widgets, editors, app lifecycle and rendering helpers |
+
+The abi workspace package also contains host-testable implementation code. Its Rust types have no implicit cross-image layout guarantee. Changes to in-memory domain records and manager tables introduce no new syscall numbers. Operation 92 exists solely in the two measurement images. Flat manager configurations retain their original grammar. See [ADR 0138](../adr/0138-manager-scale.md) for the optional placement setting.
