@@ -39,7 +39,11 @@ Work that can proceed in parallel without blocking this order: SMP correctness (
 
 ## Stabilization after Milestone 131
 
-The [12 December audit](audits/2026-12-12-tenant-isolation.md) found gaps in the accounting and lifecycle evidence for items 13–15. The [stabilization milestones](milestones/132-139-stabilization.md) address these gaps before final acceptance on the reference server. Milestone 132 addresses the two arithmetic failures in [local host and QEMU tests](milestones/132-resource-accounting.md). Milestone 133 makes multi-field updates, creation and configuration saves transactional in [local host and QEMU tests](milestones/133-transactional-manager.md). Milestone 134 adds [recoverable owner-checked teardown](milestones/134-tenant-cleanup.md). [136 Kernel timing](milestones/136-kernel-timing.md) — Measure runtime and storage contention before changing dispatch. [135 Isolation regressions](milestones/135-isolation-regressions.md) — Check history privacy and serial ownership. Keep sibling delivery open through 137.
+The [12 December audit](audits/2026-12-12-tenant-isolation.md) found gaps in the accounting and lifecycle evidence for items 13–15. The [stabilization milestones](milestones/132-139-stabilization.md) address these gaps before final acceptance on the reference server. Milestone 132 addresses the two arithmetic failures in [local host and QEMU tests](milestones/132-resource-accounting.md). Milestone 133 makes multi-field updates, creation and configuration saves transactional in [local host and QEMU tests](milestones/133-transactional-manager.md). Milestone 134 adds [recoverable owner-checked teardown](milestones/134-tenant-cleanup.md).
+
+[135](milestones/135-isolation-regressions.md) records the failed sibling baseline and privacy regressions. [136](milestones/136-kernel-timing.md) measures the baseline. [137](milestones/137-storage-dispatch.md) checks nested I/O delivery and recovery. [138](milestones/138-manager-scale.md) exercises 64 installed workloads across reboot.
+
+**Release blocked at [139](milestones/139-release-acceptance.md).** Candidate `01320de` passed the local suites. The 16-vCPU weighted workload, per-period minimum delivery, scale ceiling and reference hardware still require work. Earlier milestone results do not override this disposition.
 
 | Milestones | Required outcome |
 | --- | --- |
