@@ -141,6 +141,12 @@ struct Manager {
     next_owner: u64,
 }
 
+// Bound the live table and each copy made before publication. Two
+// tables and one configuration together use at most 81 KiB of the
+// manager's 256 KiB stack, excluding frames and compiler temporaries.
+const _: () = assert!(core::mem::size_of::<Manager>() <= 24 * 1024);
+const _: () = assert!(TEXT_BYTES <= 33 * 1024);
+
 /// A fixed buffer that formatted text goes into.
 struct Text<const N: usize> {
     bytes: [u8; N],

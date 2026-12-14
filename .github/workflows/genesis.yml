@@ -5,8 +5,8 @@ permissions:
 jobs:
   genesis:
     runs-on: ubuntu-24.04
-    # The 73 QEMU scenarios run under TCG, followed by two release builds.
-    timeout-minutes: 45
+    # TCG suites include two 64-tenant boots, then two release builds.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Restore toolchain, crates and build outputs
