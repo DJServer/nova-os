@@ -104,14 +104,22 @@ pub(super) fn admit(context: &mut x86::UserContext, index: usize) -> Result<Opti
 
 /// Charge a served call of `domain` that moved the device's sector count
 /// from `before`.
-pub(super) fn charge(domain: Option<usize>, before: u64) {
+pub(super) fn charge(
+    domain: Option<usize>,
+    before: u64,
+    #[cfg(feature = "period-probe")] bytes: u64,
+) {
     let Some(domain) = domain else {
         return;
     };
     crate::storage::sector_budget(u64::MAX);
     let sectors = crate::storage::device_sectors() - before;
     if sectors != 0 {
-        with_runtime_mut(|runtime| runtime.domains.charge_io(domain, sectors));
+        with_runtime_mut(|runtime| {
+            runtime.domains.charge_io(domain, sectors);
+            #[cfg(feature = "period-probe")]
+            runtime.domains.write_completed(domain, bytes);
+        });
     }
 }
 

@@ -711,6 +711,30 @@ fn cpu() -> Result<(), &'static str> {
     let elapsed = expect(domain::clock(), "read the clock")? - start;
     let used = expect(domain::time(victim), "read the victim's time")?.total;
     let rival = expect(domain::time(adversary), "read the adversary's time")?.total - before;
+    #[cfg(feature = "period-probe")]
+    {
+        let mut load = [0; 4];
+        for task in &mut load {
+            *task = expect(domain::spawn(below, "churn"), "period load")?;
+        }
+        let start = expect(domain::clock(), "start")? + 200_000_000;
+        let end = start + 1_500_000_000;
+        expect(domain::observe(victim, start, end), "arm CPU")?;
+        while expect(domain::clock(), "load time")? < end {
+            domain::yield_now();
+        }
+        if expect(domain::observe(victim, 0, 0), "CPU periods")? < 10 {
+            return Err("short CPU run");
+        }
+        if expect(domain::destroy(below), "stop period load")? != (4, 1) {
+            return Err("period teardown");
+        }
+        for id in load {
+            if expect(domain::wait(id), "collect period load")? != TASK_CANCELLED {
+                return Err("period worker");
+            }
+        }
+    }
     if expect(domain::destroy(adversary), "destroy the CPU adversary")? != (spinners, 1) {
         return Err("the CPU adversary was not torn down");
     }
@@ -719,7 +743,9 @@ fn cpu() -> Result<(), &'static str> {
             return Err("a spinning task was not cancelled");
         }
     }
-    if expect(domain::destroy(victim), "destroy the CPU victim")? != (0, 2) {
+    if expect(domain::destroy(victim), "destroy the CPU victim")?
+        != (0, if cfg!(feature = "period-probe") { 1 } else { 2 })
+    {
         return Err("the CPU victim was not torn down");
     }
     let _ = writeln!(
@@ -2776,7 +2802,7 @@ const OWNER_IO_CAPPED: u64 = 403;
 /// How long each phase's writers run together, in milliseconds, and how
 /// long the supervisor allows for starting them first.
 const IO_PHASE_MS: u64 = 800;
-const IO_START_MS: u64 = 200;
+const IO_START_MS: u64 = 400;
 /// The adversary's writers.
 const IO_ADVERSARIES: usize = 4;
 /// Milliseconds per I/O period.
@@ -2812,6 +2838,10 @@ fn io_phase<const N: usize>(tenants: [(u64, usize, &str); N]) -> Result<[Rate; N
     }
     let start = expect(domain::clock(), "read the clock")? + IO_START_MS * 1_000_000;
     let end = start + IO_PHASE_MS * 1_000_000;
+    #[cfg(feature = "period-probe")]
+    for &(slot, _, _) in &tenants {
+        expect(domain::observe(slot, start, end), "arm disk")?;
+    }
     let mut tasks = [0_u64; 8];
     let mut count = 0;
     for &(slot, writers, prefix) in &tenants {
@@ -2834,6 +2864,13 @@ fn io_phase<const N: usize>(tenants: [(u64, usize, &str); N]) -> Result<[Rate; N
     for &task in &tasks[..count] {
         if expect(domain::wait(task), "wait for a writer")? != TASK_EXITED {
             return Err("a writer failed");
+        }
+    }
+    #[cfg(feature = "period-probe")]
+    for &(slot, _, prefix) in &tenants {
+        let _ = writeln!(Console, "Period writer {prefix}");
+        if expect(domain::observe(slot, 0, 0), "disk periods")? < 5 {
+            return Err("short disk run");
         }
     }
     let mut rates = [Rate::default(); N];

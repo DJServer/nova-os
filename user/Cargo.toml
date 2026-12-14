@@ -43,6 +43,7 @@ test = false
 bench = false
 
 [features]
+period-probe = []
 task-scale = []
 benchmark = []
 storage-progress = ["benchmark"]

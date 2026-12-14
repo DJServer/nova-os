@@ -313,12 +313,20 @@ pub fn over_limit(domain: u16, extra: u64) -> bool {
 
 /// Start a new period if the current one ended, clearing every domain's
 /// counter, and return whether it did. Call under the kernel lock.
-pub fn roll_period() -> bool {
+pub fn roll_period(#[cfg(feature = "period-probe")] sample: impl FnOnce(u64, u64)) -> bool {
     let period = cycles_of(Some(CPU_PERIOD_US));
     let now = now();
     let start = PERIOD_START.load(Ordering::Relaxed);
     if hz() == 0 || now.wrapping_sub(start) < period {
         return false;
+    }
+    #[cfg(feature = "period-probe")]
+    {
+        let base = CLOCK_START.load(Ordering::Relaxed);
+        sample(
+            as_nanoseconds(start.wrapping_sub(base)),
+            as_nanoseconds(now.wrapping_sub(base)),
+        );
     }
     // Skipped periods are not owed: the next one starts now.
     PERIOD_START.store(now, Ordering::Relaxed);
@@ -327,6 +335,11 @@ pub fn roll_period() -> bool {
     }
     PERIODS.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+#[cfg(feature = "period-probe")]
+pub fn period_us(index: usize) -> u64 {
+    as_nanoseconds(USED[index].load(Ordering::Relaxed)) / 1000
 }
 
 /// Count a task the scheduler throttled.

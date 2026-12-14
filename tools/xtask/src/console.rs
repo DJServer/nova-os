@@ -38,6 +38,11 @@ mod namespaces;
 mod tenants;
 
 pub use cpu::test as test_cpu_isolation;
+mod periods;
+pub fn test_periods(disk: &Path) -> Result<()> {
+    io::run(disk, true)?;
+    cpu::run(disk, true)
+}
 pub use desktop::{
     test as test_desktop, test_apps as test_desktop_apps, test_boot as test_desktop_boot,
     test_files, test_recovery as test_desktop_recovery, test_sdk as test_desktop_sdk,

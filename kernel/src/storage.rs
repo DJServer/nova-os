@@ -47,7 +47,7 @@ enum VfsController {
 // stays mapped and reserved for the life of the kernel, including after errors.
 static mut VFS_CONTROLLER: VfsController = VfsController::Absent;
 static mut VFS_DMA: virtio_blk::DmaMemory = virtio_blk::DmaMemory::ZEROED;
-const CACHE_SECTORS: usize = 128;
+const CACHE_SECTORS: usize = 512;
 // The BSP owns the cache alongside the controller, for its one selected extent.
 // Keep the cache in kernel data so servicing a request does not use stack space for it.
 static mut VFS_CACHE: SectorCache<CACHE_SECTORS> = SectorCache::new();

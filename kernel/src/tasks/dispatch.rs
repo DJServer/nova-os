@@ -23,6 +23,13 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
         ),
         #[cfg(feature = "benchmark")]
         92 => Some(profile(index, context.first_argument())),
+        #[cfg(feature = "period-probe")]
+        93 => Some(domains::periods::observe(
+            index,
+            context.first_argument(),
+            context.arguments().1,
+            context.value(),
+        )),
         nova_abi::user::TASK_SECURE_RANDOM => {
             Some(x86::secure_random().ok_or(nova_abi::user::TASK_PLATFORM_UNAVAILABLE))
         }
@@ -164,7 +171,16 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     };
     #[cfg(feature = "serial-console")]
     if let Some((domain, before)) = io {
-        diskio::charge(domain, before);
+        diskio::charge(
+            domain,
+            before,
+            #[cfg(feature = "period-probe")]
+            if operation == nova_abi::user::TASK_VFS_WRITE {
+                result.and_then(Result::ok).unwrap_or(0)
+            } else {
+                0
+            },
+        );
         if crate::storage::take_exhausted() && result.is_some_and(|r| r.is_err()) {
             context.set_status(nova_abi::user::TASK_BUSY);
             context.set_value(0);

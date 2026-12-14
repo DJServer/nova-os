@@ -16,6 +16,10 @@ use crate::vfs_disk::{self, Format, Version};
 const VOLUME_BYTES: u64 = 4 << 20;
 
 pub fn test(disk: &Path) -> Result<()> {
+    run(disk, false)
+}
+
+pub(super) fn run(disk: &Path, periods: bool) -> Result<()> {
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_nanos();
@@ -23,11 +27,21 @@ pub fn test(disk: &Path) -> Result<()> {
     let _scratch = Scratch::new(&backing);
     vfs_disk::create_version(&backing, Format::Raw, Version::V2(VOLUME_BYTES))?;
     let mut command = crate::qemu(disk, 128)?;
+    // Use the guest instruction clock on this single-CPU workload so host
+    // descheduling between calibration and competition does not consume a budget.
+    command.args(["-icount", "shift=2,align=off,sleep=off"]);
     crate::storage::attach_vfs(&mut command, &backing)?;
     let mut guest = Guest::start_configured(command, disk, "disk-io", false)?;
     guest.deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     guest.prompt(1)?;
     let trace = guest.command(b"run io\r", 1)?;
+    if periods {
+        let line = trace
+            .lines()
+            .find(|line| line.starts_with("Disk I/O result: "))
+            .ok_or("missing rates")?;
+        super::periods::disk(&trace, parse(line)?.guarantee)?;
+    }
     let summary =
         verify(&trace).map_err(|error| format!("{error}. See {}", guest.log.display()))?;
     guest.send(b"halt\r")?;

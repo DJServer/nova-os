@@ -199,3 +199,14 @@ Run `cargo xtask test-manager-scale` separately from timing-sensitive suites. Tw
 ## Storage interruption and cancellation
 
 Run `cargo xtask test-storage-progress` with four emulated CPUs. The dedicated probe forces one missed completion after a 128 KiB unlink. Verify nonzero successful AP mailbox receives during the poll deadline and recovery create, two exits of 59, 32 blocks before recovery and zero afterwards. Check the reopened tree and a cancelled throttled task across domain reuse. Never use the fault image for persistent data. `cargo xtask test-disk-io` separately checks active siblings and strict peak limits.
+
+## M139 local acceptance
+
+Run `cargo xtask test-cpu-isolation` for the fixed-work and bidirectional
+weight checks, `cargo xtask test-task-scale` for 1,024 simultaneous children,
+and `cargo xtask test-periods` for full-period delivery on the V2 disk and
+on 1, 4 and 16 vCPUs. Run these sequentially on an otherwise idle host.
+Archive the corresponding serial files under target/genesis. Each
+`Periods` row gives count, longest duration in microseconds, minimum
+subtree CPU microseconds, minimum device calls, minimum sectors and
+minimum completed leaf write bytes. See [ADR 0141](adr/0141-period-delivery.md).

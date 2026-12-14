@@ -414,3 +414,8 @@ pub fn profile(enabled: bool) -> Result<(), u64> {
 pub fn progress(op: u64) -> Result<u64, u64> {
     result(control(92, op, 0, 0)).map(|v| v.0)
 }
+
+#[cfg(feature = "period-probe")]
+pub fn observe(slot: u64, start: u64, end: u64) -> Result<u64, u64> {
+    result(control(93, slot, start, end)).map(|pair| pair.0)
+}

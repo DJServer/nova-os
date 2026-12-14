@@ -24,6 +24,10 @@ const PERIOD: u64 = 100_000;
 const SLICE: u64 = 10_000;
 
 pub fn test(disk: &Path) -> Result<()> {
+    run(disk, false)
+}
+
+pub(super) fn run(disk: &Path, periods: bool) -> Result<()> {
     for cpus in [1_u64, 4, 16] {
         // Two hardware threads per core, where there is more than one CPU.
         let command = if cpus == 1 {
@@ -36,6 +40,9 @@ pub fn test(disk: &Path) -> Result<()> {
         guest.deadline = std::time::Instant::now() + Duration::from_secs(240);
         guest.prompt(1)?;
         let trace = guest.command(b"run cpu\r", 1)?;
+        if periods {
+            super::periods::cpu(&trace, GUARANTEE * cpus.min(2))?;
+        }
         let (used, elapsed, rival) = verify(&trace, cpus)
             .map_err(|error| format!("{cpus} CPUs: {error}. See {}", guest.log.display()))?;
         println!(

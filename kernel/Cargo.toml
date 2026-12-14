@@ -19,6 +19,7 @@ nova-boot = { path = "../boot" }
 nova-hal = { path = "../hal" }
 
 [features]
+period-probe = ["serial-console-probe"]
 benchmark = ["serial-console-probe", "nova-hal/benchmark"]
 storage-progress = ["benchmark","nova-hal/storage-progress"]
 smoke = []

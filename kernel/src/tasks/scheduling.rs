@@ -11,7 +11,10 @@ impl Runtime {
     /// that waited for it (ADR 0122) and move queued tasks that are entitled
     /// again to the guaranteed band (ADR 0123).
     pub(super) fn roll_cpu_period(&mut self) {
-        if crate::cputime::roll_period() {
+        if crate::cputime::roll_period(
+            #[cfg(feature = "period-probe")]
+            |from, to| self.domains.sample_period(from, to),
+        ) {
             // Disk I/O shares the CPU's period (ADR 0130).
             #[cfg(feature = "serial-console")]
             self.domains.roll_io();

@@ -246,6 +246,8 @@ pub(super) fn domain_of(tasks: &Tasks, slot: usize) -> usize {
 }
 
 pub(super) struct State {
+    #[cfg(feature = "period-probe")]
+    samples: [Option<periods::Sample>; 2],
     tree: Domains<Records>,
     /// The domain slot that the spawn in progress places its child in,
     /// instead of the spawner's.
@@ -337,6 +339,8 @@ impl State {
         let cpus = 1 + crate::ap::loans::idle_cpus().count() as u64;
         tree.set_cpu_capacity(cpus * CPU_PERIOD_US, SYSTEM_CPU_US);
         let mut state = Self {
+            #[cfg(feature = "period-probe")]
+            samples: [None; 2],
             tree,
             target: None,
             defer_package: false,
@@ -1039,6 +1043,8 @@ fn create(
 }
 
 mod accounting;
+#[cfg(feature = "period-probe")]
+pub(super) mod periods;
 use accounting::{query, query_in, time_in};
 
 /// Empty the caller's capability slot. The domain stays.
