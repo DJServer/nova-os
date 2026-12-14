@@ -7,10 +7,10 @@
 
 use crate::domains::MAX_DOMAINS;
 
-/// Task slots of a program, the release target of ADR 0098. The fixed
+/// Task slots of a program, including headroom for fixed slots (ADR 0140). The fixed
 /// slots keep their records in the runtime; every other slot's record has
 /// its own page.
-pub const MAX_TASKS: usize = 1024;
+pub const MAX_TASKS: usize = 1280;
 /// Pages reserved for task capability tables, one per task slot.
 pub const TABLE_PAGES: usize = MAX_TASKS;
 /// The most shared buffers the kernel keeps at once, one record page each.

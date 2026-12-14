@@ -142,7 +142,7 @@ fn verify(trace: &str) -> Result<()> {
         trace,
         &[
             "Tenants: the tree holds ",
-            " frames, 1021 tasks and 512 mailboxes.",
+            " frames, 1277 tasks and 512 mailboxes.",
             "Domain create: id=2 parent=0 task=1",
             "Domain spawn: task=2 domain=2",
             "Domain create: id=65 parent=0 task=1",
@@ -241,4 +241,22 @@ fn number_after(trace: &str, prefix: &str, key: &str) -> Result<u64> {
         .take_while(char::is_ascii_digit)
         .collect();
     Ok(digits.parse()?)
+}
+
+pub fn test_task_scale(disk: &Path) -> Result<()> {
+    let command = crate::qemu_with_cpus(disk, 256, "none", 1)?;
+    let mut guest = Guest::start_configured(command, disk, "task-scale", false)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(600);
+    guest.prompt(1)?;
+    let trace = guest.command(b"run tenants\r", 1)?;
+    if trace.matches("Domain spawn: task=").count() != 1024
+        || trace.matches("Task cancel: id=").count() != 1024
+        || !trace.contains("Scale: 1025 tasks including supervisor, 2048 grants.")
+        || !trace.contains("Scale: 1024 cancelled,")
+    {
+        return Err(format!("task scale failed, see {}", guest.log.display()).into());
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
 }

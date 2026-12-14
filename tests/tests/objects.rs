@@ -32,7 +32,7 @@ fn object_kinds_take_disjoint_pages_of_the_region() {
     );
     assert_eq!(
         (MAX_TASKS, TABLE_PAGES, MAX_BUFFERS, MAX_MAILBOXES, PAGES),
-        (1024, 1024, 512, 512, 4096)
+        (1280, 1280, 512, 512, 4608)
     );
 }
 

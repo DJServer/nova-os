@@ -187,7 +187,7 @@ fn verify(trace: &str) -> Result<()> {
             "Domain destroy: id=2 domains=1 tasks=0 frames=0",
             "Domain configure: id=2 frames guarantee=36 limit=48",
             "Domains: teardown returned every guarantee.",
-            "Domains: the tree holds at most 1021 tasks and 1022 domains.",
+            "Domains: the tree holds at most 1277 tasks and 1022 domains.",
             "Domain create: id=2 parent=0 task=1",
             "Domain configure: id=2 tasks guarantee=1 limit=2",
             "Domain configure: id=2 domains guarantee=2 limit=6",

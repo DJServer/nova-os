@@ -49,7 +49,7 @@ pub use io::test as test_disk_io;
 pub use manager::test as test_manager;
 pub use manager::test_scale as test_manager_scale;
 pub use namespaces::test as test_namespaces;
-pub use tenants::test as test_tenants;
+pub use tenants::{test as test_tenants, test_task_scale};
 
 const PROMPT: &str = "nova> ";
 const SHELL_PROMPT: &str = "nova$ ";

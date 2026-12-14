@@ -72,6 +72,10 @@ fn main(args: Args<'_>) -> u64 {
         ["claimant"] => claimant(),
         ["tenant"] => tenant(),
         ["echo", request, reply] => echo(request, reply),
+        #[cfg(feature = "task-scale")]
+        ["tenants"] if cfg!(feature = "task-scale") => task_scale::run(),
+        #[cfg(feature = "task-scale")]
+        ["ready", reply, park, index] => task_scale::worker(reply, park, index),
         ["tenants"] => tenants(),
         ["hoarder"] => hoarder(),
         ["grower"] => grower(),
@@ -1607,6 +1611,10 @@ const SCALE_FRAMES: (u64, u64) = (16, 32);
 const SCALE_MAILBOXES: u64 = 3;
 /// The request base of the scale scenario; tenant `i` gets `BASE + i`.
 const BASE: u64 = 1000;
+
+#[cfg(feature = "task-scale")]
+#[path = "domains/task_scale.rs"]
+mod task_scale;
 
 /// Run 64 tenants, each with a guaranteed task, frames and mailboxes, an
 /// echo task and two mailboxes; carry a request to every tenant and back;
