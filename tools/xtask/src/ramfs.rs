@@ -15,17 +15,20 @@ pub fn image(
     user_feature: Option<&str>,
     applications: &[PathBuf],
     probe: bool,
+    server: bool,
     domains: bool,
 ) -> Result<PathBuf> {
     // Console images without other applications also carry the desktop and
     // its notes application. The domains image carries the domain supervisor
     // and the resource manager instead.
-    let desktop = !probe && !domains && applications.is_empty();
+    let desktop = !probe && !server && !domains && applications.is_empty();
     // A probe image carries two faulty programs; the desktop image the
     // server, its notes and the session's init; the domains image the
     // supervisor and the resource manager.
     let count = 2 + if desktop {
         3
+    } else if server {
+        1
     } else if probe || domains {
         2
     } else {
@@ -44,6 +47,12 @@ pub fn image(
         freestanding("build", "nova-user", feature)?;
         append_file(&mut bytes, "fault.elf", &artifact("nova-app", feature))?;
         append(&mut bytes, "broken.elf", b"invalid ELF")?;
+    } else if server {
+        append_file(
+            &mut bytes,
+            "manager.elf",
+            &artifact("nova-manager", user_feature),
+        )?;
     } else if domains {
         append_file(
             &mut bytes,

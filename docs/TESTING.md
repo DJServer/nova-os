@@ -210,3 +210,22 @@ Archive the corresponding serial files under target/genesis. Each
 `Periods` row gives count, longest duration in microseconds, minimum
 subtree CPU microseconds, minimum device calls, minimum sectors and
 minimum completed leaf write bytes. See [ADR 0141](adr/0141-period-delivery.md).
+
+## M140–144 local acceptance
+
+Use a quiet host and run these individually. Keep the serial files and
+the matching image manifests from target/genesis. Record the revision,
+firmware pair, QEMU version and host load separately.
+
+| Command | Evidence |
+| --- | --- |
+| `cargo xtask test-periods` | Virtual-clock storage plus CPU service at 1/4/16 vCPUs. [ADR 0142](adr/0142-period-accounting.md) adds coverage and service fields to the M139 rows. The CPU parent and child rows must agree. |
+| `cargo xtask test-disk-wall` | Single-CPU storage under ordinary QEMU time. Keep failures alongside virtual-clock results. Host scheduling affects this run, so run it outside shared CI. |
+| `cargo xtask test-disk-reopen` | Write 400 KiB in 512, 4096 and 8192 byte transfers on a fresh V2 disk. A second boot verifies the pattern and EOF. The host reopens and compares content after each boot. |
+| `cargo xtask test-task-scale` | One 256 MiB boot per topology at 1/4/16 CPUs. Check 64 temporary exits, 1024 live workers, peak replies and teardown. |
+| `cargo xtask test-idle-shell` | A 30-second serial wait and wakeup. Also part of test-shell. The full suite exercises keyboard input separately. |
+| `cargo xtask test-server` | Two boots of server.img using the manager console and a disposable V2 volume. Expect host-requested exit 0 after each guest halt. |
+
+The `server` profile uses the serial-console kernel with no probe features.
+The isolated lifecycle test provisions its own workload package. A blank
+volume started manually does not contain that package.

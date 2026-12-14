@@ -73,6 +73,9 @@ fn verify_disk(backing: &Path, live: bool) -> Result<()> {
 }
 
 pub fn test(disk: &Path) -> Result<()> {
+    run(disk, false)
+}
+pub(super) fn run(disk: &Path, server: bool) -> Result<()> {
     let backing = disk.with_extension(format!("scale-{}.img", std::process::id()));
     let package = backing.with_extension("npkg");
     let _disk = Scratch::new(&backing);
@@ -87,7 +90,16 @@ pub fn test(disk: &Path) -> Result<()> {
     )?;
     vfs_disk::install_package(&backing, SOURCE, &std::fs::read(&package)?)?;
     for pass in 1..=2 {
-        let mut guest = boot(disk, &backing, &format!("manager-scale-{pass}"))?;
+        let case = format!("manager-scale-{pass}");
+        let mut guest = if server {
+            let mut command = crate::qemu(disk, 128)?;
+            crate::storage::attach_vfs(&mut command, &backing)?;
+            let mut guest = Guest::launch(command, disk, &case, false, true)?;
+            guest.prompt(1)?;
+            guest
+        } else {
+            boot(disk, &backing, &case)?
+        };
         guest.deadline = Instant::now() + Duration::from_secs(1200);
         let log = guest.log.clone();
         let mut n = 0;
@@ -134,7 +146,7 @@ pub fn test(disk: &Path) -> Result<()> {
                 )?;
             }
         }
-        stop(&mut guest, &mut n)?;
+        stop_mode(&mut guest, &mut n, server)?;
         verify_disk(&backing, pass == 1)?;
     }
     Ok(())

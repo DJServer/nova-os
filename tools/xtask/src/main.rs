@@ -168,6 +168,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         }
         Some("invalid-user-elf-probe") => (Some("smoke"), None),
         // The regular console image whose loader entry asks for the desktop.
+        Some("server") => (Some("serial-console"), None),
         Some(DESKTOP_BOOT) => (Some("serial-console"), None),
         Some("task-scale" | "cold-io") => (Some("serial-console-probe"), feature),
         Some("benchmark" | "storage-progress" | "period-probe") => (feature, feature),
@@ -245,6 +246,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
             user_feature,
             applications,
             feature == Some("serial-console-probe"),
+            feature == Some("server"),
             matches!(
                 feature,
                 Some(
@@ -268,6 +270,28 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
     }
     let dest = Path::new(OUTPUT).join(format!("{name}.img"));
     fs::rename(img, &dest)?;
+    if matches!(
+        name,
+        "server"
+            | "period-probe"
+            | "cold-io"
+            | "task-scale"
+            | "storage-progress"
+            | "serial-console-domains-probe"
+            | "serial-console-probe"
+            | "novaos"
+    ) {
+        let hash = repository::sha256(&fs::read(&dest)?)?;
+        let hex = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        fs::write(
+            dest.with_extension("manifest"),
+            format!(
+                "image={name}.img\nkernel={}\nuser={}\nloader={boot_config}\nsha256={hex}\n",
+                kernel_feature.unwrap_or("default"),
+                user_feature.unwrap_or("default")
+            ),
+        )?;
+    }
     println!("Image {}", dest.display());
     Ok(dest)
 }
@@ -1354,6 +1378,8 @@ fn main() -> Result<()> {
             "test-storage-progress" => console::progress(&image(Some("storage-progress"))?),
             "benchmark" => console::benchmark(&image(Some("benchmark"))?),
             "test-manager" => console::test_manager(&image(Some("serial-console-domains-probe"))?),
+            "server-image" => image(Some("server")).map(|_|()),
+            "test-server" => console::test_server(&image(Some("server"))?),
             "test-manager-scale" => console::test_manager_scale(&image(Some("serial-console-domains-probe"))?),
             "test-cpu-topology" => console::test_cpu_topology(
                 &image(Some("serial-console-probe"))?,
@@ -1540,7 +1566,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, benchmark, test-storage-progress, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-task-scale, test-periods, test-disk-wall, test-disk-reopen, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-idle-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
+            _ => Err("expected build, image, benchmark, test-storage-progress, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-tenants, test-task-scale, test-periods, test-disk-wall, test-disk-reopen, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, server-image, server --volume PATH, test-server, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-idle-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
         },
         [task, path] if task == "sdk-init" => {
             let destination = invoked_from.join(path);
@@ -1614,6 +1640,10 @@ fn main() -> Result<()> {
             options,
         ),
         [task, path] if task == "package-info" => package::inspect(&invoked_from.join(path)),
+        [task, flag, path] if task == "server" && flag == "--volume" => {
+            let path = invoked_from.join(path);
+            boot_console("server", &[], None, Some((&path, false)), "none", None)
+        }
         [task, flag] if task == "run" && flag == "--display" => run_image("default"),
         [task, apps @ ..] if matches!(task.as_str(), "console" | "console-image" | "desktop") => {
             let launch = task != "console-image";
@@ -1705,7 +1735,11 @@ fn boot_console(
     let volume = volume.map(storage::disk_path).transpose()?;
     let _volume_lock = volume.as_deref().map(storage::lock_disk).transpose()?;
     if let Some(volume) = &volume {
-        vfs_disk::open(volume)?;
+        let opened = vfs_disk::open(volume)?;
+        if image == "server" && !matches!(opened, nova_abi::storage::data_volume::DataVolume::V2(_))
+        {
+            return Err("server needs a V2 data volume".into());
+        }
     }
     let mut command = qemu_with_display(&image_with_apps(Some(image), apps)?, 128, display)?;
     if let Some(backing) = backing {

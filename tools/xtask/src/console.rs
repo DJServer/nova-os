@@ -55,7 +55,7 @@ pub fn test_disk_wall(disk: &Path) -> Result<()> {
     io::run(disk, true, true)
 }
 pub use manager::test as test_manager;
-pub use manager::test_scale as test_manager_scale;
+pub use manager::{test_scale as test_manager_scale, test_server};
 pub use namespaces::test as test_namespaces;
 pub use tenants::{test as test_tenants, test_task_scale};
 
@@ -4132,15 +4132,31 @@ impl Guest {
         Self::start_configured(command, disk, case, monitor)
     }
 
-    fn start_configured(
+    fn start_configured(command: Command, disk: &Path, case: &str, monitor: bool) -> Result<Self> {
+        Self::launch(command, disk, case, monitor, false)
+    }
+    fn launch(
         mut command: Command,
         disk: &Path,
         case: &str,
         monitor: bool,
+        server: bool,
     ) -> Result<Self> {
         let log = disk.with_extension(format!("{case}.serial"));
         fs::File::create(&log)?;
-        if monitor {
+        if server {
+            command.args([
+                "-chardev",
+                &format!(
+                    "stdio,id=console,mux=on,signal=off,logfile={}",
+                    log.display()
+                ),
+                "-serial",
+                "chardev:console",
+                "-monitor",
+                "chardev:console",
+            ]);
+        } else if monitor {
             command.args([
                 "-serial",
                 &format!("file:{}", log.display()),
@@ -4155,8 +4171,10 @@ impl Guest {
                 "chardev:console",
             ]);
         }
+        if !server {
+            command.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
+        }
         let child = command
-            .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()?;

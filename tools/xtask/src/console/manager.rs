@@ -291,12 +291,21 @@ fn start(guest: &mut Guest, prompts: &mut usize) -> Result<String> {
 }
 
 fn stop(guest: &mut Guest, prompts: &mut usize) -> Result<()> {
+    stop_mode(guest, prompts, false)
+}
+fn stop_mode(guest: &mut Guest, prompts: &mut usize, server: bool) -> Result<()> {
     guest.send(b"quit\r")?;
     let trace = guest.prompt(2)?;
     expect(&trace, "Manager stopped.", &guest.log)?;
     *prompts = 0;
     guest.send(b"halt\r")?;
-    guest.exit(59)?;
+    if server {
+        guest.prompt_text("Halting NovaOS.", 1)?;
+        guest.send(b"\x01x")?;
+        guest.exit(0)?;
+    } else {
+        guest.exit(59)?;
+    }
     if trace.contains("FAILED") {
         return Err(format!("a task failed. See {}", guest.log.display()).into());
     }
@@ -688,3 +697,6 @@ fn interrupted_cleanup(disk: &Path, original: &Path) -> Result<()> {
 
 mod scale;
 pub use scale::test as test_scale;
+pub fn test_server(disk: &Path) -> Result<()> {
+    scale::run(disk, true)
+}
