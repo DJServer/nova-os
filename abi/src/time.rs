@@ -41,3 +41,77 @@ pub fn nanoseconds(cycles: u64, hz: u64) -> u64 {
 pub fn pit_nanoseconds(counts: u64) -> u64 {
     nanoseconds(counts, PIT_HZ)
 }
+
+use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+#[repr(align(64))]
+struct Flag(AtomicBool);
+
+impl Flag {
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+    fn enter(&self) -> Active<'_> {
+        assert!(!self.0.swap(true, SeqCst), "recursive period gate");
+        Active(self)
+    }
+    fn wait(&self) {
+        while self.0.load(SeqCst) {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+struct Active<'a>(&'a Flag);
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.0.store(false, SeqCst);
+    }
+}
+
+/// One non-reentrant charge per CPU and one externally serialized closer.
+/// Neither callback may re-enter the gate or wait for the runtime lock.
+pub struct PeriodGate<const N: usize> {
+    closing: Flag,
+    active: [Flag; N],
+}
+
+impl<const N: usize> PeriodGate<N> {
+    pub const fn new() -> Self {
+        Self {
+            closing: Flag::new(),
+            active: [const { Flag::new() }; N],
+        }
+    }
+
+    pub fn charge(&self, cpu: usize, apply: impl FnOnce()) {
+        loop {
+            self.closing.wait();
+            let _guard = self.active[cpu].enter();
+            // In the sequentially consistent order, either the closer sees
+            // this flag or this check sees closure (or a finished rollover).
+            if !self.closing.0.load(SeqCst) {
+                apply();
+                return;
+            }
+        }
+    }
+
+    pub fn close(&self, roll: impl FnOnce()) {
+        let _guard = self.closing.enter();
+        for active in &self.active {
+            active.wait();
+        }
+        roll();
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.0.load(SeqCst)
+    }
+}
+
+impl<const N: usize> Default for PeriodGate<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}

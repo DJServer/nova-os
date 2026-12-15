@@ -23,3 +23,43 @@ fn cycles_convert_to_nanoseconds() {
     let window = pit_nanoseconds(u64::from(CALIBRATION_COUNTS));
     assert!(window.abs_diff(10_000_000) < 1_000, "{window}");
 }
+
+#[test]
+fn rollover_drains_parallel_charges_before_sampling_and_reset() {
+    use nova_abi::time::PeriodGate;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+    let gate = PeriodGate::<3>::new();
+    let both = Barrier::new(3);
+    let child = AtomicUsize::new(0);
+    let parent = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for cpu in 0..2 {
+            let g = &gate;
+            let b = &both;
+            let (c, p) = (&child, &parent);
+            s.spawn(move || {
+                g.charge(cpu, || {
+                    c.fetch_add(1, Relaxed);
+                    b.wait();
+                    while !g.is_closing() {
+                        std::thread::yield_now();
+                    }
+                    p.fetch_add(1, Relaxed);
+                })
+            });
+        }
+        both.wait();
+        gate.close(|| {
+            assert_eq!(child.swap(0, Relaxed), 2);
+            assert_eq!(parent.swap(0, Relaxed), 2);
+        });
+    });
+    gate.charge(2, || {
+        child.fetch_add(1, Relaxed);
+        parent.fetch_add(1, Relaxed);
+    });
+    assert_eq!((child.load(Relaxed), parent.load(Relaxed)), (1, 1));
+}

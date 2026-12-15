@@ -808,7 +808,13 @@ impl Tasks {
     /// whose domain is still over its limit stays throttled.
     pub(super) fn unthrottle_all(&mut self) {
         // Each slot is visited once, so a task throttled again stays.
-        for slot in 0..MAX_SLOTS {
+        // Placement can change queues but cannot create or retire slots.
+        let slots = 0..TASK_COUNT;
+        #[cfg(feature = "serial-console")]
+        let paged = self.paged;
+        #[cfg(feature = "serial-console")]
+        let slots = slots.chain(paged.iter());
+        for slot in slots {
             if !self.get(slot).is_some_and(|task| task.throttled) {
                 continue;
             }
@@ -822,7 +828,7 @@ impl Tasks {
     /// Move every queued task that is entitled again, at the start of a
     /// period, to the guaranteed band of the same CPU (ADR 0123).
     pub(super) fn promote_entitled(&mut self) {
-        for slot in 0..MAX_SLOTS {
+        for slot in self.slots() {
             let Some(cpu) = READY.queue_of(slot) else {
                 continue;
             };

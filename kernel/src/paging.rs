@@ -216,7 +216,7 @@ impl TaskAddressSpace {
                 let cycles = crate::cputime::now().saturating_sub(claimed);
                 self.cycles.fetch_add(cycles, Ordering::Relaxed);
                 crate::cputime::charge(cpu, cycles);
-                crate::cputime::charge_domain(self.domain.load(Ordering::Relaxed), cycles);
+                crate::cputime::charge_domain(cpu, self.domain.load(Ordering::Relaxed), cycles);
             }
         }
         self.residency.release_execution(cpu)
@@ -238,7 +238,7 @@ impl TaskAddressSpace {
         self.claimed.store(now, Ordering::Relaxed);
         self.cycles.fetch_add(cycles, Ordering::Relaxed);
         crate::cputime::charge(cpu, cycles);
-        crate::cputime::charge_domain(self.domain.load(Ordering::Relaxed), cycles);
+        crate::cputime::charge_domain(cpu, self.domain.load(Ordering::Relaxed), cycles);
     }
 
     /// Exclude only time halted in a synchronous console gate. Execution

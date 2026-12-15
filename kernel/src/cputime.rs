@@ -47,10 +47,9 @@ static RETIRED: AtomicU64 = AtomicU64::new(0);
 pub const NO_DOMAIN: u16 = u16::MAX;
 /// The TSC when the current period started.
 static PERIOD_START: AtomicU64 = AtomicU64::new(0);
-/// Serialize a whole ancestor charge against sampling and reset. Interrupts
-/// stay masked. Runtime lock (when held) precedes this leaf lock. Its owner
-/// never calls the scheduler, accesses devices or acquires the runtime.
-static LEDGER: nova_abi::smp::SpinLock<()> = nova_abi::smp::SpinLock::new(());
+/// Each CPU publishes a charge with interrupts masked. Only the runtime
+/// lock holder closes the period. Charges never acquire the runtime lock.
+static LEDGER: nova_abi::time::PeriodGate<MAX_CPUS> = nova_abi::time::PeriodGate::new();
 /// Root cycles closed by rollover, read at quiescence.
 static CLOSED: AtomicU64 = AtomicU64::new(0);
 /// Atomic reads let the scheduler inspect counters without a nested lock.
@@ -292,8 +291,8 @@ pub fn set_limit(index: usize, us: Option<u64>) {
 
 /// Add `cycles` to the period counters of `domain` and every domain above
 /// it. Any CPU calls this as it releases a task of `domain`.
-pub fn charge_domain(domain: u16, cycles: u64) {
-    LEDGER.with(|_| {
+pub fn charge_domain(cpu: usize, domain: u16, cycles: u64) {
+    LEDGER.charge(cpu, || {
         let mut current = domain;
         while current != NO_DOMAIN {
             let index = usize::from(current);
@@ -327,7 +326,7 @@ pub fn roll_period(#[cfg(feature = "period-probe")] sample: impl FnOnce(u64, u64
     if hz() == 0 || now.wrapping_sub(start) < period {
         return false;
     }
-    LEDGER.with(|_| {
+    LEDGER.close(|| {
         let now = self::now();
         CLOSED.fetch_add(
             USED[nova_abi::domains::ROOT].load(Ordering::Relaxed),

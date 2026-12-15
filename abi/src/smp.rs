@@ -600,7 +600,11 @@ impl<const N: usize> RunQueue<N> {
             .compare_exchange_weak(false, true, Ordering::SeqCst, Ordering::Relaxed)
             .is_err()
         {
-            core::hint::spin_loop();
+            // Poll read-only while occupied. The successful CAS still
+            // provides the original acquisition ordering.
+            while self.locked.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
         }
         // SAFETY: The lock grants exclusive access until it is released.
         let result = access(unsafe { &mut *self.ring.get() });
@@ -932,7 +936,11 @@ impl<const SLOTS: usize> CpuQueues<SLOTS> {
             .compare_exchange_weak(false, true, Ordering::SeqCst, Ordering::Relaxed)
             .is_err()
         {
-            core::hint::spin_loop();
+            // Poll read-only while occupied. The successful CAS still
+            // provides the original acquisition ordering.
+            while queue.locked.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
         }
         // SAFETY: The lock grants exclusive access until it is released.
         let result = access(unsafe { &mut *queue.ends.get() });
@@ -971,7 +979,11 @@ impl<T> SpinLock<T> {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            core::hint::spin_loop();
+            // Poll read-only while occupied. The successful CAS still
+            // provides the original acquisition ordering.
+            while self.locked.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
         }
         // SAFETY: The lock grants exclusive access until it is released.
         let result = access(unsafe { &mut *self.data.get() });
