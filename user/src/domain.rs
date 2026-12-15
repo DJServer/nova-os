@@ -395,6 +395,11 @@ fn launch(slot: u64, name: &str, arguments: &str, flags: u64) -> Result<u64, u64
     result.map(|(id, _)| id)
 }
 
+/// Wait for a console byte when the manager is the only live task.
+pub fn wait_console() -> Result<u8, u64> {
+    result(control(user::TASK_READ_CONSOLE, 0, 0, 0)).map(|(byte, _)| byte as u8)
+}
+
 /// The next byte of console input, if one waits, for the resource manager
 /// (ADR 0131).
 pub fn poll_console() -> Result<Option<u8>, u64> {

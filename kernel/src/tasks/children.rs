@@ -695,12 +695,15 @@ fn set_reply(context: &mut x86::UserContext, status: u64, value: u64) {
 
 fn read_console(serial: &mut Serial, caller: usize) -> Result<u64, u64> {
     let allowed = with_runtime(|runtime| {
-        runtime.authority(caller).contains(Authority::SHELL) && alone(runtime, caller)
+        let authority = runtime.authority(caller);
+        (authority.contains(Authority::SHELL)
+            || authority.contains(Authority::MANAGER.union(Authority::LEADER)))
+            && alone(runtime, caller)
     });
     if !allowed {
         return Err(TASK_DENIED);
     }
-    // There is no other live task to schedule while the shell waits for input.
+    // There is no other live task to schedule while the leader waits for input.
     loop {
         if let Some(input) = crate::console::poll_byte(serial) {
             return input.map(u64::from).map_err(|_| TASK_CONSOLE_ERROR);

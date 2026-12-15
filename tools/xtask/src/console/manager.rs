@@ -42,6 +42,7 @@ pub fn test(disk: &Path) -> Result<()> {
     )?;
     vfs_disk::install_package(&backing, SOURCE, &std::fs::read(&package)?)?;
 
+    idle_manager(disk, &backing)?;
     let first = first_boot(disk, &backing)?;
     let config = configuration(&backing)?;
     let expected = [
@@ -309,6 +310,31 @@ fn stop_mode(guest: &mut Guest, prompts: &mut usize, server: bool) -> Result<()>
     if trace.contains("FAILED") {
         return Err(format!("a task failed. See {}", guest.log.display()).into());
     }
+    Ok(())
+}
+
+fn idle_manager(disk: &Path, backing: &Path) -> Result<()> {
+    let mut guest = boot(disk, backing, "manager-idle")?;
+    let mut prompts = 0;
+    let trace = start(&mut guest, &mut prompts)?;
+    expect(&trace, "Manager: 0 of 0 tenants started", &guest.log)?;
+    std::thread::sleep(Duration::from_secs(10));
+    let response = manager(&mut guest, "list", &mut prompts)?;
+    expect(&response, "No tenants.", &guest.log)?;
+    let trace = guest.command(b"quit\r", 1)?;
+    expect(&trace, "Manager stopped.", &guest.log)?;
+    let values = super::domains::numbers_after(&trace, "CPU time: tasks were charged ")?;
+    let [charged, 0, 0, 0, elapsed, ..] = values[..] else {
+        return Err("idle manager accounting".into());
+    };
+    let rolls = super::domains::numbers_after(&trace, "CPU limits: ")?;
+    if elapsed < 5_000_000 || charged > elapsed / 10 || rolls.first().copied().unwrap_or(0) < 40 {
+        return Err(
+            format!("idle manager charged {charged}/{elapsed} us, periods {rolls:?}").into(),
+        );
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
     Ok(())
 }
 

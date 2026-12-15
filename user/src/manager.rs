@@ -393,7 +393,12 @@ impl Manager {
         let mut overlong = false;
         prompt();
         loop {
-            let byte = match domain::poll_console() {
+            let input = if self.tenants.iter().all(Option::is_none) {
+                domain::wait_console().map(Some)
+            } else {
+                domain::poll_console()
+            };
+            let byte = match input {
                 Ok(Some(byte)) => byte,
                 Ok(None) => {
                     domain::yield_now();

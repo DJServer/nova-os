@@ -25,3 +25,10 @@ A worker starts pending. `init` grants it IPC endpoints and queues its first req
 `run shell` starts the first ELF in the RAM filesystem under a private user root. The shell owns serial input while it has no live child. It reads names through the validated catalog and starts one child at a time. For an argument launch, the kernel reads bounded text from the inactive shell stack through the scratch window before creating the child. The child’s initial stack is built from that copy and the catalog name. Child exit or fault wakes the shell if it is waiting and frees the private frames. The child exit status or exception vector stays available until the shell collects the result. A validated executable’s shared read-only frames and its original writable bytes stay in the kernel-owned catalog for the boot session.
 
 The shell may access the note and the named-file directory on the attached data disk while it has no live child. The kernel stages transfer bytes in its private runtime and validates the volume header before disk access to either record set. The HAL performs one bounded polled sector operation at a time. See the [data disk specification](STORAGE.md).
+
+## Period transition and console wait
+
+[ADR 0146](../adr/0146-period-gate.md) allows concurrent ancestry charges
+while the period is open. Only the runtime lock holder may close it.
+[ADR 0147](../adr/0147-manager-wait.md) permits the manager leader to use
+the blocking console operation while alone. Poll remains nonblocking.
