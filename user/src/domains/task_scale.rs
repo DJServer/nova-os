@@ -1,6 +1,6 @@
 use super::*;
 
-const PER_TENANT: u64 = 16;
+const PER_TENANT: u64 = 20;
 const TOTAL: u64 = TENANTS as u64 * PER_TENANT;
 
 pub(super) fn worker(reply: &str, park: &str, index: &str) -> Result<(), &'static str> {
@@ -26,6 +26,10 @@ pub(super) fn worker(reply: &str, park: &str, index: &str) -> Result<(), &'stati
 
 pub(super) fn run() -> Result<(), &'static str> {
     let start = memory(ROOT, "initial memory")?;
+    exercise_tables()?;
+    if memory(ROOT, "after table exercise")? != start {
+        return Err("table exercise leaked frames");
+    }
     let pool = expect(domain::create(ROOT), "grant pool")?.0;
     expect(domain::configure(pool, 0, 1), "limit grant pool")?;
     let shared = expect(domain::create_mailbox(pool), "shared mailbox")?;
@@ -54,7 +58,7 @@ pub(super) fn run() -> Result<(), &'static str> {
             };
             write!(line, "ready {reply} {park} {index}").map_err(|_| "worker arguments")?;
             let id = expect(domain::spawn(*slot, line.as_str()), "spawn worker")?;
-            if tenant == 1 && index == 0 {
+            if tenant == 0 && index == 16 {
                 let before = charged(Resource::Grants, ROOT, "before refusal")?;
                 refused(
                     domain::grant_mailbox(shared, id, MAILBOX_SEND),
@@ -172,4 +176,77 @@ pub(super) fn run() -> Result<(), &'static str> {
         end.total
     );
     Ok(())
+}
+
+// Keep this frame separate from the worker identity array.
+#[inline(never)]
+fn exercise_tables() -> Result<(), &'static str> {
+    let limit = |r| expect(domain::quotas_of(r, ROOT), "object quota").map(|q| q.limit);
+    let tasks = limit(Resource::Tasks)?;
+    let domains = limit(Resource::Domains)?;
+    let boxes = limit(Resource::Mailboxes)?;
+    let buffers = limit(Resource::Buffers)?;
+    if tasks < TOTAL + 1 || domains <= 1022 || boxes <= 512 || buffers != boxes {
+        return Err("object budget did not grow");
+    }
+    let parent = expect(domain::create(ROOT), "table parent")?.0;
+    for _ in 1..domains {
+        let (cap, _) = expect(domain::create(parent), "grow domain table")?;
+        expect(domain::release(cap), "drop child capability")?;
+    }
+    refused(domain::create(parent), TASK_BUSY, "exceed domain capacity")?;
+    if charged(Resource::Domains, ROOT, "domain peak")? != domains {
+        return Err("domain peak");
+    }
+    let first = expect(domain::create_mailbox(parent), "first mailbox")?;
+    let mut last = first;
+    for _ in 1..boxes {
+        last = expect(domain::create_mailbox(parent), "grow mailbox table")?;
+    }
+    refused(
+        domain::create_mailbox(parent),
+        TASK_BUSY,
+        "exceed mailbox capacity",
+    )?;
+    expect(domain::destroy_mailbox(first), "remove first mailbox")?;
+    let replacement = expect(domain::create_mailbox(parent), "reuse mailbox slot")?;
+    refused(
+        domain::send(first, 7),
+        TASK_NOT_FOUND,
+        "retired mailbox handle",
+    )?;
+    for handle in [last, replacement] {
+        expect(domain::send(handle, handle), "send after index move")?;
+        if wait_value(handle)? != handle {
+            return Err("mailbox value after index move");
+        }
+    }
+    if charged(Resource::Mailboxes, ROOT, "mailbox peak")? != boxes {
+        return Err("mailbox peak");
+    }
+    if expect(domain::destroy(parent), "destroy table tree")? != (0, domains) {
+        return Err("table teardown");
+    }
+    if charged(Resource::Domains, ROOT, "domains after drain")? != 0
+        || charged(Resource::Mailboxes, ROOT, "boxes after drain")? != 0
+    {
+        return Err("table charges remain");
+    }
+    let mut addresses = [0; nova_abi::buffers::WINDOW_PAGES];
+    for address in &mut addresses {
+        *address = expect(domain::create_buffer(1), "grow buffer table")?;
+    }
+    expect(domain::destroy_buffer(addresses[0]), "drop buffer anchor")?;
+    addresses[0] = expect(domain::create_buffer(1), "reuse buffer slot")?;
+    for address in addresses {
+        expect(domain::destroy_buffer(address), "drain buffer table")?;
+    }
+    if charged(Resource::Buffers, ROOT, "buffers after drain")? != 0 {
+        return Err("buffer charges remain");
+    }
+    writeln!(
+        Console,
+        "Tables: {tasks} task slots, {domains} domains, {boxes} mailboxes, {buffers} buffer slots."
+    )
+    .map_err(|_| "report table limits")
 }

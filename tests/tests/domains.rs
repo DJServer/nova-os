@@ -9,6 +9,9 @@ use nova_abi::domains::{
 struct Records(Vec<Option<Record>>);
 
 impl Store for Records {
+    fn capacity(&self) -> usize {
+        self.0.len()
+    }
     fn get(&self, index: usize) -> Option<&Record> {
         self.0.get(index)?.as_ref()
     }
@@ -1270,4 +1273,24 @@ fn sector_window_matches_active_siblings_at_each_depth() {
     d.configure_io(children[2].index(), IO_SECTORS, 10, 150)
         .unwrap();
     assert_eq!(d.io_sector_budget(parent), 80);
+}
+
+#[test]
+fn domain_store_capacity_bounds_creation_and_reuses_old_records() {
+    let mut tree = Domains::new(Records(vec![None; 514]), [1024; RESOURCES], [0; RESOURCES]);
+    let root = tree.id(ROOT).unwrap();
+    assert_eq!(tree.create(root, 514), Err(Error::Full));
+    let mut records = Vec::new();
+    while let Some(slot) = tree.free_index() {
+        records.push(tree.create(root, slot).unwrap());
+    }
+    assert_eq!(records.len(), 512);
+    for index in [0, 510, 511] {
+        let old = records[index];
+        remove(&mut tree, old);
+        assert_eq!(tree.free_index(), Some(old.index()));
+        let fresh = create(&mut tree, ROOT);
+        assert_ne!(fresh, old);
+        assert!(!tree.is_live(old));
+    }
 }

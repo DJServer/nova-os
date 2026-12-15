@@ -7,9 +7,7 @@
 //! lists, and each account keeps the aggregates that admission needs, so a
 //! charge costs a walk up the tree, at most [`MAX_DEPTH`] steps.
 
-/// Domain slots, the root and the system domain included: the design
-/// ceiling of ADR 0098.
-pub const MAX_DOMAINS: usize = 1024;
+pub use crate::objects::MAX_DOMAINS;
 /// The depth of the deepest domain. The root is at depth 0 and the system
 /// domain and tenants at depth 1.
 pub const MAX_DEPTH: u8 = 8;
@@ -339,6 +337,10 @@ impl Default for CpuQuota {
 /// Where the records live: slots `0..MAX_DOMAINS`, each empty or holding
 /// one record.
 pub trait Store {
+    /// Addressable records, including the permanent pair.
+    fn capacity(&self) -> usize {
+        MAX_DOMAINS
+    }
     fn get(&self, index: usize) -> Option<&Record>;
     fn get_mut(&mut self, index: usize) -> Option<&mut Record>;
     /// Fill the empty slot `index`.
@@ -462,7 +464,7 @@ impl<S: Store> Domains<S> {
 
     /// The first empty slot, which a new domain can take.
     pub fn free_index(&self) -> Option<usize> {
-        (SYSTEM + 1..MAX_DOMAINS).find(|&index| self.store.get(index).is_none())
+        (SYSTEM + 1..self.store.capacity()).find(|&index| self.store.get(index).is_none())
     }
 
     /// Create a child of `parent` in the empty slot `index`, with no
@@ -472,7 +474,7 @@ impl<S: Store> Domains<S> {
         if depth > MAX_DEPTH {
             return Err(Error::Depth);
         }
-        if index >= MAX_DOMAINS || self.store.get(index).is_some() {
+        if index >= self.store.capacity() || self.store.get(index).is_some() {
             return Err(Error::Full);
         }
         let generation = self.next_generation;
@@ -556,7 +558,7 @@ impl<S: Store> Domains<S> {
             return Err(NamespaceError::Owner);
         }
         let mut inherited = None;
-        for other in 0..MAX_DOMAINS {
+        for other in 0..self.store.capacity() {
             let Some(namespace) = self
                 .store
                 .get(other)
@@ -878,7 +880,7 @@ impl<S: Store> Domains<S> {
     /// End the I/O period: keep each live domain's busiest period and clear
     /// its use.
     pub fn roll_io(&mut self) {
-        for index in 0..MAX_DOMAINS {
+        for index in 0..self.store.capacity() {
             if let Some(record) = self.store.get_mut(index) {
                 let io = &mut record.io;
                 io.idle = if io.used.iter().any(|&used| used != 0) {
@@ -893,7 +895,7 @@ impl<S: Store> Domains<S> {
                 }
             }
         }
-        for index in 1..MAX_DOMAINS {
+        for index in 1..self.store.capacity() {
             if let Some(record) = self.store.get(index).filter(|r| r.live) {
                 let io = record.io;
                 let parent = usize::from(record.parent);

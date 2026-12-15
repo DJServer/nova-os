@@ -38,3 +38,137 @@ pub(super) unsafe fn unmap(programs: &mut Programs, page: usize, frame: Physical
     // SAFETY: The frame was mapped only as this object page, now unmapped.
     unsafe { paging::release_scrubbed(&mut programs.allocator, &mut programs.window, &mut frames) };
 }
+
+use nova_abi::objects::{Filled, Layout, MAX_TASKS};
+
+type Block = Filled<8>;
+pub(super) const RECORD_BYTES: usize = 4096 - size_of::<Block>();
+const GROUPS: usize = MAX_TASKS.div_ceil(Block::SLOTS);
+const NONE: u16 = u16::MAX;
+
+/// A live group keeps its occupancy word array in the last cache line
+/// of one of its charged record pages. Empty groups have no backing.
+/// The runtime lock covers anchor changes and the lifetime of iterators.
+pub(super) struct Index {
+    anchors: [u16; GROUPS],
+    page: fn(usize) -> usize,
+    capacity: fn(Layout) -> usize,
+}
+
+impl Index {
+    pub(super) const fn new(page: fn(usize) -> usize, capacity: fn(Layout) -> usize) -> Self {
+        Self {
+            anchors: [NONE; GROUPS],
+            page,
+            capacity,
+        }
+    }
+
+    fn limit(&self) -> usize {
+        (self.capacity)(paging::object_layout())
+    }
+
+    fn address(&self, slot: usize) -> *mut Block {
+        let page = (self.page)(slot);
+        let start = paging::object_address(page) as usize;
+        core::ptr::with_exposed_provenance_mut(start + RECORD_BYTES)
+    }
+
+    fn block(&self, group: usize) -> Option<&Block> {
+        let anchor = self.anchors[group];
+        if anchor == NONE {
+            return None;
+        }
+        // SAFETY: fill published an initialized tail. empty transfers it
+        // before the record can be unmapped. The record excludes the tail.
+        Some(unsafe { &*self.address(usize::from(anchor)) })
+    }
+
+    pub(super) fn contains(&self, slot: usize) -> bool {
+        slot < MAX_TASKS
+            && self
+                .block(slot / Block::SLOTS)
+                .is_some_and(|b| b.contains(slot % Block::SLOTS))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.anchors.iter().all(|&a| a == NONE)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.anchors
+            .iter()
+            .enumerate()
+            .filter_map(|(g, _)| self.block(g).map(|b| (g, b)))
+            .flat_map(|(g, b)| b.iter().map(move |i| g * Block::SLOTS + i))
+    }
+
+    pub(super) fn first_empty(&self, first: usize) -> Option<usize> {
+        let end = self.limit();
+        (first / Block::SLOTS..end.div_ceil(Block::SLOTS)).find_map(|g| {
+            let base = g * Block::SLOTS;
+            let skip = first.saturating_sub(base);
+            let offset = match self.block(g) {
+                None => skip,
+                Some(b) if skip == 0 => b.first_empty()?,
+                Some(b) => b.iter_empty().find(|&i| i >= skip)?,
+            };
+            (base + offset < end).then_some(base + offset)
+        })
+    }
+
+    /// Copy just one group when the caller may remove records during a scan.
+    pub(super) fn group(&self, g: usize) -> impl Iterator<Item = usize> + use<> {
+        let mut bits = self.block(g).copied().unwrap_or_default();
+        core::iter::from_fn(move || {
+            let i = bits.iter().next()?;
+            bits.empty(i);
+            Some(g * Block::SLOTS + i)
+        })
+    }
+
+    pub(super) fn groups(&self) -> core::ops::Range<usize> {
+        0..self.limit().div_ceil(Block::SLOTS)
+    }
+
+    /// # Safety
+    /// The runtime owns this mapped slot and reserves its last cache line
+    /// for this index until empty. All records use the same page function.
+    pub(super) unsafe fn fill(&mut self, slot: usize) -> bool {
+        if slot >= self.limit() {
+            return false;
+        }
+        let group = slot / Block::SLOTS;
+        let mut block = self.block(group).copied().unwrap_or_default();
+        if !block.fill(slot % Block::SLOTS) {
+            return false;
+        }
+        if self.anchors[group] == NONE {
+            self.anchors[group] = slot as u16;
+        }
+        // SAFETY: The caller supplies the first live page or an existing
+        // anchor owns the tail. No borrow of the old block remains.
+        unsafe { self.address(usize::from(self.anchors[group])).write(block) };
+        true
+    }
+
+    pub(super) fn empty(&mut self, slot: usize) -> bool {
+        if !self.contains(slot) {
+            return false;
+        }
+        let group = slot / Block::SLOTS;
+        let mut block = *self.block(group).expect("occupied group");
+        block.empty(slot % Block::SLOTS);
+        if usize::from(self.anchors[group]) == slot {
+            let Some(next) = block.iter().next() else {
+                self.anchors[group] = NONE;
+                return true;
+            };
+            self.anchors[group] = (group * Block::SLOTS + next) as u16;
+        }
+        // SAFETY: The chosen anchor remains live, with its exclusive tail
+        // reserved by fill. Only the removed page may be unmapped next.
+        unsafe { self.address(usize::from(self.anchors[group])).write(block) };
+        true
+    }
+}

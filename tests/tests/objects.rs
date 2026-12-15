@@ -1,44 +1,65 @@
-use nova_abi::objects::{GRANT_FIRST, LEAVES, grant_base};
-use nova_abi::{
-    domains::MAX_DOMAINS,
-    objects::{
-        Filled, MAX_BUFFERS, MAX_MAILBOXES, MAX_TASKS, PAGES, TABLE_PAGES, buffer_page,
-        domain_page, mailbox_page, table_page, task_page,
-    },
+use nova_abi::objects::{
+    Filled, LEAVES, Layout, MAX_BUFFERS, MAX_DOMAINS, MAX_MAILBOXES, MAX_TASKS,
 };
 
 #[test]
-fn object_kinds_take_disjoint_pages_of_the_region() {
-    let mut owner = vec![None; PAGES];
-    type Page = fn(usize) -> Option<usize>;
-    let kinds: [(&str, usize, Page); 5] = [
-        ("domain", MAX_DOMAINS, domain_page),
-        ("task", MAX_TASKS, task_page),
-        ("table", TABLE_PAGES, table_page),
-        ("buffer", MAX_BUFFERS, buffer_page),
-        ("mailbox", MAX_MAILBOXES, mailbox_page),
-    ];
-    for (kind, count, page) in kinds {
-        for slot in 0..count {
-            let page = page(slot).unwrap_or_else(|| panic!("{kind} {slot} has no page"));
-            assert!(page < PAGES, "{kind} {slot} is outside the region");
-            assert_eq!(owner[page].replace(kind), None, "page {page} is shared");
+fn boot_layout_separates_records_and_grants_at_every_size() {
+    for units in 4..=12 {
+        let layout = Layout::for_frames(units * 8192);
+        let mut offset = 0;
+        type Resolve = fn(Layout, usize) -> Option<usize>;
+        let ranges: [(usize, Resolve); 5] = [
+            (layout.domains(), Layout::domain_page),
+            (layout.tasks(), Layout::task_page),
+            (layout.tasks(), Layout::table_page),
+            (layout.buffers(), Layout::buffer_page),
+            (layout.mailboxes(), Layout::mailbox_page),
+        ];
+        for (count, page) in ranges {
+            for slot in 0..count {
+                assert_eq!(page(layout, slot), Some(offset));
+                offset += 1;
+            }
+            assert_eq!(page(layout, count), None);
+            assert_eq!(page(layout, usize::MAX), None);
         }
-        assert_eq!(page(count), None, "{kind} {count} is past its range");
-        assert_eq!(page(usize::MAX), None);
-    }
-    for record in buffer_page(0).unwrap()..GRANT_FIRST {
-        for leaf in 0..LEAVES {
-            assert_eq!(owner[grant_base(record) + leaf].replace("grant"), None);
+        assert_eq!(offset, layout.grant_first());
+        for record in layout.buffer_page(0).unwrap()..layout.grant_first() {
+            assert_eq!(layout.grant_base(record), offset);
+            offset += layout.leaves();
         }
+        assert_eq!(offset, layout.pages());
+        assert_eq!(offset.div_ceil(512), layout.tables());
+        assert!(layout.tables() + 3 <= 512);
+        assert_eq!(layout.leaves() * 64, layout.tasks());
     }
-    assert!(
-        owner.iter().all(Option::is_some),
-        "a page belongs to nobody"
-    );
+}
+
+#[test]
+fn boot_geometry_covers_small_machines_and_bounds_the_window() {
+    let base = Layout::for_frames(32768);
+    assert_eq!(Layout::for_frames(1), base);
     assert_eq!(
-        (MAX_TASKS, TABLE_PAGES, MAX_BUFFERS, MAX_MAILBOXES, PAGES),
-        (1280, 1280, 512, 512, 25088)
+        (
+            base.tasks(),
+            base.domains(),
+            base.mailboxes(),
+            base.buffers(),
+            base.pages()
+        ),
+        (1280, 1024, 512, 512, 25088)
+    );
+    assert_eq!(Layout::for_frames(32769).tasks(), 1600);
+    let large = Layout::for_frames(u64::MAX);
+    assert_eq!(
+        (
+            large.tasks(),
+            large.domains(),
+            large.buffers(),
+            large.mailboxes(),
+            large.leaves()
+        ),
+        (MAX_TASKS, MAX_DOMAINS, MAX_BUFFERS, MAX_MAILBOXES, LEAVES)
     );
 }
 

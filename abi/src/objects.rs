@@ -1,86 +1,74 @@
-//! The layout of kernel object memory and the set of its filled slots.
-//!
-//! The kernel maps one 4 KiB page per kernel object slot (ADR 0099). The
-//! region is split into fixed ranges by object kind: created domain records
-//! (ADR 0099), task records (ADR 0103), task capability tables (ADR 0100),
-//! shared-buffer records (ADR 0101) and mailbox records (ADR 0104).
-
-use crate::domains::MAX_DOMAINS;
-
-/// Task slots of a program, including headroom for fixed slots (ADR 0140). The fixed
-/// slots keep their records in the runtime; every other slot's record has
-/// its own page.
-pub const MAX_TASKS: usize = 1280;
-/// Pages reserved for task capability tables, one per task slot.
-pub const TABLE_PAGES: usize = MAX_TASKS;
-/// The most shared buffers the kernel keeps at once, one record page each.
-pub const MAX_BUFFERS: usize = 512;
-/// The most mailboxes the kernel keeps at once, one record page each.
-pub const MAX_MAILBOXES: usize = 512;
-/// Each buffer and mailbox owns a sparse range of grant leaves.
+//! Runtime geometry of the shared kernel object region (ADR 0153).
+//! Each unit preserves the M145 proportions. A 32 MiB unit contributes
+//! 320 task/capability pairs, 256 domains and 128 records of each IPC kind.
+const MIN_UNITS: usize = 4;
+const MAX_UNITS: usize = 12;
+pub const MAX_TASKS: usize = MAX_UNITS * 320;
+pub const MAX_DOMAINS: usize = MAX_UNITS * 256;
+pub const MAX_BUFFERS: usize = MAX_UNITS * 128;
+pub const MAX_MAILBOXES: usize = MAX_BUFFERS;
 pub const LEAVES: usize = MAX_TASKS / 64;
-pub const GRANT_FIRST: usize = MAILBOX_FIRST + MAX_MAILBOXES;
-pub const PAGES: usize = GRANT_FIRST + (MAX_BUFFERS + MAX_MAILBOXES) * LEAVES;
-const _: () = assert!(MAX_TASKS.is_multiple_of(64));
 
-pub fn grant_base(record: usize) -> usize {
-    assert!((BUFFER_FIRST..GRANT_FIRST).contains(&record));
-    GRANT_FIRST + (record - BUFFER_FIRST) * LEAVES
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout(usize);
 
-const TASK_FIRST: usize = MAX_DOMAINS;
-const TABLE_FIRST: usize = TASK_FIRST + MAX_TASKS;
-const BUFFER_FIRST: usize = TABLE_FIRST + TABLE_PAGES;
-const MAILBOX_FIRST: usize = BUFFER_FIRST + MAX_BUFFERS;
+impl Layout {
+    pub fn for_frames(frames: u64) -> Self {
+        Self(
+            frames
+                .div_ceil(8192)
+                .clamp(MIN_UNITS as u64, MAX_UNITS as u64) as usize,
+        )
+    }
 
-const _: () = assert!(
-    PAGES.is_multiple_of(512) && MAX_BUFFERS.is_multiple_of(64) && MAX_MAILBOXES.is_multiple_of(64)
-);
-
-/// The object page of domain slot `index`.
-pub const fn domain_page(index: usize) -> Option<usize> {
-    if index < MAX_DOMAINS {
-        Some(index)
-    } else {
-        None
+    pub const fn tasks(self) -> usize {
+        self.0 * 320
+    }
+    pub const fn domains(self) -> usize {
+        self.0 * 256
+    }
+    pub const fn buffers(self) -> usize {
+        self.0 * 128
+    }
+    pub const fn mailboxes(self) -> usize {
+        self.buffers()
+    }
+    pub const fn leaves(self) -> usize {
+        self.tasks() / 64
+    }
+    pub const fn grant_first(self) -> usize {
+        self.domains() + 2 * self.tasks() + self.buffers() + self.mailboxes()
+    }
+    pub const fn pages(self) -> usize {
+        self.grant_first() + (self.buffers() + self.mailboxes()) * self.leaves()
+    }
+    pub const fn tables(self) -> usize {
+        self.pages().div_ceil(512)
+    }
+    pub fn domain_page(self, i: usize) -> Option<usize> {
+        (i < self.domains()).then_some(i)
+    }
+    pub fn task_page(self, i: usize) -> Option<usize> {
+        (i < self.tasks()).then(|| self.domains() + i)
+    }
+    pub fn table_page(self, i: usize) -> Option<usize> {
+        (i < self.tasks()).then(|| self.domains() + self.tasks() + i)
+    }
+    pub fn buffer_page(self, i: usize) -> Option<usize> {
+        (i < self.buffers()).then(|| self.domains() + 2 * self.tasks() + i)
+    }
+    pub fn mailbox_page(self, i: usize) -> Option<usize> {
+        (i < self.mailboxes()).then(|| self.grant_first() - self.mailboxes() + i)
+    }
+    pub fn grant_base(self, record: usize) -> usize {
+        let first = self.domains() + 2 * self.tasks();
+        assert!((first..self.grant_first()).contains(&record));
+        self.grant_first() + (record - first) * self.leaves()
     }
 }
-
-/// The object page of task slot `slot`'s record.
-pub const fn task_page(slot: usize) -> Option<usize> {
-    if slot < MAX_TASKS {
-        Some(TASK_FIRST + slot)
-    } else {
-        None
-    }
-}
-
-/// The object page of task slot `slot`'s capability table.
-pub const fn table_page(slot: usize) -> Option<usize> {
-    if slot < TABLE_PAGES {
-        Some(TABLE_FIRST + slot)
-    } else {
-        None
-    }
-}
-
-/// The object page of shared-buffer entry `entry`'s record.
-pub const fn buffer_page(entry: usize) -> Option<usize> {
-    if entry < MAX_BUFFERS {
-        Some(BUFFER_FIRST + entry)
-    } else {
-        None
-    }
-}
-
-/// The object page of mailbox entry `entry`'s record.
-pub const fn mailbox_page(entry: usize) -> Option<usize> {
-    if entry < MAX_MAILBOXES {
-        Some(MAILBOX_FIRST + entry)
-    } else {
-        None
-    }
-}
+// The first three slots of the frame-window leaf are in use elsewhere.
+const _: () = assert!(Layout(MAX_UNITS).tables() + 3 <= 512);
+const _: () = assert!(MAX_TASKS < u16::MAX as usize);
 
 /// The filled slots of `WORDS * 64` object slots, one bit each.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

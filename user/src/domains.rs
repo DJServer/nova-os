@@ -1240,7 +1240,8 @@ fn objects() -> Result<(), &'static str> {
         tasks.limit, domains.limit
     );
     if (tasks.guarantee, domains.guarantee) != (tasks.limit, domains.limit)
-        || domains.limit != nova_abi::domains::MAX_DOMAINS as u64 - 2
+        || domains.limit + 2 > nova_abi::domains::MAX_DOMAINS as u64
+        || (domains.limit + 2) * 5 != (tasks.limit + 3) * 4
         || charged(Resource::Tasks, ROOT, "count the tasks")? != 1
         || charged(Resource::Domains, ROOT, "count the domains")? != 0
     {

@@ -42,7 +42,15 @@ pub(crate) const SHARED_PROBE_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + 2 * FRAME_SI
 /// Kernel object memory: one page per object slot (ADR 0099). The region has
 /// its own top-level entry, which every task root copies with the rest of
 /// the kernel half, so a page mapped later is visible in every address space.
-pub const OBJECT_PAGES: usize = nova_abi::objects::PAGES;
+// Set once by the BSP before any object is reachable. Every CPU
+// reconstructs the same immutable layout from the published frame count.
+static OBJECT_FRAMES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "serial-console")]
+pub fn object_layout() -> nova_abi::objects::Layout {
+    let frames = OBJECT_FRAMES.load(Ordering::Acquire);
+    assert_ne!(frames, 0);
+    nova_abi::objects::Layout::for_frames(frames)
+}
 const OBJECT_REGION_ADDRESS: u64 = 0xffff_fd00_0000_0000;
 /// Storage that extends the allocator's recycled-frame stack, one address
 /// word per usable frame (ADR 0102). It has its own top-level entry, so
@@ -53,7 +61,7 @@ const RECYCLED_STORAGE_ADDRESS: u64 = 0xffff_fc00_0000_0000;
 /// leaves every guard page absent. Task roots share the region through the
 /// copied kernel half.
 pub const AP_STACK_ADDRESS: u64 = 0xffff_fc80_0000_0000;
-const OBJECT_TABLES: usize = OBJECT_PAGES / 512;
+
 /// The region's leaf tables, mapped after the window's own entries so that
 /// the BSP writes object entries directly.
 const OBJECT_TABLES_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + 3 * FRAME_SIZE;
@@ -1553,7 +1561,10 @@ impl KernelPageTables {
             window_table.physical,
             WRITE | NO_EXECUTE,
         )?;
-        for table in 0..OBJECT_TABLES as u64 {
+        let usable = builder.allocator.summary().usable_bytes / FRAME_SIZE;
+        let layout = nova_abi::objects::Layout::for_frames(usable);
+        assert_eq!(OBJECT_FRAMES.swap(usable, Ordering::Release), 0);
+        for table in 0..layout.tables() as u64 {
             let leaf = builder.leaf_table(root, OBJECT_REGION_ADDRESS + table * LEAF_SPAN, 0)?;
             builder.map(
                 root,
@@ -1562,7 +1573,7 @@ impl KernelPageTables {
                 WRITE | NO_EXECUTE,
             )?;
         }
-        let usable = builder.allocator.summary().usable_bytes / FRAME_SIZE;
+
         let recycled_pages = nova_abi::recycled_storage_pages(usable);
         for page in 0..recycled_pages {
             let frame = builder.new_zeroed_frame()?;

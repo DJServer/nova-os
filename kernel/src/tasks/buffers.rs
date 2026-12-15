@@ -15,7 +15,6 @@ use nova_abi::{
     PhysicalFrame,
     buffers::{self, MAX_PAGES},
     domains::Resource,
-    objects::{self, Filled, MAX_BUFFERS},
     user::{TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_NOT_FOUND},
 };
 use nova_hal::{Serial, x86};
@@ -30,7 +29,7 @@ use crate::paging;
 /// [`Buffers::put`] to [`Buffers::take`], and a filled entry's object page is
 /// mapped and holds its record.
 pub(super) struct Buffers {
-    filled: Filled<{ MAX_BUFFERS / 64 }>,
+    filled: super::objects::Index,
 }
 
 /// A buffer's page of kernel object memory: the frame that backs it, owned
@@ -40,10 +39,12 @@ struct Page {
     buffer: Buffer,
 }
 
-const _: () = assert!(size_of::<Page>() <= 4096);
+const _: () = assert!(size_of::<Page>() <= super::objects::RECORD_BYTES);
 
 fn object_page(entry: usize) -> usize {
-    objects::buffer_page(entry).expect("a buffer entry has an object page")
+    crate::paging::object_layout()
+        .buffer_page(entry)
+        .expect("a buffer entry has an object page")
 }
 
 fn page(entry: usize) -> *mut Page {
@@ -70,7 +71,6 @@ impl Grantee for Grant {
         self.slot
     }
 }
-pub(super) const GRANTS: usize = objects::MAX_TASKS;
 
 #[derive(Clone, Copy)]
 struct Grant {
@@ -98,7 +98,7 @@ impl Buffer {
 impl Buffers {
     pub(super) const fn new() -> Self {
         Self {
-            filled: Filled::new(),
+            filled: super::objects::Index::new(object_page, nova_abi::objects::Layout::buffers),
         }
     }
 
@@ -140,7 +140,7 @@ impl Buffers {
     /// Allocate and map the object page of a free entry. Return the entry
     /// and how many recycled frames the page reused.
     fn reserve(&self, programs: &mut Programs) -> Result<(usize, usize), u64> {
-        let entry = self.filled.first_empty().ok_or(TASK_BUSY)?;
+        let entry = self.filled.first_empty(0).ok_or(TASK_BUSY)?;
         let (frame, reused) = super::objects::map(programs, object_page(entry))?;
         // SAFETY: The page was just mapped for this empty entry, and keeps its
         // frame until `release` takes it back.
@@ -154,7 +154,10 @@ impl Buffers {
             paging::object_mapped(object_page(entry)),
             "a buffer needs its page"
         );
-        assert!(self.filled.fill(entry), "buffer entry already filled");
+        // SAFETY: The runtime just mapped this record. Page excludes the
+        // index tail and removal precedes unmap under the same lock.
+        let inserted = unsafe { self.filled.fill(entry) };
+        assert!(inserted, "buffer entry already filled");
         // SAFETY: The page was mapped for this empty entry; Buffer has no drop.
         unsafe { ptr::addr_of_mut!((*page(entry)).buffer).write(buffer) };
     }
@@ -278,7 +281,7 @@ fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Repor
     runtime
         .domains
         .admit(Resource::Frames, domain, pages as u64 + 1)?;
-    if runtime.buffers.filled.first_empty().is_none() {
+    if runtime.buffers.filled.first_empty(0).is_none() {
         return Err(TASK_BUSY);
     }
     let programs = &mut runtime.programs;
@@ -585,31 +588,33 @@ pub(super) fn query(slot: usize, index: u64) -> Result<(u64, u64), u64> {
 /// Drop the buffers and grants of a task that just retired. Its own page
 /// tables are already scrubbed, so only other tasks' mappings are removed.
 pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
-    for entry in { runtime.buffers.filled }.iter() {
-        let Some(buffer) = runtime.buffers.get_mut(entry) else {
-            continue;
-        };
-        if buffer.owner == slot {
-            let address = buffer.address;
-            let (frames, revoked) = free(runtime, entry, false);
-            Report::Destroy {
-                address,
-                frames,
-                revoked,
+    for group in runtime.buffers.filled.groups() {
+        for entry in runtime.buffers.filled.group(group) {
+            let Some(buffer) = runtime.buffers.get_mut(entry) else {
+                continue;
+            };
+            if buffer.owner == slot {
+                let address = buffer.address;
+                let (frames, revoked) = free(runtime, entry, false);
+                Report::Destroy {
+                    address,
+                    frames,
+                    revoked,
+                }
+                .write(serial);
+            } else if let Some(grant) =
+                buffer
+                    .grants
+                    .remove(slot, &mut runtime.programs, &mut runtime.domains)
+            {
+                runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
+                writeln!(
+                    serial,
+                    "Buffer release: id={} address=0x{:x}",
+                    grant.id, grant.address
+                )
+                .unwrap();
             }
-            .write(serial);
-        } else if let Some(grant) =
-            buffer
-                .grants
-                .remove(slot, &mut runtime.programs, &mut runtime.domains)
-        {
-            runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
-            writeln!(
-                serial,
-                "Buffer release: id={} address=0x{:x}",
-                grant.id, grant.address
-            )
-            .unwrap();
         }
     }
 }

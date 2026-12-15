@@ -251,15 +251,18 @@ pub fn test_task_scale(disk: &Path) -> Result<()> {
         guest.deadline = std::time::Instant::now() + Duration::from_secs(600);
         guest.prompt(1)?;
         let trace = guest.command(b"run tenants\r", 1)?;
-        if trace.matches("Domain spawn: task=").count() != 1024 + TENANTS
+        if trace.matches("Domain spawn: task=").count() != 1280 + TENANTS
+            || !trace.contains(
+                "Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.",
+            )
             || !trace.contains("Scale: 64 peak replies in ")
             || trace.contains("FAILED")
             || !trace.contains("Tenants completed.")
-            || trace.matches("Task cancel: id=").count() != 1024
-            || !trace.contains("Scale: 1025 tasks including supervisor, 3136 grants.")
-            || !trace.contains("revoked=1024")
+            || trace.matches("Task cancel: id=").count() != 1280
+            || !trace.contains("Scale: 1281 tasks including supervisor, 3904 grants.")
+            || !trace.contains("revoked=1280")
             || !trace.contains("revoked=64 frames=")
-            || !trace.contains("Scale: 1024 cancelled,")
+            || !trace.contains("Scale: 1280 cancelled,")
         {
             return Err(format!("task scale failed, see {}", guest.log.display()).into());
         }

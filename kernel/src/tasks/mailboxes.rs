@@ -21,7 +21,6 @@ use core::{fmt::Write, ptr};
 use nova_abi::{
     PhysicalFrame,
     domains::{Resource, rights},
-    objects::{self, Filled, MAX_MAILBOXES},
     user::{
         MAILBOX_RECEIVE, MAILBOX_SEND, TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_EMPTY,
         TASK_MAILBOX_CREATE, TASK_MAILBOX_DESTROY, TASK_MAILBOX_GRANT, TASK_MAILBOX_RECEIVE,
@@ -42,15 +41,16 @@ impl Grantee for Grant {
         self.slot
     }
 }
-pub(super) const GRANTS: usize = objects::MAX_TASKS;
 
 /// The mailboxes of the running program. An entry is filled while its
 /// object page is mapped and holds its record.
 pub(super) struct Mailboxes {
-    filled: Filled<{ MAX_MAILBOXES / 64 }>,
+    filled: super::objects::Index,
     /// The handle of the next mailbox. Handles are never reused, so a
     /// handle of a destroyed mailbox stays unknown.
     next_handle: u64,
+    /// Offset of the latest contiguous allocation run. A hint only.
+    offset: u64,
 }
 
 /// A mailbox's page of kernel object memory: the frame that backs it, owned
@@ -60,7 +60,7 @@ struct Page {
     mailbox: Mailbox,
 }
 
-const _: () = assert!(size_of::<Page>() <= 4096);
+const _: () = assert!(size_of::<Page>() <= super::objects::RECORD_BYTES);
 
 struct Mailbox {
     handle: u64,
@@ -95,7 +95,9 @@ impl Mailbox {
 }
 
 fn object_page(entry: usize) -> usize {
-    objects::mailbox_page(entry).expect("a mailbox entry has an object page")
+    crate::paging::object_layout()
+        .mailbox_page(entry)
+        .expect("a mailbox entry has an object page")
 }
 
 fn page(entry: usize) -> *mut Page {
@@ -105,8 +107,9 @@ fn page(entry: usize) -> *mut Page {
 impl Mailboxes {
     pub(super) const fn new() -> Self {
         Self {
-            filled: Filled::new(),
+            filled: super::objects::Index::new(object_page, nova_abi::objects::Layout::mailboxes),
             next_handle: 1,
+            offset: 1,
         }
     }
 
@@ -130,6 +133,17 @@ impl Mailboxes {
     }
 
     fn find(&self, handle: u64) -> Result<usize, u64> {
+        // Check the stored handle even on a hit. Reuse can break the
+        // arithmetic relation, in which case older records remain valid.
+        if let Some(entry) = handle
+            .checked_sub(self.offset)
+            .and_then(|n| usize::try_from(n).ok())
+            && self
+                .get(entry)
+                .is_some_and(|mailbox| mailbox.handle == handle)
+        {
+            return Ok(entry);
+        }
         self.filled
             .iter()
             .find(|&entry| {
@@ -148,7 +162,11 @@ impl Mailboxes {
         mailbox: Mailbox,
     ) -> Result<usize, u64> {
         let (frame, reused) = super::objects::map(programs, object_page(entry))?;
-        assert!(self.filled.fill(entry), "mailbox entry already filled");
+        // SAFETY: The runtime just mapped this record. Page excludes the
+        // index tail and removal precedes unmap under the same lock.
+        let inserted = unsafe { self.filled.fill(entry) };
+        assert!(inserted, "mailbox entry already filled");
+        self.offset = mailbox.handle - entry as u64;
         // SAFETY: The page was just mapped for this empty entry and keeps its
         // frame until `take` returns it; Page has no drop glue.
         unsafe { page(entry).write(Page { frame, mailbox }) };
@@ -394,7 +412,7 @@ fn create(runtime: &mut Runtime, caller: usize, slot: u64) -> Result<(u64, Repor
     let domain = runtime.domains.checked(caller, slot, rights::CREATE)?;
     runtime.domains.admit(Resource::Mailboxes, domain, 1)?;
     runtime.domains.admit(Resource::Frames, domain, 1)?;
-    let entry = runtime.mailboxes.filled.first_empty().ok_or(TASK_BUSY)?;
+    let entry = runtime.mailboxes.filled.first_empty(0).ok_or(TASK_BUSY)?;
     let handle = runtime.mailboxes.next_handle;
     let mailbox = Mailbox {
         handle,
@@ -626,20 +644,22 @@ fn free(runtime: &mut Runtime, entry: usize) -> Report {
 /// Drop the mailboxes and grants of a task that just retired, under the
 /// bootstrap root.
 pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
-    for entry in { runtime.mailboxes.filled }.iter() {
-        let Some(mailbox) = runtime.mailboxes.get_mut(entry) else {
-            continue;
-        };
-        let handle = mailbox.handle;
-        if mailbox.creator == slot {
-            free(runtime, entry).write(serial);
-        } else if let Some(grant) =
-            mailbox
-                .grants
-                .remove(slot, &mut runtime.programs, &mut runtime.domains)
-        {
-            runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
-            writeln!(serial, "Mailbox release: handle={handle} id={}", grant.id).unwrap();
+    for group in runtime.mailboxes.filled.groups() {
+        for entry in runtime.mailboxes.filled.group(group) {
+            let Some(mailbox) = runtime.mailboxes.get_mut(entry) else {
+                continue;
+            };
+            let handle = mailbox.handle;
+            if mailbox.creator == slot {
+                free(runtime, entry).write(serial);
+            } else if let Some(grant) =
+                mailbox
+                    .grants
+                    .remove(slot, &mut runtime.programs, &mut runtime.domains)
+            {
+                runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
+                writeln!(serial, "Mailbox release: handle={handle} id={}", grant.id).unwrap();
+            }
         }
     }
 }
@@ -648,13 +668,15 @@ pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
 /// tasks were cancelled, under the bootstrap root. Return how many went.
 pub(super) fn destroy_removed(runtime: &mut Runtime, serial: &mut Serial) -> usize {
     let mut removed = 0;
-    for entry in { runtime.mailboxes.filled }.iter() {
-        let Some(mailbox) = runtime.mailboxes.get(entry) else {
-            continue;
-        };
-        if runtime.domains.removed(mailbox.domain) {
-            free(runtime, entry).write(serial);
-            removed += 1;
+    for group in runtime.mailboxes.filled.groups() {
+        for entry in runtime.mailboxes.filled.group(group) {
+            let Some(mailbox) = runtime.mailboxes.get(entry) else {
+                continue;
+            };
+            if runtime.domains.removed(mailbox.domain) {
+                free(runtime, entry).write(serial);
+                removed += 1;
+            }
         }
     }
     removed

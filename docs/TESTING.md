@@ -257,3 +257,16 @@ is unchanged. QEMU 11.1.4 TCG warned about the default AMD model's SMT
 description and explicitly rejected topoext. The separate test-periods
 profile retains its existing CPU model and thresholds. Record both tests,
 as the aggregate SMT scenario permits more slack than the period probe.
+
+## M153 — Object table growth
+
+Run `cargo xtask test-domains` for the small layout and
+`cargo xtask test-task-scale` for 256 MiB on 1, 4 and 16 CPUs.
+The latter supersedes M145's counts. Fill 2,046 created domains using
+capability release and 1,024 mailboxes, test exhaustion, move the first
+mailbox anchor, reject its stale handle, verify the last and replacement
+handles, then release the tree. Exercise all 64 buffer window pages and
+reuse the first. Run 20 workers per tenant, check 3,904 grants before
+drain, 2,560 after drain and exact baseline recovery after 1,280
+cancellations. The 1,024 buffer quota is not a claim of that many
+simultaneous mappings in a single task.

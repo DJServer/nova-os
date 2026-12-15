@@ -55,10 +55,7 @@ use crate::{ap::loans, cpusets, paging::TaskAddressSpace};
 #[cfg(feature = "serial-console")]
 use core::ptr;
 #[cfg(feature = "serial-console")]
-use nova_abi::{
-    PhysicalFrame,
-    objects::{self, Filled, MAX_TASKS},
-};
+use nova_abi::{PhysicalFrame, objects::MAX_TASKS};
 
 /// One task slot's record.
 pub(super) struct Task {
@@ -185,13 +182,15 @@ struct Page {
 }
 
 #[cfg(feature = "serial-console")]
-const _: () = assert!(size_of::<Page>() <= 4096);
+const _: () = assert!(size_of::<Page>() <= super::objects::RECORD_BYTES);
 #[cfg(feature = "serial-console")]
 const _: () = assert!(TASK_COUNT < MAX_TASKS && MAX_TASKS.is_multiple_of(64));
 
 #[cfg(feature = "serial-console")]
 fn object_page(slot: usize) -> usize {
-    objects::task_page(slot).expect("a task slot has an object page")
+    crate::paging::object_layout()
+        .task_page(slot)
+        .expect("a task slot has an object page")
 }
 
 #[cfg(feature = "serial-console")]
@@ -257,7 +256,7 @@ pub(super) struct Tasks {
     loans: [Option<u16>; MAX_CPUS],
     /// The paged slots that hold a record.
     #[cfg(feature = "serial-console")]
-    paged: Filled<{ MAX_TASKS / 64 }>,
+    paged: super::objects::Index,
 }
 
 impl Tasks {
@@ -266,7 +265,7 @@ impl Tasks {
             fixed: [const { Task::new() }; TASK_COUNT],
             loans: [None; MAX_CPUS],
             #[cfg(feature = "serial-console")]
-            paged: Filled::new(),
+            paged: super::objects::Index::new(object_page, nova_abi::objects::Layout::tasks),
         }
     }
 
@@ -322,7 +321,7 @@ impl Tasks {
     ) {
         if revoke {
             row.revoke_data();
-            for other in 0..MAX_TASKS {
+            for other in 0..crate::paging::object_layout().tasks() {
                 if let Some(task) = self.get_mut(other) {
                     task.vfs.revoke_data();
                 }
@@ -808,21 +807,25 @@ impl Tasks {
     /// whose domain is still over its limit stays throttled.
     pub(super) fn unthrottle_all(&mut self) {
         // Each slot is visited once, so a task throttled again stays.
-        // Placement can change queues but cannot create or retire slots.
-        let slots = 0..TASK_COUNT;
-        #[cfg(feature = "serial-console")]
-        let paged = self.paged;
-        #[cfg(feature = "serial-console")]
-        let slots = slots.chain(paged.iter());
-        for slot in slots {
-            if !self.get(slot).is_some_and(|task| task.throttled) {
-                continue;
-            }
-            let task = self.task_mut(slot);
-            task.throttled = false;
-            let context = task.saved.take().expect("a throttled task has a context");
-            self.place(slot, context, None);
+        for slot in 0..TASK_COUNT {
+            self.unthrottle(slot);
         }
+        #[cfg(feature = "serial-console")]
+        for group in self.paged.groups() {
+            for slot in self.paged.group(group) {
+                self.unthrottle(slot);
+            }
+        }
+    }
+
+    fn unthrottle(&mut self, slot: usize) {
+        if !self.get(slot).is_some_and(|task| task.throttled) {
+            return;
+        }
+        let task = self.task_mut(slot);
+        task.throttled = false;
+        let context = task.saved.take().expect("a throttled task has a context");
+        self.place(slot, context, None);
     }
 
     /// Move every queued task that is entitled again, at the start of a
@@ -1146,7 +1149,7 @@ impl Tasks {
     /// The lowest paged slot without a record.
     #[cfg(feature = "serial-console")]
     pub(super) fn free_paged(&self) -> Option<usize> {
-        self.paged.iter_empty().find(|&slot| slot >= TASK_COUNT)
+        self.paged.first_empty(TASK_COUNT)
     }
 
     /// Allocate and map the object page of paged slot `slot` and give it an
@@ -1169,7 +1172,10 @@ impl Tasks {
                 task: Task::new(),
             });
         }
-        assert!(self.paged.fill(slot));
+        // SAFETY: The runtime just mapped this record. Page excludes the
+        // index tail and removal precedes unmap under the same lock.
+        let inserted = unsafe { self.paged.fill(slot) };
+        assert!(inserted);
         Ok(reused)
     }
 

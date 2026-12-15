@@ -175,3 +175,12 @@ TASK_VFS_REMOVE with RDX zero retains ordinary single-record semantics. A nonzer
 | Display and input | Published display, event and surface formats | Desktop layout, widgets, editors, app lifecycle and rendering helpers |
 
 The abi workspace package also contains host-testable implementation code. Its Rust types have no implicit cross-image layout guarantee. Changes to in-memory domain records and manager tables introduce no new syscall numbers. Operation 92 exists solely in the two measurement images. Flat manager configurations retain their original grammar. See [ADR 0138](../adr/0138-manager-scale.md) for the optional placement setting.
+
+## Object capacity discovery
+
+The record counts in earlier milestones describe the original small
+configuration. Since [ADR 0153](../adr/0153-object-tables.md), query root
+resource limits for the current session. The domain entry budget excludes
+root and system. The task budget includes the supervisor and excludes
+unavailable fixed slots. Frame quotas and the per-address-space shared
+window still apply independently of record limits.

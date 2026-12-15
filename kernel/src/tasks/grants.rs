@@ -2,11 +2,7 @@
 use super::{Programs, domains::State, objects};
 use crate::paging;
 use core::ptr;
-use nova_abi::{
-    PhysicalFrame,
-    domains::Resource,
-    objects::{LEAVES, grant_base},
-};
+use nova_abi::{PhysicalFrame, domains::Resource, objects::LEAVES};
 
 pub(super) trait Grantee: Copy {
     fn slot(&self) -> usize;
@@ -30,7 +26,7 @@ impl<T: Grantee> Grants<T> {
         }
         Self {
             inline: [None; 16],
-            base: grant_base(record),
+            base: paging::object_layout().grant_base(record),
             owner,
             frames: [const { None }; LEAVES],
         }
@@ -80,6 +76,7 @@ impl<T: Grantee> Grants<T> {
             return Ok(());
         }
         let i = slot / 64;
+        assert!(i < paging::object_layout().leaves());
         let leaf = self.address(i);
         if self.frames[i].is_none() {
             state.admit(Resource::Frames, self.owner, 1)?;
@@ -110,6 +107,7 @@ impl<T: Grantee> Grants<T> {
             return cell.take();
         }
         let i = slot / 64;
+        assert!(i < paging::object_layout().leaves());
         self.frames[i].as_ref()?;
         // SAFETY: The frame is retained and self grants exclusive access.
         let leaf = unsafe { &mut *self.address(i) };

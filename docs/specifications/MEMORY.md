@@ -23,3 +23,10 @@ In the console image, final retirement returns the allocator, scratch window and
 ## Budget arithmetic
 
 [ADR 0132](../adr/0132-resource-accounting.md) applies the same replacement rule to frame, object, CPU and I/O guarantees. Subtract the previous child share from the parent allocation and check the new sum before changing either record. A hypothetical frame request must fit the remaining machine capacity and every applicable ancestor limit. A refused request preserves existing charges and reservations.
+
+## Object memory
+
+[ADR 0153](../adr/0153-object-tables.md) derives the virtual ranges and
+the number of leaf tables from usable memory at boot. Occupancy bitmaps
+for 512-slot groups live in the tails of charged pages and move before
+their anchor is freed. A table with no paged records has no bitmap frames.

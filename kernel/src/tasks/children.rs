@@ -116,7 +116,9 @@ pub(super) fn capacity(program: Program) -> usize {
         // Each window's client may run one program of its own.
         // The server, its clients and the program each window's client runs.
         Program::Desktop => 1 + DESKTOP_CHILDREN + OUTPUTS * NESTED_CHILDREN,
-        _ if program.supervises_domains() => PAGED_CHILDREN,
+        _ if program.supervises_domains() => {
+            crate::paging::object_layout().tasks() - super::TASK_COUNT
+        }
         _ if program.manages_children() => CHILD_CAPACITY,
         _ => 0,
     }
@@ -126,7 +128,7 @@ pub(super) fn capacity(program: Program) -> usize {
 /// supervisor's children use paged slots.
 pub(super) fn is_child_slot(program: Program, slot: usize) -> bool {
     if uses_paged_children(program) {
-        (super::TASK_COUNT..MAX_TASKS).contains(&slot)
+        (super::TASK_COUNT..crate::paging::object_layout().tasks()).contains(&slot)
     } else {
         (FIRST_CHILD_SLOT..FIRST_CHILD_SLOT + capacity(program)).contains(&slot)
     }
@@ -2090,7 +2092,9 @@ pub(super) fn cancel_all(serial: &mut Serial) {
         let _ = stream.data.close();
     }
     let program = with_runtime(|runtime| runtime.program);
-    for slot in (FIRST_CHILD_SLOT..MAX_TASKS).filter(|&slot| is_child_slot(program, slot)) {
+    for slot in (FIRST_CHILD_SLOT..crate::paging::object_layout().tasks())
+        .filter(|&slot| is_child_slot(program, slot))
+    {
         let Some((state, grant)) = with_runtime_mut(|runtime| {
             assert!(runtime.children.waiter.is_none());
             let record = runtime.tasks.get_mut(slot)?;

@@ -25,7 +25,7 @@ use nova_abi::{
         Capabilities, Capability, CapabilityError, Domains, Error, Id, MAX_DOMAINS, Namespace,
         NamespaceError, QuotaError, RESOURCES, ROOT, Record, Resource, SYSTEM, Store, rights,
     },
-    objects::{self, Filled, MAX_BUFFERS, MAX_MAILBOXES, MAX_TASKS},
+    objects::{Filled, MAX_TASKS},
     smp::CpuMask,
     user::{
         TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_DOMAIN_CONFIGURE, TASK_DOMAIN_CPU,
@@ -56,10 +56,12 @@ struct Page {
     record: Record,
 }
 
-const _: () = assert!(size_of::<Page>() <= 4096);
+const _: () = assert!(size_of::<Page>() <= super::objects::RECORD_BYTES);
 
 fn record_page(index: usize) -> usize {
-    objects::domain_page(index).expect("a domain slot has an object page")
+    crate::paging::object_layout()
+        .domain_page(index)
+        .expect("a domain slot has an object page")
 }
 
 fn page(index: usize) -> *mut Page {
@@ -74,10 +76,13 @@ fn page(index: usize) -> *mut Page {
 struct Records {
     permanent: [Option<Record>; 2],
     /// The created slots that hold a record.
-    filled: Filled<{ MAX_DOMAINS / 64 }>,
+    filled: super::objects::Index,
 }
 
 impl Store for Records {
+    fn capacity(&self) -> usize {
+        paging::object_layout().domains()
+    }
     fn get(&self, index: usize) -> Option<&Record> {
         if index <= SYSTEM {
             return self.permanent[index].as_ref();
@@ -108,7 +113,10 @@ impl Store for Records {
             paging::object_mapped(record_page(index)),
             "a record needs its page"
         );
-        assert!(self.filled.fill(index), "slot already filled");
+        // SAFETY: The runtime just mapped this record. Page excludes the
+        // index tail and removal precedes unmap under the same lock.
+        let inserted = unsafe { self.filled.fill(index) };
+        assert!(inserted, "slot already filled");
         // SAFETY: The page was mapped for this empty slot; Record has no drop.
         unsafe { ptr::addr_of_mut!((*page(index)).record).write(record) };
     }
@@ -146,10 +154,11 @@ fn unmap_record_page(programs: &mut Programs, index: usize) {
 /// The object page of task slot `slot`'s capability table, after the
 /// domain records.
 fn table_index(slot: usize) -> usize {
-    objects::table_page(slot).expect("a task slot has a table page")
+    crate::paging::object_layout()
+        .table_page(slot)
+        .expect("a task slot has a table page")
 }
 
-const _: () = assert!(objects::table_page(TASK_COUNT - 1).is_some());
 const _: () = assert!(size_of::<Capabilities>() <= 4096);
 
 fn table(slot: usize) -> *mut Capabilities {
@@ -296,16 +305,17 @@ impl State {
         }
         let first_tasks = frames.iter().flatten().count() as u64;
         let tasks_capacity = first_tasks + children::capacity(program) as u64;
+        let layout = paging::object_layout();
         let (buffers, mut grants) = if program.shares_buffers() {
-            let buffers = MAX_BUFFERS as u64;
-            (buffers, buffers * buffers::GRANTS as u64)
+            let buffers = layout.buffers() as u64;
+            (buffers, buffers * layout.tasks() as u64)
         } else {
             (0, 0)
         };
         // Only the domain supervisor's tasks create mailboxes (ADR 0104).
         let mailboxes = if program.supervises_domains() {
-            let mailboxes = MAX_MAILBOXES as u64;
-            grants += mailboxes * mailboxes::GRANTS as u64;
+            let mailboxes = layout.mailboxes() as u64;
+            grants += mailboxes * layout.tasks() as u64;
             mailboxes
         } else {
             0
@@ -317,7 +327,7 @@ impl State {
             (Resource::Tasks, (tasks_capacity, first_tasks)),
             // The root and the system domain are permanent and charged to
             // nobody.
-            (Resource::Domains, (MAX_DOMAINS as u64 - 2, 0)),
+            (Resource::Domains, (layout.domains() as u64 - 2, 0)),
             (Resource::Buffers, (buffers, 0)),
             (Resource::Grants, (grants, 0)),
             (Resource::Mailboxes, (mailboxes, 0)),
@@ -328,7 +338,7 @@ impl State {
         let tree = Domains::new(
             Records {
                 permanent: [None; 2],
-                filled: Filled::new(),
+                filled: super::objects::Index::new(record_page, nova_abi::objects::Layout::domains),
             },
             capacities,
             system,

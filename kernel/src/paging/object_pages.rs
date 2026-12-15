@@ -3,12 +3,12 @@ use super::*;
 
 /// The address of object page `index`.
 pub fn object_address(index: usize) -> u64 {
-    assert!(index < OBJECT_PAGES, "object slot out of range");
+    assert!(index < object_layout().pages(), "object slot out of range");
     OBJECT_REGION_ADDRESS + index as u64 * FRAME_SIZE
 }
 
 fn object_entry(index: usize) -> *mut u64 {
-    assert!(index < OBJECT_PAGES, "object slot out of range");
+    assert!(index < object_layout().pages(), "object slot out of range");
     let tables = ptr::with_exposed_provenance_mut::<u64>(OBJECT_TABLES_ADDRESS as usize);
     tables.wrapping_add(index)
 }
