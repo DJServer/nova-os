@@ -36,8 +36,13 @@ use super::{
 };
 use crate::paging;
 
-/// The most tasks besides its creator that one mailbox may be granted to.
-pub(super) const GRANTS: usize = 16;
+use super::grants::{Grantee, Grants};
+impl Grantee for Grant {
+    fn slot(&self) -> usize {
+        self.slot
+    }
+}
+pub(super) const GRANTS: usize = objects::MAX_TASKS;
 
 /// The mailboxes of the running program. An entry is filled while its
 /// object page is mapped and holds its record.
@@ -57,7 +62,6 @@ struct Page {
 
 const _: () = assert!(size_of::<Page>() <= 4096);
 
-#[derive(Clone, Copy)]
 struct Mailbox {
     handle: u64,
     /// The creator's task slot, which holds every right.
@@ -67,7 +71,7 @@ struct Mailbox {
     pending: Option<u64>,
     /// The task slot that waits on the empty mailbox (ADR 0114).
     waiter: Option<usize>,
-    grants: [Option<Grant>; GRANTS],
+    grants: Grants<Grant>,
 }
 
 #[derive(Clone, Copy)]
@@ -86,18 +90,7 @@ impl Mailbox {
         if slot == self.creator {
             return MAILBOX_SEND | MAILBOX_RECEIVE;
         }
-        self.grants
-            .iter()
-            .flatten()
-            .find(|grant| grant.slot == slot)
-            .map_or(0, |grant| grant.rights)
-    }
-
-    fn take_grant(&mut self, slot: usize) -> Option<Grant> {
-        self.grants
-            .iter_mut()
-            .find(|grant| grant.is_some_and(|grant| grant.slot == slot))?
-            .take()
+        self.grants.get(slot).map_or(0, |grant| grant.rights)
     }
 }
 
@@ -226,9 +219,6 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
                         }
                     }
                 }
-                TASK_MAILBOX_GRANT => with_runtime_mut(|runtime| {
-                    reported(grant(runtime, index, first, second, third))
-                }),
                 _ => {
                     // Record pages are zeroed and scrubbed through the frame
                     // window, which only the bootstrap root maps.
@@ -236,6 +226,8 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
                     let result = with_runtime_mut(|runtime| {
                         reported(if operation == TASK_MAILBOX_CREATE {
                             create(runtime, index, first)
+                        } else if operation == TASK_MAILBOX_GRANT {
+                            grant(runtime, index, first, second, third)
                         } else {
                             destroy(runtime, index, first)
                         })
@@ -410,7 +402,9 @@ fn create(runtime: &mut Runtime, caller: usize, slot: u64) -> Result<(u64, Repor
         domain,
         pending: None,
         waiter: None,
-        grants: [None; GRANTS],
+        // SAFETY: This entry is reserved under the runtime lock. Its previous
+        // owner drained all leaves before releasing the record.
+        grants: unsafe { Grants::new(object_page(entry), domain) },
     };
     let reused = runtime
         .mailboxes
@@ -448,23 +442,24 @@ fn grant(
     if mailbox.creator != caller {
         return Err(TASK_DENIED);
     }
-    // A task holds one grant of a mailbox, and the list has room for more.
-    if mailbox.rights(slot) != 0 || mailbox.grants.iter().all(Option::is_some) {
+    // A task holds one grant of a mailbox.
+    if mailbox.rights(slot) != 0 {
         return Err(TASK_BUSY);
     }
     let domain = domains::domain_of(&runtime.tasks, slot);
     runtime.domains.admit(Resource::Grants, domain, 1)?;
     let mailbox = runtime.mailboxes.get_mut(entry).expect("a found mailbox");
-    *mailbox
-        .grants
-        .iter_mut()
-        .find(|grant| grant.is_none())
-        .expect("grant list has room") = Some(Grant {
-        slot,
-        id,
-        rights,
-        domain,
-    });
+    mailbox.grants.insert(
+        Grant {
+            slot,
+            id,
+            rights,
+            domain,
+        },
+        &mut runtime.programs,
+        &mut runtime.domains,
+        &mut runtime.expected_returned_frames,
+    )?;
     runtime.domains.charge(Resource::Grants, domain, 1);
     Ok((0, Report::Grant { handle, id, rights }))
 }
@@ -603,12 +598,15 @@ fn destroy(runtime: &mut Runtime, caller: usize, handle: u64) -> Result<(u64, Re
 /// grants, return its charges and its record page. Return the report of the
 /// destroy. The caller runs under the bootstrap root.
 fn free(runtime: &mut Runtime, entry: usize) -> Report {
-    let mailbox = runtime.mailboxes.take(&mut runtime.programs, entry);
+    let mut mailbox = runtime.mailboxes.take(&mut runtime.programs, entry);
     if let Some(waiter) = mailbox.waiter {
         runtime.tasks.answer(waiter, entry, TASK_NOT_FOUND, 0);
     }
     let mut revoked = 0;
-    for grant in mailbox.grants.iter().flatten() {
+    while let Some(grant) = mailbox
+        .grants
+        .pop(&mut runtime.programs, &mut runtime.domains)
+    {
         runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
         revoked += 1;
     }
@@ -628,14 +626,18 @@ fn free(runtime: &mut Runtime, entry: usize) -> Report {
 /// Drop the mailboxes and grants of a task that just retired, under the
 /// bootstrap root.
 pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
-    for entry in 0..MAX_MAILBOXES {
+    for entry in { runtime.mailboxes.filled }.iter() {
         let Some(mailbox) = runtime.mailboxes.get_mut(entry) else {
             continue;
         };
         let handle = mailbox.handle;
         if mailbox.creator == slot {
             free(runtime, entry).write(serial);
-        } else if let Some(grant) = mailbox.take_grant(slot) {
+        } else if let Some(grant) =
+            mailbox
+                .grants
+                .remove(slot, &mut runtime.programs, &mut runtime.domains)
+        {
             runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
             writeln!(serial, "Mailbox release: handle={handle} id={}", grant.id).unwrap();
         }
@@ -646,7 +648,7 @@ pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
 /// tasks were cancelled, under the bootstrap root. Return how many went.
 pub(super) fn destroy_removed(runtime: &mut Runtime, serial: &mut Serial) -> usize {
     let mut removed = 0;
-    for entry in 0..MAX_MAILBOXES {
+    for entry in { runtime.mailboxes.filled }.iter() {
         let Some(mailbox) = runtime.mailboxes.get(entry) else {
             continue;
         };
@@ -673,7 +675,16 @@ pub(super) fn charged_grants(runtime: &Runtime, inside: impl Fn(usize) -> bool) 
     runtime
         .mailboxes
         .iter()
-        .flat_map(|mailbox| mailbox.grants.iter().flatten())
+        .flat_map(|mailbox| mailbox.grants.iter())
         .filter(|grant| inside(grant.domain))
         .count() as u64
+}
+
+pub(super) fn charged_pages(runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
+    runtime
+        .mailboxes
+        .iter()
+        .filter(|m| inside(m.domain))
+        .map(|m| 1 + m.grants.pages())
+        .sum()
 }

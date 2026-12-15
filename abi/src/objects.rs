@@ -17,8 +17,16 @@ pub const TABLE_PAGES: usize = MAX_TASKS;
 pub const MAX_BUFFERS: usize = 512;
 /// The most mailboxes the kernel keeps at once, one record page each.
 pub const MAX_MAILBOXES: usize = 512;
-/// Pages in the kernel object region.
-pub const PAGES: usize = MAILBOX_FIRST + MAX_MAILBOXES;
+/// Each buffer and mailbox owns a sparse range of grant leaves.
+pub const LEAVES: usize = MAX_TASKS / 64;
+pub const GRANT_FIRST: usize = MAILBOX_FIRST + MAX_MAILBOXES;
+pub const PAGES: usize = GRANT_FIRST + (MAX_BUFFERS + MAX_MAILBOXES) * LEAVES;
+const _: () = assert!(MAX_TASKS.is_multiple_of(64));
+
+pub fn grant_base(record: usize) -> usize {
+    assert!((BUFFER_FIRST..GRANT_FIRST).contains(&record));
+    GRANT_FIRST + (record - BUFFER_FIRST) * LEAVES
+}
 
 const TASK_FIRST: usize = MAX_DOMAINS;
 const TABLE_FIRST: usize = TASK_FIRST + MAX_TASKS;
@@ -133,11 +141,25 @@ impl<const WORDS: usize> Filled<WORDS> {
 
     /// The empty slots in ascending order.
     pub fn iter_empty(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..Self::SLOTS).filter(|&slot| !self.contains(slot))
+        self.indices(u64::MAX)
     }
 
     /// The filled slots in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..Self::SLOTS).filter(|&slot| self.contains(slot))
+        self.indices(0)
+    }
+
+    fn indices(&self, invert: u64) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(move |(i, word)| {
+            let mut bits = *word ^ invert;
+            core::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let offset = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(i * 64 + offset)
+            })
+        })
     }
 }

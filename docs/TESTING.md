@@ -229,3 +229,9 @@ firmware pair, QEMU version and host load separately.
 The `server` profile uses the serial-console kernel with no probe features.
 The isolated lifecycle test provisions its own workload package. A blank
 volume started manually does not contain that package.
+
+The M145 task-scale probe additionally grants one mailbox to all 1,024
+workers and one read-only buffer to 64 workers. Require a failed first
+overflow under a one-frame mailbox budget, unchanged charges, success
+after expansion, duplicate refusal, 3,136 live grants, explicit drain to
+2,048 and restoration of the initial memory totals after cancellation.

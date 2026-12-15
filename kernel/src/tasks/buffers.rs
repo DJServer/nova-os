@@ -61,13 +61,16 @@ struct Buffer {
     pages: usize,
     /// The live grants, each naming its grantee's task slot. A slot holds
     /// at most one grant of a buffer.
-    grants: [Option<Grant>; GRANTS],
+    grants: Grants<Grant>,
 }
 
-/// The most tasks one buffer may be granted to at once. Grantees are task
-/// slots, which since ADR 0103 range over every task record, so a buffer
-/// keeps a short slot-keyed list instead of one entry per slot.
-pub(super) const GRANTS: usize = 16;
+use super::grants::{Grantee, Grants};
+impl Grantee for Grant {
+    fn slot(&self) -> usize {
+        self.slot
+    }
+}
+pub(super) const GRANTS: usize = objects::MAX_TASKS;
 
 #[derive(Clone, Copy)]
 struct Grant {
@@ -83,18 +86,7 @@ struct Grant {
 
 impl Buffer {
     fn grant_of(&self, slot: usize) -> Option<Grant> {
-        self.grants
-            .iter()
-            .flatten()
-            .find(|grant| grant.slot == slot)
-            .copied()
-    }
-
-    fn take_grant(&mut self, slot: usize) -> Option<Grant> {
-        self.grants
-            .iter_mut()
-            .find(|grant| grant.is_some_and(|grant| grant.slot == slot))?
-            .take()
+        self.grants.get(slot).copied()
     }
     fn addresses(&self) -> [u64; MAX_PAGES] {
         self.frames
@@ -356,7 +348,9 @@ fn create(runtime: &mut Runtime, owner: usize, pages: u64) -> Result<(u64, Repor
             address,
             frames,
             pages,
-            grants: [None; GRANTS],
+            // SAFETY: This entry is reserved under the runtime lock. Its previous
+            // owner drained all leaves before releasing the record.
+            grants: unsafe { Grants::new(object_page(entry), domain) },
         },
     );
     Ok((
@@ -379,8 +373,8 @@ fn grant(
     let writable = buffers::writable(rights).ok_or(TASK_BAD_ARGUMENT)?;
     let slot = children::live_slot(runtime, id).ok_or(TASK_NOT_FOUND)?;
     let buffer = runtime.buffers.owned(owner, address)?;
-    // A slot holds one grant of a buffer, and the list has room for more.
-    if buffer.grant_of(slot).is_some() || buffer.grants.iter().all(Option::is_some) {
+    // A slot holds one grant of a buffer.
+    if buffer.grant_of(slot).is_some() {
         return Err(TASK_BUSY);
     }
     // The grantee's domain holds the grant.
@@ -394,18 +388,22 @@ fn grant(
         .space_mut(slot)
         .expect("live child has an address space")
         .map_shared(&mut programs.window, &frames[..buffer.pages], writable)?;
-    let free = buffer
-        .grants
-        .iter_mut()
-        .find(|grant| grant.is_none())
-        .expect("grant list has room");
-    *free = Some(Grant {
+    let grant = Grant {
         slot,
         id,
         address: mapped,
         writable,
         domain,
-    });
+    };
+    if let Err(status) = buffer.grants.insert(
+        grant,
+        programs,
+        &mut runtime.domains,
+        &mut runtime.expected_returned_frames,
+    ) {
+        unmap(&mut runtime.tasks, &mut programs.window, buffer, grant);
+        return Err(status);
+    }
     runtime.domains.charge(Resource::Grants, domain, 1);
     Ok((
         mapped,
@@ -425,7 +423,10 @@ fn revoke(
 ) -> Result<(u64, Report), u64> {
     let slot = children::live_slot(runtime, id).ok_or(TASK_NOT_FOUND)?;
     let buffer = runtime.buffers.owned(owner, address)?;
-    let grant = buffer.take_grant(slot).ok_or(TASK_NOT_FOUND)?;
+    let grant = buffer
+        .grants
+        .remove(slot, &mut runtime.programs, &mut runtime.domains)
+        .ok_or(TASK_NOT_FOUND)?;
     unmap(
         &mut runtime.tasks,
         &mut runtime.programs.window,
@@ -461,17 +462,18 @@ fn destroy(runtime: &mut Runtime, owner: usize, address: u64) -> Result<(u64, Re
 fn free(runtime: &mut Runtime, entry: usize, owner_live: bool) -> (usize, usize) {
     let mut buffer = runtime.buffers.take(entry);
     let mut revoked = 0;
-    for entry in 0..GRANTS {
-        if let Some(grant) = buffer.grants[entry].take() {
-            unmap(
-                &mut runtime.tasks,
-                &mut runtime.programs.window,
-                &buffer,
-                grant,
-            );
-            runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
-            revoked += 1;
-        }
+    while let Some(grant) = buffer
+        .grants
+        .pop(&mut runtime.programs, &mut runtime.domains)
+    {
+        unmap(
+            &mut runtime.tasks,
+            &mut runtime.programs.window,
+            &buffer,
+            grant,
+        );
+        runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
+        revoked += 1;
     }
     if owner_live {
         let owner = Grant {
@@ -523,7 +525,7 @@ pub(super) fn charged_pages(runtime: &Runtime, inside: impl Fn(usize) -> bool) -
         .buffers
         .iter()
         .filter(|buffer| inside(buffer.domain))
-        .map(|buffer| buffer.pages as u64 + 1)
+        .map(|buffer| buffer.pages as u64 + 1 + buffer.grants.pages())
         .sum()
 }
 
@@ -541,7 +543,7 @@ pub(super) fn charged_grants(runtime: &Runtime, inside: impl Fn(usize) -> bool) 
     runtime
         .buffers
         .iter()
-        .flat_map(|buffer| buffer.grants.iter().flatten())
+        .flat_map(|buffer| buffer.grants.iter())
         .filter(|grant| inside(grant.domain))
         .count() as u64
 }
@@ -583,7 +585,7 @@ pub(super) fn query(slot: usize, index: u64) -> Result<(u64, u64), u64> {
 /// Drop the buffers and grants of a task that just retired. Its own page
 /// tables are already scrubbed, so only other tasks' mappings are removed.
 pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
-    for entry in 0..MAX_BUFFERS {
+    for entry in { runtime.buffers.filled }.iter() {
         let Some(buffer) = runtime.buffers.get_mut(entry) else {
             continue;
         };
@@ -596,7 +598,11 @@ pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
                 revoked,
             }
             .write(serial);
-        } else if let Some(grant) = buffer.take_grant(slot) {
+        } else if let Some(grant) =
+            buffer
+                .grants
+                .remove(slot, &mut runtime.programs, &mut runtime.domains)
+        {
             runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
             writeln!(
                 serial,

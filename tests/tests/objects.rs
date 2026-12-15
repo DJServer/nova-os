@@ -1,3 +1,4 @@
+use nova_abi::objects::{GRANT_FIRST, LEAVES, grant_base};
 use nova_abi::{
     domains::MAX_DOMAINS,
     objects::{
@@ -26,13 +27,18 @@ fn object_kinds_take_disjoint_pages_of_the_region() {
         assert_eq!(page(count), None, "{kind} {count} is past its range");
         assert_eq!(page(usize::MAX), None);
     }
+    for record in buffer_page(0).unwrap()..GRANT_FIRST {
+        for leaf in 0..LEAVES {
+            assert_eq!(owner[grant_base(record) + leaf].replace("grant"), None);
+        }
+    }
     assert!(
         owner.iter().all(Option::is_some),
         "a page belongs to nobody"
     );
     assert_eq!(
         (MAX_TASKS, TABLE_PAGES, MAX_BUFFERS, MAX_MAILBOXES, PAGES),
-        (1280, 1280, 512, 512, 4608)
+        (1280, 1280, 512, 512, 25088)
     );
 }
 

@@ -26,6 +26,10 @@ pub(super) fn worker(reply: &str, park: &str, index: &str) -> Result<(), &'stati
 
 pub(super) fn run() -> Result<(), &'static str> {
     let start = memory(ROOT, "initial memory")?;
+    let pool = expect(domain::create(ROOT), "grant pool")?.0;
+    expect(domain::configure(pool, 0, 1), "limit grant pool")?;
+    let shared = expect(domain::create_mailbox(pool), "shared mailbox")?;
+    let buffer = expect(domain::create_buffer(1), "shared buffer")?;
     let mut slots = [0; TENANTS];
     let mut identities = [[0u64; PER_TENANT as usize]; TENANTS];
     let mut handles = [(0, 0); TENANTS];
@@ -50,6 +54,27 @@ pub(super) fn run() -> Result<(), &'static str> {
             };
             write!(line, "ready {reply} {park} {index}").map_err(|_| "worker arguments")?;
             let id = expect(domain::spawn(*slot, line.as_str()), "spawn worker")?;
+            if tenant == 1 && index == 0 {
+                let before = charged(Resource::Grants, ROOT, "before refusal")?;
+                refused(
+                    domain::grant_mailbox(shared, id, MAILBOX_SEND),
+                    TASK_OVER_LIMIT,
+                    "overflow should require a frame",
+                )?;
+                if memory(pool, "pool after refusal")?.total != 1
+                    || charged(Resource::Grants, ROOT, "after refusal")? != before
+                {
+                    return Err("failed grant changed charges");
+                }
+                expect(domain::configure(pool, 0, 64), "expand grant pool")?;
+            }
+            expect(
+                domain::grant_mailbox(shared, id, MAILBOX_SEND),
+                "shared grant",
+            )?;
+            if index == 0 {
+                expect(domain::grant_buffer(id, buffer), "sparse buffer grant")?;
+            }
             identities[tenant][index as usize] = id;
             expect(
                 domain::grant_mailbox(park, id, MAILBOX_RECEIVE),
@@ -79,13 +104,30 @@ pub(super) fn run() -> Result<(), &'static str> {
     }
     let peak = charged(Resource::Tasks, ROOT, "live tasks")?;
     let grants = charged(Resource::Grants, ROOT, "live grants")?;
-    if peak != TOTAL + 1 || grants != TOTAL * 2 {
+    if peak != TOTAL + 1 || grants != TOTAL * 3 + TENANTS as u64 {
         return Err("live object totals");
     }
     let _ = writeln!(
         Console,
         "Scale: {peak} tasks including supervisor, {grants} grants."
     );
+    if memory(pool, "live leaf charges")?.total <= 1 {
+        return Err("missing leaf charges");
+    }
+    refused(
+        domain::grant_mailbox(shared, identities[TENANTS - 1][0], MAILBOX_SEND),
+        TASK_BUSY,
+        "duplicate overflow grant",
+    )?;
+    expect(domain::destroy_buffer(buffer), "drain buffer")?;
+    expect(domain::destroy_mailbox(shared), "drain shared mailbox")?;
+    if memory(pool, "empty pool")?.total != 0 {
+        return Err("grant pages leaked");
+    }
+    expect(domain::destroy(pool), "release grant pool")?;
+    if charged(Resource::Grants, ROOT, "drained grants")? != TOTAL * 2 {
+        return Err("shared grant leak");
+    }
     let start_time = expect(domain::clock(), "peak clock")?;
     for (i, (park, _)) in handles.iter().copied().enumerate() {
         expect(domain::send(park, 1000 + i as u64), "peak request")?;

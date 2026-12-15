@@ -256,7 +256,9 @@ pub fn test_task_scale(disk: &Path) -> Result<()> {
             || trace.contains("FAILED")
             || !trace.contains("Tenants completed.")
             || trace.matches("Task cancel: id=").count() != 1024
-            || !trace.contains("Scale: 1025 tasks including supervisor, 2048 grants.")
+            || !trace.contains("Scale: 1025 tasks including supervisor, 3136 grants.")
+            || !trace.contains("revoked=1024")
+            || !trace.contains("revoked=64 frames=")
             || !trace.contains("Scale: 1024 cancelled,")
         {
             return Err(format!("task scale failed, see {}", guest.log.display()).into());

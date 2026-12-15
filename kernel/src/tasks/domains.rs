@@ -820,7 +820,7 @@ fn held(runtime: &Runtime, resource: Resource, top: usize) -> u64 {
                 + tables
                 + records
                 + buffers::charged_pages(runtime, inside)
-                + mailboxes::charged_mailboxes(runtime, inside)
+                + mailboxes::charged_pages(runtime, inside)
                 + state.created_below(top)
         }
         Resource::Tasks => members()

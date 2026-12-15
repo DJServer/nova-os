@@ -29,6 +29,8 @@ mod display;
 #[cfg(feature = "serial-console")]
 mod domains;
 #[cfg(feature = "serial-console")]
+mod grants;
+#[cfg(feature = "serial-console")]
 mod mailboxes;
 #[cfg(feature = "serial-console")]
 mod objects;
@@ -850,7 +852,10 @@ pub(crate) fn serve_lent_call(
     if domains::serve(runtime, context, slot) {
         return Some(Served::Object);
     }
-    if matches!(operation, TASK_MAILBOX_CREATE | TASK_MAILBOX_DESTROY) {
+    if matches!(
+        operation,
+        TASK_MAILBOX_CREATE | TASK_MAILBOX_DESTROY | TASK_MAILBOX_GRANT
+    ) {
         let task_root = runtime
             .tasks
             .space(slot)
@@ -866,10 +871,6 @@ pub(crate) fn serve_lent_call(
         crate::ap::loans::note_object_unmaps(crate::paging::object_unmaps() - unmaps);
         // SAFETY: The task's root is pinned on this AP and maps its stack.
         unsafe { x86::switch_root(task_root) };
-        return Some(Served::Object);
-    }
-    if operation == TASK_MAILBOX_GRANT {
-        mailboxes::serve_object(runtime, context, slot);
         return Some(Served::Object);
     }
     if mailboxes::serve(runtime, context, slot) {
