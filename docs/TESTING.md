@@ -284,3 +284,14 @@ window. The existing 1,280-worker phase must still restore the baseline.
 On SMP the host also validates the [observer ticket split](adr/0158-observer-tickets.md)
 against aggregate counts. Compare only runs with the same observer policy.
 The ordinary image and server never enable the task-scale feature.
+
+## M159 — Paired runtime measurements
+
+Run `cargo xtask profile-lock` from the workspace root. One diagnostic
+image boots twice per topology (4 and 16 vCPUs, 256 MiB), first without
+and then with AP observation. Each boot must pass the scale checks,
+produce wait, hold and AP polling distributions and exit with 59 within
+the guest deadline. Inspect `target/genesis/lock-profile.lock-*.serial`.
+The suffix is the vCPU count and observer state. Keep raw distributions
+and the image manifest together. See [ADR 0159](adr/0159-lock-profile.md)
+for the measurement interval and limitations.

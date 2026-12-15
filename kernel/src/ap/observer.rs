@@ -68,6 +68,14 @@ pub(crate) fn enable() {
     AVAILABLE.store(true, Ordering::Relaxed);
 }
 
+/// The BSP selects the control arm before starting the scenario. This
+/// diagnostic boot runs one workload and never requests another observer.
+#[cfg(feature = "lock-profile")]
+pub(crate) fn disable_for_boot() {
+    assert_eq!(STATE.load(Ordering::Acquire), IDLE);
+    AVAILABLE.store(false, Ordering::Relaxed);
+}
+
 /// The CPU slot of the observer running now, if one claimed the request.
 #[cfg(feature = "serial-console")]
 pub(crate) fn cpu() -> Option<usize> {

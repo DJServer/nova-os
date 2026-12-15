@@ -289,7 +289,7 @@ struct Runtime {
     clients_clean: bool,
 }
 
-#[cfg(feature = "benchmark")]
+#[cfg(any(feature = "benchmark", feature = "lock-profile"))]
 use nova_hal::metrics;
 
 /// The ordinary task runtime, from program startup until the last task
@@ -637,6 +637,10 @@ pub unsafe fn start(
         x86::start_timer();
     }
     crate::cputime::begin_program();
+    #[cfg(feature = "lock-profile")]
+    if program == Program::Tenants {
+        assert!(crate::cputime::hz() != 0 && metrics::start());
+    }
     #[cfg(feature = "serial-console")]
     diskio::begin_program();
     writeln!(serial, "Scheduler: PIT IRQ0 at {} Hz", x86::TIMER_HZ).unwrap();
@@ -651,12 +655,12 @@ pub unsafe fn start(
 /// Read the runtime under the kernel lock. `access` must not reach the
 /// runtime again: the lock panics on a nested acquisition.
 fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
-    #[cfg(feature = "benchmark")]
+    #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::WAIT);
     RUNTIME.with(this_cpu(), |slot| {
-        #[cfg(feature = "benchmark")]
+        #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
         drop(wait);
-        #[cfg(feature = "benchmark")]
+        #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
         let _hold = metrics::Timer::new(metrics::HOLD);
         let _objects = ObjectView::enter();
         access(slot.0.as_ref().expect("missing task runtime"))
@@ -665,12 +669,12 @@ fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
 
 /// Change the runtime under the kernel lock, under the same rule.
 fn with_runtime_mut<T>(access: impl FnOnce(&mut Runtime) -> T) -> T {
-    #[cfg(feature = "benchmark")]
+    #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::WAIT);
     RUNTIME.with(this_cpu(), |slot| {
-        #[cfg(feature = "benchmark")]
+        #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
         drop(wait);
-        #[cfg(feature = "benchmark")]
+        #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
         let _hold = metrics::Timer::new(metrics::HOLD);
         let _objects = ObjectView::enter();
         access(slot.0.as_mut().expect("missing task runtime"))
@@ -750,12 +754,12 @@ pub(crate) fn check_runtime(
 /// Queue the task that AP `cpu` returned after a lent slice, under the
 /// kernel lock. `enter` runs first under the lock, as in `check_runtime`.
 pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
-    #[cfg(feature = "benchmark")]
+    #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::WAIT);
     RUNTIME.with(cpu, |slot| {
-        #[cfg(feature = "benchmark")]
+        #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
         drop(wait);
-        #[cfg(feature = "benchmark")]
+        #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
         let _hold = metrics::Timer::new(metrics::HOLD);
         enter();
         // The runtime recalls every lent task before its program ends.
@@ -804,7 +808,7 @@ pub(crate) fn serve_lent_call(
     ) {
         return None;
     }
-    #[cfg(feature = "benchmark")]
+    #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::AP_WAIT);
     let mut guard = loop {
         if let Some(guard) = RUNTIME.try_lock(cpu) {
@@ -815,9 +819,9 @@ pub(crate) fn serve_lent_call(
         }
         core::hint::spin_loop();
     };
-    #[cfg(feature = "benchmark")]
+    #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     drop(wait);
-    #[cfg(feature = "benchmark")]
+    #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let _hold = metrics::Timer::new(metrics::HOLD);
     enter();
     let runtime = guard.0.as_mut()?;
@@ -899,7 +903,7 @@ pub(crate) fn serve_lent_exit(
     enter: impl FnOnce(),
 ) -> bool {
     use nova_abi::user::{TASK_EXITED, TASK_FAILED};
-    #[cfg(feature = "benchmark")]
+    #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::AP_WAIT);
     let mut guard = loop {
         if let Some(guard) = RUNTIME.try_lock(cpu) {
@@ -910,9 +914,9 @@ pub(crate) fn serve_lent_exit(
         }
         core::hint::spin_loop();
     };
-    #[cfg(feature = "benchmark")]
+    #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     drop(wait);
-    #[cfg(feature = "benchmark")]
+    #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let _hold = metrics::Timer::new(metrics::HOLD);
     enter();
     let Some(runtime) = guard.0.as_mut() else {
@@ -2001,6 +2005,10 @@ pub fn terminal_trap(
         unsafe { crate::cputime::report(serial, Some(runtime.domains.time())) };
         diskio::report(serial);
         report_observer(serial);
+        #[cfg(feature = "lock-profile")]
+        if program == Program::Tenants {
+            metrics::finish(serial, crate::cputime::hz()).unwrap();
+        }
         // SAFETY: The active root is the bootstrap root and no user task remains.
         unsafe { x86::mask_timer() };
         // The desktop session's init restarts its server and reports
@@ -2069,6 +2077,16 @@ fn report_loans(serial: &mut Serial) {
 #[cfg(feature = "serial-console")]
 fn report_observer(serial: &mut Serial) {
     let Some(report) = crate::ap::observer::finish() else {
+        #[cfg(feature = "lock-profile")]
+        {
+            let counts = lock_counts();
+            writeln!(
+                serial,
+                "Unobserved tickets: {} waits in {}.",
+                counts.waits, counts.acquisitions
+            )
+            .unwrap();
+        }
         return;
     };
     // Read totals after the observer has published its last acquisition.

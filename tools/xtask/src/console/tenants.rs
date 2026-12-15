@@ -244,34 +244,116 @@ fn number_after(trace: &str, prefix: &str, key: &str) -> Result<u64> {
 
 pub fn test_task_scale(disk: &Path) -> Result<()> {
     for cpus in [1, 4, 16] {
-        let command = crate::qemu_with_cpus(disk, 256, "none", cpus)?;
-        let mut guest =
-            Guest::start_configured(command, disk, &format!("task-scale-{cpus}"), false)?;
-        guest.deadline = std::time::Instant::now() + Duration::from_secs(600);
-        guest.prompt(1)?;
-        let trace = guest.command(b"run tenants\r", 1)?;
-        if cpus > 1 {
-            super::verify_runtime_lock(&trace, 1)?;
-        }
-        if trace.matches("Domain spawn: task=").count() != 1280 + TENANTS + 16
-            || !trace
-                .contains("Buffers: 1024 live across 16 owners, overflow refused, all reclaimed.")
-            || !trace.contains(
-                "Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.",
-            )
-            || !trace.contains("Scale: 64 peak replies in ")
-            || trace.contains("FAILED")
-            || !trace.contains("Tenants completed.")
-            || trace.matches("Task cancel: id=").count() != 1280 + 16
-            || !trace.contains("Scale: 1281 tasks including supervisor, 3904 grants.")
-            || !trace.contains("revoked=1280")
-            || !trace.contains("revoked=64 frames=")
-            || !trace.contains("Scale: 1280 cancelled,")
-        {
-            return Err(format!("task scale failed, see {}", guest.log.display()).into());
-        }
-        guest.send(b"halt\r")?;
-        guest.exit(59)?;
+        run_scale(disk, cpus, true, false)?;
     }
     Ok(())
+}
+
+pub fn profile_lock(disk: &Path) -> Result<()> {
+    for cpus in [4, 16] {
+        for observed in [false, true] {
+            run_scale(disk, cpus, observed, true)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()> {
+    let command = crate::qemu_with_cpus(disk, 256, "none", cpus)?;
+    let case = if profile {
+        format!("lock-{cpus}-{observed}")
+    } else {
+        format!("task-scale-{cpus}")
+    };
+    let mut guest = Guest::start_configured(command, disk, &case, false)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(600);
+    guest.prompt(1)?;
+    let cmd: &[u8] = if observed {
+        b"run tenants\r"
+    } else {
+        b"run unobserved\r"
+    };
+    let trace = guest.command(cmd, 1)?;
+    if cpus > 1 && observed {
+        super::verify_runtime_lock(&trace, 1)?;
+    }
+    if profile {
+        check_profile(&trace, observed)?;
+        println!("Lock profile: {cpus} CPUs observer={observed}");
+    }
+    if trace.matches("Domain spawn: task=").count() != 1280 + TENANTS + 16
+        || !trace.contains("Buffers: 1024 live across 16 owners, overflow refused, all reclaimed.")
+        || !trace
+            .contains("Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.")
+        || !trace.contains("Scale: 64 peak replies in ")
+        || trace.contains("FAILED")
+        || !trace.contains("Tenants completed.")
+        || trace.matches("Task cancel: id=").count() != 1280 + 16
+        || !trace.contains("Scale: 1281 tasks including supervisor, 3904 grants.")
+        || !trace.contains("revoked=1280")
+        || !trace.contains("revoked=64 frames=")
+        || !trace.contains("Scale: 1280 cancelled,")
+    {
+        return Err(format!("task scale failed, see {}", guest.log.display()).into());
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}
+
+fn check_profile(trace: &str, observed: bool) -> Result<()> {
+    if !observed {
+        if trace.contains("Runtime lock:") || trace.contains("Runtime tickets:") {
+            return Err("unexpected observer".into());
+        }
+        let line = crate::serial_value(trace, "Unobserved tickets: ")?;
+        let (waits, total) = line
+            .trim_end_matches('.')
+            .split_once(" waits in ")
+            .ok_or("missing tickets")?;
+        let total = total.parse::<u64>()?;
+        if total == 0 || waits.parse::<u64>()? > total {
+            return Err("invalid ticket count".into());
+        }
+    } else if trace.contains("Unobserved tickets:") {
+        return Err("mixed observer modes".into());
+    }
+    for name in ["wait", "hold", "ap_wait"] {
+        let prefix = format!("METRIC {name} ");
+        let mut rows = trace.lines().filter_map(|l| l.strip_prefix(&prefix));
+        let row = rows.next().ok_or_else(|| format!("missing {name}"))?;
+        let values = row
+            .split_whitespace()
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if rows.next().is_some()
+            || values.len() != 5
+            || values[0] == 0
+            || values[4] == 0
+            || !values[1..].is_sorted()
+        {
+            return Err(format!("invalid {name} histogram").into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn profile_requires_complete_distributions_and_separate_modes() {
+    let rows = "METRIC wait 10 2 4 6 8\nMETRIC hold 8 1 3 3 5\nMETRIC ap_wait 1 3 3 3 3\n";
+    let off = format!("Unobserved tickets: 4 waits in 9.\n{rows}");
+    assert!(check_profile(&off, false).is_ok());
+    assert!(check_profile(&off, true).is_err());
+    assert!(check_profile(rows, false).is_err());
+    assert!(check_profile(&off.replace("4 waits", "10 waits"), false).is_err());
+    assert!(check_profile(&off.replace("hold 8", "hold 0"), false).is_err());
+    assert!(check_profile(&off.replace("1 3 3 5", "1 4 3 5"), false).is_err());
+    assert!(check_profile(&off.replace("ap_wait", "hold"), false).is_err());
+    assert!(
+        check_profile(
+            &format!("{off}Runtime lock: AP 1 observes the program."),
+            false
+        )
+        .is_err()
+    );
 }
