@@ -256,6 +256,24 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
             context.set_auxiliary_value(detail);
             return;
         }
+        // ADR 0157: exercise the global table without granting child management.
+        // The real buffer path still checks BUFFERS and bills this caller.
+        #[cfg(feature = "task-scale")]
+        if program == Program::Tenants
+            && index != 0
+            && operation == nova_abi::user::TASK_BUFFER_CREATE
+        {
+            // SAFETY: The BSP handles this trap with interrupts masked and owns serial output.
+            let mut serial = unsafe { Serial::use_initialized() };
+            let (status, value) =
+                match buffers::control(&mut serial, index, root, operation, context) {
+                    Ok(address) => (nova_abi::user::TASK_OK, address),
+                    Err(status) => (status, 0),
+                };
+            context.set_status(status);
+            context.set_value(value);
+            return;
+        }
         // A program's first task and the desktop's Terminal hold this
         // authority (docs/adr/kernel-session-parents.md).
         if with_runtime(|runtime| {

@@ -1098,6 +1098,12 @@ impl<T> KernelLock<T> {
     /// # Panics
     /// As [`KernelLock::with`].
     pub fn lock(&self, cpu: usize) -> KernelGuard<'_, T> {
+        self.lock_with_wait(cpu).0
+    }
+
+    /// Acquire as in [`Self::lock`] and report whether this ticket had to
+    /// wait. The flag uses the same initial observation as the global count.
+    pub fn lock_with_wait(&self, cpu: usize) -> (KernelGuard<'_, T>, bool) {
         assert!(cpu < MAX_CPUS, "CPU slot out of range");
         let me = cpu as u32 + 1;
         // Only this CPU can store its own slot, so this read is exact.
@@ -1107,7 +1113,8 @@ impl<T> KernelLock<T> {
             "kernel lock re-entered on its holder"
         );
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
-        if self.serving.load(Ordering::Acquire) != ticket {
+        let waited = self.serving.load(Ordering::Acquire) != ticket;
+        if waited {
             self.waits.fetch_add(1, Ordering::Relaxed);
             while self.serving.load(Ordering::Acquire) != ticket {
                 core::hint::spin_loop();
@@ -1116,7 +1123,7 @@ impl<T> KernelLock<T> {
         self.holder.store(me, Ordering::Relaxed);
         self.acquisitions.fetch_add(1, Ordering::Relaxed);
         // The ticket grants exclusive access until the guard drops.
-        KernelGuard { lock: self }
+        (KernelGuard { lock: self }, waited)
     }
 
     /// Take the lock on CPU slot `cpu` only if no CPU holds it or waits for

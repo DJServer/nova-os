@@ -170,8 +170,10 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         // The regular console image whose loader entry asks for the desktop.
         Some("server") => (Some("serial-console"), None),
         Some(DESKTOP_BOOT) => (Some("serial-console"), None),
-        Some("task-scale" | "cold-io") => (Some("serial-console-probe"), feature),
-        Some("benchmark" | "storage-progress" | "period-probe") => (feature, feature),
+        Some("cold-io") => (Some("serial-console-probe"), feature),
+        Some("task-scale" | "benchmark" | "storage-progress" | "period-probe") => {
+            (feature, feature)
+        }
         _ => (feature, None),
     };
     freestanding("build", "nova-kernel", kernel_feature)?;
@@ -191,6 +193,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
                 | "benchmark"
                 | "storage-progress"
                 | "period-probe"
+                | "task-scale"
                 | DESKTOP_BOOT
                 | "serial-console-probe"
                 | "serial-console-no-rsdp-probe"
@@ -1446,6 +1449,7 @@ fn main() -> Result<()> {
                     Some("ipc-wait-probe"),
                     Some("multi-service-probe"),
                     Some("serial-console"),
+                    Some("task-scale"),
                     Some("serial-console-probe"),
                     Some("serial-console-no-rsdp-probe"),
                     Some("serial-console-tlb-timeout-probe"),

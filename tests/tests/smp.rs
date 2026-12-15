@@ -938,6 +938,31 @@ mod kernel_lock {
     }
 
     #[test]
+    fn acquisition_reports_match_contended_tickets() {
+        let lock = KernelLock::new(());
+        thread::scope(|scope| {
+            let (first, waited) = lock.lock_with_wait(0);
+            assert!(!waited);
+            let next = scope.spawn(|| lock.lock_with_wait(1).1);
+            // Keep the first guard until the second ticket has observed it.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while lock.counts().waits == 0 {
+                assert!(std::time::Instant::now() < deadline, "ticket did not queue");
+                thread::yield_now();
+            }
+            drop(first);
+            assert!(next.join().unwrap());
+        });
+        assert_eq!(
+            lock.counts(),
+            LockCounts {
+                acquisitions: 2,
+                waits: 1
+            }
+        );
+    }
+
+    #[test]
     fn four_cpus_never_hold_the_lock_at_once() {
         const CPUS: usize = 4;
         const ROUNDS: u64 = 20_000;

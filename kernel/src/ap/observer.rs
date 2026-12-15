@@ -33,6 +33,10 @@ const STOP_POLLS: usize = 1 << 26;
 static AVAILABLE: AtomicBool = AtomicBool::new(false);
 static STATE: AtomicUsize = AtomicUsize::new(IDLE);
 static STOP: AtomicBool = AtomicBool::new(false);
+// One observer publishes these totals before returning to IDLE. The BSP
+// resets them only before publishing the next observation request.
+static TICKETS: AtomicU64 = AtomicU64::new(0);
+static WAITS: AtomicU64 = AtomicU64::new(0);
 static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
 static MOST_LIVE: AtomicUsize = AtomicUsize::new(0);
 static MOST_RUNNABLE: AtomicUsize = AtomicUsize::new(0);
@@ -80,6 +84,8 @@ pub(crate) fn start() {
         IDLE,
         "an observer still runs"
     );
+    TICKETS.store(0, Ordering::Relaxed);
+    WAITS.store(0, Ordering::Relaxed);
     SNAPSHOTS.store(0, Ordering::Relaxed);
     MOST_LIVE.store(0, Ordering::Relaxed);
     MOST_RUNNABLE.store(0, Ordering::Relaxed);
@@ -98,6 +104,7 @@ pub(crate) fn start() {
 pub(crate) struct Report {
     /// The AP that observed, if one claimed the request.
     pub cpu: Option<usize>,
+    pub tickets: nova_abi::smp::LockCounts,
     pub snapshots: u64,
     pub most_live: usize,
     pub most_runnable: usize,
@@ -142,6 +149,10 @@ pub(crate) fn finish() -> Option<Report> {
     };
     Some(Report {
         cpu: claimed.then(|| OBSERVER.load(Ordering::Relaxed)),
+        tickets: nova_abi::smp::LockCounts {
+            acquisitions: TICKETS.load(Ordering::Relaxed),
+            waits: WAITS.load(Ordering::Relaxed),
+        },
         snapshots: SNAPSHOTS.load(Ordering::Relaxed),
         most_live: MOST_LIVE.load(Ordering::Relaxed),
         most_runnable: MOST_RUNNABLE.load(Ordering::Relaxed),
@@ -172,13 +183,18 @@ pub(super) unsafe fn serve(cpu: usize, root: u64) -> bool {
     // line under the transmit lock, while the BSP writes the program's.
     let mut serial = unsafe { nova_hal::Serial::use_initialized() };
     writeln!(serial, "Runtime lock: AP {cpu} observes the program.").unwrap();
+    let mut tickets = nova_abi::smp::LockCounts::default();
     while !STOP.load(Ordering::SeqCst) {
-        let checked = crate::tasks::check_runtime(cpu, || {
-            // SAFETY: The AP stays on the bootstrap root, which maps its
-            // code, stack and data. Reloading CR3 drops translations of
-            // object pages that the BSP unmapped before this acquisition.
-            unsafe { x86::switch_root(root) }
-        });
+        let checked = crate::tasks::check_runtime(
+            cpu,
+            || {
+                // SAFETY: The AP stays on the bootstrap root, which maps its
+                // code, stack and data. Reloading CR3 drops translations of
+                // object pages that the BSP unmapped before this acquisition.
+                unsafe { x86::switch_root(root) }
+            },
+            &mut tickets,
+        );
         match checked {
             Some(Ok(view)) => {
                 SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
@@ -201,6 +217,8 @@ pub(super) unsafe fn serve(cpu: usize, root: u64) -> bool {
             core::hint::spin_loop();
         }
     }
+    TICKETS.store(tickets.acquisitions, Ordering::Relaxed);
+    WAITS.store(tickets.waits, Ordering::Relaxed);
     // Publish the counters with the return to idle.
     STATE.store(IDLE, Ordering::SeqCst);
     true

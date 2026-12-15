@@ -178,6 +178,72 @@ pub(super) fn run() -> Result<(), &'static str> {
     Ok(())
 }
 
+const OWNERS: usize = 16;
+const WINDOW: usize = nova_abi::buffers::WINDOW_PAGES;
+
+// The supervisor cancels the parked owner with all mappings still live.
+pub(super) fn fill(reply: &str, park: &str, index: &str) -> Result<(), &'static str> {
+    for _ in 0..WINDOW {
+        expect(domain::create_buffer(1), "fill shared window")?;
+    }
+    worker(reply, park, index)
+}
+
+fn buffer_peak(limit: u64) -> Result<(), &'static str> {
+    if limit != (OWNERS * WINDOW) as u64 {
+        return Err("unexpected buffer geometry");
+    }
+    let pool = expect(domain::create(ROOT), "buffer pool")?.0;
+    let park = expect(domain::create_mailbox(pool), "buffer park")?;
+    let reply = expect(domain::create_mailbox(pool), "buffer reply")?;
+    let mut ids = [0; OWNERS];
+    for (index, id) in ids.iter_mut().enumerate() {
+        let mut line = Line {
+            bytes: [0; 64],
+            length: 0,
+        };
+        write!(line, "fill {reply} {park} {index}").map_err(|_| "owner arguments")?;
+        *id = expect(domain::spawn(pool, line.as_str()), "spawn owner")?;
+        expect(
+            domain::grant_mailbox(park, *id, MAILBOX_RECEIVE),
+            "park owner",
+        )?;
+        expect(
+            domain::grant_mailbox(reply, *id, MAILBOX_SEND),
+            "owner reply",
+        )?;
+        if wait_value(reply)? != index as u64
+            || charged(Resource::Buffers, pool, "owner buffers")? != ((index + 1) * WINDOW) as u64
+        {
+            return Err("buffer owner readiness");
+        }
+    }
+    // This caller still has its whole window free. Only global capacity can bind.
+    let before = memory(ROOT, "full buffer table")?;
+    refused(domain::create_buffer(1), TASK_BUSY, "buffer overflow")?;
+    if charged(Resource::Buffers, ROOT, "buffer peak")? != limit
+        || memory(ROOT, "after buffer overflow")? != before
+    {
+        return Err("buffer overflow changed charges");
+    }
+    if expect(domain::destroy(pool), "destroy buffer pool")? != (OWNERS as u64, 1) {
+        return Err("buffer pool teardown");
+    }
+    for id in ids {
+        if expect(domain::wait(id), "reap owner")? != TASK_CANCELLED {
+            return Err("owner not cancelled");
+        }
+    }
+    if charged(Resource::Buffers, ROOT, "cancelled buffers")? != 0 {
+        return Err("cancelled buffer leak");
+    }
+    writeln!(
+        Console,
+        "Buffers: {limit} live across {OWNERS} owners, overflow refused, all reclaimed."
+    )
+    .map_err(|_| "report buffer peak")
+}
+
 // Keep this frame separate from the worker identity array.
 #[inline(never)]
 fn exercise_tables() -> Result<(), &'static str> {
@@ -232,6 +298,7 @@ fn exercise_tables() -> Result<(), &'static str> {
     {
         return Err("table charges remain");
     }
+    buffer_peak(buffers)?;
     let mut addresses = [0; nova_abi::buffers::WINDOW_PAGES];
     for address in &mut addresses {
         *address = expect(domain::create_buffer(1), "grow buffer table")?;

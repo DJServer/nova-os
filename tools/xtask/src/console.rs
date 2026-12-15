@@ -779,7 +779,62 @@ pub(crate) fn verify_runtime_lock(trace: &str, live: u64) -> Result<u64> {
     if snapshots == 0 || seen < live || taken <= snapshots || waits > taken {
         return Err(format!("unexpected runtime observation: {summary:?}").into());
     }
+    verify_tickets(
+        serial_value(trace, "Runtime tickets: ")?,
+        snapshots,
+        taken,
+        waits,
+    )?;
     Ok(snapshots)
+}
+
+fn verify_tickets(line: &str, snapshots: u64, total: u64, waits: u64) -> Result<()> {
+    let fields: Vec<_> = line.split_whitespace().collect();
+    let [
+        "observer",
+        ow,
+        "waits",
+        "in",
+        oa,
+        "other",
+        rw,
+        "waits",
+        "in",
+        ra,
+    ] = fields.as_slice()
+    else {
+        return Err("malformed runtime ticket report".into());
+    };
+    let ow = ow.parse::<u64>()?;
+    let oa = oa
+        .strip_suffix(',')
+        .ok_or("missing observer delimiter")?
+        .parse::<u64>()?;
+    let rw = rw.parse::<u64>()?;
+    let ra = ra
+        .strip_suffix('.')
+        .ok_or("missing ticket terminator")?
+        .parse::<u64>()?;
+    if ow > oa
+        || rw > ra
+        || oa < snapshots
+        || ra == 0
+        || oa.checked_add(ra) != Some(total)
+        || ow.checked_add(rw) != Some(waits)
+    {
+        return Err(format!("inconsistent runtime tickets: {line}").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn observer_tickets_reconcile_with_the_global_lock() {
+    let report = "observer 2 waits in 5, other 4 waits in 8.";
+    assert!(verify_tickets(report, 4, 13, 6).is_ok());
+    assert!(verify_tickets(report, 6, 13, 6).is_err());
+    assert!(verify_tickets(report, 4, 12, 6).is_err());
+    assert!(verify_tickets(report, 4, 13, 7).is_err());
+    assert!(verify_tickets("observer 6 waits in 5, other 0 waits in 8.", 4, 13, 6).is_err());
 }
 
 pub fn test(disk: &Path, faulty: &Path, invalid_hello: &Path, faulting_child: &Path) -> Result<()> {

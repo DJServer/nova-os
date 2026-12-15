@@ -80,6 +80,8 @@ fn main(args: Args<'_>) -> u64 {
         #[cfg(feature = "task-scale")]
         ["retire"] => Ok(()),
         #[cfg(feature = "task-scale")]
+        ["fill", reply, park, index] => task_scale::fill(reply, park, index),
+        #[cfg(feature = "task-scale")]
         ["ready", reply, park, index] => task_scale::worker(reply, park, index),
         ["tenants"] => tenants(),
         ["hoarder"] => hoarder(),
@@ -1951,6 +1953,13 @@ fn hoarder() -> Result<(), &'static str> {
             Err(status) => break status,
         }
     };
+    // Buffer calls restart on the BSP. Keep this check after the AP
+    // mailbox workload so the denial cannot move its first unmaps.
+    refused(
+        domain::create_buffer(1),
+        TASK_DENIED,
+        "nonleader buffer create",
+    )?;
     let _ = writeln!(
         Console,
         "Tenants: the adversary created and destroyed {CHURNED_MAILBOXES} mailboxes, then created {created} before the kernel refused."

@@ -250,14 +250,19 @@ pub fn test_task_scale(disk: &Path) -> Result<()> {
         guest.deadline = std::time::Instant::now() + Duration::from_secs(600);
         guest.prompt(1)?;
         let trace = guest.command(b"run tenants\r", 1)?;
-        if trace.matches("Domain spawn: task=").count() != 1280 + TENANTS
+        if cpus > 1 {
+            super::verify_runtime_lock(&trace, 1)?;
+        }
+        if trace.matches("Domain spawn: task=").count() != 1280 + TENANTS + 16
+            || !trace
+                .contains("Buffers: 1024 live across 16 owners, overflow refused, all reclaimed.")
             || !trace.contains(
                 "Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.",
             )
             || !trace.contains("Scale: 64 peak replies in ")
             || trace.contains("FAILED")
             || !trace.contains("Tenants completed.")
-            || trace.matches("Task cancel: id=").count() != 1280
+            || trace.matches("Task cancel: id=").count() != 1280 + 16
             || !trace.contains("Scale: 1281 tasks including supervisor, 3904 grants.")
             || !trace.contains("revoked=1280")
             || !trace.contains("revoked=64 frames=")

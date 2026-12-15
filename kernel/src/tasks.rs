@@ -732,17 +732,19 @@ pub(crate) struct RuntimeView {
 pub(crate) fn check_runtime(
     cpu: usize,
     enter: impl FnOnce(),
+    counts: &mut nova_abi::smp::LockCounts,
 ) -> Option<Result<RuntimeView, &'static str>> {
     #[cfg(feature = "benchmark")]
     let wait = metrics::Timer::new(metrics::WAIT);
-    RUNTIME.with(cpu, |slot| {
-        #[cfg(feature = "benchmark")]
-        drop(wait);
-        #[cfg(feature = "benchmark")]
-        let _hold = metrics::Timer::new(metrics::HOLD);
-        enter();
-        slot.0.as_ref().map(Runtime::check)
-    })
+    let (slot, waited) = RUNTIME.lock_with_wait(cpu);
+    #[cfg(feature = "benchmark")]
+    drop(wait);
+    #[cfg(feature = "benchmark")]
+    let _hold = metrics::Timer::new(metrics::HOLD);
+    counts.acquisitions += 1;
+    counts.waits += u64::from(waited);
+    enter();
+    slot.0.as_ref().map(Runtime::check)
 }
 
 /// Queue the task that AP `cpu` returned after a lent slice, under the
@@ -2066,10 +2068,11 @@ fn report_loans(serial: &mut Serial) {
 /// Stop the AP that checked the runtime during the program and report it.
 #[cfg(feature = "serial-console")]
 fn report_observer(serial: &mut Serial) {
-    let counts = lock_counts();
     let Some(report) = crate::ap::observer::finish() else {
         return;
     };
+    // Read totals after the observer has published its last acquisition.
+    let counts = lock_counts();
     let Some(cpu) = report.cpu else {
         writeln!(serial, "Runtime lock: no AP observed the program.").unwrap();
         return;
@@ -2078,6 +2081,15 @@ fn report_observer(serial: &mut Serial) {
         writeln!(serial, "Runtime lock: AP {cpu} found {failure}.").unwrap();
         return;
     }
+    writeln!(
+        serial,
+        "Runtime tickets: observer {} waits in {}, other {} waits in {}.",
+        report.tickets.waits,
+        report.tickets.acquisitions,
+        counts.waits - report.tickets.waits,
+        counts.acquisitions - report.tickets.acquisitions
+    )
+    .unwrap();
     writeln!(
         serial,
         "Runtime lock: AP {cpu} checked {} snapshots of up to {} live and {} runnable tasks; the kernel lock was taken {} times, {} after waiting.",

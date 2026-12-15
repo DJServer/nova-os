@@ -203,7 +203,7 @@ Run `cargo xtask test-storage-progress` with four emulated CPUs. The dedicated p
 ## M139 local acceptance
 
 Run `cargo xtask test-cpu-isolation` for the fixed-work and bidirectional
-weight checks, `cargo xtask test-task-scale` for 1,024 simultaneous children,
+weight checks, `cargo xtask test-task-scale` for 1,280 simultaneous workers,
 and `cargo xtask test-periods` for full-period delivery on the V2 disk and
 on 1, 4 and 16 vCPUs. Run these sequentially on an otherwise idle host.
 Archive the corresponding serial files under target/genesis. Each
@@ -222,7 +222,7 @@ firmware pair, QEMU version and host load separately.
 | `cargo xtask test-periods` | Virtual-clock storage plus CPU service at 1/4/16 vCPUs. [ADR 0142](adr/0142-period-accounting.md) adds coverage and service fields to the M139 rows. The CPU parent and child rows must agree. |
 | `cargo xtask test-disk-wall` | Single-CPU storage under ordinary QEMU time. Keep failures alongside virtual-clock results. Host scheduling affects this run, so run it outside shared CI. |
 | `cargo xtask test-disk-reopen` | Write 400 KiB in 512, 4096 and 8192 byte transfers on a fresh V2 disk. A second boot verifies the pattern and EOF. The host reopens and compares content after each boot. |
-| `cargo xtask test-task-scale` | One 256 MiB boot per topology at 1/4/16 CPUs. Check 64 temporary exits, 1024 live workers, peak replies and teardown. |
+| `cargo xtask test-task-scale` | One 256 MiB boot per topology at 1/4/16 CPUs. Check 16 buffer owners, 64 temporary exits, 1280 live workers, peak replies and teardown. |
 | `cargo xtask test-idle-shell` | A 30-second serial wait and wakeup. Also part of test-shell. The full suite exercises keyboard input separately. |
 | `cargo xtask test-server` | Two boots of server.img using the manager console and a disposable V2 volume. Expect host-requested exit 0 after each guest halt. |
 
@@ -270,3 +270,17 @@ reuse the first. Run 20 workers per tenant, check 3,904 grants before
 drain, 2,560 after drain and exact baseline recovery after 1,280
 cancellations. The 1,024 buffer quota is not a claim of that many
 simultaneous mappings in a single task.
+
+## M157–158 — Shared buffer occupancy and runtime lock attribution
+
+Run `cargo xtask test-tenants` with the ordinary domain probe to require
+denial of buffer creation by the nonleader hoarder. Then run
+`cargo xtask test-task-scale` with the dedicated [test-only kernel](adr/0157-buffer-scale.md).
+Check 16 parked owners of 64 mappings, a refused 1,025th allocation from
+an empty window, unchanged frame charges on refusal, all 16 cancellations
+and zero remaining buffers. The supervisor then fills and reuses its own
+window. The existing 1,280-worker phase must still restore the baseline.
+
+On SMP the host also validates the [observer ticket split](adr/0158-observer-tickets.md)
+against aggregate counts. Compare only runs with the same observer policy.
+The ordinary image and server never enable the task-scale feature.
