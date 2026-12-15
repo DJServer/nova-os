@@ -531,6 +531,21 @@ pub(crate) struct Loans {
     pub exited: u64,
 }
 
+// Either IRQ0 or an AP interrupt can end HLT. More than one interrupt
+// may arrive before interrupts are masked again.
+fn wakes_cover_halts(halts: u64, ap: u64, pit: u64) -> bool {
+    halts <= ap.saturating_add(pit)
+}
+
+#[test]
+fn scheduler_halts_require_an_observed_interrupt() {
+    assert!(wakes_cover_halts(0, 0, 0));
+    assert!(wakes_cover_halts(3, 2, 1));
+    assert!(wakes_cover_halts(1, 0, 1));
+    assert!(!wakes_cover_halts(1, 0, 0));
+    assert!(!wakes_cover_halts(4, 2, 1));
+}
+
 pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
     let summary = serial_value(trace, "AP loans: ")?;
     let numbers: Vec<u64> = summary
@@ -587,6 +602,7 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         || slices == 0
         || cpus == 0
         || yielded + waited + exited + heaps + objects > served
+        || !wakes_cover_halts(idled, wakes, idle_ticks)
         || deferred > calls
         || yielded + waited + exited + calls + faults + preempted != slices
     {

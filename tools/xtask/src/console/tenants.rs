@@ -71,9 +71,8 @@ pub fn test(disk: &Path) -> Result<()> {
     // Tenants join their APs' run queues, and each AP mostly takes its own
     // (ADR 0118).
     let placement = super::four_cpus(super::verify_placement(&trace), &log)?;
-    // The BSP halts beside tasks queued on APs, which wake it when they
-    // change the runtime, so it is woken at least once per idle.
-    if placement.own == 0 || placement.own < placement.stolen || loans.wakes < loans.idled {
+    // The common loan verifier accounts for both possible wake sources.
+    if placement.own == 0 || placement.own < placement.stolen {
         return Err(format!(
             "four CPUs: {} tenants were queued on APs, which took {} from their own queues and stole {}; the BSP idled {} times and was woken {} times by APs. See {}",
             placement.placed,

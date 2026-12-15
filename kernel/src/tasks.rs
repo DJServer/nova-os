@@ -424,7 +424,7 @@ enum Next {
 /// wakes it, and so does each PIT tick (ADR 0116). Return `None` when no
 /// other task is live.
 fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
-    let mut idled = false;
+    let mut left_current = false;
     loop {
         match with_runtime_mut(Runtime::take_or_idle) {
             Next::Run(next) => return Some(next),
@@ -435,10 +435,9 @@ fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
             Next::Done => return None,
             Next::Idle(offered) => {
                 crate::ap::loans::wake(offered);
-                if !idled {
-                    idled = true;
+                if !left_current {
+                    left_current = true;
                     leave_current();
-                    crate::ap::loans::note_idle();
                 }
                 // Mark the BSP idle before the last look at its queue, so
                 // that an AP that queues a task afterwards wakes it. Every
@@ -451,6 +450,9 @@ fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
                     // Only IRQ0 and the AP wake are unmasked, and both gates
                     // return to ring zero.
                     unsafe { x86::wait_for_interrupt() };
+                    // The final queue check can skip HLT altogether. Count
+                    // only completed waits, including repeated ones.
+                    crate::ap::loans::note_idle();
                 }
                 crate::ap::loans::set_bsp_idle(false);
             }

@@ -44,3 +44,7 @@ frames come out of the bootstrap allocator before domain capacity is
 advertised. The runtime lock still protects record lifetimes. Index
 anchors cache the virtual address of the occupied group's bitmap until
 transfer or removal. No task root may change that mapping independently.
+
+In the AP loan summary, idle counts completed scheduler halts. The AP
+and PIT counters cover interrupts during scheduler waits only. See
+[ADR 0156](../adr/0156-scheduler-halts.md) for the queue recheck race.

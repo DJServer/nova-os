@@ -259,8 +259,7 @@ pub(crate) unsafe fn offer(
     loan.state.store(OFFERED, Ordering::SeqCst);
 }
 
-/// Count a time the BSP idled beside lent tasks instead of calling one
-/// back (ADR 0115).
+/// Count one completed scheduler halt beside lent tasks (ADR 0156).
 pub(crate) fn note_idle() {
     IDLED.fetch_add(1, Ordering::Relaxed);
 }
@@ -301,7 +300,9 @@ pub(super) fn wake_bsp() {
 
 /// Count a PIT tick that found the BSP idle.
 pub(crate) fn note_idle_tick() {
-    IDLE_TICKS.fetch_add(1, Ordering::Relaxed);
+    if BSP_IDLE.load(Ordering::Relaxed) {
+        IDLE_TICKS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -309,7 +310,9 @@ extern "C" fn nova_bsp_wake_handler() {
     // SAFETY: Only the BSP has this gate, and its local APIC delivered the
     // wake through the mode every CPU confirmed.
     unsafe { super::this_apic() }.end_of_interrupt();
-    BSP_WAKES.fetch_add(1, Ordering::Relaxed);
+    if BSP_IDLE.load(Ordering::Relaxed) {
+        BSP_WAKES.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Wake the APs offered tasks. Call after releasing the kernel lock.
