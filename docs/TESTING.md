@@ -295,3 +295,16 @@ the guest deadline. Inspect `target/genesis/lock-profile.lock-*.serial`.
 The suffix is the vCPU count and observer state. Keep raw distributions
 and the image manifest together. See [ADR 0159](adr/0159-lock-profile.md)
 for the measurement interval and limitations.
+
+## M161 — Repeat CPU and storage delivery
+
+Run `cargo xtask test-delivery` on an otherwise idle host. The same
+period-probe image boots fifteen times in three rounds. Each round
+uses a fresh V2 disk for each of instruction-clock and ordinary-clock
+storage, then 1, 4 and 16 vCPUs for CPU service. The existing period,
+weight, set and endpoint checks apply. The runner retains failures and
+tries every case. Any failure returns a nonzero command status. Capture
+`target/genesis/period-probe.delivery-*.serial` before repeating the
+command. Every round has a distinct name within a run. Failed scenarios
+can terminate before the normal halt or exit-code check. Keep them in
+the results. The instruction clock does not establish wall-clock service.

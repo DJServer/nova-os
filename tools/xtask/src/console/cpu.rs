@@ -29,53 +29,57 @@ pub fn test(disk: &Path) -> Result<()> {
 
 pub(super) fn run(disk: &Path, periods: bool) -> Result<()> {
     for cpus in [1_u64, 4, 16] {
-        // Two hardware threads per core, where there is more than one CPU.
-        let command = if cpus == 1 {
-            crate::qemu_with_cpus(disk, 128, "none", 1)?
-        } else {
-            crate::qemu_with_threads(disk, 128, "none", cpus as u32, THREADS)?
-        };
-        let case = format!("cpu-isolation-{cpus}");
-        let mut guest = Guest::start_configured(command, disk, &case, false)?;
-        guest.deadline = std::time::Instant::now() + Duration::from_secs(240);
-        guest.prompt(1)?;
-        let trace = guest.command(b"run cpu\r", 1)?;
-        if periods {
-            super::periods::cpu(&trace, GUARANTEE * cpus.min(2))?;
-        }
-        let (used, elapsed, rival) = verify(&trace, cpus)
-            .map_err(|error| format!("{cpus} CPUs: {error}. See {}", guest.log.display()))?;
-        println!(
-            "CPU isolation: on {cpus} CPUs a victim guaranteed {} ms per {} ms used {used} us of CPU time with {} tasks in {elapsed} us beside {} spinning tasks, which used {rival} us.",
-            GUARANTEE * cpus.min(2) / 1000,
-            PERIOD / 1000,
-            cpus.min(2),
-            spinners(cpus),
-        );
-        let (light, heavy, window) = verify_weights(&trace, cpus)
-            .map_err(|error| format!("{cpus} CPUs: {error}. See {}", guest.log.display()))?;
-        println!(
-            "CPU weights: on {cpus} CPUs tenants weighted 100 and 300 used {light} us and {heavy} us in {window} us, a share of {}% for the heavier.",
-            100 * heavy / (heavy + light).max(1),
-        );
-        match verify_sets(&trace, cpus)
-            .map_err(|error| format!("{cpus} CPUs: {error}. See {}", guest.log.display()))?
-        {
-            None => println!("CPU sets: on 1 CPU no core could be dedicated."),
-            Some(sets) => println!(
-                "CPU sets: on {cpus} CPUs a tenant held APIC IDs {:?}, used {} us with {} tasks in {} us beside {} spinning tasks, which used {} us; tasks started on its CPUs {} times and other domains' tasks 0 times.",
-                sets.apic_ids,
-                sets.used,
-                sets.tasks,
-                sets.window,
-                spinners(cpus),
-                sets.rival,
-                sets.own_runs,
-            ),
-        }
-        guest.send(b"halt\r")?;
-        guest.exit(59)?;
+        run_case(disk, periods, cpus, &format!("cpu-isolation-{cpus}"))?;
     }
+    Ok(())
+}
+
+pub(super) fn run_case(disk: &Path, periods: bool, cpus: u64, case: &str) -> Result<()> {
+    // Two hardware threads per core, where there is more than one CPU.
+    let command = if cpus == 1 {
+        crate::qemu_with_cpus(disk, 128, "none", 1)?
+    } else {
+        crate::qemu_with_threads(disk, 128, "none", cpus as u32, THREADS)?
+    };
+    let mut guest = Guest::start_configured(command, disk, case, false)?;
+    guest.deadline = std::time::Instant::now() + Duration::from_secs(240);
+    guest.prompt(1)?;
+    let trace = guest.command(b"run cpu\r", 1)?;
+    if periods {
+        super::periods::cpu(&trace, GUARANTEE * cpus.min(2))?;
+    }
+    let (used, elapsed, rival) = verify(&trace, cpus)
+        .map_err(|error| format!("{cpus} CPUs: {error}. See {}", guest.log.display()))?;
+    println!(
+        "CPU isolation: on {cpus} CPUs a victim guaranteed {} ms per {} ms used {used} us of CPU time with {} tasks in {elapsed} us beside {} spinning tasks, which used {rival} us.",
+        GUARANTEE * cpus.min(2) / 1000,
+        PERIOD / 1000,
+        cpus.min(2),
+        spinners(cpus),
+    );
+    let (light, heavy, window) = verify_weights(&trace, cpus)
+        .map_err(|error| format!("{cpus} CPUs: {error}. See {}", guest.log.display()))?;
+    println!(
+        "CPU weights: on {cpus} CPUs tenants weighted 100 and 300 used {light} us and {heavy} us in {window} us, a share of {}% for the heavier.",
+        100 * heavy / (heavy + light).max(1),
+    );
+    match verify_sets(&trace, cpus)
+        .map_err(|error| format!("{cpus} CPUs: {error}. See {}", guest.log.display()))?
+    {
+        None => println!("CPU sets: on 1 CPU no core could be dedicated."),
+        Some(sets) => println!(
+            "CPU sets: on {cpus} CPUs a tenant held APIC IDs {:?}, used {} us with {} tasks in {} us beside {} spinning tasks, which used {} us; tasks started on its CPUs {} times and other domains' tasks 0 times.",
+            sets.apic_ids,
+            sets.used,
+            sets.tasks,
+            sets.window,
+            spinners(cpus),
+            sets.rival,
+            sets.own_runs,
+        ),
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
     Ok(())
 }
 

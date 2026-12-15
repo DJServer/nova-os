@@ -39,6 +39,7 @@ mod tenants;
 
 pub use cpu::test as test_cpu_isolation;
 mod periods;
+pub use periods::test_delivery;
 pub fn test_periods(disk: &Path) -> Result<()> {
     io::run(disk, true, false)?;
     cpu::run(disk, true)

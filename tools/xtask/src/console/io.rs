@@ -20,6 +20,15 @@ pub fn test(disk: &Path) -> Result<()> {
 }
 
 pub(super) fn run(disk: &Path, periods: bool, wall: bool) -> Result<()> {
+    run_case(
+        disk,
+        periods,
+        wall,
+        if wall { "disk-wall" } else { "disk-io" },
+    )
+}
+
+pub(super) fn run_case(disk: &Path, periods: bool, wall: bool, case: &str) -> Result<()> {
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_nanos();
@@ -33,12 +42,7 @@ pub(super) fn run(disk: &Path, periods: bool, wall: bool) -> Result<()> {
         command.args(["-icount", "shift=2,align=off,sleep=off"]);
     }
     crate::storage::attach_vfs(&mut command, &backing)?;
-    let mut guest = Guest::start_configured(
-        command,
-        disk,
-        if wall { "disk-wall" } else { "disk-io" },
-        false,
-    )?;
+    let mut guest = Guest::start_configured(command, disk, case, false)?;
     guest.deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     guest.prompt(1)?;
     let trace = guest.command(b"run io\r", 1)?;

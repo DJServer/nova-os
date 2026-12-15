@@ -135,3 +135,63 @@ fn rejects_short_runs_and_incomplete_writes() {
     assert!(disk(&trace.replace("1024", "512"), [2, 64]).is_err());
     assert!(disk(&trace.replace("2 96", "1 96"), [2, 64]).is_err());
 }
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    Cpu(u64),
+    VirtualDisk,
+    WallDisk,
+}
+
+pub fn test_delivery(disk: &std::path::Path) -> Result<()> {
+    delivery_matrix(|scenario, case| match scenario {
+        Scenario::Cpu(cpus) => super::cpu::run_case(disk, true, cpus, case),
+        Scenario::VirtualDisk => super::io::run_case(disk, true, false, case),
+        Scenario::WallDisk => super::io::run_case(disk, true, true, case),
+    })
+}
+
+fn delivery_matrix(mut run: impl FnMut(Scenario, &str) -> Result<()>) -> Result<()> {
+    use Scenario::*;
+    let mut failures = Vec::new();
+    for round in 1..=3 {
+        for scenario in [VirtualDisk, WallDisk, Cpu(1), Cpu(4), Cpu(16)] {
+            let label = match scenario {
+                VirtualDisk => "virtual-disk".to_owned(),
+                WallDisk => "wall-disk".to_owned(),
+                Cpu(cpus) => format!("cpu-{cpus}"),
+            };
+            let case = format!("delivery-{round}-{label}");
+            println!("Delivery start: {case}");
+            match run(scenario, &case) {
+                Ok(()) => println!("Delivery passed: {case}"),
+                Err(error) => {
+                    eprintln!("Delivery failed: {case}: {error}");
+                    failures.push(case);
+                }
+            }
+        }
+    }
+    if !failures.is_empty() {
+        return Err(format!("delivery failures: {}", failures.join(", ")).into());
+    }
+    Ok(())
+}
+
+#[test]
+fn delivery_keeps_early_failures_and_distinct_logs() {
+    let mut logs = std::collections::BTreeSet::new();
+    let result = delivery_matrix(|_, case| {
+        assert!(logs.insert(case.to_owned()));
+        if case == "delivery-1-wall-disk" || case == "delivery-2-cpu-16" {
+            return Err("missed period".into());
+        }
+        Ok(())
+    });
+    assert_eq!(logs.len(), 15);
+    assert!(logs.contains("delivery-3-cpu-16"));
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "delivery failures: delivery-1-wall-disk, delivery-2-cpu-16"
+    );
+}
