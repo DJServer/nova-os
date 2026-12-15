@@ -1,0 +1,58 @@
+M157-M158 cargo xtask test-task-scale, 256 MiB, 1/4/16 vCPUs in order
+Domain destroy: id=2 domains=1 tasks=16 frames=2354
+Buffers: 1024 live across 16 owners, overflow refused, all reclaimed.
+Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 776025079 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+QEMU exit status: 59
+Domain destroy: id=2 domains=1 tasks=16 frames=2354
+Buffers: 1024 live across 16 owners, overflow refused, all reclaimed.
+Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 6199812842 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+Runtime tickets: observer 207208 waits in 211076, other 522249 waits in 883340.
+Runtime lock: AP 1 checked 210996 snapshots of up to 1281 live and 1254 runnable tasks; the kernel lock was taken 1094416 times, 729457 after waiting.
+QEMU exit status: 59
+Domain destroy: id=2 domains=1 tasks=16 frames=2354
+Buffers: 1024 live across 16 owners, overflow refused, all reclaimed.
+Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 6750768577 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+Runtime tickets: observer 121678 waits in 122948, other 696248 waits in 1061527.
+Runtime lock: AP 1 checked 122877 snapshots of up to 1281 live and 1250 runnable tasks; the kernel lock was taken 1184475 times, 817926 after waiting.
+QEMU exit status: 59
+Buffer event counts across all phases
+1 vCPU: 1090 create, 1090 destroy
+4 vCPU: 1090 create, 1090 destroy
+16 vCPU: 1090 create, 1090 destroy
+Earlier failures, in order
+Error: "four CPUs: the BSP idled 136 times and was woken 44 times by APs and 96 times by the PIT, and APs served 9 waits. See target/genesis/serial-console-domains-probe.domains-smp.serial"
+Error: "run 1: unexpected CPU time summary: \"2826127 us on the BSP and 0 us on 0 APs, at most 0 us on one, of 3334149 us elapsed; retired tasks held 2826127 us and their domains 2826127 us; a 10 ms PIT window measured 14509 us.\". See target/genesis/serial-console-domains-probe.domains.serial"
+Error: "four CPUs: APs unmapped 57 object pages and the BSP flushed 57 times. See target/genesis/serial-console-domains-probe.tenants-smp.serial"
+After moving denial to the end of mailbox churn, cargo xtask test-tenants
+QEMU exit status: 59
+Tenants: APs unmapped 64 object pages, and the BSP flushed stale translations 64 times.
+Object pages: APs unmapped 64 object pages, and the BSP flushed stale translations 64 times before touching object pages.
+Runtime tickets: observer 3055 waits in 3580, other 5273 waits in 22053.
+QEMU exit status: 59
+caa6164 final cargo xtask test
+Domains: APs ran 128 slices of ordinary tasks, 51 preempted, and served 82 calls, 9 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 131 times, woken 55 times by APs and 80 times by the PIT, and recalled 13 running tasks.
+Tenants: APs unmapped 64 object pages, and the BSP flushed stale translations 64 times.
+Acceptance: four tasks retired, replies 42 and 118, CPL=0 HLT=1 IF=0
+   2 QEMU exit status: 0
+   2 QEMU exit status: 33
+   1 QEMU exit status: 35
+   5 QEMU exit status: 37
+   1 QEMU exit status: 39
+   2 QEMU exit status: 41
+   3 QEMU exit status: 43
+   1 QEMU exit status: 45
+   1 QEMU exit status: 47
+   1 QEMU exit status: 49
+   1 QEMU exit status: 51
+   3 QEMU exit status: 53
+   1 QEMU exit status: 55
+  94 QEMU exit status: 59

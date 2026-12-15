@@ -1,5 +1,7 @@
 # NovaOS 0.2.0 — Tenant Isolation Preview roadmap
 
+See [M157–158 buffer saturation, lock attribution and regression history](milestones/157-158-local.md). The next local measurement is a paired run without the observer.
+
 See [M153–156 dynamic tables, scheduler verification and remaining limits](milestones/153-156-local.md).
 
 See [M145–151 verification and open gates](milestones/145-151-local.md) and [M140–144 local results and remaining work](milestones/140-144-local.md) before scheduling the next release.
