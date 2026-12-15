@@ -1420,6 +1420,12 @@ pub fn test_shell(disk: &Path) -> Result<()> {
 pub fn test_idle_shell(disk: &Path) -> Result<()> {
     let mut guest = Guest::start(disk, "idle-shell")?;
     guest.prompt(1)?;
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let probe = guest.command(b"idle-wakes\r", 1)?;
+    let wakes = domains::numbers_after(&probe, "Boot console wakes: ")?;
+    if wakes.first().copied().unwrap_or(0) < 50 {
+        return Err(format!("boot wait did not wake periodically: {wakes:?}").into());
+    }
     guest.send(b"run shell\r")?;
     guest.prompt_text(SHELL_PROMPT, 1)?;
     std::thread::sleep(std::time::Duration::from_secs(30));
@@ -1427,7 +1433,7 @@ pub fn test_idle_shell(disk: &Path) -> Result<()> {
     if !response.contains("hello.elf") {
         return Err("serial input after halt".into());
     }
-    let closed = guest.command(b"exit\r", 1)?;
+    let closed = guest.command(b"exit\r", 2)?;
     let values = domains::numbers_after(&closed, "CPU time: tasks were charged ")?;
     let [charged, 0, 0, 0, elapsed, ..] = values[..] else {
         return Err("idle shell accounting".into());

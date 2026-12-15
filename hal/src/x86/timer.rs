@@ -13,7 +13,7 @@ const PIT_INPUT_HZ: u32 = 1_193_182;
 pub const TIMER_HZ: u32 = 100;
 
 /// # Safety
-/// Call on the BSP at task startup with interrupts masked and the IRQ gates installed.
+/// Call on the BSP before console wait or task startup with interrupts masked and the IRQ gates installed.
 /// The q35 machine must route the legacy PIC interrupt to this CPU.
 pub unsafe fn start_timer() {
     // ICW1–4 select edge-triggered cascaded PICs in 8086 mode with manual EOI.
@@ -48,7 +48,7 @@ pub unsafe fn acknowledge_timer() {
 }
 
 /// # Safety
-/// Call on the BSP with interrupts masked after all user tasks are retired.
+/// Call on the BSP with interrupts masked while no user tasks are live.
 pub unsafe fn mask_timer() {
     output(MASTER_MASK, 0xff);
 }

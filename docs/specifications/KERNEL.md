@@ -32,3 +32,6 @@ The shell may access the note and the named-file directory on the attached data 
 while the period is open. Only the runtime lock holder may close it.
 [ADR 0147](../adr/0147-manager-wait.md) permits the manager leader to use
 the blocking console operation while alone. Poll remains nonblocking.
+
+The boot prompt uses the BSP idle interrupt gate before launching tasks.
+See [ADR 0148](../adr/0148-boot-console-wait.md) for ownership and masking.

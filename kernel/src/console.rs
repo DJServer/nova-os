@@ -75,12 +75,16 @@ fn devices<T>(use_devices: impl FnOnce(&mut Devices) -> T) -> T {
     use_devices(unsafe { &mut *devices })
 }
 
-pub fn read_byte(serial: &mut Serial) -> Result<u8, SerialReceiveError> {
+fn read_byte(serial: &mut Serial, wakes: &mut u64) -> Result<u8, SerialReceiveError> {
     loop {
         if let Some(byte) = poll_byte(serial) {
             return byte;
         }
-        core::hint::spin_loop();
+        // SAFETY: Only read_commands enters here, on the BSP with IF
+        // clear, IRQ0 armed and the idle return gate installed. poll_byte
+        // has released device access. No user task or runtime is active.
+        unsafe { x86::wait_for_interrupt() };
+        *wakes = wakes.saturating_add(1);
     }
 }
 
@@ -296,6 +300,9 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
 }
 
 fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
+    // SAFETY: Both initial entry and resume run with IF clear on the
+    // bootstrap root, after IDT setup and before any task is dispatched.
+    unsafe { x86::start_timer() };
     let program = read_commands(
         &mut Terminal(serial),
         programs.memory(),
@@ -306,6 +313,8 @@ fn read_and_start(serial: &mut Serial, programs: Programs) -> ! {
         programs.has_manager(),
     )
     .expect("serial console output failed");
+    // SAFETY: No task is running. The BSP left the wait with IF clear.
+    unsafe { x86::mask_timer() };
     start(serial, programs, program)
 }
 
@@ -380,9 +389,10 @@ fn read_commands(
 ) -> Result<Program, fmt::Error> {
     let mut buffer = [0; LINE_LIMIT];
     let mut skip_lf = false;
+    let mut wakes = 0;
     loop {
         terminal.write_str("nova> ")?;
-        let Some(length) = read_line(terminal, &mut buffer, &mut skip_lf)? else {
+        let Some(length) = read_line(terminal, &mut buffer, &mut skip_lf, &mut wakes)? else {
             continue;
         };
         let command = core::str::from_utf8(&buffer[..length]).expect("console stores ASCII");
@@ -410,6 +420,8 @@ fn read_commands(
                  net peer <host:port>  Select the UDP peer\r\n\
                  halt     Stop the guest CPU\r\n",
             )?,
+            #[cfg(feature = "serial-console-probe")]
+            "idle-wakes" => write!(terminal, "Boot console wakes: {wakes}\r\n")?,
             "version" => write!(
                 terminal,
                 "Version: NovaOS {} x86_64\r\n",
@@ -569,11 +581,12 @@ fn read_line(
     terminal: &mut Terminal<'_>,
     buffer: &mut [u8; LINE_LIMIT],
     skip_lf: &mut bool,
+    wakes: &mut u64,
 ) -> Result<Option<usize>, fmt::Error> {
     let mut length = 0;
     let mut rejected = None;
     loop {
-        let Ok(byte) = read_byte(terminal.0) else {
+        let Ok(byte) = read_byte(terminal.0, wakes) else {
             rejected = Some("Serial receive error.");
             *skip_lf = false;
             continue;
