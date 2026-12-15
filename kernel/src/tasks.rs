@@ -2005,6 +2005,15 @@ pub fn terminal_trap(
         // nothing else uses PIT channel 2.
         unsafe { crate::cputime::report(serial, Some(runtime.domains.time())) };
         diskio::report(serial);
+        #[cfg(feature = "period-probe")]
+        if runtime.program == Program::Io {
+            writeln!(
+                serial,
+                "Shared writes: {} deferred, {} requeued before rollover.",
+                runtime.tasks.write_deferrals, runtime.tasks.early_retries
+            )
+            .unwrap();
+        }
         report_observer(serial);
         #[cfg(feature = "lock-profile")]
         if program == Program::Tenants {

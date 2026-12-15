@@ -231,6 +231,22 @@ impl State {
         self.tree.admit_io(index)
     }
 
+    pub(super) fn has_io_reservations(&self) -> bool {
+        self.tree.has_io_reservations()
+    }
+
+    pub(super) fn ready_io_reservation(&self, tasks: &Tasks) -> bool {
+        self.tree.has_io_reservations()
+            && tasks.slots().any(|slot| {
+                tasks.is_runnable(slot)
+                    && tasks
+                        .task(slot)
+                        .charge
+                        .domain
+                        .is_some_and(|d| self.tree.io_priority(d))
+            })
+    }
+
     pub(super) fn sector_budget(&self, index: usize) -> u64 {
         self.tree.io_sector_budget(index)
     }

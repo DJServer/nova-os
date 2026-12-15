@@ -1294,3 +1294,57 @@ fn domain_store_capacity_bounds_creation_and_reuses_old_records() {
         assert!(!tree.is_live(old));
     }
 }
+
+#[test]
+fn disk_priority_requires_active_unused_admissible_service() {
+    let mut d = tree();
+    let victim = create(&mut d, ROOT).index();
+    let worker = create(&mut d, victim).index();
+    let shared = create(&mut d, ROOT).index();
+    d.set_io_capacity(IO_REQUESTS, 10).unwrap();
+    d.configure_io(victim, IO_REQUESTS, 3, u64::MAX).unwrap();
+    d.configure_io(worker, IO_REQUESTS, 0, 2).unwrap();
+    assert!(!d.has_io_reservations());
+    assert!(!d.io_priority(worker));
+    d.charge_io(worker, 8);
+    assert!(d.has_io_reservations());
+    assert!(d.io_priority(worker));
+    assert!(!d.io_priority(ROOT));
+    assert!(!d.io_priority(shared));
+    d.charge_io(worker, 8);
+    assert_eq!(d.admit_io(worker), IoAdmission::Limited);
+    assert!(!d.io_priority(worker));
+    assert!(d.io_priority(victim));
+    d.charge_io(victim, 8);
+    assert!(!d.io_priority(victim));
+    assert!(!d.has_io_reservations());
+    d.roll_io();
+    assert!(d.io_priority(worker));
+    for _ in 0..IO_ACTIVE_PERIODS {
+        d.roll_io();
+    }
+    assert!(!d.has_io_reservations());
+    assert!(!d.io_priority(worker));
+    d.charge_io(worker, 8);
+    assert!(d.io_priority(worker));
+    let id = d.id(victim).unwrap();
+    remove(&mut d, id);
+    assert!(!d.has_io_reservations());
+}
+
+#[test]
+fn disk_reservation_survives_request_target_until_sector_target() {
+    let mut d = tree();
+    let victim = create(&mut d, ROOT).index();
+    d.set_io_capacity(IO_REQUESTS, 18).unwrap();
+    d.set_io_capacity(IO_SECTORS, 925).unwrap();
+    d.configure_io(victim, IO_REQUESTS, 9, u64::MAX).unwrap();
+    d.configure_io(victim, IO_SECTORS, 462, u64::MAX).unwrap();
+    for _ in 0..9 {
+        d.charge_io(victim, 48);
+    }
+    assert!(!d.io_priority(victim));
+    assert!(d.has_io_reservations());
+    d.charge_io(victim, 48);
+    assert!(!d.has_io_reservations());
+}

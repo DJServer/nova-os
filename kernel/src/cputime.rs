@@ -316,6 +316,18 @@ pub fn over_limit(domain: u16, extra: u64) -> bool {
     false
 }
 
+/// The shared disk issuer leaves the first half-period to active
+/// reservations under contention. The runtime lock serializes rollover.
+#[cfg(feature = "serial-console")]
+pub fn early_io_window(extend: bool) -> bool {
+    let deadline = if extend {
+        CPU_PERIOD_US * 3 / 4
+    } else {
+        CPU_PERIOD_US / 2
+    };
+    now().wrapping_sub(PERIOD_START.load(Ordering::Relaxed)) < cycles_of(Some(deadline))
+}
+
 /// Start a new period if the current one ended, clearing every domain's
 /// counter, and return whether it did. Call under the kernel lock.
 pub fn roll_period(#[cfg(feature = "period-probe")] sample: impl FnOnce(u64, u64)) -> bool {

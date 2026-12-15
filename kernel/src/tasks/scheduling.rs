@@ -20,6 +20,9 @@ impl Runtime {
             self.domains.roll_io();
             self.tasks.unthrottle_all();
             self.tasks.promote_entitled();
+        } else {
+            #[cfg(feature = "serial-console")]
+            self.tasks.retry_shared_writes(&self.domains);
         }
     }
 

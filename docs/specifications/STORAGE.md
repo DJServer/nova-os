@@ -62,3 +62,15 @@ Each registry sector starts with `NOVA-PKG`, a little-endian generation at bytes
 The reader selects the newest valid snapshot; a virgin second sector permits fallback to an empty registry if the initial write is damaged. Each install, update or removal flushes one alternate sector. The binary source remains in its independent slot. The host importer refuses to replace the current registered source or a preceding source retained by the alternate registry snapshot for a still-installed package.
 
 A dependency-aware registry uses signature `NOVA-PR2`. The four 55-byte dependency records start at byte 257, in registry entry order. Each record contains a count followed by space for two 27-byte package dependency records. The reader also accepts the original registry, which denotes no dependencies. A dependency-aware snapshot must contain an acyclic graph whose installed versions meet the recorded minimums.
+
+### Shared writer scheduling
+
+[ADR 0162](../adr/0162-reserved-write-window.md) permits pre-dispatch
+deferral only for shared VFS writes during the first half-period when
+an active entitled branch has a runnable task. A scheduling check can
+requeue the batch from 50 ms if neither unit has outstanding root
+reservations, or from 75 ms regardless of remaining reservations.
+Each retry rechecks the ordinary
+request and sector budgets. The mechanism provides an opportunity to
+issue, without a hard latency bound. It does not change the on-disk
+format or the outcome of an issued request.

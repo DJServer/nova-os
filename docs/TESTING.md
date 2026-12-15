@@ -308,3 +308,14 @@ tries every case. Any failure returns a nonzero command status. Capture
 command. Every round has a distinct name within a run. Failed scenarios
 can terminate before the normal halt or exit-code check. Keep them in
 the results. The instruction clock does not establish wall-clock service.
+
+## M162 — Reservation timing
+
+Run `cargo test --locked -p nova-tests --test domains disk_` for active
+and expired reservations, capped descendants and residual sectors after
+meeting the request count. Run `cargo xtask test-delivery` to compare
+both disk clocks. Inspect the per-boot `Shared writes:` counters in
+the six disk logs. The second count is the number of mid-period
+requeues, not completions. Full rollover and cancellation can account
+for a difference. Verify the guaranteed writer's request, sector and
+completed-byte minima independently of its aggregate rates.

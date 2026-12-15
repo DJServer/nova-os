@@ -793,6 +793,21 @@ impl<S: Store> Domains<S> {
         })
     }
 
+    /// A recently active reservation can justify giving a runnable
+    /// writer the first opportunity to issue. Never promote a capped
+    /// or blocked branch. Root capacity is not a tenant reservation.
+    pub fn io_priority(&self, index: usize) -> bool {
+        self.path_up(index).take_while(|&i| i != ROOT).any(|i| {
+            let quota = self.record(i).io;
+            quota.within_guarantee() && (0..IO_UNITS).any(|unit| quota.unused(unit) != 0)
+        }) && self.admit_io(index) == IoAdmission::Entitled
+    }
+
+    /// Fast negative check before examining competing tasks.
+    pub fn has_io_reservations(&self) -> bool {
+        self.record(ROOT).io.reserved != [0; IO_UNITS]
+    }
+
     /// Admit a call that needs at least one device sector.
     pub fn admit_io(&self, index: usize) -> IoAdmission {
         self.admit_io_cost(index, 1)

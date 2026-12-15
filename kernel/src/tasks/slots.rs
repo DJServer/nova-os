@@ -103,6 +103,8 @@ pub(super) struct Task {
     /// The saved context belongs to a task whose domain reached its CPU
     /// limit, and its slot is not queued until the next period.
     throttled: bool,
+    // A shared write deferred only until mid-period (ADR 0162).
+    io_deferred: bool,
     /// The task's state as a child of the program's first task.
     #[cfg(feature = "serial-console")]
     pub(super) child: super::children::State,
@@ -129,6 +131,7 @@ impl Task {
             answer: None,
             parked: false,
             throttled: false,
+            io_deferred: false,
             #[cfg(feature = "serial-console")]
             child: super::children::State::Empty,
             #[cfg(feature = "serial-console")]
@@ -253,6 +256,12 @@ const _: () = assert!(super::TASK_COUNT <= MAX_SLOTS);
 /// The records of the running program.
 pub(super) struct Tasks {
     fixed: [Task; TASK_COUNT],
+    // Advisory. Cancellation may leave it set until the next wake scan.
+    deferred_writes: bool,
+    #[cfg(feature = "period-probe")]
+    pub(super) write_deferrals: u64,
+    #[cfg(feature = "period-probe")]
+    pub(super) early_retries: u64,
     /// The slot each AP runs on loan.
     loans: [Option<u16>; MAX_CPUS],
     /// The paged slots that hold a record.
@@ -264,6 +273,11 @@ impl Tasks {
     pub(super) const fn new() -> Self {
         Self {
             fixed: [const { Task::new() }; TASK_COUNT],
+            deferred_writes: false,
+            #[cfg(feature = "period-probe")]
+            write_deferrals: 0,
+            #[cfg(feature = "period-probe")]
+            early_retries: 0,
             loans: [None; MAX_CPUS],
             #[cfg(feature = "serial-console")]
             paged: super::objects::Index::new(object_page, nova_abi::objects::Layout::tasks),
@@ -560,6 +574,7 @@ impl Tasks {
         // A throttled task is not queued either.
         if task.throttled {
             task.throttled = false;
+            task.io_deferred = false;
             return task.saved.take();
         }
         let context = task.saved.take();
@@ -793,38 +808,66 @@ impl Tasks {
     }
 
     /// Keep `context`, rewound to repeat its call, for slot `slot`, which
-    /// the BSP runs, until the next period: its domain may not start a disk
-    /// request in this one (ADR 0130).
+    /// the BSP runs, until mid-period for a deferred write or the next
+    /// period for a hard admission refusal.
     #[cfg(feature = "serial-console")]
-    pub(super) fn throttle_io(&mut self, slot: usize, context: x86::UserContext) {
+    pub(super) fn throttle_io(&mut self, slot: usize, context: x86::UserContext, deferred: bool) {
+        self.deferred_writes |= deferred;
+        #[cfg(feature = "period-probe")]
+        if deferred {
+            self.write_deferrals += 1;
+        }
         let record = self.task_mut(slot);
         assert!(record.saved.is_none(), "task already runnable or parked");
         assert!(record.lent.is_none(), "a lent task made a call on the BSP");
         record.saved = Some(context);
         record.throttled = true;
+        record.io_deferred = deferred;
+    }
+
+    #[cfg(feature = "serial-console")]
+    pub(super) fn retry_shared_writes(&mut self, domains: &super::domains::State) {
+        // Do not release the pending batch on request count alone. A
+        // partially served branch may still have guaranteed sectors left.
+        if self.deferred_writes && !crate::cputime::early_io_window(domains.has_io_reservations()) {
+            self.wake_throttled(true);
+        }
     }
 
     /// Queue every throttled task again, at the start of a period. A task
     /// whose domain is still over its limit stays throttled.
     pub(super) fn unthrottle_all(&mut self) {
+        self.wake_throttled(false);
+    }
+
+    fn wake_throttled(&mut self, deferred_only: bool) {
+        self.deferred_writes = false;
         // Each slot is visited once, so a task throttled again stays.
         for slot in 0..TASK_COUNT {
-            self.unthrottle(slot);
+            self.unthrottle(slot, deferred_only);
         }
         #[cfg(feature = "serial-console")]
         for group in self.paged.groups() {
             for slot in self.paged.group(group) {
-                self.unthrottle(slot);
+                self.unthrottle(slot, deferred_only);
             }
         }
     }
 
-    fn unthrottle(&mut self, slot: usize) {
-        if !self.get(slot).is_some_and(|task| task.throttled) {
+    fn unthrottle(&mut self, slot: usize, deferred_only: bool) {
+        if !self
+            .get(slot)
+            .is_some_and(|task| task.throttled && (!deferred_only || task.io_deferred))
+        {
             return;
+        }
+        #[cfg(feature = "period-probe")]
+        if deferred_only {
+            self.early_retries += 1;
         }
         let task = self.task_mut(slot);
         task.throttled = false;
+        task.io_deferred = false;
         let context = task.saved.take().expect("a throttled task has a context");
         self.place(slot, context, None);
     }

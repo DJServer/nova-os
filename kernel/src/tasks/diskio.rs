@@ -1,8 +1,9 @@
 //! Disk I/O guarantees and limits (ADR 0130). Every call that may reach the
 //! data volume's device, made by a task of a domain below the root, is first
 //! admitted by the domain tree for the current period. A call that is not
-//! admitted is rewound and its task waits, throttled, for the next period,
-//! when it makes the call again. A served call that transferred sectors is
+//! admitted is rewound before issuing any transfer. Shared writers may
+//! retry at mid-period (ADR 0162). Limit and reservation refusals wait
+//! for rollover. A served call that transferred sectors is
 //! charged as one request of those sectors to the task's domain and every
 //! domain above it.
 //!
@@ -78,16 +79,24 @@ pub(super) fn admit(context: &mut x86::UserContext, index: usize) -> Result<Opti
     let admitted = with_runtime_mut(|runtime| {
         #[cfg(feature = "benchmark")]
         let _admit = nova_hal::metrics::Timer::new(nova_hal::metrics::ADMIT);
-        match runtime.domains.admit_io(domain) {
-            IoAdmission::Entitled | IoAdmission::Shared => {
+        let admission = runtime.domains.admit_io(domain);
+        let deferred = admission == IoAdmission::Shared
+            && context.operation() == user::TASK_VFS_WRITE
+            && crate::cputime::early_io_window(false)
+            && runtime.domains.ready_io_reservation(&runtime.tasks);
+        match admission {
+            IoAdmission::Entitled | IoAdmission::Shared if !deferred => {
                 crate::storage::sector_budget(runtime.domains.sector_budget(domain));
                 true
             }
-            IoAdmission::Limited | IoAdmission::Reserved => {
+            _ => {
                 // The call executes again when the task runs next.
                 let mut waiting = *context;
                 waiting.set_instruction_pointer(waiting.instruction_pointer() - INT_IMM8_LENGTH);
-                runtime.tasks.throttle_io(index, waiting);
+                if !deferred {
+                    THROTTLED.fetch_add(1, Ordering::Relaxed);
+                }
+                runtime.tasks.throttle_io(index, waiting, deferred);
                 false
             }
         }
@@ -95,8 +104,7 @@ pub(super) fn admit(context: &mut x86::UserContext, index: usize) -> Result<Opti
     if admitted {
         return Ok(Some(domain));
     }
-    THROTTLED.fetch_add(1, Ordering::Relaxed);
-    // The BSP runs another task, or idles until the period ends.
+    // The BSP runs another task or idles until a retry is due.
     let (slot, root, next) = next_for_bsp().expect("a throttled task keeps the program alive");
     switch_user_frame(context, slot, root, next);
     Err(())
