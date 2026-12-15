@@ -45,11 +45,12 @@
 
 use nova_abi::{
     objects::MAX_TASKS as MAX_SLOTS,
-    smp::{CpuMask, CpuQueues, MAX_CPUS},
+    smp::{CpuMask, MAX_CPUS, QueueSet},
 };
 use nova_hal::x86;
 
 use super::TASK_COUNT;
+use crate::scheduler_storage::Band;
 use crate::{ap::loans, cpusets, paging::TaskAddressSpace};
 
 #[cfg(feature = "serial-console")]
@@ -208,12 +209,12 @@ fn paging_address(slot: usize) -> u64 {
 /// must restart a call there, and every task of a program that lends
 /// nothing. Each AP's queue holds the ordinary tasks placed on it, which
 /// that AP takes and any other AP may steal (ADR 0118).
-static READY: CpuQueues<MAX_SLOTS> = CpuQueues::new();
+static READY: QueueSet<Band> = QueueSet::with_links(Band::Ordinary);
 
 /// The guaranteed band of the run queues: entitled tasks, which each CPU
 /// takes before those in [`READY`] (ADR 0123). The same rules hold for it,
 /// and a slot is queued in at most one of the two.
-static GUARANTEED: CpuQueues<MAX_SLOTS> = CpuQueues::new();
+static GUARANTEED: QueueSet<Band> = QueueSet::with_links(Band::Guaranteed);
 
 /// How many tasks near the head of an ordinary queue a CPU compares by
 /// weight (ADR 0124).
@@ -229,7 +230,7 @@ const BALANCE_PROBES: usize = 4;
 static PROBE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// The bands in the order CPUs take them.
-fn bands() -> [&'static CpuQueues<MAX_SLOTS>; 2] {
+fn bands() -> [&'static QueueSet<Band>; 2] {
     [&GUARANTEED, &READY]
 }
 

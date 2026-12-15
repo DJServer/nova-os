@@ -15,9 +15,9 @@
 
 #[cfg(feature = "serial-console")]
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
-use nova_abi::domains::MAX_DOMAINS;
+use crate::scheduler_storage::accounts;
 use nova_abi::smp::{AtomicCpuMask, CpuMask, MAX_CPUS};
 #[cfg(feature = "serial-console")]
 use nova_hal::Serial;
@@ -35,8 +35,6 @@ static SMT_SHIFT: AtomicU32 = AtomicU32::new(0);
 static OWNER: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(NO_DOMAIN) }; MAX_CPUS];
 /// Every dedicated CPU.
 static DEDICATED: AtomicCpuMask = AtomicCpuMask::new();
-/// Whether each domain slot holds a set.
-static HOLDS: [AtomicBool; MAX_DOMAINS] = [const { AtomicBool::new(false) }; MAX_DOMAINS];
 /// Counts of the current program: sets given, and task starts on APs by
 /// whether the AP allowed the task.
 static SETS: AtomicU64 = AtomicU64::new(0);
@@ -67,8 +65,8 @@ pub(crate) fn begin_program() {
         OWNER[cpu].store(NO_DOMAIN, Ordering::Relaxed);
         DEDICATED.remove(cpu, Ordering::Relaxed);
     }
-    for holds in &HOLDS {
-        holds.store(false, Ordering::Relaxed);
+    for row in accounts() {
+        row.holds.store(false, Ordering::Relaxed);
     }
     for counter in [
         &SETS,
@@ -93,7 +91,11 @@ pub(crate) fn set_of(domain: u16) -> u16 {
         return NO_DOMAIN;
     }
     let tenant = tenant_of(domain);
-    if tenant != NO_DOMAIN && HOLDS[usize::from(tenant)].load(Ordering::Relaxed) {
+    if tenant != NO_DOMAIN
+        && accounts()[usize::from(tenant)]
+            .holds
+            .load(Ordering::Relaxed)
+    {
         tenant
     } else {
         NO_DOMAIN
@@ -135,7 +137,7 @@ pub(crate) fn allows(cpu: usize, domain: u16) -> bool {
 /// Whether tenant `domain` holds a set.
 #[cfg(feature = "serial-console")]
 pub(crate) fn holds(domain: usize) -> bool {
-    HOLDS[domain].load(Ordering::Relaxed)
+    accounts()[domain].holds.load(Ordering::Relaxed)
 }
 
 /// Choose `cores` whole cores whose every thread is in `eligible` and
@@ -171,7 +173,7 @@ pub(crate) fn dedicate(domain: usize, cpus: &CpuMask) {
         OWNER[cpu].store(domain as u16, Ordering::Relaxed);
         DEDICATED.insert(cpu, Ordering::Relaxed);
     }
-    HOLDS[domain].store(true, Ordering::Relaxed);
+    accounts()[domain].holds.store(true, Ordering::Relaxed);
     SETS.fetch_add(1, Ordering::Relaxed);
     let count = DEDICATED.load(Ordering::Relaxed).count() as u64;
     MOST_DEDICATED.fetch_max(count, Ordering::Relaxed);
@@ -182,7 +184,7 @@ pub(crate) fn dedicate(domain: usize, cpus: &CpuMask) {
 #[cfg(feature = "serial-console")]
 pub(crate) fn release(domain: usize) -> CpuMask {
     let cpus = members(domain as u16, DEDICATED.load(Ordering::Relaxed));
-    HOLDS[domain].store(false, Ordering::Relaxed);
+    accounts()[domain].holds.store(false, Ordering::Relaxed);
     for cpu in cpus.iter() {
         DEDICATED.remove(cpu, Ordering::Relaxed);
         OWNER[cpu].store(NO_DOMAIN, Ordering::Relaxed);

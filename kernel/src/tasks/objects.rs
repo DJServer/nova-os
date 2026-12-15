@@ -44,13 +44,13 @@ use nova_abi::objects::{Filled, Layout, MAX_TASKS};
 type Block = Filled<8>;
 pub(super) const RECORD_BYTES: usize = 4096 - size_of::<Block>();
 const GROUPS: usize = MAX_TASKS.div_ceil(Block::SLOTS);
-const NONE: u16 = u16::MAX;
+const NONE: usize = 0;
 
 /// A live group keeps its occupancy word array in the last cache line
 /// of one of its charged record pages. Empty groups have no backing.
 /// The runtime lock covers anchor changes and the lifetime of iterators.
 pub(super) struct Index {
-    anchors: [u16; GROUPS],
+    anchors: [usize; GROUPS],
     page: fn(usize) -> usize,
     capacity: fn(Layout) -> usize,
 }
@@ -68,10 +68,10 @@ impl Index {
         (self.capacity)(paging::object_layout())
     }
 
-    fn address(&self, slot: usize) -> *mut Block {
+    fn address(&self, slot: usize) -> usize {
         let page = (self.page)(slot);
         let start = paging::object_address(page) as usize;
-        core::ptr::with_exposed_provenance_mut(start + RECORD_BYTES)
+        start + RECORD_BYTES
     }
 
     fn block(&self, group: usize) -> Option<&Block> {
@@ -81,7 +81,7 @@ impl Index {
         }
         // SAFETY: fill published an initialized tail. empty transfers it
         // before the record can be unmapped. The record excludes the tail.
-        Some(unsafe { &*self.address(usize::from(anchor)) })
+        Some(unsafe { &*core::ptr::with_exposed_provenance::<Block>(anchor) })
     }
 
     pub(super) fn contains(&self, slot: usize) -> bool {
@@ -144,11 +144,13 @@ impl Index {
             return false;
         }
         if self.anchors[group] == NONE {
-            self.anchors[group] = slot as u16;
+            self.anchors[group] = self.address(slot);
         }
         // SAFETY: The caller supplies the first live page or an existing
         // anchor owns the tail. No borrow of the old block remains.
-        unsafe { self.address(usize::from(self.anchors[group])).write(block) };
+        unsafe {
+            core::ptr::with_exposed_provenance_mut::<Block>(self.anchors[group]).write(block)
+        };
         true
     }
 
@@ -159,16 +161,18 @@ impl Index {
         let group = slot / Block::SLOTS;
         let mut block = *self.block(group).expect("occupied group");
         block.empty(slot % Block::SLOTS);
-        if usize::from(self.anchors[group]) == slot {
+        if self.anchors[group] == self.address(slot) {
             let Some(next) = block.iter().next() else {
                 self.anchors[group] = NONE;
                 return true;
             };
-            self.anchors[group] = (group * Block::SLOTS + next) as u16;
+            self.anchors[group] = self.address(group * Block::SLOTS + next);
         }
         // SAFETY: The chosen anchor remains live, with its exclusive tail
         // reserved by fill. Only the removed page may be unmapped next.
-        unsafe { self.address(usize::from(self.anchors[group])).write(block) };
+        unsafe {
+            core::ptr::with_exposed_provenance_mut::<Block>(self.anchors[group]).write(block)
+        };
         true
     }
 }

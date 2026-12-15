@@ -12,6 +12,7 @@ mod ipc;
 mod paging;
 #[cfg(feature = "serial-console")]
 mod ram_programs;
+mod scheduler_storage;
 #[cfg(feature = "serial-console")]
 mod storage;
 mod tasks;
@@ -289,6 +290,9 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     // SAFETY: Only the ring-zero switch trampoline calls this entry; PCID is disabled.
     let root = unsafe { x86::active_root() };
     assert_eq!(root, expected_root);
+    // SAFETY: The BSP alone entered the new root with writable, dedicated
+    // scheduler pages. AP startup and task publication have not begun.
+    unsafe { scheduler_storage::initialize() };
     // SAFETY: The BSP still owns the UART, and the writer on the old stack will never resume.
     let mut serial = unsafe { Serial::init() };
     writeln!(serial, "Paging: private CR3 0x{root:x} active").unwrap();

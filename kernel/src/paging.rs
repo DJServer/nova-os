@@ -45,7 +45,6 @@ pub(crate) const SHARED_PROBE_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + 2 * FRAME_SI
 // Set once by the BSP before any object is reachable. Every CPU
 // reconstructs the same immutable layout from the published frame count.
 static OBJECT_FRAMES: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "serial-console")]
 pub fn object_layout() -> nova_abi::objects::Layout {
     let frames = OBJECT_FRAMES.load(Ordering::Acquire);
     assert_ne!(frames, 0);
@@ -1574,6 +1573,17 @@ impl KernelPageTables {
             )?;
         }
 
+        // Lifetime equals that of the shared kernel half, including when
+        // a retiring task has released its record and APs are still active.
+        for page in 0..crate::scheduler_storage::pages(layout) as u64 {
+            let frame = builder.new_zeroed_frame()?;
+            builder.map(
+                root,
+                crate::scheduler_storage::BASE + page * FRAME_SIZE,
+                frame.start(),
+                WRITE | NO_EXECUTE,
+            )?;
+        }
         let recycled_pages = nova_abi::recycled_storage_pages(usable);
         for page in 0..recycled_pages {
             let frame = builder.new_zeroed_frame()?;

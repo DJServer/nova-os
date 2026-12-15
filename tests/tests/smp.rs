@@ -1163,3 +1163,21 @@ fn stale_idle_announcement_cannot_reserve_a_busy_cpu_twice() {
     idle.announce(1);
     assert_eq!(idle.take_eligible(|_| true), Some(1));
 }
+
+#[test]
+fn queues_use_runtime_storage_across_legacy_slot_boundary() {
+    use nova_abi::smp::{Link, QueueSet};
+    let links: Vec<_> = (0..2560).map(|_| Link::new()).collect();
+    let queue = QueueSet::with_links(links);
+    for slot in [4, 1279, 1280, 2559] {
+        queue.push(1, slot);
+    }
+    assert_eq!(queue.remove(1280), Some(1));
+    assert_eq!(queue.queue_of(1280), None);
+    queue.push(0, 1280);
+    assert_eq!(queue.pop(0), Some(1280));
+    for slot in [4, 1279, 2559] {
+        assert_eq!(queue.pop(1), Some(slot));
+    }
+    assert!(!queue.has_work());
+}

@@ -26,9 +26,9 @@
 //! retired; between those points only atomic adds change them.
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use nova_abi::domains::MAX_DOMAINS;
+use crate::scheduler_storage::accounts;
 use nova_abi::smp::MAX_CPUS;
 use nova_abi::time::{CPU_PERIOD_US, SYSTEM_CPU_US, calibrated_hz, pit_nanoseconds};
 use nova_hal::{Serial, x86};
@@ -52,20 +52,6 @@ static PERIOD_START: AtomicU64 = AtomicU64::new(0);
 static LEDGER: nova_abi::time::PeriodGate<MAX_CPUS> = nova_abi::time::PeriodGate::new();
 /// Root cycles closed by rollover, read at quiescence.
 static CLOSED: AtomicU64 = AtomicU64::new(0);
-/// Atomic reads let the scheduler inspect counters without a nested lock.
-static USED: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(0) }; MAX_DOMAINS];
-/// Each domain's parent, or [`NO_DOMAIN`] for the root. Written under the
-/// kernel lock when a domain is created, read at releases.
-static PARENT: [AtomicU16; MAX_DOMAINS] = [const { AtomicU16::new(NO_DOMAIN) }; MAX_DOMAINS];
-/// Each domain's limit in cycles per period, `u64::MAX` for none. Written
-/// under the kernel lock.
-static LIMIT: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(u64::MAX) }; MAX_DOMAINS];
-/// Each domain's guarantee in cycles per period, zero for none. Written
-/// under the kernel lock.
-static GUARANTEE: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(0) }; MAX_DOMAINS];
-/// Each domain's CPU weight. Written under the kernel lock.
-static WEIGHT: [AtomicU64; MAX_DOMAINS] =
-    [const { AtomicU64::new(nova_abi::domains::DEFAULT_CPU_WEIGHT) }; MAX_DOMAINS];
 /// Periods rolled, tasks throttled and entitled tasks queued again at a
 /// period's start in the running program.
 static PERIODS: AtomicU64 = AtomicU64::new(0);
@@ -155,8 +141,8 @@ pub fn begin_program() {
     PERIODS.store(0, Ordering::Relaxed);
     THROTTLES.store(0, Ordering::Relaxed);
     PROMOTIONS.store(0, Ordering::Relaxed);
-    for used in &USED {
-        used.store(0, Ordering::Relaxed);
+    for row in accounts() {
+        row.used.store(0, Ordering::Relaxed);
     }
     // The permanent domains: the root, and the system domain below it.
     // Created domains are recorded by `add_domain`.
@@ -179,20 +165,22 @@ fn cycles_of(us: Option<u64>) -> u64 {
 /// nothing used.
 /// Call under the kernel lock when the domain is created.
 pub fn add_domain(index: usize, parent: Option<usize>) {
-    PARENT[index].store(
+    accounts()[index].parent.store(
         parent.map_or(NO_DOMAIN, |parent| parent as u16),
         Ordering::Relaxed,
     );
-    LIMIT[index].store(u64::MAX, Ordering::Relaxed);
-    GUARANTEE[index].store(0, Ordering::Relaxed);
-    WEIGHT[index].store(nova_abi::domains::DEFAULT_CPU_WEIGHT, Ordering::Relaxed);
-    USED[index].store(0, Ordering::Relaxed);
+    accounts()[index].limit.store(u64::MAX, Ordering::Relaxed);
+    accounts()[index].guarantee.store(0, Ordering::Relaxed);
+    accounts()[index]
+        .weight
+        .store(nova_abi::domains::DEFAULT_CPU_WEIGHT, Ordering::Relaxed);
+    accounts()[index].used.store(0, Ordering::Relaxed);
 }
 
 #[cfg(feature = "serial-console")]
 /// Set domain `index`'s CPU weight. Call under the kernel lock.
 pub fn set_weight(index: usize, weight: u64) {
-    WEIGHT[index].store(weight, Ordering::Relaxed);
+    accounts()[index].weight.store(weight, Ordering::Relaxed);
 }
 
 /// The domains from the root's child down to `domain`, in that order, and
@@ -202,7 +190,9 @@ fn path(domain: u16) -> ([u16; nova_abi::domains::MAX_DEPTH as usize + 1], usize
     let mut length = 0;
     let mut current = domain;
     while current != NO_DOMAIN {
-        let parent = PARENT[usize::from(current)].load(Ordering::Relaxed);
+        let parent = accounts()[usize::from(current)]
+            .parent
+            .load(Ordering::Relaxed);
         if parent == NO_DOMAIN || length == path.len() {
             break;
         }
@@ -225,9 +215,10 @@ pub fn tenant_of(domain: u16) -> u16 {
 /// The cycles domain `index`'s subtree used this period beyond its
 /// guarantee.
 fn spare(index: usize) -> u64 {
-    USED[index]
+    accounts()[index]
+        .used
         .load(Ordering::Relaxed)
-        .saturating_sub(GUARANTEE[index].load(Ordering::Relaxed))
+        .saturating_sub(accounts()[index].guarantee.load(Ordering::Relaxed))
 }
 
 /// Whether an ordinary task of domain `a` should run before one of domain
@@ -245,15 +236,15 @@ pub fn runs_before(a: u16, b: u16) -> bool {
     };
     let (a, b) = (usize::from(left[level]), usize::from(right[level]));
     // a's spare per weight below b's: spare(a) * weight(b) < spare(b) * weight(a).
-    u128::from(spare(a)) * u128::from(WEIGHT[b].load(Ordering::Relaxed))
-        < u128::from(spare(b)) * u128::from(WEIGHT[a].load(Ordering::Relaxed))
+    u128::from(spare(a)) * u128::from(accounts()[b].weight.load(Ordering::Relaxed))
+        < u128::from(spare(b)) * u128::from(accounts()[a].weight.load(Ordering::Relaxed))
 }
 
 /// Set domain `index`'s CPU guarantee to `us` microseconds per period.
 /// Call under the kernel lock.
 pub fn set_guarantee(index: usize, us: u64) {
     let cycles = if us == 0 { 0 } else { cycles_of(Some(us)) };
-    GUARANTEE[index].store(cycles, Ordering::Relaxed);
+    accounts()[index].guarantee.store(cycles, Ordering::Relaxed);
 }
 
 /// Whether a task of `domain` is entitled: a domain from `domain` up to,
@@ -263,12 +254,12 @@ pub fn entitled(domain: u16) -> bool {
     let mut current = domain;
     while current != NO_DOMAIN {
         let index = usize::from(current);
-        let parent = PARENT[index].load(Ordering::Relaxed);
+        let parent = accounts()[index].parent.load(Ordering::Relaxed);
         if parent == NO_DOMAIN {
             return false;
         }
-        let guarantee = GUARANTEE[index].load(Ordering::Relaxed);
-        if guarantee != 0 && USED[index].load(Ordering::Relaxed) < guarantee {
+        let guarantee = accounts()[index].guarantee.load(Ordering::Relaxed);
+        if guarantee != 0 && accounts()[index].used.load(Ordering::Relaxed) < guarantee {
             return true;
         }
         current = parent;
@@ -286,7 +277,9 @@ pub fn note_promotion() {
 /// Set domain `index`'s CPU limit to `us` microseconds per period, or none.
 /// Call under the kernel lock.
 pub fn set_limit(index: usize, us: Option<u64>) {
-    LIMIT[index].store(cycles_of(us), Ordering::Relaxed);
+    accounts()[index]
+        .limit
+        .store(cycles_of(us), Ordering::Relaxed);
 }
 
 /// Add `cycles` to the period counters of `domain` and every domain above
@@ -296,8 +289,8 @@ pub fn charge_domain(cpu: usize, domain: u16, cycles: u64) {
         let mut current = domain;
         while current != NO_DOMAIN {
             let index = usize::from(current);
-            USED[index].fetch_add(cycles, Ordering::Relaxed);
-            current = PARENT[index].load(Ordering::Relaxed);
+            accounts()[index].used.fetch_add(cycles, Ordering::Relaxed);
+            current = accounts()[index].parent.load(Ordering::Relaxed);
         }
     });
 }
@@ -308,11 +301,17 @@ pub fn over_limit(domain: u16, extra: u64) -> bool {
     let mut current = domain;
     while current != NO_DOMAIN {
         let index = usize::from(current);
-        let limit = LIMIT[index].load(Ordering::Relaxed);
-        if limit != u64::MAX && USED[index].load(Ordering::Relaxed).saturating_add(extra) >= limit {
+        let limit = accounts()[index].limit.load(Ordering::Relaxed);
+        if limit != u64::MAX
+            && accounts()[index]
+                .used
+                .load(Ordering::Relaxed)
+                .saturating_add(extra)
+                >= limit
+        {
             return true;
         }
-        current = PARENT[index].load(Ordering::Relaxed);
+        current = accounts()[index].parent.load(Ordering::Relaxed);
     }
     false
 }
@@ -329,7 +328,9 @@ pub fn roll_period(#[cfg(feature = "period-probe")] sample: impl FnOnce(u64, u64
     LEDGER.close(|| {
         let now = self::now();
         CLOSED.fetch_add(
-            USED[nova_abi::domains::ROOT].load(Ordering::Relaxed),
+            accounts()[nova_abi::domains::ROOT]
+                .used
+                .load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
         #[cfg(feature = "period-probe")]
@@ -342,8 +343,8 @@ pub fn roll_period(#[cfg(feature = "period-probe")] sample: impl FnOnce(u64, u64
         }
         // Skipped periods are not owed: the next one starts now.
         PERIOD_START.store(now, Ordering::Relaxed);
-        for used in &USED {
-            used.store(0, Ordering::Relaxed);
+        for row in accounts() {
+            row.used.store(0, Ordering::Relaxed);
         }
         PERIODS.fetch_add(1, Ordering::Relaxed);
     });
@@ -352,7 +353,7 @@ pub fn roll_period(#[cfg(feature = "period-probe")] sample: impl FnOnce(u64, u64
 
 #[cfg(feature = "period-probe")]
 pub fn period_us(index: usize) -> u64 {
-    as_nanoseconds(USED[index].load(Ordering::Relaxed)) / 1000
+    as_nanoseconds(accounts()[index].used.load(Ordering::Relaxed)) / 1000
 }
 
 /// Count a task the scheduler throttled.
@@ -407,7 +408,10 @@ pub unsafe fn report(serial: &mut Serial, domains: Option<u64>) {
     );
     if let Some(domains) = domains {
         assert_eq!(
-            CLOSED.load(Ordering::Relaxed) + USED[nova_abi::domains::ROOT].load(Ordering::Relaxed),
+            CLOSED.load(Ordering::Relaxed)
+                + accounts()[nova_abi::domains::ROOT]
+                    .used
+                    .load(Ordering::Relaxed),
             retired,
             "period ledger drift"
         );

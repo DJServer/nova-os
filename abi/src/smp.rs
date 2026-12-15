@@ -684,11 +684,29 @@ struct CpuQueue {
 /// A slot's place in a queue: its neighbours and the CPU whose queue holds
 /// it. An unqueued slot's link belongs to the slot's owner, who alone may
 /// queue it. A queued slot's link belongs to the holder of that queue's lock.
-struct Link {
+pub struct Link {
     previous: AtomicU16,
     next: AtomicU16,
     cpu: AtomicU16,
 }
+
+impl Link {
+    pub const fn new() -> Self {
+        Self {
+            previous: AtomicU16::new(NO_SLOT),
+            next: AtomicU16::new(NO_SLOT),
+            cpu: AtomicU16::new(NO_SLOT),
+        }
+    }
+}
+impl Default for Link {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Inline storage for fixed-size queues and host tests.
+pub type CpuQueues<const SLOTS: usize> = QueueSet<[Link; SLOTS]>;
 
 /// Per-CPU FIFO run queues of task slots, with stealing.
 ///
@@ -703,21 +721,28 @@ struct Link {
 /// cannot miss a slot whose producer queued it and then looked for an idle
 /// CPU. Callers keep interrupts masked while they call these operations, and
 /// no interrupt handler uses the queues.
-pub struct CpuQueues<const SLOTS: usize> {
+pub struct QueueSet<L> {
     queues: [CpuQueue; MAX_CPUS],
-    links: [Link; SLOTS],
+    links: L,
     queued: AtomicCpuMask,
 }
 
 // SAFETY: Each queue's ends are accessed only while its lock is held, and the
 // links are atomics accessed under the protocol documented on `Link`.
-unsafe impl<const SLOTS: usize> Sync for CpuQueues<SLOTS> {}
+unsafe impl<L: Sync> Sync for QueueSet<L> {}
 
 impl<const SLOTS: usize> CpuQueues<SLOTS> {
     const VALID: () = assert!(SLOTS < NO_SLOT as usize);
 
     pub const fn new() -> Self {
         let () = Self::VALID;
+        Self::with_links([const { Link::new() }; SLOTS])
+    }
+}
+
+impl<L: AsRef<[Link]>> QueueSet<L> {
+    /// Supply stable, initially unqueued links unique to this band.
+    pub const fn with_links(links: L) -> Self {
         Self {
             queues: [const {
                 CpuQueue {
@@ -729,13 +754,7 @@ impl<const SLOTS: usize> CpuQueues<SLOTS> {
                     }),
                 }
             }; MAX_CPUS],
-            links: [const {
-                Link {
-                    previous: AtomicU16::new(NO_SLOT),
-                    next: AtomicU16::new(NO_SLOT),
-                    cpu: AtomicU16::new(NO_SLOT),
-                }
-            }; SLOTS],
+            links,
             queued: AtomicCpuMask::new(),
         }
     }
@@ -743,7 +762,8 @@ impl<const SLOTS: usize> CpuQueues<SLOTS> {
     /// Append `slot` to `cpu`'s queue. The caller owns the unqueued slot.
     /// Returns the queue's new length.
     pub fn push(&self, cpu: usize, slot: usize) -> usize {
-        let link = &self.links[slot];
+        assert!(slot < usize::from(NO_SLOT));
+        let link = &self.links.as_ref()[slot];
         assert_eq!(
             link.cpu.load(Ordering::Relaxed),
             NO_SLOT,
@@ -755,7 +775,7 @@ impl<const SLOTS: usize> CpuQueues<SLOTS> {
             link.cpu.store(cpu as u16, Ordering::Relaxed);
             match ends.tail {
                 NO_SLOT => ends.head = slot as u16,
-                tail => self.links[usize::from(tail)]
+                tail => self.links.as_ref()[usize::from(tail)]
                     .next
                     .store(slot as u16, Ordering::Relaxed),
             }
@@ -823,7 +843,9 @@ impl<const SLOTS: usize> CpuQueues<SLOTS> {
         if best == NO_SLOT {
             return None;
         }
-        let mut next = self.links[usize::from(best)].next.load(Ordering::Relaxed);
+        let mut next = self.links.as_ref()[usize::from(best)]
+            .next
+            .load(Ordering::Relaxed);
         for _ in 1..window {
             if next == NO_SLOT {
                 break;
@@ -831,7 +853,9 @@ impl<const SLOTS: usize> CpuQueues<SLOTS> {
             if before(usize::from(next), usize::from(best)) {
                 best = next;
             }
-            next = self.links[usize::from(next)].next.load(Ordering::Relaxed);
+            next = self.links.as_ref()[usize::from(next)]
+                .next
+                .load(Ordering::Relaxed);
         }
         Some(best)
     }
@@ -840,14 +864,14 @@ impl<const SLOTS: usize> CpuQueues<SLOTS> {
     /// queue held it, or `None` if it was not queued.
     pub fn remove(&self, slot: usize) -> Option<usize> {
         loop {
-            let cpu = self.links[slot].cpu.load(Ordering::Acquire);
+            let cpu = self.links.as_ref()[slot].cpu.load(Ordering::Acquire);
             if cpu == NO_SLOT {
                 return None;
             }
             let cpu = usize::from(cpu);
             // The slot may move before the lock is taken; check again under it.
             let removed = self.with(cpu, |ends| {
-                (self.links[slot].cpu.load(Ordering::Relaxed) == cpu as u16).then(|| {
+                (self.links.as_ref()[slot].cpu.load(Ordering::Relaxed) == cpu as u16).then(|| {
                     self.unlink(cpu, ends, slot as u16);
                 })
             });
@@ -897,25 +921,25 @@ impl<const SLOTS: usize> CpuQueues<SLOTS> {
 
     /// The CPU whose queue holds `slot`, if one does.
     pub fn queue_of(&self, slot: usize) -> Option<usize> {
-        let cpu = self.links[slot].cpu.load(Ordering::Acquire);
+        let cpu = self.links.as_ref()[slot].cpu.load(Ordering::Acquire);
         (cpu != NO_SLOT).then_some(usize::from(cpu))
     }
 
     fn unlink(&self, cpu: usize, ends: &mut Ends, slot: u16) {
-        let link = &self.links[usize::from(slot)];
+        let link = &self.links.as_ref()[usize::from(slot)];
         let (previous, next) = (
             link.previous.load(Ordering::Relaxed),
             link.next.load(Ordering::Relaxed),
         );
         match previous {
             NO_SLOT => ends.head = next,
-            previous => self.links[usize::from(previous)]
+            previous => self.links.as_ref()[usize::from(previous)]
                 .next
                 .store(next, Ordering::Relaxed),
         }
         match next {
             NO_SLOT => ends.tail = previous,
-            next => self.links[usize::from(next)]
+            next => self.links.as_ref()[usize::from(next)]
                 .previous
                 .store(previous, Ordering::Relaxed),
         }

@@ -35,3 +35,12 @@ the blocking console operation while alone. Poll remains nonblocking.
 
 The boot prompt uses the BSP idle interrupt gate before launching tasks.
 See [ADR 0148](../adr/0148-boot-console-wait.md) for ownership and masking.
+
+## Scheduler table lifetime
+
+[ADR 0154](../adr/0154-scheduler-storage.md) sizes the two run queue link
+arrays and atomic CPU account rows at boot. Their permanently mapped
+frames come out of the bootstrap allocator before domain capacity is
+advertised. The runtime lock still protects record lifetimes. Index
+anchors cache the virtual address of the occupied group's bitmap until
+transfer or removal. No task root may change that mapping independently.
