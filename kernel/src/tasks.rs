@@ -385,6 +385,11 @@ fn hand_off_current(context: &mut x86::UserContext, current: usize) -> bool {
     true
 }
 
+/// An advisory read of the published queue mask, without taking the runtime.
+pub(crate) fn guaranteed_work() -> bool {
+    slots::Tasks::guaranteed_work()
+}
+
 /// Whether AP run queues hold tasks that an AP may take. An AP checks this
 /// before it idles, without the kernel lock (ADR 0118).
 pub(crate) fn placed_work() -> bool {
@@ -2046,6 +2051,9 @@ fn report_loans(serial: &mut Serial) {
     let Some(loans) = crate::ap::loans::counts() else {
         return;
     };
+    if loans.renewed != 0 {
+        writeln!(serial, "AP renewals: {}", loans.renewed).unwrap();
+    }
     writeln!(
         serial,
         "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes and {} object calls, {} slices ended at a served yield, {} at a served mailbox wait and {} at a served exit; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",

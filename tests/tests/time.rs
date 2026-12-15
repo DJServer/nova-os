@@ -63,3 +63,19 @@ fn rollover_drains_parallel_charges_before_sampling_and_reset() {
     });
     assert_eq!((child.load(Relaxed), parent.load(Relaxed)), (1, 1));
 }
+
+#[test]
+fn renewals_require_a_full_quantum_and_no_cap_on_the_path() {
+    use nova_abi::time::{AP_QUANTUM_US, CPU_PERIOD_US, MAX_RENEWALS, renewable};
+    let spare = (10, 6, u64::MAX);
+    let empty = (0, 0, u64::MAX);
+    let capped = (20, 0, 30);
+    assert!(renewable([empty, spare].into_iter(), 4));
+    assert!(!renewable([spare, capped].into_iter(), 4));
+    assert!(!renewable([capped, spare].into_iter(), 4));
+    assert!(!renewable([spare].into_iter(), 5));
+    assert!(!renewable([(10, 11, u64::MAX)].into_iter(), 4));
+    assert!(!renewable([].into_iter(), 4));
+    assert!(!renewable([spare].into_iter(), 0));
+    assert_eq!((u64::from(MAX_RENEWALS) + 1) * AP_QUANTUM_US, CPU_PERIOD_US);
+}

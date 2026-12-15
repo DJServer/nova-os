@@ -115,3 +115,21 @@ impl<const N: usize> Default for PeriodGate<N> {
         Self::new()
     }
 }
+
+/// Nominal LAPIC quantum on the reference QEMU clock.
+pub const AP_QUANTUM_US: u64 = 4_000;
+/// Stop renewing by the end of one nominal period, including the first slice.
+pub const MAX_RENEWALS: u8 = (CPU_PERIOD_US / AP_QUANTUM_US - 1) as u8;
+
+/// Path entries are (guarantee, charged, limit) in cycles, excluding root.
+/// Check every ancestor for a cap even after finding sufficient entitlement.
+pub fn renewable(path: impl Iterator<Item = (u64, u64, u64)>, quantum: u64) -> bool {
+    let mut enough = false;
+    for (guarantee, used, limit) in path {
+        if limit != u64::MAX {
+            return false;
+        }
+        enough |= guarantee.saturating_sub(used) >= quantum;
+    }
+    quantum != 0 && enough
+}

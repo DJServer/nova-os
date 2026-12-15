@@ -3,7 +3,8 @@
 //! The BSP runtime lends a runnable ordinary task to an idle AP for one
 //! slice. The AP runs the task in ring three until its first entry to ring
 //! zero: its local timer, an interrupt, a fault or a system call. It then
-//! returns the task to the runtime as runnable. A system call or fault has
+//! may renew an uncapped entitled task on a timer (ADR 0164). Otherwise
+//! it returns the task to the runtime as runnable. A system call or fault has
 //! not been served: the AP moves RIP back to the instruction that raised it,
 //! so that the BSP executes it again when it next runs the task and serves
 //! it exactly as before. See ADR 0112.
@@ -47,7 +48,7 @@ const RETURNED: u8 = 3;
 
 /// LAPIC timer ticks of one lent slice: 4 ms at QEMU's 1 GHz APIC clock
 /// divided by 16, less than the BSP's 10 ms PIT period.
-const SLICE_TICKS: u32 = 250_000;
+const SLICE_TICKS: u32 = (nova_abi::time::AP_QUANTUM_US * 1_000 / 16) as u32;
 
 /// The breakpoint trap, raised by INT3 or INT 3.
 const BREAKPOINT: u64 = 3;
@@ -70,6 +71,8 @@ struct Loan {
     /// Raised by the lock holder that waits in [`recall`] for the slice to
     /// end, so that the AP does not wait for the lock that holder keeps.
     wanted: AtomicBool,
+    // The owning AP resets this on dispatch and checks it on timer entry.
+    renewals: AtomicU8,
 }
 
 // SAFETY: The state field hands the other fields between the kernel lock's
@@ -86,6 +89,7 @@ impl Loan {
             stop: UnsafeCell::new(0),
             restart: UnsafeCell::new(false),
             wanted: AtomicBool::new(false),
+            renewals: AtomicU8::new(0),
         }
     }
 }
@@ -97,6 +101,9 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static SLICES: AtomicU64 = AtomicU64::new(0);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static FAULTS: AtomicU64 = AtomicU64::new(0);
+// Only the owning AP records a successful timer renewal. The BSP
+// resets aggregate counters between programs when all loans are free.
+static RENEWED: AtomicU64 = AtomicU64::new(0);
 static PREEMPTED: AtomicU64 = AtomicU64::new(0);
 static RECALLED: AtomicU64 = AtomicU64::new(0);
 static CANCELLED: AtomicU64 = AtomicU64::new(0);
@@ -139,6 +146,7 @@ pub(crate) fn reset() {
         &CALLS,
         &FAULTS,
         &PREEMPTED,
+        &RENEWED,
         &RECALLED,
         &CANCELLED,
         &SERVED,
@@ -454,6 +462,7 @@ pub(super) unsafe fn start(cpu: usize, kernel_root: u64, lapic: &lapic::LocalApi
     }
     SLICES.fetch_add(1, Ordering::Relaxed);
     CPUS.insert(cpu, Ordering::Relaxed);
+    loan.renewals.store(0, Ordering::Relaxed);
     lapic.arm_one_shot(SLICE_TICKS);
     // SAFETY: The pinned root keeps every AP supervisor mapping. This AP's
     // GDT holds the user segments and every AP gate switches to this AP's
@@ -556,7 +565,7 @@ pub(super) enum Call {
     Exited,
 }
 
-/// Serve the system call that just entered ring zero from the lent slice,
+/// Handle a timer renewal or serve a system call from the lent slice,
 /// if this AP can. The caller resumes the slice for [`Call::Resume`] and
 /// passes the result to [`suspend`] otherwise.
 ///
@@ -567,6 +576,29 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
     let loan = &LOANS[cpu];
     if loan.state.load(Ordering::Relaxed) != RUNNING || !context.is_user() {
         return Call::Restart;
+    }
+    if vector == u64::from(lapic::TIMER_VECTOR)
+        && !loan.wanted.load(Ordering::Acquire)
+        && loan.renewals.load(Ordering::Relaxed) < nova_abi::time::MAX_RENEWALS
+        && !crate::tasks::guaranteed_work()
+    {
+        // SAFETY: This AP owns the running loan. Recall cannot reclaim
+        // the pinned space until the AP publishes its return.
+        let space = unsafe { &*loan.space.get().read() };
+        if space.cpu_entitled() {
+            space.charge_running(cpu);
+            if crate::cputime::can_renew(space.cpu_domain())
+                && !loan.wanted.load(Ordering::Acquire)
+                && !crate::tasks::guaranteed_work()
+            {
+                RENEWED.fetch_add(1, Ordering::Relaxed);
+                loan.renewals.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: The interrupt gate on this initialized AP has
+                // acknowledged its one-shot timer and still masks IRQs.
+                unsafe { super::this_apic() }.arm_one_shot(SLICE_TICKS);
+                return Call::Resume;
+            }
+        }
     }
     #[cfg(feature = "serial-console")]
     if vector == nova_abi::user::EXIT_VECTOR {
@@ -708,6 +740,7 @@ pub(crate) struct Counts {
     pub calls: u64,
     pub faults: u64,
     pub preempted: u64,
+    pub renewed: u64,
     pub recalled: u64,
     pub cancelled: u64,
     pub served: u64,
@@ -736,6 +769,7 @@ pub(crate) fn counts() -> Option<Counts> {
         calls: CALLS.load(Ordering::Relaxed),
         faults: FAULTS.load(Ordering::Relaxed),
         preempted: PREEMPTED.load(Ordering::Relaxed),
+        renewed: RENEWED.load(Ordering::Relaxed),
         recalled: RECALLED.load(Ordering::Relaxed),
         cancelled: CANCELLED.load(Ordering::Relaxed),
         served: SERVED.load(Ordering::Relaxed),

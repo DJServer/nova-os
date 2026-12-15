@@ -267,6 +267,28 @@ pub fn entitled(domain: u16) -> bool {
     false
 }
 
+/// The running loan keeps its ancestor path alive. As for ordinary
+/// entitlement, concurrent charges can change this advisory decision.
+pub fn can_renew(domain: u16) -> bool {
+    let mut current = domain;
+    let path = core::iter::from_fn(|| {
+        if current == NO_DOMAIN {
+            return None;
+        }
+        let account = &accounts()[usize::from(current)];
+        current = account.parent.load(Ordering::Relaxed);
+        if current == NO_DOMAIN {
+            return None; // Root capacity is not a guarantee.
+        }
+        Some((
+            account.guarantee.load(Ordering::Relaxed),
+            account.used.load(Ordering::Relaxed),
+            account.limit.load(Ordering::Relaxed),
+        ))
+    });
+    nova_abi::time::renewable(path, cycles_of(Some(nova_abi::time::AP_QUANTUM_US)))
+}
+
 /// Count an entitled task queued again in the guaranteed band at the
 /// start of a period.
 pub fn note_promotion() {

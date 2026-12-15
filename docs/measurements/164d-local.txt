@@ -1,0 +1,87 @@
+image=cpu-demand.img
+kernel=period-probe
+user=cpu-demand
+loader=boot/limine-console.conf
+sha256=52de01bb2634de0880a201d5a2a47c7aecc47d0cd017db3c02c5d229c38af94d
+CPU demand start: demand-1-1
+QEMU exit status: 59
+CPU demand start: demand-1-4
+QEMU exit status: 59
+CPU demand start: demand-1-16
+CPU demand failed: demand-1-16: incomplete period coverage [14, 144355, 146732, 0, 0, 0]
+CPU demand start: demand-2-1
+QEMU exit status: 59
+CPU demand start: demand-2-4
+QEMU exit status: 59
+CPU demand start: demand-2-16
+QEMU exit status: 59
+CPU demand start: demand-3-1
+QEMU exit status: 59
+CPU demand start: demand-3-4
+QEMU exit status: 59
+CPU demand start: demand-3-16
+QEMU exit status: 59
+Error: "CPU demand failures: demand-1-16"
+cpu-demand.demand-1-1.serial
+CPU demand: 1 sustained workers.
+Periods: 13 111162 79976 0 0 0 30413942 1389986016 79600042 1500000000 1126284
+Periods: 13 111162 79976 0 0 0 30413942 1389986016 79600042 1500000000 1126284
+CPU: a victim guaranteed 70 ms per 100 ms used 576103 us of CPU time with 1 tasks in 656000 us beside 8 spinning tasks on 1 CPUs, which used 74203 us meanwhile.
+cpu-demand.demand-1-16.serial
+CPU demand: 2 sustained workers.
+Periods: 14 144355 146732 0 0 0 4293366 1461195574 34511060 1500000000 2441960
+Periods: 14 144355 146732 0 0 0 4293366 1461195574 34511060 1500000000 2441960
+CPU: a victim guaranteed 140 ms per 100 ms used 2087767 us of CPU time with 2 tasks in 1292994 us beside 64 spinning tasks on 16 CPUs, which used 11175549 us meanwhile.
+AP renewals: 1171
+AP loans: 33600 slices of ordinary tasks ran on 14 APs; the APs served 22 system calls, 0 of them heap changes and 0 object calls, 0 slices ended at a served yield, 0 at a served mailbox wait and 22 at a served exit; 1 system calls and 0 faults restart on the BSP, 1 of the calls given back for a recall; 33577 slices were preempted; the BSP recalled 134 running and cancelled 0 offered, and idled 0 times beside lent tasks, woken 0 times by APs and 0 times by the PIT.
+Runtime tickets: observer 6368 waits in 10789, other 40598 waits in 223546.
+cpu-demand.demand-1-4.serial
+CPU demand: 2 sustained workers.
+Periods: 14 103723 165203 0 0 0 1180564 1414818425 84001011 1500000000 2359937
+Periods: 14 103723 165203 0 0 0 1180564 1414818425 84001011 1500000000 2359937
+CPU: a victim guaranteed 140 ms per 100 ms used 1160593 us of CPU time with 2 tasks in 634221 us beside 32 spinning tasks on 4 CPUs, which used 701764 us meanwhile.
+AP renewals: 715
+AP loans: 2670 slices of ordinary tasks ran on 2 APs; the APs served 5 system calls, 0 of them heap changes and 0 object calls, 0 slices ended at a served yield, 0 at a served mailbox wait and 5 at a served exit; 0 system calls and 0 faults restart on the BSP, 0 of the calls given back for a recall; 2665 slices were preempted; the BSP recalled 28 running and cancelled 0 offered, and idled 0 times beside lent tasks, woken 0 times by APs and 0 times by the PIT.
+Runtime tickets: observer 20284 waits in 118466, other 75804 waits in 4131529.
+cpu-demand.demand-2-1.serial
+CPU demand: 1 sustained workers.
+Periods: 12 111146 86351 0 0 0 95242406 1297421549 107336045 1500000000 1063043
+Periods: 12 111146 86351 0 0 0 95242406 1297421549 107336045 1500000000 1063043
+CPU: a victim guaranteed 70 ms per 100 ms used 604664 us of CPU time with 1 tasks in 722628 us beside 8 spinning tasks on 1 CPUs, which used 111640 us meanwhile.
+cpu-demand.demand-2-16.serial
+CPU demand: 2 sustained workers.
+Periods: 14 108725 157048 0 0 0 54860388 1425549848 19589764 1500000000 2528200
+Periods: 14 108725 157048 0 0 0 54860388 1425549848 19589764 1500000000 2528200
+CPU: a victim guaranteed 140 ms per 100 ms used 2278573 us of CPU time with 2 tasks in 1386543 us beside 64 spinning tasks on 16 CPUs, which used 12043368 us meanwhile.
+AP renewals: 1342
+AP loans: 34888 slices of ordinary tasks ran on 14 APs; the APs served 20 system calls, 0 of them heap changes and 0 object calls, 0 slices ended at a served yield, 0 at a served mailbox wait and 20 at a served exit; 3 system calls and 0 faults restart on the BSP, 3 of the calls given back for a recall; 34865 slices were preempted; the BSP recalled 129 running and cancelled 0 offered, and idled 0 times beside lent tasks, woken 0 times by APs and 0 times by the PIT.
+Runtime tickets: observer 6758 waits in 12106, other 42259 waits in 255568.
+cpu-demand.demand-2-4.serial
+CPU demand: 2 sustained workers.
+Periods: 14 104449 165225 0 0 0 57684656 1419183325 23132019 1500000000 2382445
+Periods: 14 104449 165225 0 0 0 57684656 1419183325 23132019 1500000000 2382445
+CPU: a victim guaranteed 140 ms per 100 ms used 1215790 us of CPU time with 2 tasks in 678973 us beside 32 spinning tasks on 4 CPUs, which used 787092 us meanwhile.
+AP renewals: 672
+AP loans: 2732 slices of ordinary tasks ran on 2 APs; the APs served 6 system calls, 0 of them heap changes and 0 object calls, 0 slices ended at a served yield, 0 at a served mailbox wait and 6 at a served exit; 0 system calls and 0 faults restart on the BSP, 0 of the calls given back for a recall; 2726 slices were preempted; the BSP recalled 22 running and cancelled 0 offered, and idled 0 times beside lent tasks, woken 0 times by APs and 0 times by the PIT.
+Runtime tickets: observer 20345 waits in 117658, other 74782 waits in 3973000.
+cpu-demand.demand-3-1.serial
+CPU demand: 1 sustained workers.
+Periods: 13 112206 87266 0 0 0 93265294 1406310605 424101 1500000000 1165857
+Periods: 13 112206 87266 0 0 0 93265294 1406310605 424101 1500000000 1165857
+CPU: a victim guaranteed 70 ms per 100 ms used 686339 us of CPU time with 1 tasks in 840810 us beside 8 spinning tasks on 1 CPUs, which used 149392 us meanwhile.
+cpu-demand.demand-3-16.serial
+CPU demand: 2 sustained workers.
+Periods: 14 107165 164733 0 0 0 48706709 1424212155 27081136 1500000000 2508803
+Periods: 14 107165 164733 0 0 0 48706709 1424212155 27081136 1500000000 2508803
+CPU: a victim guaranteed 140 ms per 100 ms used 1952083 us of CPU time with 2 tasks in 1268324 us beside 64 spinning tasks on 16 CPUs, which used 11243821 us meanwhile.
+AP renewals: 1262
+AP loans: 35389 slices of ordinary tasks ran on 14 APs; the APs served 22 system calls, 0 of them heap changes and 0 object calls, 0 slices ended at a served yield, 0 at a served mailbox wait and 22 at a served exit; 2 system calls and 0 faults restart on the BSP, 2 of the calls given back for a recall; 35365 slices were preempted; the BSP recalled 135 running and cancelled 1 offered, and idled 0 times beside lent tasks, woken 0 times by APs and 0 times by the PIT.
+Runtime tickets: observer 6721 waits in 12229, other 43063 waits in 258041.
+cpu-demand.demand-3-4.serial
+CPU demand: 2 sustained workers.
+Periods: 14 104985 164606 0 0 0 53968281 1433356954 12674765 1500000000 2388190
+Periods: 14 104985 164606 0 0 0 53968281 1433356954 12674765 1500000000 2388190
+CPU: a victim guaranteed 140 ms per 100 ms used 1263694 us of CPU time with 2 tasks in 704225 us beside 32 spinning tasks on 4 CPUs, which used 844478 us meanwhile.
+AP renewals: 708
+AP loans: 2710 slices of ordinary tasks ran on 2 APs; the APs served 5 system calls, 0 of them heap changes and 0 object calls, 0 slices ended at a served yield, 0 at a served mailbox wait and 5 at a served exit; 0 system calls and 0 faults restart on the BSP, 0 of the calls given back for a recall; 2705 slices were preempted; the BSP recalled 21 running and cancelled 0 offered, and idled 0 times beside lent tasks, woken 0 times by APs and 0 times by the PIT.
+Runtime tickets: observer 20331 waits in 118201, other 75879 waits in 3918598.

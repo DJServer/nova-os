@@ -1184,6 +1184,10 @@ impl Tasks {
         Ok((live, runnable))
     }
 
+    pub(super) fn guaranteed_work() -> bool {
+        GUARANTEED.has_work()
+    }
+
     /// Whether no slot is queued, as at program start and after the last
     /// task retires.
     pub(super) fn queue_is_empty() -> bool {

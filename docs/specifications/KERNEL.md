@@ -48,3 +48,11 @@ transfer or removal. No task root may change that mapping independently.
 In the AP loan summary, idle counts completed scheduler halts. The AP
 and PIT counters cover interrupts during scheduler waits only. See
 [ADR 0156](../adr/0156-scheduler-halts.md) for the queue recheck race.
+
+### AP timer renewals
+
+An AP may continue the same uncapped task after charging a timer quantum
+when a full quantum of guarantee remains in its branch. The
+[renewal policy](../adr/0164-ap-renewal.md) checks the guaranteed queue
+mask, recall flag and renewal bound. All other paths retain ordinary
+loan settlement. The diagnostic renewal count excludes new dispatches.

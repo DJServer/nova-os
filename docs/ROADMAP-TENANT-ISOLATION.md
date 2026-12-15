@@ -1,6 +1,14 @@
 # NovaOS 0.2.0 — Tenant Isolation Preview roadmap
 
-See [M157–158 buffer saturation, lock attribution and regression history](milestones/157-158-local.md). The next local measurement is a paired run without the observer.
+See [M163–164 sustained CPU demand](milestones/163-164-local.md),
+[M162 shared writes](milestones/162-reserved-writes.md),
+[M161 repeated delivery](milestones/161-delivery.md) and
+[M159–160 paired lock measurements](milestones/159-160-local.md).
+The 16-vCPU period length outlier, four-CPU wake variability, remaining
+table limits, storage containment, independent review and hardware
+acceptance remain open.
+
+See [M157–158 buffer saturation, lock attribution and regression history](milestones/157-158-local.md).
 
 See [M153–156 dynamic tables, scheduler verification and remaining limits](milestones/153-156-local.md).
 

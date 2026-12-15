@@ -68,6 +68,9 @@ fn measure(disk: &Path, periods: bool, cpus: u64, case: &str, matched: bool) -> 
     guest.prompt(1)?;
     let trace = guest.command(b"run cpu\r", 1)?;
     if matched {
+        if cpus > 1 && crate::serial_value(&trace, "AP renewals: ")?.parse::<u64>()? == 0 {
+            return Err("no AP renewed a guaranteed task".into());
+        }
         let workers = cpus.min(2);
         if crate::serial_value(&trace, "CPU demand: ")? != format!("{workers} sustained workers.") {
             return Err("incorrect sustained task count".into());
