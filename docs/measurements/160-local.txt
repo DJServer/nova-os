@@ -1,0 +1,58 @@
+image=lock-profile.img
+kernel=lock-profile
+user=task-scale
+loader=boot/limine-console.conf
+sha256=65157ecdadd52bc77a42242b4629607cc57938101cab964d75ebc1eaf9647d5c
+Lock profile: 4 CPUs observer=false
+Buffers: 1024 live across 16 owners, overflow refused, all reclaimed.
+Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 405850357 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+Unobserved tickets: 644466 waits in 1179697.
+PROFILE hz=1001484891 bytes=16464
+METRIC wait 823292 11246 106337 261754 59842140
+METRIC hold 1179695 6133 81797 196315 270444419
+METRIC ap_wait 356426 89977 654387 2094041 60568063
+QEMU exit status: 59
+Lock profile: 4 CPUs observer=true
+Buffers: 1024 live across 16 owners, overflow refused, all reclaimed.
+Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 4389436410 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+Runtime tickets: observer 190333 waits in 195363, other 493847 waits in 793009.
+Runtime lock: AP 1 checked 195292 snapshots of up to 1281 live and 1248 runnable tasks; the kernel lock was taken 988372 times, 684180 after waiting.
+PROFILE hz=1000284909 bytes=16464
+METRIC wait 606298 40947 786207 917241 47854365
+METRIC hold 793007 6141 73706 458620 523939724
+METRIC ap_wait 186727 720689 3144831 5241385 97553206
+QEMU exit status: 59
+Lock profile: 16 CPUs observer=false
+Buffers: 1024 live across 16 owners, overflow refused, all reclaimed.
+Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 1999603507 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+Unobserved tickets: 704141 waits in 1162550.
+PROFILE hz=1000784902 bytes=16464
+METRIC wait 834788 90040 720329 2619383 261358858
+METRIC hold 1162548 13300 212823 523875 291756999
+METRIC ap_wait 327903 2357444 23050578 62865215 422499379
+QEMU exit status: 59
+Lock profile: 16 CPUs observer=true
+Buffers: 1024 live across 16 owners, overflow refused, all reclaimed.
+Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 4863869617 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+Runtime tickets: observer 110500 waits in 112354, other 698167 waits in 1062344.
+Runtime lock: AP 1 checked 112249 snapshots of up to 1281 live and 1238 runnable tasks; the kernel lock was taken 1174698 times, 808667 after waiting.
+PROFILE hz=1000184911 bytes=16464
+METRIC wait 802620 147427 1572572 4717718 543187558
+METRIC hold 1062342 15356 229332 786285 542364710
+METRIC ap_wait 259837 4717718 54515870 125805856 1902235255
+QEMU exit status: 59
+CPU isolation: on 16 CPUs a victim guaranteed 140 ms per 100 ms used 1880319 us of CPU time with 2 tasks in 1611367 us beside 64 spinning tasks, which used 13828962 us.
+CPU weights: on 16 CPUs tenants weighted 100 and 300 used 5016440 us and 14437722 us in 2043227 us, a share of 74% for the heavier.
+Acceptance: four tasks retired, replies 42 and 118, CPL=0 HLT=1 IF=0

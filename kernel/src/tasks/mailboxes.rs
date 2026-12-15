@@ -231,8 +231,8 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
                             crate::ap::loans::wake(offered);
                             // The waiter itself can be answered, so some task
                             // always runs next.
-                            let (_, root, next) = next_for_bsp().expect("no task can run");
-                            switch_user_frame(context, root, next);
+                            let (slot, root, next) = next_for_bsp().expect("no task can run");
+                            switch_user_frame(context, slot, root, next);
                             return true;
                         }
                     }

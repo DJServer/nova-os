@@ -326,13 +326,6 @@ struct IpcWait {
 }
 
 impl Runtime {
-    fn index_for_root(&self, root: u64) -> usize {
-        self.tasks
-            .live()
-            .find(|&slot| self.task(slot).root() == root)
-            .expect("unknown task root")
-    }
-
     fn task(&self, index: usize) -> &TaskAddressSpace {
         self.tasks.space(index).expect("missing live task")
     }
@@ -387,8 +380,8 @@ fn hand_off_current(context: &mut x86::UserContext, current: usize) -> bool {
         return false;
     };
     crate::ap::loans::wake(offered);
-    let (_, root, next) = next_for_bsp().expect("the handed task is live");
-    switch_user_frame(context, root, next);
+    let (next_slot, root, next) = next_for_bsp().expect("the handed task is live");
+    switch_user_frame(context, next_slot, root, next);
     true
 }
 
@@ -1170,8 +1163,8 @@ fn retry_later(context: &mut x86::UserContext, index: usize) {
         Some(next)
     });
     // With no other task ready, the write runs again at once.
-    if let Some((_, root, next)) = next {
-        switch_user_frame(context, root, next);
+    if let Some((next_slot, root, next)) = next {
+        switch_user_frame(context, next_slot, root, next);
     }
 }
 
@@ -1421,26 +1414,33 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
         }
         _ => context,
     };
-    resume_task(root, &context)
+    resume_task(index, root, &context)
 }
 
-fn switch_user_frame(context: &mut x86::UserContext, root: u64, next: x86::UserContext) {
+fn switch_user_frame(
+    context: &mut x86::UserContext,
+    index: usize,
+    root: u64,
+    next: x86::UserContext,
+) {
     *context = next;
-    schedule_root(root);
+    schedule_root(index, root);
 }
 
-fn resume_task(root: u64, context: &x86::UserContext) -> ! {
-    schedule_root(root);
+fn resume_task(index: usize, root: u64, context: &x86::UserContext) -> ! {
+    schedule_root(index, root);
     // SAFETY: The context belongs to this live task. The tracked switch
     // already loaded its root, with the kernel stack preserved and IF masked.
     unsafe { x86::resume_user(context) }
 }
 
-fn schedule_root(root: u64) {
+fn schedule_root(index: usize, root: u64) {
     let cpu = this_cpu();
     with_runtime_mut(|runtime| {
-        let index = runtime.index_for_root(root);
+        // The selected task is off the queues. Revalidate its identity
+        // under the runtime lock before claiming execution or touching CR3.
         let incoming = runtime.task(index);
+        assert_eq!(incoming.root(), root, "selected slot changed address space");
         if runtime.current(cpu) == Some(index) {
             load_tracked_root(runtime, cpu, Some(incoming));
             return;
@@ -1502,8 +1502,9 @@ pub fn block_for_ipc(
     context: &mut x86::UserContext,
     serial: &mut Serial,
 ) -> bool {
+    let next_slot = peer(task);
     let Some((root, next)) = with_runtime_mut(|runtime| {
-        let peer = runtime.take_runnable(peer(task))?;
+        let peer = runtime.take_runnable(next_slot)?;
         assert!(runtime.waiting_ipc[task].is_none() && !runtime.tasks.is_runnable(task));
         runtime.waiting_ipc[task] = Some(IpcWait {
             mailbox,
@@ -1514,7 +1515,7 @@ pub fn block_for_ipc(
         return false;
     };
     writeln!(serial, "IPC wait: task={} mailbox={mailbox}", task + 1).unwrap();
-    switch_user_frame(context, root, next);
+    switch_user_frame(context, next_slot, root, next);
     true
 }
 
@@ -1571,9 +1572,9 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     crate::ap::loans::wake(offered);
     if throttled {
         // The BSP runs another task, or idles until one is runnable.
-        let (_, next_root, next) =
+        let (next_task, next_root, next) =
             next_for_bsp().expect("a throttled task keeps the program alive");
-        switch_user_frame(context, next_root, next);
+        switch_user_frame(context, next_task, next_root, next);
         return;
     }
     let Some((next_task, next_root, next)) = next else {
@@ -1594,7 +1595,7 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         )
         .unwrap();
     }
-    switch_user_frame(context, next_root, next);
+    switch_user_frame(context, next_task, next_root, next);
 }
 
 #[unsafe(no_mangle)]
@@ -1680,7 +1681,7 @@ fn resume_client(serial: &mut Serial, service: usize, clean: bool) -> ! {
         client + 1
     )
     .unwrap();
-    resume_task(root, &context)
+    resume_task(client, root, &context)
 }
 
 fn enter_bootstrap_root() -> u64 {
@@ -1977,8 +1978,8 @@ pub fn terminal_trap(
     // that no task can answer any more.
     let next = next_for_bsp();
     assert!(next.is_some() || with_runtime(|runtime| runtime.tasks.live().next().is_none()));
-    if let Some((_, root, next)) = next {
-        resume_task(root, &next);
+    if let Some((next_slot, root, next)) = next {
+        resume_task(next_slot, root, &next);
     }
     #[cfg(feature = "serial-console")]
     {

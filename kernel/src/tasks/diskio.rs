@@ -97,8 +97,8 @@ pub(super) fn admit(context: &mut x86::UserContext, index: usize) -> Result<Opti
     }
     THROTTLED.fetch_add(1, Ordering::Relaxed);
     // The BSP runs another task, or idles until the period ends.
-    let (_, root, next) = next_for_bsp().expect("a throttled task keeps the program alive");
-    switch_user_frame(context, root, next);
+    let (slot, root, next) = next_for_bsp().expect("a throttled task keeps the program alive");
+    switch_user_frame(context, slot, root, next);
     Err(())
 }
 

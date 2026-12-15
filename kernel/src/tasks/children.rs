@@ -643,14 +643,14 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64, caller: 
                 completion.reply(context, context.operation() == TASK_WAIT_DETAIL);
                 return;
             }
-            Ok(Wait::Switch(root, next)) => {
-                switch_user_frame(context, root, next);
+            Ok(Wait::Switch(slot, root, next)) => {
+                switch_user_frame(context, slot, root, next);
                 return;
             }
             Ok(Wait::Other) => {
-                let (_, root, next) =
+                let (slot, root, next) =
                     super::next_for_bsp().expect("a live child runs or its wait is answered");
-                switch_user_frame(context, root, next);
+                switch_user_frame(context, slot, root, next);
                 return;
             }
             Err(status) => Err(status),
@@ -1996,7 +1996,7 @@ fn report_revocation(serial: &mut Serial, grant: Option<Grant>) {
 )]
 enum Wait {
     Ready(Completion),
-    Switch(u64, x86::UserContext),
+    Switch(usize, u64, x86::UserContext),
     /// The child waits on a mailbox, so the BSP takes whichever task can run.
     Other,
 }
@@ -2051,7 +2051,7 @@ fn wait(
                 // The child runs next, unless it waits on a mailbox; then
                 // any task that can run does (ADR 0114, ADR 0115).
                 Ok(match runtime.take_runnable(slot) {
-                    Some((root, next)) => Wait::Switch(root, next),
+                    Some((root, next)) => Wait::Switch(slot, root, next),
                     None => Wait::Other,
                 })
             }
@@ -2140,9 +2140,9 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
                 | Program::Manager
         );
         // A yield also offers runnable tasks to idle APs (ADR 0112).
-        Some((task_id, root, next, quiet, runtime.tasks.lend()))
+        Some((slot, task_id, root, next, quiet, runtime.tasks.lend()))
     });
-    if let Some((task_id, root, next, quiet, offered)) = next {
+    if let Some((slot, task_id, root, next, quiet, offered)) = next {
         crate::ap::loans::wake(offered);
         // The desktop server yields whenever it is idle; do not log those.
         if current == PARENT_SLOT && !quiet {
@@ -2150,7 +2150,7 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
             let mut serial = unsafe { Serial::use_initialized() };
             writeln!(serial, "Task yield: init scheduled id={task_id}").unwrap();
         }
-        switch_user_frame(context, root, next);
+        switch_user_frame(context, slot, root, next);
     } else {
         // A yield hands an ordinary task the BSP ran to an AP (ADR 0118).
         super::hand_off_current(context, current);
