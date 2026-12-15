@@ -346,7 +346,12 @@ fn qemu_with_threads(
         "{cpus},sockets=1,cores={},threads={threads}",
         cpus / threads
     );
-    qemu_with_smp(img, ram, display, &smp)
+    let mut command = qemu_with_smp(img, ram, display, &smp)?;
+    // Use an SMT-capable Intel model. TCG lacks AMD topology extensions.
+    if threads > 1 {
+        command.args(["-cpu", "Nehalem"]);
+    }
+    Ok(command)
 }
 
 fn qemu_with_smp(img: &Path, ram: u32, display: &str, smp: &str) -> Result<Command> {

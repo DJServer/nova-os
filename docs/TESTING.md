@@ -248,3 +248,12 @@ after expansion, duplicate refusal, 3,136 live grants, explicit drain to
   claim. Require a positive sample before teardown within one 100 ms
   scheduling period of starting observation. The initial failure lacked
   an elapsed timestamp, so its actual wait is unknown.
+
+## M152 — SMT fixture
+
+In `cargo xtask test-cpu-isolation` the 4- and 16-vCPU cases use the
+Nehalem model with two threads per core. The ordinary single-CPU model
+is unchanged. QEMU 11.1.4 TCG warned about the default AMD model's SMT
+description and explicitly rejected topoext. The separate test-periods
+profile retains its existing CPU model and thresholds. Record both tests,
+as the aggregate SMT scenario permits more slack than the period probe.

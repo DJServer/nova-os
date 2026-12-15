@@ -53,3 +53,9 @@ Domains: a live busy task showed 24851 us of CPU time before its tenant went.
 QEMU exit status: 59
 Domains: a live busy task showed 6061 us of CPU time before its tenant went.
 QEMU exit status: 59
+CPU isolation: on 1 CPUs a victim guaranteed 70 ms per 100 ms used 569073 us of CPU time with 1 tasks in 665864 us beside 8 spinning tasks, which used 91133 us.
+QEMU exit status: 59
+CPU isolation: on 4 CPUs a victim guaranteed 140 ms per 100 ms used 1153644 us of CPU time with 2 tasks in 660438 us beside 32 spinning tasks, which used 798387 us.
+QEMU exit status: 59
+CPU isolation: on 16 CPUs a victim guaranteed 140 ms per 100 ms used 1855968 us of CPU time with 2 tasks in 1840426 us beside 64 spinning tasks, which used 17257050 us.
+QEMU exit status: 59
