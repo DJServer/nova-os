@@ -1178,6 +1178,14 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     {
         return Err("invalid private address-space transition".into());
     }
+    // Reconstruct the two 6-byte links and one 40-byte domain account
+    // independently of the kernel's reported allocation (ADR 0154).
+    let layout = nova_abi::objects::Layout::for_frames(frames);
+    let scheduler_pages =
+        ((12 * layout.tasks() + 40 * layout.domains()) as u64).div_ceil(FRAME_SIZE);
+    if serial_value(after_switch, "Scheduler storage: ")? != format!("{scheduler_pages} frames") {
+        return Err("inconsistent scheduler storage report".into());
+    }
     // The recycled pool holds every usable frame (ADR 0102).
     let pages = nova_abi::recycled_storage_pages(frames);
     let pool = format!(
@@ -1210,9 +1218,10 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     }
     match mode {
         Probe::Frames => {
-            // Every frame after the tables, the pool's storage and the two
-            // window frames goes back to the pool and is reissued.
-            let returned = frames - table_frames - pages - 2;
+            // Only frames after all permanent storage and both scratch frames recycle.
+            let returned = frames
+                .checked_sub(table_frames + pages + scheduler_pages + 2)
+                .ok_or("bootstrap storage exceeds usable memory")?;
             let report = format!("{frames} frames, exhausted, {returned} returned and reissued");
             if serial_value(after_switch, "Frame probe: ")? != report {
                 return Err("inconsistent frame probe report".into());

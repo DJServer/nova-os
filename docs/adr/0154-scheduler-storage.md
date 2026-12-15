@@ -22,3 +22,11 @@ The kernel uses separate nonoverlapping slices for its two queue bands.
 The same FIFO implementation can also operate on inline arrays in AP
 probes and host tests. The slot encoding reserves u16::MAX as the empty
 link. CPU and interrupt stacks are outside this allocation.
+
+The first full frame probe on df05f33 expected the scratch pair 14 frames
+too early. The probe's bootstrap skip omitted the new permanent storage.
+The kernel now reports this cost and includes it in the physical walk.
+The host computes the same count independently using two six-byte links
+per task and one 40-byte account per domain. Compile-time assertions
+guard these sizes. The two probe boots verified 14 and 28 frames and
+reissued all 30,384 and 62,945 remaining frames respectively.

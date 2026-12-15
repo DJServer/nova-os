@@ -333,6 +333,8 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     let loader_alias = tables.loader_alias;
     let table_frames = tables.used_frames;
     let recycled_pages = tables.recycled_pages;
+    let scheduler_pages = scheduler_storage::pages(paging::object_layout()) as u64;
+    writeln!(serial, "Scheduler storage: {scheduler_pages} frames").unwrap();
     #[cfg(feature = "serial-console")]
     let display = tables.display;
     // SAFETY: This CPU stays on the verified root with interrupts masked through this entry.
@@ -429,7 +431,7 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
             &mut allocator,
             regions,
             frames,
-            table_frames + recycled_pages,
+            table_frames + recycled_pages + scheduler_pages,
             window_frames,
         );
         writeln!(

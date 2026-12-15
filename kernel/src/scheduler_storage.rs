@@ -37,6 +37,9 @@ impl Account {
 const _: () =
     assert!(4096 % align_of::<Account>() == 0 && align_of::<Account>() >= align_of::<Link>());
 
+// The independent physical-frame probe also checks this layout.
+const _: () = assert!(size_of::<Account>() == 40 && size_of::<Link>() == 6);
+
 pub(crate) fn pages(layout: Layout) -> usize {
     (layout.domains() * size_of::<Account>() + 2 * layout.tasks() * size_of::<Link>())
         .div_ceil(4096)
