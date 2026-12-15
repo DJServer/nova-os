@@ -319,3 +319,15 @@ the six disk logs. The second count is the number of mid-period
 requeues, not completions. Full rollover and cancellation can account
 for a difference. Verify the guaranteed writer's request, sector and
 completed-byte minima independently of its aggregate rates.
+
+## M163 — Match sustained CPU demand to fixed-work concurrency
+
+Run `cargo xtask test-cpu-demand` for three cold boots per CPU count
+(1, 4, 16) using the period kernel. A separate user fixture keeps one
+worker on 1 vCPU or two workers on 4 and 16 vCPUs runnable through
+the complete 1.5 s measurement window. The existing period probe
+continues to use four. Both check matching parent and child counts,
+coverage, minimum service and service per covered time. Each guest
+retains the fixed-work, weight and exclusive-set phases. The host
+checks all nine cases even after a miss. Inspect
+`target/genesis/cpu-demand.demand-*.serial` and keep failed cases.

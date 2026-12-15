@@ -39,11 +39,12 @@ fn reports(trace: &str, guarantee: u64) -> Result<Vec<[u64; 6]>> {
                     } else {
                         800_000_000
                     }
-                || (cpu_window
-                    && u128::from(service) * 100_000_000
-                        < u128::from(guarantee) * u128::from(covered))
             {
                 return Err(format!("incomplete period coverage {row:?}").into());
+            }
+            if cpu_window && u128::from(service) * 100_000_000
+                < u128::from(guarantee) * u128::from(covered) {
+                return Err(format!("CPU service {service} us over {covered} ns below {guarantee} us per 100 ms, minimum {cpu} us").into());
             }
             Ok(row)
         })

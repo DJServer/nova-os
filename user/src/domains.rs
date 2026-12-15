@@ -729,7 +729,11 @@ fn cpu() -> Result<(), &'static str> {
     #[cfg(feature = "period-probe")]
     {
         let mut load = [0; 4];
-        for task in &mut load {
+        #[cfg(feature = "cpu-demand")]
+        let load = &mut load[..workers as usize];
+        #[cfg(not(feature = "cpu-demand"))]
+        let load = &mut load[..];
+        for task in load.iter_mut() {
             *task = expect(domain::spawn(below, "churn"), "period load")?;
         }
         let start = expect(domain::clock(), "start")? + 200_000_000;
@@ -739,14 +743,17 @@ fn cpu() -> Result<(), &'static str> {
         while expect(domain::clock(), "load time")? < end {
             domain::yield_now();
         }
+        #[cfg(feature = "cpu-demand")]
+        writeln!(Console, "CPU demand: {} sustained workers.", load.len())
+            .map_err(|_| "report demand")?;
         let count = expect(domain::observe(victim, 0, 0), "CPU periods")?;
         if count < 10 || expect(domain::observe(below, 0, 0), "child periods")? != count {
             return Err("short CPU run");
         }
-        if expect(domain::destroy(below), "stop period load")? != (4, 1) {
+        if expect(domain::destroy(below), "stop period load")? != (load.len() as u64, 1) {
             return Err("period teardown");
         }
-        for id in load {
+        for &id in load.iter() {
             if expect(domain::wait(id), "collect period load")? != TASK_CANCELLED {
                 return Err("period worker");
             }

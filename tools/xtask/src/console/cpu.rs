@@ -34,7 +34,29 @@ pub(super) fn run(disk: &Path, periods: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn test_cpu_demand(disk: &Path) -> Result<()> {
+    let mut failed = Vec::new();
+    for round in 1..=3 {
+        for cpus in [1, 4, 16] {
+            let case = format!("demand-{round}-{cpus}");
+            println!("CPU demand start: {case}");
+            if let Err(error) = measure(disk, true, cpus, &case, true) {
+                eprintln!("CPU demand failed: {case}: {error}");
+                failed.push(case);
+            }
+        }
+    }
+    if !failed.is_empty() {
+        return Err(format!("CPU demand failures: {}", failed.join(", ")).into());
+    }
+    Ok(())
+}
+
 pub(super) fn run_case(disk: &Path, periods: bool, cpus: u64, case: &str) -> Result<()> {
+    measure(disk, periods, cpus, case, false)
+}
+
+fn measure(disk: &Path, periods: bool, cpus: u64, case: &str, matched: bool) -> Result<()> {
     // Two hardware threads per core, where there is more than one CPU.
     let command = if cpus == 1 {
         crate::qemu_with_cpus(disk, 128, "none", 1)?
@@ -45,6 +67,12 @@ pub(super) fn run_case(disk: &Path, periods: bool, cpus: u64, case: &str) -> Res
     guest.deadline = std::time::Instant::now() + Duration::from_secs(240);
     guest.prompt(1)?;
     let trace = guest.command(b"run cpu\r", 1)?;
+    if matched {
+        let workers = cpus.min(2);
+        if crate::serial_value(&trace, "CPU demand: ")? != format!("{workers} sustained workers.") {
+            return Err("incorrect sustained task count".into());
+        }
+    }
     if periods {
         super::periods::cpu(&trace, GUARANTEE * cpus.min(2))?;
     }
