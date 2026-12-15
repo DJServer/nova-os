@@ -1,5 +1,7 @@
 # NovaOS 0.2.0 — Tenant Isolation Preview roadmap
 
+See [M153–156 dynamic tables, scheduler verification and remaining limits](milestones/153-156-local.md).
+
 See [M145–151 verification and open gates](milestones/145-151-local.md) and [M140–144 local results and remaining work](milestones/140-144-local.md) before scheduling the next release.
 
 Planning baseline as of 2026-12-07: `main` at Milestone 092, revised at Milestone 098 by [ADR 0098](adr/0098-target-server-profile.md). This roadmap replaces the [Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) for 0.2.0. That document remains the record of Milestones 067 to 092. The [milestone record](ROADMAP.md) tracks all completed work.

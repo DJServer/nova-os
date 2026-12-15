@@ -1,0 +1,65 @@
+df05f33 cargo xtask test-task-scale (1, 4, 16 vCPUs)
+Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 827677264 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+QEMU exit status: 59
+Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 7964737996 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+Runtime lock: AP 1 checked 251553 snapshots of up to 1281 live and 1247 runnable tasks; the kernel lock was taken 1161781 times, 821324 after waiting.
+QEMU exit status: 59
+Tables: 2557 task slots, 2046 domains, 1024 mailboxes, 1024 buffer slots.
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 5513565213 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+Runtime lock: AP 1 checked 125565 snapshots of up to 1281 live and 1238 runnable tasks; the kernel lock was taken 1307748 times, 912686 after waiting.
+QEMU exit status: 59
+df05f33 cargo xtask test-periods (storage, then CPU on 1, 4, 16 vCPUs)
+Periods: 7 108793 100186 45 2160 23040 9413295 720182450 70404255 800000000 720180
+Periods: 6 111204 100396 44 2112 22528 58082635 639823568 102093797 800000000 639912
+Periods: 7 111305 0 0 0 0 25373342 739525522 35101136 800000000 20795
+Periods: 7 111305 99844 44 2112 22528 25373342 739525522 35101136 800000000 718830
+Periods: 6 109921 44325 17 864 8704 100572653 628575818 70851529 800000000 374484
+Periods: 6 109921 37538 17 805 8192 100572653 628575818 70851529 800000000 254167
+Periods: 7 110001 9112 4 192 2048 9451867 769072480 21475653 800000000 64477
+Periods: 7 110001 4634 2 96 1024 28767229 770008448 1224323 800000000 32487
+Periods: 7 110001 4627 2 96 1024 28767229 770008448 1224323 800000000 32445
+Periods: 7 110001 4624 2 96 1024 24348109 770008448 5643443 800000000 32439
+Periods: 7 110001 4624 2 96 1024 24348109 770008448 5643443 800000000 32516
+QEMU exit status: 59
+Periods: 13 111657 99175 0 0 0 63832643 1387346151 48821206 1500000000 1355413
+Periods: 13 111657 99175 0 0 0 63832643 1387346151 48821206 1500000000 1355413
+QEMU exit status: 59
+Periods: 14 104991 161647 0 0 0 43921762 1426598944 29479294 1500000000 2365732
+Periods: 14 104991 161647 0 0 0 43921762 1426598944 29479294 1500000000 2365732
+QEMU exit status: 59
+Periods: 13 121575 176177 0 0 0 72669981 1343673348 83656671 1500000000 3154117
+Periods: 13 121575 176177 0 0 0 72669981 1343673348 83656671 1500000000 3154117
+QEMU exit status: 59
+cb8fd30 cargo xtask test (first three probes)
+Scheduler storage: 14 frames
+Frame probe: 30527 frames, exhausted, 30384 returned and reissued
+QEMU exit status: 33
+Scheduler storage: 28 frames
+Frame probe: 63295 frames, exhausted, 62945 returned and reissued
+QEMU exit status: 33
+Scheduler storage: 14 frames
+QEMU exit status: 35
+Exit histogram across suite
+   2 QEMU exit status: 0
+   2 QEMU exit status: 33
+   1 QEMU exit status: 35
+   5 QEMU exit status: 37
+   1 QEMU exit status: 39
+   2 QEMU exit status: 41
+   3 QEMU exit status: 43
+   1 QEMU exit status: 45
+   1 QEMU exit status: 47
+   1 QEMU exit status: 49
+   1 QEMU exit status: 51
+   3 QEMU exit status: 53
+   1 QEMU exit status: 55
+  94 QEMU exit status: 59
+Acceptance: four tasks retired, replies 42 and 118, CPL=0 HLT=1 IF=0
