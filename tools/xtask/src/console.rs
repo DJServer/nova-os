@@ -983,6 +983,27 @@ fn verify_launcher(
     Ok(())
 }
 
+// Health prints one byte per gate. A timer may dispatch init between
+// bytes. Only reconstruct user text, retaining the raw scheduling evidence.
+fn health_online(trace: &str) -> bool {
+    trace
+        .replace("Task yield: init scheduled id=2\n", "")
+        .contains("Health service online.\r\n")
+}
+
+#[test]
+fn health_output_may_be_preempted_but_must_be_complete() {
+    assert!(health_online(
+        "Health service onliTask yield: init scheduled id=2\nne.\r\n"
+    ));
+    assert!(!health_online(
+        "Health service onliTask yield: init scheduled id=2\ne.\r\n"
+    ));
+    assert!(!health_online(
+        "Health service onliTask yield: init scheduled id=3\nne.\r\n"
+    ));
+}
+
 fn verify_init(trace: &str, kernel_root: u64) -> Result<()> {
     let (first, restarted) = trace
         .split_once("Task child: id=3 faulted\n")
@@ -1003,7 +1024,7 @@ fn verify_init(trace: &str, kernel_root: u64) -> Result<()> {
         || trace.matches("Task 2: CR3=").count() != 1
         || trace.matches("Task spawn: id=").count() != 3
         || trace.matches("User FAULT:").count() != 1
-        || !trace.contains("Health service online.\r\n")
+        || !health_online(trace)
         || trace.contains("PANIC:")
         || !first.contains("Task spawn: id=2 executable=2 reused=6\n")
         || !first.contains("Task yield: init scheduled id=2\n")
