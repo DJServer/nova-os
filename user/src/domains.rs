@@ -118,7 +118,9 @@ fn main(args: Args<'_>) -> u64 {
         #[cfg(feature = "cold-io")]
         ["io"] if cfg!(feature = "cold-io") => cold_io::run(),
         #[cfg(feature = "cold-io")]
-        ["cold"] => cold_io::exercise(),
+        ["cold"] => cold_io::exercise(false),
+        #[cfg(feature = "cold-io")]
+        ["compete"] => cold_io::exercise(true),
         ["io"] => io(),
         ["writer", path, start, end] => writer(path, start, end),
         ["remover"] => remover(),
@@ -536,22 +538,24 @@ fn timed() -> Result<(), &'static str> {
     // A live task's time shows before it retires.
     let (spinning, _) = expect(domain::create(ROOT), "create the spinning tenant")?;
     let spinner = expect(domain::spawn(spinning, "busy"), "spawn the timed busy task")?;
-    let mut live = 0;
-    // Each yield lets the busy task run up to a timer tick.
-    for _ in 0..1_000 {
-        live = expect(
+    // A BSP yield does not imply an AP timer tick. Require publication
+    // within one actual scheduling period while the spinner is still live.
+    let start = expect(domain::clock(), "start live time check")?;
+    let live = loop {
+        let sample = expect(
             domain::time(spinning),
             "read the spinning tenant's CPU time",
         )?
         .total;
-        if live != 0 {
-            break;
+        let elapsed = expect(domain::clock(), "finish live time check")?.saturating_sub(start);
+        if elapsed > CPU_PERIOD_US * 1000 {
+            return Err("live CPU charge missed a period");
+        }
+        if sample != 0 {
+            break sample;
         }
         domain::yield_now();
-    }
-    if live == 0 {
-        return Err("a live task's CPU time did not show");
-    }
+    };
     if expect(domain::destroy(spinning), "destroy the spinning tenant")? != (1, 1)
         || expect(domain::wait(spinner), "collect the timed busy task")? != TASK_CANCELLED
     {

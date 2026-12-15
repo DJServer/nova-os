@@ -194,23 +194,38 @@ pub fn reopen(disk: &Path) -> Result<()> {
         guest.prompt(1)?;
         let trace = guest.command(b"run io\r", 1)?;
         if !trace.contains(&format!("Cold I/O: 409600 bytes {mode}, 96 calls,"))
+            || !trace.contains("Peer I/O: 409600 bytes written, 96 calls,")
             || !trace.contains("Disk I/O completed.")
             || trace.contains("FAILED")
         {
             return Err(format!("cold {mode} failed: {}", guest.log.display()).into());
         }
+        let cold = super::domains::numbers_after(&trace, "Cold window: ")?;
+        let peer = super::domains::numbers_after(&trace, "Peer window: ")?;
+        match (&cold[..], &peer[..]) {
+            ([a, b], [c, d]) if a.max(c) < b.min(d) => {}
+            _ => return Err(format!("no overlapping I/O progress: {cold:?} {peer:?}").into()),
+        }
         guest.send(b"halt\r")?;
         guest.exit(59)?;
         let mut volume = vfs_disk::open(&backing)?;
-        let data = vfs_disk::tree(&mut volume)?
-            .into_iter()
-            .find(|(p, _)| p == "/tenants/cold/pattern")
-            .and_then(|(_, bytes)| bytes)
-            .ok_or("missing pattern")?;
-        let expected = (0..96usize)
-            .flat_map(|n| (0..[512, 4096, 8192][n % 3]).map(move |i| ((i * 37) ^ n) as u8));
-        if data.into_iter().ne(expected) {
-            return Err("V2 host readback mismatch".into());
+        let files = vfs_disk::tree(&mut volume)?;
+        for (tenant, seed) in [
+            ("cold", 0),
+            ("other", if mode == "written" { 0xa5 } else { 0x5a }),
+        ] {
+            let path = format!("/tenants/{tenant}/pattern");
+            let data = files
+                .iter()
+                .find(|(p, _)| p == &path)
+                .and_then(|(_, bytes)| bytes.as_ref())
+                .ok_or("missing pattern")?;
+            let expected = (0..96usize).flat_map(|n| {
+                (0..[512, 4096, 8192][n % 3]).map(move |i| ((i * 37) ^ n) as u8 ^ seed)
+            });
+            if data.iter().copied().ne(expected) {
+                return Err(format!("V2 readback mismatch for {tenant}").into());
+            }
         }
     }
     Ok(())

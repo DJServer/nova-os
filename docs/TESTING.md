@@ -235,3 +235,16 @@ workers and one read-only buffer to 64 workers. Require a failed first
 overflow under a one-frame mailbox budget, unchanged charges, success
 after expansion, duplicate refusal, 3,136 live grants, explicit drain to
 2,048 and restoration of the initial memory totals after cancellation.
+
+## M148–150 follow-up
+
+- Run `cargo xtask test-idle-shell` for the probe-only boot wake counter,
+  command dispatch, a 30-second shell wait, a file listing and return.
+- Run `cargo xtask test-disk-reopen` for two overlapping tenants and two
+  V2 boots. See [ADR 0149](adr/0149-mixed-reopen.md) for timing boundaries.
+- Run `cargo xtask test-domains` to check live CPU accounting. The old
+  four-CPU probe could issue 1,000 yields before observing a charge. A
+  yield on the BSP does not establish that a remote CPU has released its
+  claim. Require a positive sample before teardown within one 100 ms
+  scheduling period of starting observation. The initial failure lacked
+  an elapsed timestamp, so its actual wait is unknown.
