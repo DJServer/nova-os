@@ -2,6 +2,8 @@
 
 See [M165 onward and the shared tenant budget through virtualization](ROADMAP-RESOURCES.md).
 
+See [M165 CPU contract](specifications/CPU.md) and [local evidence](milestones/165-cpu-contract.md). The 16-vCPU minimum and disk period overruns remain open.
+
 See [M163–164 sustained CPU demand](milestones/163-164-local.md),
 [M162 shared writes](milestones/162-reserved-writes.md),
 [M161 repeated delivery](milestones/161-delivery.md) and

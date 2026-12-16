@@ -25,9 +25,12 @@ fn reports(trace: &str, guarantee: u64) -> Result<Vec<[u64; 6]>> {
                 service,
             ]: [u64; 11] = values.try_into().map_err(|_| "malformed period report")?;
             let row = [count, longest, cpu, requests, sectors, bytes];
+            if longest > 125_000 {
+                return Err(format!("longest period {longest} us exceeds 125000 us").into());
+            }
             // Reject missing time even if the nominal minimum looks healthy.
             if count < 5
-                || !(100_000..=125_000).contains(&longest)
+                || longest < 100_000
                 || head > 125_000_000
                 || tail > 125_000_000
                 || head.checked_add(covered).and_then(|s| s.checked_add(tail)) != Some(window)
@@ -42,6 +45,15 @@ fn reports(trace: &str, guarantee: u64) -> Result<Vec<[u64; 6]>> {
             {
                 return Err(format!("incomplete period coverage {row:?}").into());
             }
+            // At least one complete period had the reported maximum duration.
+            let shortest_total = u128::from(count - 1) * 99_999_999
+                + u128::from(longest) * 1000;
+            if u128::from(covered) < shortest_total {
+                return Err("longest period cannot fit covered time".into());
+            }
+            if cpu_window && u128::from(service) < u128::from(cpu) * u128::from(count) {
+                return Err("CPU total contradicts reported minimum".into());
+            }
             if cpu_window && u128::from(service) * 100_000_000
                 < u128::from(guarantee) * u128::from(covered) {
                 return Err(format!("CPU service {service} us over {covered} ns below {guarantee} us per 100 ms, minimum {cpu} us").into());
@@ -52,6 +64,9 @@ fn reports(trace: &str, guarantee: u64) -> Result<Vec<[u64; 6]>> {
 }
 
 pub(super) fn cpu(trace: &str, guarantee: u64) -> Result<()> {
+    if guarantee == 0 {
+        return Err("CPU probe requires positive demand".into());
+    }
     let rows = reports(trace, guarantee)?;
     let mut lines = trace.lines().filter(|line| line.starts_with("Periods: "));
     if lines.next() != lines.next() {
@@ -195,4 +210,36 @@ fn delivery_keeps_early_failures_and_distinct_logs() {
         result.unwrap_err().to_string(),
         "delivery failures: delivery-1-wall-disk, delivery-2-cpu-16"
     );
+}
+
+#[test]
+fn cpu_period_contract_boundaries() {
+    let check = |row: &str| cpu(&format!("Periods: {row}\nPeriods: {row}"), 70_000);
+    let exact = "12 125000 70000 0 0 0 0 1500000000 0 1500000000 1050000";
+    check(exact).unwrap();
+    for invalid in [
+        exact.replace("125000", "125001"),
+        exact.replace("1050000", "1049999"),
+        exact.replace("70000", "69999"),
+        exact.replace("70000", "87501"),
+        exact.replace("70000", &u64::MAX.to_string()),
+        "14 125000 70000 0 0 0 0 1400000000 100000000 1500000000 980000".into(),
+    ] {
+        assert!(check(&invalid).is_err(), "{invalid}");
+    }
+}
+
+// M165, demand-1-16 and demand-3-16. Both aggregate rates passed.
+#[test]
+fn sustained_average_cannot_hide_a_missed_period() {
+    for row in [
+        "Periods: 13 112262 97191 0 0 0 94849820 1348747402 56402778 1500000000 2150740",
+        "Periods: 14 107478 71053 0 0 0 63280729 1421586941 15132330 1500000000 2310955",
+    ] {
+        let trace = format!("{row}\n{row}");
+        let rows = reports(&trace, 140_000).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0][0] >= 10);
+        assert!(cpu(&trace, 140_000).is_err());
+    }
 }

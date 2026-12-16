@@ -595,7 +595,7 @@ pub(super) fn numbers_after(trace: &str, prefix: &str) -> Result<Vec<u64>> {
 /// several periods' limits within its limit per period, plus a tick or
 /// slice per task and period; and the kernel throttled tasks (ADR 0122).
 fn verify_limited(trace: &str) -> Result<()> {
-    const PERIOD: u64 = 100_000;
+    const PERIOD: u64 = nova_abi::time::CPU_PERIOD_US;
     const LIMIT: u64 = 20_000;
     let numbers = numbers_after(trace, "Domains: a tenant limited to ")?;
     let [20, 100, used, elapsed] = numbers[..] else {
@@ -616,4 +616,18 @@ fn verify_limited(trace: &str) -> Result<()> {
         return Err(format!("{rolled} periods rolled and {throttled} throttles").into());
     }
     Ok(())
+}
+
+#[test]
+fn limited_tenant_window_includes_two_slice_tolerance() {
+    let check = |used, elapsed, throttles| {
+        verify_limited(&format!(
+            "Domains: a tenant limited to 20 ms per 100 ms used {used} us in {elapsed} us\nCPU limits: 10 periods of 100 ms rolled, tasks throttled {throttles} times and promoted 0 times"
+        ))
+    };
+    check(80_000, 100_000, 1).unwrap();
+    assert!(check(80_001, 100_000, 1).is_err());
+    assert!(check(80_000, 99_999, 1).is_err());
+    assert!(check(80_000, 100_000, 0).is_err());
+    assert!(check(59_999, 100_000, 1).is_err());
 }

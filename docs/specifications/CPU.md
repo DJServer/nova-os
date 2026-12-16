@@ -1,0 +1,82 @@
+# M165 — CPU budget contract
+
+This specifies the M164 scheduler and M165 acceptance checks. No syscall
+or scheduler policy changes here. See [limits](../adr/0122-cpu-limits.md),
+[guarantees](../adr/0123-cpu-guarantees.md), [weights](../adr/0124-cpu-weights.md)
+and [renewals](../adr/0164-ap-renewal.md).
+
+## Admission and ownership
+
+Use integer CPU microseconds across serving logical CPUs. A nominal period
+P is 100,000 µs. With N serving CPUs root capacity is N × P. Reserve 10,000
+for the system. For each configured non-root domain d, require
+
+- 0 ≤ guarantee(d) ≤ limit(d) ≤ limit(parent).
+- Sum of immediate child guarantees ≤ guarantee(d), including root capacity
+  and its system reservation. Reject a parent reduction that breaks a child.
+- An exclusive set of k logical CPUs requires k × P of backing guarantee.
+  Only eligible direct children of root can hold one. Count its cost within
+  the reservation once. Retain sibling placement constraints.
+
+Example with four serving CPUs and no other tenants. Guarantees of 240,000
+and 150,000 fit exactly. Increasing either by one fails. A single runnable
+thread cannot consume 240,000 in 100 ms even if admission succeeds.
+Capacity admission alone cannot establish feasible execution (M167).
+
+Today the charged owner is the task domain. CPU ownership includes kernel
+work while the task holds execution. Add each published charge once to that
+domain and each ancestor. Never sum ancestor totals with their descendants.
+For a closed period the root must reconcile with direct charges, including
+the system. Retired usage stays accounted. Independent service tasks retain
+their own charges. M171 will require explicit bounded delegation before
+changing the payer. Future vCPUs and host work must reconcile separately.
+
+## Dispatch and time
+
+A finite exhausted limit anywhere on the path blocks further dispatch until
+rollover. Otherwise any non-root ancestor or the domain itself below its
+guarantee makes the task entitled. Prefer entitled queues. For spare time
+compare excess usage divided by weight at the diverging sibling domains.
+Weights describe competition for excess capacity. An idle reservation does
+not bank future service. A continuously runnable victim needs sufficient
+eligible workers and accessible CPUs for a service test.
+
+Period closure serializes published charges. The next period starts at
+observed rollover. A late timer lengthens a period and skipped periods
+create no credit. A charge crossing the boundary belongs to the period
+of publication. A timer can renew an uncontested AP loan up to 24 times
+after charging, subject to ADR 0164 including no finite non-root cap.
+The nominal AP quantum is 4 ms. Interrupt delay, concurrent in-flight work
+and publication latency preclude deriving a hard overrun bound from it.
+
+## Executable checks
+
+Run from the workspace root with the pinned toolchain.
+
+- `cargo test --locked -p nova-tests --test domains --test time` exercises
+  hierarchy, exclusive sets, time arithmetic and ledger synchronization.
+- `cargo test --locked -p xtask` checks boundaries and inconsistent reports.
+- `cargo xtask test-domains` requires at least ten rollovers and nonzero
+  throttling. For its two burn tasks let E be elapsed µs and U charged µs.
+  Require 60,000 ≤ U ≤ (floor(E/P) + 1) × (20,000 + 2 × 10,000).
+  This legacy window allows 20,000 µs extra per counted period, including
+  the partial-window allowance. It cannot detect every single-period
+  overrun. A universal cap requires measuring outstanding execution (M169).
+- `cargo xtask test-cpu-demand` and `cargo xtask test-delivery` each repeat
+  1, 4 and 16 vCPU cases three times. Keep every failure. For the sustained
+  CPU window require exactly matching parent and only-child reports.
+  With G = 70,000 × min(N, 2), require at least ten contiguous full
+  periods, minimum service ≥ G and total service × 100,000,000 ≥ G ×
+  covered nanoseconds. A surplus cannot offset a deficient minimum.
+  The older aggregate workload has separate tolerances including 75% on
+  16 vCPUs. It cannot substitute for full-period evidence.
+
+For CPU, head + covered + tail must equal 1,500,000,000 ns, with each
+edge ≤ 125,000,000 ns. The longest duration L is truncated to µs and
+must be in [100,000, 125,000]. For n complete periods, covered time must
+fit [(n − 1) × 99,999,999 + L × 1000, n × (L × 1000 + 999)] ns.
+The lower bound allows conversion rounding. Total service must cover
+n × reported minimum because both use the same integer samples. These
+are necessary consistency checks. Only the guest observes individual
+intervals. Keep the [144,355 µs observation](../milestones/163-164-local.md)
+as a failed duration check regardless of service or subsequent passes.

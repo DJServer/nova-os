@@ -18,9 +18,8 @@ use crate::Result;
 
 /// The victim's guarantee per task and the period, in microseconds.
 const GUARANTEE: u64 = 70_000;
-const PERIOD: u64 = 100_000;
-/// The longest a CPU runs a task before it notices a period's start or an
-/// entitled task: a BSP tick or an AP slice.
+const PERIOD: u64 = nova_abi::time::CPU_PERIOD_US;
+/// Legacy aggregate test allowance. Delayed timers can exceed this.
 const SLICE: u64 = 10_000;
 
 pub fn test(disk: &Path) -> Result<()> {
