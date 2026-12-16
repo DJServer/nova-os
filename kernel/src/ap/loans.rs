@@ -103,6 +103,7 @@ static CALLS: AtomicU64 = AtomicU64::new(0);
 static FAULTS: AtomicU64 = AtomicU64::new(0);
 // Only the owning AP records a successful timer renewal. The BSP
 // resets aggregate counters between programs when all loans are free.
+static LOCAL: AtomicU64 = AtomicU64::new(0);
 static RENEWED: AtomicU64 = AtomicU64::new(0);
 static PREEMPTED: AtomicU64 = AtomicU64::new(0);
 static RECALLED: AtomicU64 = AtomicU64::new(0);
@@ -146,6 +147,7 @@ pub(crate) fn reset() {
         &CALLS,
         &FAULTS,
         &PREEMPTED,
+        &LOCAL,
         &RENEWED,
         &RECALLED,
         &CANCELLED,
@@ -155,6 +157,8 @@ pub(crate) fn reset() {
         &WAITED,
         &EXITED,
         &IDLED,
+        &QUOTA_TICKS,
+        &QUOTA_WAKES,
         &IDLE_TICKS,
         &HEAPS,
         &PLACED,
@@ -278,12 +282,18 @@ static BSP_IDLE: AtomicBool = AtomicBool::new(false);
 /// The BSP's APIC ID, recorded when lending starts.
 static BSP_APIC: AtomicU32 = AtomicU32::new(0);
 /// PIT ticks and AP wakes that the idle BSP received.
+// Only the BSP publishes its reason with interrupts masked. Its own
+// interrupt gates classify wakeups against that snapshot.
+static QUOTA_ONLY: AtomicBool = AtomicBool::new(false);
+static QUOTA_TICKS: AtomicU64 = AtomicU64::new(0);
+static QUOTA_WAKES: AtomicU64 = AtomicU64::new(0);
 static IDLE_TICKS: AtomicU64 = AtomicU64::new(0);
 static BSP_WAKES: AtomicU64 = AtomicU64::new(0);
 
 /// Mark the BSP idle before its last look at the run queue, or busy again.
 /// An AP that changes the runtime after that look sees the mark.
-pub(crate) fn set_bsp_idle(idle: bool) {
+pub(crate) fn set_bsp_idle(idle: bool, lent: bool) {
+    QUOTA_ONLY.store(idle && !lent, Ordering::Relaxed);
     BSP_IDLE.store(idle, Ordering::SeqCst);
     fence(Ordering::SeqCst);
 }
@@ -309,6 +319,9 @@ pub(super) fn wake_bsp() {
 /// Count a PIT tick that found the BSP idle.
 pub(crate) fn note_idle_tick() {
     if BSP_IDLE.load(Ordering::Relaxed) {
+        if QUOTA_ONLY.load(Ordering::Relaxed) {
+            QUOTA_TICKS.fetch_add(1, Ordering::Relaxed);
+        }
         IDLE_TICKS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -319,6 +332,9 @@ extern "C" fn nova_bsp_wake_handler() {
     // wake through the mode every CPU confirmed.
     unsafe { super::this_apic() }.end_of_interrupt();
     if BSP_IDLE.load(Ordering::Relaxed) {
+        if QUOTA_ONLY.load(Ordering::Relaxed) {
+            QUOTA_WAKES.fetch_add(1, Ordering::Relaxed);
+        }
         BSP_WAKES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -585,13 +601,22 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
         // SAFETY: This AP owns the running loan. Recall cannot reclaim
         // the pinned space until the AP publishes its return.
         let space = unsafe { &*loan.space.get().read() };
-        if space.cpu_entitled() {
+        // One extra ordinary slice only on a completely empty run queue.
+        // A cap on any ancestor still forces a return to the runtime.
+        let local = !space.cpu_entitled();
+        if !local || (loan.renewals.load(Ordering::Relaxed) == 0 && crate::tasks::queues_empty()) {
             space.charge_running(cpu);
-            if crate::cputime::can_renew(space.cpu_domain())
+            if crate::cputime::can_renew(space.cpu_domain(), local)
                 && !loan.wanted.load(Ordering::Acquire)
                 && !crate::tasks::guaranteed_work()
             {
-                RENEWED.fetch_add(1, Ordering::Relaxed);
+                // An idle supervisor may be waiting for this loan to return.
+                // Preserve the ordinary settlement and wake path in that case.
+                if local && (BSP_IDLE.load(Ordering::SeqCst) || !crate::tasks::queues_empty()) {
+                    return Call::Restart;
+                }
+                let counter = if local { &LOCAL } else { &RENEWED };
+                counter.fetch_add(1, Ordering::Relaxed);
                 loan.renewals.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: The interrupt gate on this initialized AP has
                 // acknowledged its one-shot timer and still masks IRQs.
@@ -741,6 +766,7 @@ pub(crate) struct Counts {
     pub faults: u64,
     pub preempted: u64,
     pub renewed: u64,
+    pub local: u64,
     pub recalled: u64,
     pub cancelled: u64,
     pub served: u64,
@@ -749,6 +775,8 @@ pub(crate) struct Counts {
     pub waited: u64,
     pub exited: u64,
     pub idled: u64,
+    pub quota_ticks: u64,
+    pub quota_wakes: u64,
     pub idle_ticks: u64,
     pub wakes: u64,
     pub heaps: u64,
@@ -769,6 +797,7 @@ pub(crate) fn counts() -> Option<Counts> {
         calls: CALLS.load(Ordering::Relaxed),
         faults: FAULTS.load(Ordering::Relaxed),
         preempted: PREEMPTED.load(Ordering::Relaxed),
+        local: LOCAL.load(Ordering::Relaxed),
         renewed: RENEWED.load(Ordering::Relaxed),
         recalled: RECALLED.load(Ordering::Relaxed),
         cancelled: CANCELLED.load(Ordering::Relaxed),
@@ -778,6 +807,8 @@ pub(crate) fn counts() -> Option<Counts> {
         waited: WAITED.load(Ordering::Relaxed),
         exited: EXITED.load(Ordering::Relaxed),
         idled: IDLED.load(Ordering::Relaxed),
+        quota_ticks: QUOTA_TICKS.load(Ordering::Relaxed),
+        quota_wakes: QUOTA_WAKES.load(Ordering::Relaxed),
         idle_ticks: IDLE_TICKS.load(Ordering::Relaxed),
         wakes: BSP_WAKES.load(Ordering::Relaxed),
         heaps: HEAPS.load(Ordering::Relaxed),

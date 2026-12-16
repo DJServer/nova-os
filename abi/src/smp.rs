@@ -1101,6 +1101,35 @@ impl<T> KernelLock<T> {
         self.lock_with_wait(cpu).0
     }
 
+    /// Delay joining the FIFO for AP dispatch. A failed poll never reserves
+    /// a ticket, so descheduling the poller cannot block the queue head.
+    /// Fall back to normal ticket admission after a bounded wait.
+    pub fn dispatch_lock(&self, cpu: usize) -> KernelGuard<'_, T> {
+        // Short queues get ordinary FIFO service. The two loads are
+        // advisory only. Admission still uses the ticket protocol.
+        let depth = self
+            .next
+            .load(Ordering::Relaxed)
+            .wrapping_sub(self.serving.load(Ordering::Relaxed));
+        if depth < 16 {
+            return self.lock(cpu);
+        }
+        for _ in 0..4096 {
+            core::hint::spin_loop();
+            if self.next.load(Ordering::Relaxed) == self.serving.load(Ordering::Relaxed)
+                && let Some(guard) = self.try_lock(cpu)
+            {
+                self.waits.fetch_add(1, Ordering::Relaxed);
+                return guard;
+            }
+        }
+        let (guard, waited) = self.lock_with_wait(cpu);
+        if !waited {
+            self.waits.fetch_add(1, Ordering::Relaxed);
+        }
+        guard
+    }
+
     /// Acquire as in [`Self::lock`] and report whether this ticket had to
     /// wait. The flag uses the same initial observation as the global count.
     pub fn lock_with_wait(&self, cpu: usize) -> (KernelGuard<'_, T>, bool) {

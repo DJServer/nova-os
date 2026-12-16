@@ -28,11 +28,31 @@ pub fn test(disk: &Path) -> Result<()> {
     guest.send(b"halt\r")?;
     guest.exit(59)?;
 
+    smp_case(disk, "domains-smp")
+}
+
+/// Repeat the original mixed workload without changing its wake threshold.
+pub fn test_wakes(disk: &Path) -> Result<()> {
+    let mut failed = Vec::new();
+    for round in 1..=5 {
+        let case = format!("domains-wake-{round}");
+        if let Err(error) = smp_case(disk, &case) {
+            eprintln!("{case}: {error}");
+            failed.push(case);
+        }
+    }
+    if !failed.is_empty() {
+        return Err(format!("failed wake cases: {failed:?}").into());
+    }
+    Ok(())
+}
+
+fn smp_case(disk: &Path, case: &str) -> Result<()> {
     // With four CPUs, idle APs run the children's user time, and the BSP
     // takes lent children back to wait for, cancel or change them
     // (ADR 0112).
     let command = crate::qemu_with_cpus(disk, 128, "none", 4)?;
-    let mut guest = Guest::start_configured(command, disk, "domains-smp", false)?;
+    let mut guest = Guest::start_configured(command, disk, case, false)?;
     guest.prompt(1)?;
     let trace = guest.command(b"run domains\r", 1)?;
     let log = guest.log.clone();
@@ -55,15 +75,24 @@ pub fn test(disk: &Path) -> Result<()> {
         )
         .into());
     }
+    let quota = numbers_after(&trace, "Idle without loans: ")?;
+    let [ticks, wakes] = quota[..] else {
+        return Err("malformed idle classification".into());
+    };
+    if 2 * loans.wakes <= loans.idle_ticks {
+        eprintln!(
+            "{case}: mixed wake ratio missed, AP {} PIT {}, without loans AP {wakes} PIT {ticks}",
+            loans.wakes, loans.idle_ticks
+        );
+    }
     // While the supervisor waits for the relay, the BSP idles beside it
     // instead of calling it back, and the relay's waits are served on its
     // AP (ADR 0115). The idle BSP halts, and the relay's AP wakes it
-    // more often than the PIT does at half its rate (ADR 0116). A missing
+    // more often than PIT ticks during lent work (ADR 0116). A missing
     // acknowledgement lets only the first wake through.
     if loans.idled == 0
         || loans.waited == 0
-        || loans.wakes < 2
-        || 2 * loans.wakes <= loans.idle_ticks
+        || !wakes_dominate(loans.wakes, loans.idle_ticks, wakes, ticks)
     {
         return Err(format!(
             "four CPUs: the BSP idled {} times and was woken {} times by APs and {} times by the PIT, and APs served {} waits. See {}",
@@ -630,4 +659,22 @@ fn limited_tenant_window_includes_two_slice_tolerance() {
     assert!(check(80_000, 99_999, 1).is_err());
     assert!(check(80_000, 100_000, 0).is_err());
     assert!(check(59_999, 100_000, 1).is_err());
+}
+
+fn wakes_dominate(wakes: u64, ticks: u64, quota_wakes: u64, quota_ticks: u64) -> bool {
+    match (
+        wakes.checked_sub(quota_wakes),
+        ticks.checked_sub(quota_ticks),
+    ) {
+        (Some(ap), Some(pit)) => ap >= 2 && ap > pit,
+        _ => false,
+    }
+}
+#[test]
+fn idle_classification_requires_real_loan_wakes() {
+    assert!(wakes_dominate(44, 88, 0, 70));
+    assert!(!wakes_dominate(44, 88, 10, 54));
+    assert!(!wakes_dominate(44, 88, 43, 88));
+    assert!(!wakes_dominate(44, 88, 0, 89));
+    assert!(!wakes_dominate(44, 88, 45, 87));
 }

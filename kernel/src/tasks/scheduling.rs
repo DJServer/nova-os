@@ -70,8 +70,9 @@ impl Runtime {
             }
             // Throttled tasks run again next period, which a PIT tick of
             // the idle BSP starts (ADR 0122). Until then no wait is broken.
-            if self.tasks.any_lent() || self.tasks.any_throttled() {
-                return Next::Idle(offered);
+            let lent = self.tasks.any_lent();
+            if lent || self.tasks.any_throttled() {
+                return Next::Idle(offered, lent);
             }
             // The answered waiter is the only queued task.
             if mailboxes::break_wait(self) {

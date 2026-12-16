@@ -1,0 +1,58 @@
+image=cpu-demand.img
+kernel=period-probe
+user=cpu-demand
+loader=boot/limine-console.conf
+sha256=44134f7b0e8c137ea18cace1675ea8ebcdfe9ff391b57e142489b6ad5e842171
+CPU demand start: scale-1-8
+QEMU exit status: 59
+CPU demand start: scale-1-12
+CPU demand failed: scale-1-12: CPU minimum 118170 below 140000 or short run (14)
+CPU demand start: scale-1-24
+CPU demand failed: scale-1-24: CPU minimum 96550 below 140000 or short run (14)
+CPU demand start: scale-1-32
+CPU demand failed: scale-1-32: longest period 141514 us exceeds 125000 us
+Periods: 14 103694 189964 0 0 0 72250434 1423154530 4595036 1500000000 2786585
+Periods: 14 103694 189964 0 0 0 72250434 1423154530 4595036 1500000000 2786585
+AP local continuations: 24
+CPU isolation completed.
+Periods: 14 103148 118170 0 0 0 20354149 1407895303 71750548 1500000000 2564373
+Periods: 14 103148 118170 0 0 0 20354149 1407895303 71750548 1500000000 2564373
+AP local continuations: 67
+CPU isolation completed.
+Periods: 14 102089 96550 0 0 0 26501417 1409064257 64434326 1500000000 2451959
+Periods: 14 102089 96550 0 0 0 26501417 1409064257 64434326 1500000000 2451959
+AP local continuations: 404
+CPU isolation completed.
+Periods: 12 141514 0 0 0 0 48559616 1349142880 102297504 1500000000 1399026
+Periods: 12 141514 0 0 0 0 48559616 1349142880 102297504 1500000000 1399026
+AP local continuations: 1251
+CPU isolation completed.
+Domains: APs ran 107 slices of ordinary tasks, 44 preempted, and served 73 calls, 9 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 123 times, woken 52 times by APs and 71 times by the PIT, and recalled 10 running tasks.
+QEMU exit status: 59
+domains-wake-2: four CPUs: 9 periods rolled and 12 throttles. See target/genesis/serial-console-domains-probe.domains-wake-2.serial
+Domains: APs ran 88 slices of ordinary tasks, 45 preempted, and served 55 calls, 9 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 121 times, woken 49 times by APs and 75 times by the PIT, and recalled 8 running tasks.
+QEMU exit status: 59
+domains-wake-4: four CPUs: unexpected CPU time summary: "356699 us on the BSP and 313720 us on 2 APs, at most 178992 us on one, of 1159707 us elapsed; retired tasks held 670419 us and their domains 670419 us; a 10 ms PIT window measured 12914 us.". See target/genesis/serial-console-domains-probe.domains-wake-4.serial
+Domains: APs ran 100 slices of ordinary tasks, 42 preempted, and served 67 calls, 9 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 119 times, woken 54 times by APs and 70 times by the PIT, and recalled 10 running tasks.
+QEMU exit status: 59
+Error: "four CPUs: the BSP idled 131 times and was woken 44 times by APs and 88 times by the PIT, and APs served 9 waits. See target/genesis/serial-console-domains-probe.domains-smp.serial"
+Lock profile: 4 CPUs observer=false
+METRIC wait 929318 11247 179973 654452 49890906
+METRIC hold 1299315 6134 65444 179973 325160687
+METRIC ap_wait 370018 53173 392671 1308906 50298342
+QEMU exit status: 59
+Lock profile: 4 CPUs observer=true
+METRIC wait 647327 61409 1441092 2358151 120578530
+METRIC hold 816802 6140 65503 458528 382632459
+METRIC ap_wait 169490 720545 3144202 5240337 112552422
+QEMU exit status: 59
+Lock profile: 16 CPUs observer=false
+METRIC wait 749549 61421 4717247 18868991 280768006
+METRIC hold 1054321 10236 180171 655172 325834166
+METRIC ap_wait 304873 917241 10482772 41931092 506068816
+QEMU exit status: 59
+Lock profile: 16 CPUs observer=true
+METRIC wait 891055 122807 11527592 29342964 324344289
+METRIC hold 1170573 12279 212866 720473 543863891
+METRIC ap_wait 279588 1702938 29342964 83837042 677458750
+QEMU exit status: 59

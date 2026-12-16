@@ -331,3 +331,13 @@ coverage, minimum service and service per covered time. Each guest
 retains the fixed-work, weight and exclusive-set phases. The host
 checks all nine cases even after a miss. Inspect
 `target/genesis/cpu-demand.demand-*.serial` and keep failed cases.
+
+## CPU topology and wake regressions
+
+Run `cargo xtask test-cpu-topologies` to supplement the existing 1/4/16
+CPU demand matrix with 8/12/24/32 vCPUs. Run `cargo xtask test-wakes`
+for five independent four-CPU domain boots. Check all results including
+early failures. Serial logs in target/genesis use scale-1-N and
+domains-wake-N suffixes. Archive them before repeating a run. The wake
+ratio spans the complete domains workload. A pass cannot identify which
+individual wake source caused a delay. See [ADR 0168](adr/0168-local-dispatch.md).

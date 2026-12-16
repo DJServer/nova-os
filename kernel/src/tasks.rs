@@ -390,6 +390,12 @@ pub(crate) fn guaranteed_work() -> bool {
     slots::Tasks::guaranteed_work()
 }
 
+/// Advisory snapshot for local dispatch. A concurrent enqueue can
+/// require preemption at the following one-shot timer interrupt.
+pub(crate) fn queues_empty() -> bool {
+    slots::Tasks::queue_is_empty()
+}
+
 /// Whether AP run queues hold tasks that an AP may take. An AP checks this
 /// before it idles, without the kernel lock (ADR 0118).
 pub(crate) fn placed_work() -> bool {
@@ -409,7 +415,7 @@ enum Next {
     /// Wake these APs, offered tasks, and wait for a lent task to come
     /// back or to answer a waiter.
     #[cfg_attr(not(feature = "serial-console"), expect(dead_code))]
-    Idle(CpuMask),
+    Idle(CpuMask, bool),
     /// No other task is live.
     Done,
 }
@@ -431,7 +437,7 @@ fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
                 return Some(next);
             }
             Next::Done => return None,
-            Next::Idle(offered) => {
+            Next::Idle(offered, lent) => {
                 crate::ap::loans::wake(offered);
                 if !left_current {
                     left_current = true;
@@ -442,7 +448,7 @@ fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
                 // wake leads to a check under the lock, which also notices
                 // that the last lent task parked instead of queuing. Tasks
                 // placed on APs wait for those APs.
-                crate::ap::loans::set_bsp_idle(true);
+                crate::ap::loans::set_bsp_idle(true, lent);
                 if slots::Tasks::bsp_queue_is_empty() {
                     // SAFETY: The BSP is in ring zero with interrupts masked.
                     // Only IRQ0 and the AP wake are unmasked, and both gates
@@ -452,7 +458,7 @@ fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
                     // only completed waits, including repeated ones.
                     crate::ap::loans::note_idle();
                 }
-                crate::ap::loans::set_bsp_idle(false);
+                crate::ap::loans::set_bsp_idle(false, false);
             }
         }
     }
@@ -754,18 +760,17 @@ pub(crate) fn check_runtime(
 pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::WAIT);
-    RUNTIME.with(cpu, |slot| {
-        #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
-        drop(wait);
-        #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
-        let _hold = metrics::Timer::new(metrics::HOLD);
-        enter();
-        // The runtime recalls every lent task before its program ends.
-        if let Some(runtime) = slot.0.as_mut() {
-            runtime.roll_cpu_period();
-            runtime.tasks.settle_loan(cpu, again);
-        }
-    });
+    let mut slot = RUNTIME.dispatch_lock(cpu);
+    #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
+    drop(wait);
+    #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
+    let _hold = metrics::Timer::new(metrics::HOLD);
+    enter();
+    // The runtime recalls every lent task before its program ends.
+    if let Some(runtime) = slot.0.as_mut() {
+        runtime.roll_cpu_period();
+        runtime.tasks.settle_loan(cpu, again);
+    }
 }
 
 /// Serve on AP `cpu` the system call in `context` of task `slot`, which is
@@ -2051,6 +2056,15 @@ fn report_loans(serial: &mut Serial) {
     let Some(loans) = crate::ap::loans::counts() else {
         return;
     };
+    writeln!(
+        serial,
+        "Idle without loans: {} {}",
+        loans.quota_ticks, loans.quota_wakes
+    )
+    .unwrap();
+    if loans.local != 0 {
+        writeln!(serial, "AP local continuations: {}", loans.local).unwrap();
+    }
     if loans.renewed != 0 {
         writeln!(serial, "AP renewals: {}", loans.renewed).unwrap();
     }

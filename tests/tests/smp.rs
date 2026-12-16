@@ -1046,6 +1046,43 @@ mod kernel_lock {
     }
 
     #[test]
+    fn dispatch_respects_queued_work_and_counts_contention_once() {
+        let lock = Arc::new(KernelLock::new(0_u32));
+        let guard = lock.dispatch_lock(0);
+        let mut waiters = Vec::new();
+        for cpu in 1..16 {
+            let first = Arc::clone(&lock);
+            waiters.push(thread::spawn(move || *first.lock(cpu) += 1));
+        }
+        while lock.counts().waits < 15 {
+            thread::yield_now();
+        }
+        let second = Arc::clone(&lock);
+        let dispatcher = thread::spawn(move || {
+            let mut held = second.dispatch_lock(16);
+            assert_eq!(*held, 15);
+            *held += 1;
+        });
+        // Hold through the bounded poll so the dispatcher must queue.
+        while lock.counts().waits < 16 {
+            thread::yield_now();
+        }
+        drop(guard);
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        dispatcher.join().unwrap();
+        assert_eq!(
+            lock.counts(),
+            LockCounts {
+                acquisitions: 17,
+                waits: 16
+            }
+        );
+        assert_eq!(*lock.dispatch_lock(0), 16);
+    }
+
+    #[test]
     fn a_try_lock_never_overtakes_a_waiting_cpu() {
         let lock = Arc::new(KernelLock::new(Pair::default()));
         let guard = lock.lock(0);

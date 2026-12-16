@@ -50,7 +50,7 @@ pub use desktop::{
     test_settings,
 };
 pub use disk::test as test_disk_quotas;
-pub use domains::test as test_domains;
+pub use domains::{test as test_domains, test_wakes};
 pub use io::{reopen as test_disk_reopen, test as test_disk_io};
 pub fn test_disk_wall(disk: &Path) -> Result<()> {
     io::run(disk, true, true)

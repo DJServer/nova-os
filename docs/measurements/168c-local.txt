@@ -1,0 +1,37 @@
+image=cpu-demand.img
+kernel=period-probe
+user=cpu-demand
+loader=boot/limine-console.conf
+sha256=1a2761900986d7791673023044b2f133ed1f8ba1fc5bc67769bc24ff74c958fc
+CPU demand start: scale-1-8
+QEMU exit status: 59
+CPU demand start: scale-1-12
+QEMU exit status: 59
+CPU demand start: scale-1-24
+CPU demand failed: scale-1-24: longest period 284821 us exceeds 125000 us
+CPU demand start: scale-1-32
+CPU demand failed: scale-1-32: longest period 177032 us exceeds 125000 us
+Periods: 14 104447 191915 0 0 0 28928098 1415533048 55538854 1500000000 2770593
+Periods: 14 104447 191915 0 0 0 28928098 1415533048 55538854 1500000000 2770593
+AP local continuations: 24
+CPU isolation completed.
+Periods: 14 102049 182108 0 0 0 64882557 1408585968 26531475 1500000000 2726439
+Periods: 14 102049 182108 0 0 0 64882557 1408585968 26531475 1500000000 2726439
+AP local continuations: 78
+CPU isolation completed.
+Periods: 11 284821 0 0 0 0 1588932 1412952264 85458804 1500000000 1481879
+Periods: 11 284821 0 0 0 0 1588932 1412952264 85458804 1500000000 1481879
+AP local continuations: 199
+CPU isolation finished with errors.
+Periods: 11 177032 55281 0 0 0 108684713 1367742456 23572831 1500000000 1273076
+Periods: 11 177032 55281 0 0 0 108684713 1367742456 23572831 1500000000 1273076
+AP local continuations: 2859
+CPU isolation completed.
+domains-wake-1: four CPUs: 9 periods rolled and 13 throttles. See target/genesis/serial-console-domains-probe.domains-wake-1.serial
+Domains: APs ran 107 slices of ordinary tasks, 48 preempted, and served 71 calls, 9 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 125 times, woken 54 times by APs and 74 times by the PIT, and recalled 11 running tasks.
+QEMU exit status: 59
+domains-wake-3: four CPUs: the BSP idled 143 times and was woken 47 times by APs and 97 times by the PIT, and APs served 9 waits. See target/genesis/serial-console-domains-probe.domains-wake-3.serial
+Domains: APs ran 118 slices of ordinary tasks, 44 preempted, and served 84 calls, 9 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 124 times, woken 52 times by APs and 73 times by the PIT, and recalled 10 running tasks.
+QEMU exit status: 59
+Domains: APs ran 111 slices of ordinary tasks, 47 preempted, and served 77 calls, 9 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 133 times, woken 62 times by APs and 73 times by the PIT, and recalled 11 running tasks.
+QEMU exit status: 59
