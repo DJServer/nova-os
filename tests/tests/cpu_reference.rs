@@ -241,3 +241,54 @@ fn compare_policies_at_m164_and_m165_delayed_ticks() {
         }
     }
 }
+
+#[test]
+fn compare_bounded_bursts_without_borrowing_future_capacity() {
+    // Four workers use one CPU in aggregate. Each four-period cycle
+    // starts with a quiet period then three saturated ones beside a
+    // second tenant with three guaranteed CPUs and a fifth shared CPU.
+    for period in [5_000, 10_000, 20_000, 50_000, 100_000] {
+        for burst in [0, period / 4] {
+            let mut m = Model::new(
+                5,
+                [domain(period, period, 0), domain(3 * period, u64::MAX, 5)],
+            );
+            m.period = period;
+            let mut credit = 0;
+            let mut total = 0;
+            let mut paused = Vec::new();
+            let mut gaps = Vec::new();
+            for round in 0..4 {
+                m.domains[0].ready = if round == 0 { 0 } else { 4 };
+                m.domains[0].limit = period + credit;
+                let mut exhausted_at = None;
+                let (mut gap, mut longest) = (0, 0);
+                for step in 1..=period {
+                    let before = m.used[0];
+                    m.advance(1);
+                    gap = if m.used[0] == before { gap + 1 } else { 0 };
+                    longest = longest.max(gap);
+                    if m.used[0] == period + credit && exhausted_at.is_none() {
+                        exhausted_at = Some(step);
+                    }
+                }
+                let ([used, neighbor], idle) = m.tick().unwrap();
+                assert!(neighbor >= 3 * period);
+                assert_eq!(idle, 0);
+                total += used;
+                assert!(total <= (round + 1) * period);
+                credit = (period + credit - used).min(burst);
+                if round != 0 {
+                    gaps.push(longest);
+                    paused.push(period - exhausted_at.unwrap());
+                }
+            }
+            assert_eq!(total, 3 * period + burst);
+            assert_eq!(paused[1..], [3 * period / 4; 2]);
+            println!(
+                "period_us={period} rollovers_per_s={} credit_us={burst} exhausted_wait_us={paused:?} longest_gap_us={gaps:?}",
+                1_000_000 / period
+            );
+        }
+    }
+}
