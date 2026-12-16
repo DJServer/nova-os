@@ -40,3 +40,10 @@ failed at 24 and 32. At 32 the serial log advanced beyond the initial
 spawn stage and contained one deficient period report before timeout.
 Keep these cases open. A local continuation only avoids redispatch for
 an uncontested slice. Queue transfers still require lifecycle locking.
+
+The final four profile boots exited 59 on 256 MiB. At 16 vCPUs without
+the observer, p99 upper bounds for wait/hold were 3.145/0.655 ms versus
+[M159](../measurements/159-local.txt) 3.661/0.784 ms and
+[M160](../measurements/160-local.txt) 2.619/0.524 ms. B had 18.869/0.655
+ms. The final threshold avoids polling on short queues. The single
+measurements do not establish an improvement over M160.

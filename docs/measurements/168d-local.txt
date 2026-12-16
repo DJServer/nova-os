@@ -45,3 +45,28 @@ QEMU exit status: 59
 Domains: APs ran 161 slices of ordinary tasks, 50 preempted, and served 121 calls, 9 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 122 times, woken 50 times by APs and 74 times by the PIT, and recalled 9 running tasks.
 Idle without loans: 59 0
 QEMU exit status: 59
+image=lock-profile.img
+kernel=lock-profile
+user=task-scale
+loader=boot/limine-console.conf
+sha256=585ff4adf415b11a21d13e83222f557ef16e00611cfc25fdbf4df1582b1d7291
+Lock profile: 4 CPUs observer=false
+METRIC wait 819589 11239 114448 294297 80086030
+METRIC hold 1171366 6130 73573 212547 330116745
+METRIC ap_wait 351808 81748 653995 2092787 164321409
+QEMU exit status: 59
+Lock profile: 4 CPUs observer=true
+METRIC wait 652143 61378 916600 1440372 42009624
+METRIC hold 844254 7159 73654 458299 421209151
+METRIC ap_wait 192121 851128 3928290 7332808 90203158
+QEMU exit status: 59
+Lock profile: 16 CPUs observer=false
+METRIC wait 783111 81887 720617 3144516 360798125
+METRIC hold 1093140 13305 196531 655106 361017041
+METRIC ap_wait 310159 2358387 25156140 75468422 924111302
+QEMU exit status: 59
+Lock profile: 16 CPUs observer=true
+METRIC wait 736160 131033 1703449 4717247 239469772
+METRIC hold 966105 15354 229309 851724 413258259
+METRIC ap_wait 230073 5241385 58703529 125793279 695140948
+QEMU exit status: 59
