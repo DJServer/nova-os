@@ -1348,3 +1348,40 @@ fn disk_reservation_survives_request_target_until_sector_target() {
     d.charge_io(victim, 48);
     assert!(!d.has_io_reservations());
 }
+
+#[test]
+fn exclusive_capacity_is_exact_and_rejected_updates_preserve_ancestors() {
+    use nova_abi::time::{CPU_PERIOD_US as p, SYSTEM_CPU_US};
+    let mut d = tree();
+    d.set_cpu_capacity(4 * p, SYSTEM_CPU_US);
+    let a = create(&mut d, ROOT).index();
+    let b = create(&mut d, ROOT).index();
+    let child = create(&mut d, a).index();
+    d.configure_cpu(a, 2 * p + 1, 4 * p).unwrap();
+    let snapshot = |d: &Domains<Records>| [ROOT, a, b, child].map(|i| d.cpu_quota(i));
+    let before = snapshot(&d);
+    assert_eq!(d.dedicate_cpus(a, 2 * p), Err(QuotaError::Overcommit));
+    assert_eq!(snapshot(&d), before);
+    d.configure_cpu(a, 2 * p, 4 * p).unwrap();
+    d.dedicate_cpus(a, 2 * p).unwrap();
+    let pinned = snapshot(&d);
+    for g in [2 * p - 1, 2 * p + 1] {
+        assert_eq!(d.configure_cpu(a, g, 4 * p), Err(QuotaError::Overcommit));
+        assert_eq!(snapshot(&d), pinned);
+    }
+    d.configure_cpu(child, 2 * p, 2 * p).unwrap();
+    d.configure_cpu(b, 2 * p - SYSTEM_CPU_US, 4 * p).unwrap();
+    let full = snapshot(&d);
+    assert_eq!(
+        d.configure_cpu(child, 2 * p + 1, 4 * p),
+        Err(QuotaError::Overcommit)
+    );
+    assert_eq!(
+        d.configure_cpu(b, 2 * p - SYSTEM_CPU_US + 1, 4 * p),
+        Err(QuotaError::Overcommit)
+    );
+    assert_eq!(snapshot(&d), full);
+    d.dedicate_cpus(a, 0).unwrap();
+    d.configure_cpu(b, p, 4 * p).unwrap();
+    d.configure_cpu(a, 2 * p + 1, 4 * p).unwrap();
+}

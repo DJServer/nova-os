@@ -1,0 +1,25 @@
+image=cpu-demand.img
+kernel=period-probe
+user=cpu-demand
+loader=boot/limine-console.conf
+sha256=52de01bb2634de0880a201d5a2a47c7aecc47d0cd017db3c02c5d229c38af94d
+CPU demand start: scale-1-8
+CPU weights: on 8 CPUs tenants weighted 100 and 300 used 2930512 us and 8588499 us in 2000427 us, a share of 74% for the heavier.
+Periods: 13 106363 184632 0 0 0 94807762 1333928869 71263369 1500000000 2614364
+Periods: 13 106363 184632 0 0 0 94807762 1333928869 71263369 1500000000 2614364
+QEMU exit status: 59
+CPU demand start: scale-1-12
+CPU weights: on 12 CPUs tenants weighted 100 and 300 used 4807980 us and 13634670 us in 2004841 us, a share of 73% for the heavier.
+Periods: 14 105951 163897 0 0 0 59840920 1420391428 19767652 1500000000 2719934
+Periods: 14 105951 163897 0 0 0 59840920 1420391428 19767652 1500000000 2719934
+QEMU exit status: 59
+CPU demand start: scale-1-24
+CPU demand failed: scale-1-24: console did not reach prompt 2. See target/genesis/cpu-demand.scale-1-24.serial
+CPU demand start: scale-1-32
+CPU demand failed: scale-1-32: console did not reach prompt 2. See target/genesis/cpu-demand.scale-1-32.serial
+Task spawn: id=25 executable=0 reused=0
+Task 28: CR3=0x9f6000 frame=0x9ff000 data=0x9fe000 entry=0x5ff000 stack=0x5b0000
+Domain spawn: task=25 domain=4
+Task spawn: id=26 executable=0 reused=0
+Task 29: CR3=0xa32000 frame=0xa3b000 data=0xa3a000 entry=0x5ff000 stack=0x5b0000
+Domain spawn: task=26 domain=4

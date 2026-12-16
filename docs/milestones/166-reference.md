@@ -27,3 +27,14 @@ and retains individual serial logs in target/genesis. Above 32 the weight
 workload saturates its 64-task group. The original three rounds on 1, 4
 and 16 remain mandatory. The separate 256-vCPU boot probe covers topology
 enumeration without this workload.
+
+### First local sweep, December 16, 2026
+
+[M165 setup](165-cpu-contract.md), same demand SHA-256. See [results](../measurements/166-topologies.txt).
+8 and 12 vCPUs exited 59 with minima of 184632 and 163897 µs.
+24 and 32 vCPUs missed the 240 s prompt deadline. Last logged domain
+spawns were 25 and 26. The positions changed slowly, so these are
+timeouts without proof of deadlock. In a separate 24-vCPU QEMU monitor
+snapshot after a serial pause, 18 APs sampled in settle_loan and the BSP
+in nova_timer_handler polled the same RUNTIME ticket word. This motivates
+testing shorter queues in M168. A single sample cannot establish cause.

@@ -979,6 +979,16 @@ fn sets(cpus: u64) -> Result<(), &'static str> {
         "a set beyond the tenant's guarantee was accepted",
     )?;
     let threads = THREADS_PER_CORE * cores;
+    let excess = threads * CPU_PERIOD_US + 1;
+    expect(
+        domain::configure_cpu(owner, excess, cpus * CPU_PERIOD_US),
+        "reserve before narrowing placement",
+    )?;
+    refused(
+        domain::cpu_set(owner, cores),
+        TASK_OVERCOMMIT,
+        "a narrower set than the guarantee was accepted",
+    )?;
     expect(
         domain::configure_cpu(owner, threads * CPU_PERIOD_US, cpus * CPU_PERIOD_US),
         "guarantee the owner its set",
@@ -999,6 +1009,11 @@ fn sets(cpus: u64) -> Result<(), &'static str> {
         domain::cpu_set(owner, cores),
         TASK_BAD_ARGUMENT,
         "a second set was given",
+    )?;
+    refused(
+        domain::configure_cpu(owner, excess, cpus * CPU_PERIOD_US),
+        TASK_OVERCOMMIT,
+        "a guarantee larger than the active set was accepted",
     )?;
     let (below, _) = expect(domain::create(owner), "create the owner subdomain")?;
     let crowd_before = expect(domain::time(crowd), "read the crowd's time")?.total;

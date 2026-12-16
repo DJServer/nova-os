@@ -664,7 +664,7 @@ impl<S: Store> Domains<S> {
     /// period, under the rules of the other resources: a guarantee within
     /// the limit, a limit within the parent's, the guarantees of siblings
     /// within the parent's guarantee, and no less than the domain's
-    /// children hold (ADR 0122) or its exclusive CPU set gives (ADR 0125).
+    /// children hold (ADR 0122). An exclusive set fixes the guarantee (ADR 0167).
     pub fn configure_cpu(
         &mut self,
         index: usize,
@@ -681,7 +681,7 @@ impl<S: Store> Domains<S> {
         let carved = replace_share(above.carved, own.guarantee, guarantee, above.guarantee)?;
         if limit > above.limit
             || own.carved > guarantee
-            || own.dedicated > guarantee
+            || (own.dedicated != 0 && own.dedicated != guarantee)
             || self
                 .children(index)
                 .any(|child| self.record(child).cpu.limit > limit)
@@ -709,7 +709,7 @@ impl<S: Store> Domains<S> {
     /// Record that slot `index` holds an exclusive CPU set giving
     /// `dedicated` microseconds per period, or with zero none (ADR 0125).
     /// Only children of the root hold sets, a set is released before it is
-    /// replaced, and the domain's guarantee must cover it.
+    /// replaced, and the domain's guarantee must equal its capacity.
     pub fn dedicate_cpus(&mut self, index: usize, dedicated: u64) -> Result<(), QuotaError> {
         let record = self.record(index);
         if usize::from(record.parent) != ROOT
@@ -718,7 +718,7 @@ impl<S: Store> Domains<S> {
         {
             return Err(QuotaError::Invalid);
         }
-        if dedicated > record.cpu.guarantee {
+        if dedicated != 0 && dedicated != record.cpu.guarantee {
             return Err(QuotaError::Overcommit);
         }
         self.record_mut(index).cpu.dedicated = dedicated;

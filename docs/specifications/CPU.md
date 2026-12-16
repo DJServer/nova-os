@@ -80,3 +80,11 @@ n × reported minimum because both use the same integer samples. These
 are necessary consistency checks. Only the guest observes individual
 intervals. Keep the [144,355 µs observation](../milestones/163-164-local.md)
 as a failed duration check regardless of service or subsequent passes.
+
+## M167 exclusive placement
+
+[ADR 0167](../adr/0167-exclusive-capacity.md) tightens backing to equality
+for the entire lifetime of an exclusive set. An attempted grant or quota
+change with a larger or smaller reservation fails with overcommit and
+leaves the existing allocation unchanged. Shared domains retain ordinary
+hierarchical admission. Release before resizing.
