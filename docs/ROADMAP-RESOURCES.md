@@ -11,7 +11,7 @@ rules, regression tests and review before deployment.
 | Milestone | Deliverable and evidence |
 | --- | --- |
 | [M165](milestones/165-cpu-contract.md) | Specify CPU admission, service, throttling and tolerated overrun. Exercise exact boundaries and reject inconsistent period evidence from host tests. |
-| M166 | Build a deterministic reference scheduler. Replay arrivals, exhaustion, wakeups and delayed ticks against hand-computed schedules and conservation invariants. |
+| [M166](milestones/166-reference.md) | Build a deterministic reference scheduler. Replay arrivals, exhaustion, wakeups and delayed ticks against hand-computed schedules and conservation invariants. |
 | M167 | Check feasible reservations under overlapping CPU sets, ancestor ceilings and system reserve. Distinguish promised capacity from insufficient runnable parallelism. Reject impossible placement updates atomically. |
 | M168 | Separate local dispatch from global lifecycle locking. Reproduce the four-CPU relay wake variation, verify recall and teardown, compare M159 wait and hold distributions. |
 | M169 | Lease bounded budgets to CPUs. Reconcile spent, outstanding and returned time across migration, rollover and cancellation. Test simultaneous last-slice claims. |

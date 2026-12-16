@@ -34,10 +34,20 @@ pub(super) fn run(disk: &Path, periods: bool) -> Result<()> {
 }
 
 pub fn test_cpu_demand(disk: &Path) -> Result<()> {
+    demand_cases(disk, "demand", &[1, 4, 16], 3)
+}
+
+/// Extra topologies. The weight probe needs three workers per CPU and
+/// caps its larger group at 64, so 32 is the largest comparable case.
+pub fn test_cpu_topologies(disk: &Path) -> Result<()> {
+    demand_cases(disk, "scale", &[8, 12, 24, 32], 1)
+}
+
+fn demand_cases(disk: &Path, label: &str, sizes: &[u64], rounds: usize) -> Result<()> {
     let mut failed = Vec::new();
-    for round in 1..=3 {
-        for cpus in [1, 4, 16] {
-            let case = format!("demand-{round}-{cpus}");
+    for round in 1..=rounds {
+        for &cpus in sizes {
+            let case = format!("{label}-{round}-{cpus}");
             println!("CPU demand start: {case}");
             if let Err(error) = measure(disk, true, cpus, &case, true) {
                 eprintln!("CPU demand failed: {case}: {error}");

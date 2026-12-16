@@ -37,7 +37,7 @@ mod manager;
 mod namespaces;
 mod tenants;
 
-pub use cpu::{test as test_cpu_isolation, test_cpu_demand};
+pub use cpu::{test as test_cpu_isolation, test_cpu_demand, test_cpu_topologies};
 mod periods;
 pub use periods::test_delivery;
 pub fn test_periods(disk: &Path) -> Result<()> {
