@@ -1,5 +1,7 @@
 # NovaOS 0.2.0 — Tenant Isolation Preview roadmap
 
+See [M165 onward and the shared tenant budget through virtualization](ROADMAP-RESOURCES.md).
+
 See [M163–164 sustained CPU demand](milestones/163-164-local.md),
 [M162 shared writes](milestones/162-reserved-writes.md),
 [M161 repeated delivery](milestones/161-delivery.md) and
