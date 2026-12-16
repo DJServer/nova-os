@@ -19,7 +19,16 @@ fn domain(guarantee: u64, limit: u64, ready: usize) -> Domain {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Policy {
+    GuaranteedFirst,
+    LeastSlack,
+}
+
 struct Model<const N: usize> {
+    policy: Policy,
+    waiting: [u64; N],
+    longest: [u64; N],
     domains: [Domain; N],
     cpus: usize,
     elapsed: u64,
@@ -35,6 +44,9 @@ impl<const N: usize> Model<N> {
             assert!(d.weight > 0 && d.guarantee <= d.limit);
         }
         Self {
+            policy: Policy::GuaranteedFirst,
+            waiting: [0; N],
+            longest: [0; N],
             domains,
             cpus,
             elapsed: 0,
@@ -55,6 +67,19 @@ impl<const N: usize> Model<N> {
                     .min_by(|&a, &b| {
                         let x = self.domains[a];
                         let y = self.domains[b];
+                        // A common deadline cancels in the comparison.
+                        // A domain cannot use more CPUs than ready workers.
+                        let needed = |i: usize, d: Domain| {
+                            d.guarantee
+                                .saturating_sub(self.used[i])
+                                .div_ceil(self.cpus.min(d.ready) as u64)
+                        };
+                        if matches!(self.policy, Policy::LeastSlack) {
+                            let ordering = needed(b, y).cmp(&needed(a, x));
+                            if !ordering.is_eq() {
+                                return ordering;
+                            }
+                        }
                         let spare = |i: usize, d: Domain| {
                             u128::from(self.used[i].saturating_sub(d.guarantee))
                         };
@@ -71,6 +96,17 @@ impl<const N: usize> Model<N> {
                 } else {
                     self.idle += 1;
                 }
+            }
+            for (i, workers) in assigned.iter().enumerate() {
+                self.waiting[i] = if *workers == 0
+                    && self.domains[i].ready > 0
+                    && self.used[i] < self.domains[i].limit
+                {
+                    self.waiting[i] + 1
+                } else {
+                    0
+                };
+                self.longest[i] = self.longest[i].max(self.waiting[i]);
             }
             self.elapsed += 1;
         }
@@ -142,5 +178,66 @@ fn insufficient_parallelism_is_visible_at_every_topology() {
         m.domains[0].ready = 2;
         m.advance(20);
         assert_eq!(m.used, [if cpus == 1 { 120 } else { 140 }]);
+    }
+}
+
+#[test]
+fn compare_feasible_parallel_and_serial_reservations() {
+    // Two CPUs over ten units. One serial tenant, one two-worker tenant
+    // and one unrestricted best-effort tenant. No cost for dispatch.
+    let mut results = Vec::new();
+    for policy in [Policy::GuaranteedFirst, Policy::LeastSlack] {
+        let mut missed = 0;
+        let mut deficit = 0;
+        let mut worst_wait = 0;
+        let mut cases = 0;
+        for serial in 1..=10 {
+            for parallel in 1..=20 - serial {
+                for parallel_first in [false, true] {
+                    let mut ds = [
+                        domain(parallel, parallel, 2),
+                        domain(serial, serial, 1),
+                        domain(0, 20, 2),
+                    ];
+                    if !parallel_first {
+                        ds.swap(0, 1);
+                    }
+                    let mut m = Model::new(2, ds);
+                    m.policy = policy;
+                    m.period = 10;
+                    m.advance(10);
+                    let short: u64 = ds
+                        .iter()
+                        .zip(m.used)
+                        .map(|(d, u)| d.guarantee.saturating_sub(u))
+                        .sum();
+                    missed += u64::from(short > 0);
+                    deficit += short;
+                    worst_wait = worst_wait.max(m.longest[2]);
+                    assert_eq!(m.idle, 0);
+                    cases += 1;
+                }
+            }
+        }
+        println!(
+            "{policy:?} cases={cases} missed={missed} deficit={deficit} longest_best_effort_wait={worst_wait}"
+        );
+        results.push((missed, deficit, worst_wait));
+    }
+    assert_eq!(results[0], (45, 95, 10));
+    assert_eq!(results[1], (0, 0, 10));
+}
+
+#[test]
+fn compare_policies_at_m164_and_m165_delayed_ticks() {
+    for duration in [100_000, 144_355, 162_402, 148_603] {
+        for policy in [Policy::GuaranteedFirst, Policy::LeastSlack] {
+            // Two workers competing with 64 runnable ordinary threads.
+            let mut m = Model::new(16, [domain(140_000, u64::MAX, 2), domain(0, u64::MAX, 64)]);
+            m.policy = policy;
+            m.advance(duration);
+            assert_eq!(m.longest[1], 0);
+            assert_eq!(m.tick(), Some(([2 * duration, 14 * duration], 0)));
+        }
     }
 }
