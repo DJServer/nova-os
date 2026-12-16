@@ -108,11 +108,12 @@ pub(super) fn run() -> Result<(), &'static str> {
                 samples.sort_unstable();
                 writeln!(
                     Console,
-                    "SAMPLE {load} {trial} {} {elapsed} {cpu} {ios} {ROUNDS} {} {} {} {}",
+                    "SAMPLE {load} {trial} {} {elapsed} {cpu} {ios} {ROUNDS} {} {} {} {} {}",
                     u8::from(measured),
                     samples[511],
                     samples[972],
                     samples[1013],
+                    samples[1022],
                     samples[1023]
                 )
                 .map_err(|_| "sample")?;

@@ -13,6 +13,8 @@ pub(crate) const BASE: u64 = 0xffff_fb80_0000_0000;
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct Account {
+    #[cfg(feature = "benchmark")]
+    pub stats: crate::tasks::domain_metrics::Stats,
     pub used: AtomicU64,
     // Only runtime lock holders modify escrow. It survives rollover
     // until every corresponding AP loan returns.
@@ -27,6 +29,8 @@ pub(crate) struct Account {
 impl Account {
     fn new() -> Self {
         Self {
+            #[cfg(feature = "benchmark")]
+            stats: Default::default(),
             used: AtomicU64::new(0),
             held: AtomicU64::new(0),
             limit: AtomicU64::new(u64::MAX),
@@ -42,7 +46,10 @@ const _: () =
     assert!(4096 % align_of::<Account>() == 0 && align_of::<Account>() >= align_of::<Link>());
 
 // The independent physical-frame probe also checks this layout.
-const _: () = assert!(size_of::<Account>() == 48 && size_of::<Link>() == 6);
+const _: () = assert!(
+    size_of::<Account>() == if cfg!(feature = "benchmark") { 96 } else { 48 }
+        && size_of::<Link>() == 6
+);
 
 pub(crate) fn pages(layout: Layout) -> usize {
     (layout.domains() * size_of::<Account>() + 2 * layout.tasks() * size_of::<Link>())

@@ -102,6 +102,8 @@ pub(super) struct Task {
     parked: bool,
     /// The saved context belongs to a task whose domain reached its CPU
     /// limit, and its slot is not queued until the next period.
+    #[cfg(feature = "benchmark")]
+    queued_at: u64,
     throttled: bool,
     // A shared write deferred only until mid-period (ADR 0162).
     io_deferred: bool,
@@ -130,6 +132,8 @@ impl Task {
             waiting: None,
             answer: None,
             parked: false,
+            #[cfg(feature = "benchmark")]
+            queued_at: 0,
             throttled: false,
             io_deferred: false,
             #[cfg(feature = "serial-console")]
@@ -430,6 +434,8 @@ impl Tasks {
         if record.over_cpu_limit() {
             record.throttled = true;
             crate::cputime::note_throttle();
+            #[cfg(feature = "benchmark")]
+            super::domain_metrics::throttle(self.cpu_domain(slot));
             return;
         }
         let band = if record.entitled() {
@@ -437,6 +443,10 @@ impl Tasks {
         } else {
             &READY
         };
+        #[cfg(feature = "benchmark")]
+        {
+            record.queued_at = super::domain_metrics::stamp();
+        }
         band.push(cpu, slot);
         if cpu != super::BOOTSTRAP_CPU_SLOT {
             loans::note_placed();
@@ -538,6 +548,8 @@ impl Tasks {
     #[cfg(feature = "serial-console")]
     pub(super) fn steal_for_bsp(&mut self) -> Option<(usize, x86::UserContext)> {
         let slot = loop {
+            #[cfg(feature = "benchmark")]
+            let selecting = super::domain_metrics::stamp();
             // Tasks confined to exclusive sets stay on them (ADR 0125).
             let victims = cpusets::peers(super::BOOTSTRAP_CPU_SLOT, GUARANTEED.queued_cpus());
             let slot = GUARANTEED
@@ -547,6 +559,12 @@ impl Tasks {
                     self.take_ordinary(super::BOOTSTRAP_CPU_SLOT)
                         .map(|(slot, _)| slot)
                 })?;
+            #[cfg(feature = "benchmark")]
+            super::domain_metrics::dequeue(
+                self.cpu_domain(slot),
+                self.task(slot).queued_at,
+                selecting,
+            );
             if !self.throttle_queued(slot) {
                 break slot;
             }
@@ -679,11 +697,19 @@ impl Tasks {
         against: Option<usize>,
     ) -> Option<(usize, x86::UserContext)> {
         let slot = loop {
+            #[cfg(feature = "benchmark")]
+            let selecting = super::domain_metrics::stamp();
             let slot = GUARANTEED.pop(super::BOOTSTRAP_CPU_SLOT).or_else(|| {
                 (!entitled_only)
                     .then(|| self.pop_ordinary(super::BOOTSTRAP_CPU_SLOT, against))
                     .flatten()
             })?;
+            #[cfg(feature = "benchmark")]
+            super::domain_metrics::dequeue(
+                self.cpu_domain(slot),
+                self.task(slot).queued_at,
+                selecting,
+            );
             if !self.throttle_queued(slot) {
                 break slot;
             }
@@ -766,6 +792,8 @@ impl Tasks {
     /// while no AP served loans, which [`Self::pop_lendable`] takes.
     fn pop_placed(&mut self, cpu: usize) -> Option<(usize, x86::UserContext)> {
         let slot = loop {
+            #[cfg(feature = "benchmark")]
+            let selecting = super::domain_metrics::stamp();
             let guaranteed = match GUARANTEED.pop(cpu) {
                 Some(slot) => {
                     loans::note_own();
@@ -789,6 +817,12 @@ impl Tasks {
                 }
                 Some(slot)
             })?;
+            #[cfg(feature = "benchmark")]
+            super::domain_metrics::dequeue(
+                self.cpu_domain(slot),
+                self.task(slot).queued_at,
+                selecting,
+            );
             if !self.throttle_queued(slot) {
                 break slot;
             }
@@ -810,6 +844,8 @@ impl Tasks {
         }
         task.throttled = true;
         crate::cputime::note_throttle();
+        #[cfg(feature = "benchmark")]
+        super::domain_metrics::throttle(self.cpu_domain(slot));
         true
     }
 

@@ -17,7 +17,7 @@ rules, regression tests and review before deployment.
 | [M169](adr/0169-ap-budgets.md) | Lease bounded budgets to CPUs. Reconcile spent, outstanding and returned time across migration, rollover and cancellation. Test simultaneous last-slice claims. |
 | [M170](adr/0170-urgency.md) | Compare urgency based on remaining budget, parallelism and time to deadline against guaranteed-first scheduling. Replay M164 outliers, measure starvation and keep the simpler policy if equivalent. |
 | [M171](adr/0171-delegation-prototype.md) | Prototype scoped charge delegation over IPC. Two tenants alternate on one worker. Check nesting, reply, revocation, cancellation and crash restore the payer without changing service permissions. |
-| M172 | Measure runnable wait, throttling, service deficit, p99 and p99.9 request latency and scheduling cost by domain. Reconcile totals without logging payloads. |
+| [M172](adr/0172-domain-timing.md) | Measure runnable wait, throttling, service deficit, p99 and p99.9 request latency and scheduling cost by domain. Reconcile totals without logging payloads. |
 | M173 | Compare 5–10, 10–20, 20–50 and 100 ms periods and bounded burst policies under interactive, server and batch demand. Keep defaults until overhead and tail data justify changes. |
 | M174 | Run matched workloads against default Linux, configured cgroups and dedicated CPUs. Publish scripts, configurations, raw samples and unsuccessful runs. Separate emulation from hardware. |
 | M175 | Validate SMT sibling placement, NUMA locality and migration cost with synthetic topology then real inventory. Measure cache and bandwidth interference separately. |

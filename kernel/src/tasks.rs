@@ -26,6 +26,8 @@ mod children;
 mod diskio;
 #[cfg(feature = "serial-console")]
 mod display;
+#[cfg(feature = "benchmark")]
+pub(crate) mod domain_metrics;
 #[cfg(feature = "serial-console")]
 mod domains;
 #[cfg(feature = "serial-console")]
@@ -2214,12 +2216,17 @@ fn profile(index: usize, start: u64) -> Result<u64, u64> {
         };
     }
     match start {
-        1 if crate::cputime::hz() != 0 && metrics::start() => Ok(0),
+        1 if crate::cputime::hz() != 0 && metrics::start() => {
+            with_runtime(|_| domain_metrics::begin());
+            Ok(0)
+        }
         0 => {
             // SAFETY: The BSP has configured the UART and the task gate
             // masks interrupts. Formatted writes serialize transmission.
             let mut serial = unsafe { Serial::use_initialized() };
+            with_runtime(|_| domain_metrics::end());
             metrics::finish(&mut serial, crate::cputime::hz()).map_err(|_| TASK_BAD_ARGUMENT)?;
+            domain_metrics::report(&mut serial);
             Ok(0)
         }
         _ => Err(TASK_BAD_ARGUMENT),

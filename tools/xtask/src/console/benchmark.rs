@@ -12,8 +12,11 @@ use std::{
 };
 
 pub fn benchmark(disk: &Path) -> Result<()> {
+    let mut domains = String::from(
+        "cpus,load,trial,domain,dequeues,runnable_ns,selection_ns,cpu_throttles,reserved_periods,unused_reservation_ns\n",
+    );
     let mut csv = String::from(
-        "cpus,load,trial,enabled,elapsed_ns,neighbor_cpu_ns,neighbor_io,metric,n,p50_ns,p95_ns,p99_ns,max_ns\n",
+        "cpus,load,trial,enabled,elapsed_ns,neighbor_cpu_ns,neighbor_io,metric,n,p50_ns,p95_ns,p99_ns,max_ns,p999_ns\n",
     );
     for cpus in [1, 4, 16] {
         let path = disk.with_extension(format!("bench-{cpus}-{}.img", std::process::id()));
@@ -30,6 +33,7 @@ pub fn benchmark(disk: &Path) -> Result<()> {
         }
         guest.send(b"halt\r")?;
         guest.exit(59)?;
+        let mut stats = std::collections::BTreeMap::new();
         let mut metrics = Vec::new();
         let mut rows = std::collections::BTreeSet::new();
         for line in trace.lines() {
@@ -38,7 +42,51 @@ pub fn benchmark(disk: &Path) -> Result<()> {
                 ["METRIC", name, n, a, b, c, d] => {
                     metrics.push((*name, [*n, *a, *b, *c, *d]));
                 }
-                ["SAMPLE", load, trial, on, elapsed, cpu, io, n, a, b, c, d] => {
+                ["DOMAIN", slot, n, wait, select, throttles, periods, deficit] => {
+                    let slot = slot.parse::<u64>()?;
+                    let [n, wait, select, throttles, periods, deficit] =
+                        [n, wait, select, throttles, periods, deficit]
+                            .map(|v| v.parse::<u64>())
+                            .into_iter()
+                            .collect::<std::result::Result<Vec<_>, _>>()?
+                            .try_into()
+                            .map_err(|_| "domain fields")?;
+                    if (n == 0 && (wait != 0 || select != 0))
+                        || (periods == 0 && deficit != 0)
+                        || stats
+                            .insert(slot, [n, wait, select, throttles, periods, deficit])
+                            .is_some()
+                    {
+                        return Err("invalid domain sample".into());
+                    }
+                }
+                [
+                    "SAMPLE",
+                    load,
+                    trial,
+                    on,
+                    elapsed,
+                    cpu,
+                    io,
+                    n,
+                    a,
+                    b,
+                    c,
+                    tail,
+                    d,
+                ] => {
+                    if (*on == "0") != stats.is_empty()
+                        || !(c.parse::<u64>()?..=d.parse::<u64>()?).contains(&tail.parse::<u64>()?)
+                    {
+                        return Err("invalid domain coverage or IPC tail".into());
+                    }
+                    for (slot, [count, wait, select, throttles, periods, deficit]) in &stats {
+                        writeln!(
+                            domains,
+                            "{cpus},{load},{trial},{slot},{count},{wait},{select},{throttles},{periods},{deficit}"
+                        )?;
+                    }
+                    stats.clear();
                     if !matches!(*load, "idle" | "cpu" | "storage")
                         || !matches!(*trial, "0" | "1" | "2")
                         || !matches!(*on, "0" | "1")
@@ -77,21 +125,26 @@ pub fn benchmark(disk: &Path) -> Result<()> {
                         if numbers[0] == 0 || !numbers[1..].is_sorted() {
                             return Err("invalid distribution".into());
                         }
+                        let p999 = if name == "ipc" { *tail } else { "" };
                         writeln!(
                             csv,
-                            "{cpus},{load},{trial},{on},{elapsed},{cpu},{io},{name},{}",
+                            "{cpus},{load},{trial},{on},{elapsed},{cpu},{io},{name},{},{p999}",
                             values.join(",")
                         )?;
                     }
                 }
+                ["DOMAIN" | "METRIC" | "SAMPLE", ..] => {
+                    return Err("malformed benchmark row".into());
+                }
                 _ => {}
             }
         }
-        if rows.len() != 18 || !metrics.is_empty() {
+        if rows.len() != 18 || !metrics.is_empty() || !stats.is_empty() {
             return Err("incomplete benchmark".into());
         }
         println!("Benchmark: {cpus} vCPUs, {} windows.", rows.len());
     }
+    std::fs::write(disk.with_extension("domains.csv"), domains)?;
     std::fs::write(disk.with_extension("csv"), csv)?;
     Ok(())
 }

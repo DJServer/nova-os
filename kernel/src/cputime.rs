@@ -393,6 +393,8 @@ pub fn roll_period(#[cfg(feature = "period-probe")] sample: impl FnOnce(u64, u64
         // Skipped periods are not owed: the next one starts now.
         PERIOD_START.store(now, Ordering::Relaxed);
         for row in accounts() {
+            #[cfg(feature = "benchmark")]
+            crate::tasks::domain_metrics::close_period(row, start);
             row.used.store(0, Ordering::Relaxed);
         }
         PERIODS.fetch_add(1, Ordering::Relaxed);
