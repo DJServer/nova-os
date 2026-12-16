@@ -1385,3 +1385,6 @@ fn exclusive_capacity_is_exact_and_rejected_updates_preserve_ancestors() {
     d.configure_cpu(b, p, 4 * p).unwrap();
     d.configure_cpu(a, 2 * p + 1, 4 * p).unwrap();
 }
+
+#[path = "domains/delegation.rs"]
+mod delegation;
