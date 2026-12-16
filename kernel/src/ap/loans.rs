@@ -33,7 +33,7 @@
 use core::{
     cell::UnsafeCell,
     mem::MaybeUninit,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence},
 };
 
 use nova_abi::smp::{AtomicCpuMask, CpuMask, MAX_CPUS};
@@ -73,6 +73,10 @@ struct Loan {
     wanted: AtomicBool,
     // The owning AP resets this on dispatch and checks it on timer entry.
     renewals: AtomicU8,
+    // Published with OFFERED. Only the runtime owner reserves and
+    // clears the grant, including cancelled offers and in-place exit.
+    grant: AtomicU64,
+    payer: AtomicU16,
 }
 
 // SAFETY: The state field hands the other fields between the kernel lock's
@@ -80,6 +84,11 @@ struct Loan {
 unsafe impl Sync for Loan {}
 
 impl Loan {
+    fn refund(&self) {
+        let grant = self.grant.swap(0, Ordering::Relaxed);
+        crate::cputime::return_slice(self.payer.load(Ordering::Relaxed), grant);
+    }
+
     const fn new() -> Self {
         Self {
             state: AtomicU8::new(FREE),
@@ -90,6 +99,8 @@ impl Loan {
             restart: UnsafeCell::new(false),
             wanted: AtomicBool::new(false),
             renewals: AtomicU8::new(0),
+            grant: AtomicU64::new(0),
+            payer: AtomicU16::new(crate::cputime::NO_DOMAIN),
         }
     }
 }
@@ -256,9 +267,13 @@ pub(crate) unsafe fn offer(
     slot: usize,
     space: &TaskAddressSpace,
     context: UserContext,
+    grant: u64,
 ) {
     let loan = &LOANS[cpu];
     assert_eq!(loan.state.load(Ordering::Acquire), FREE);
+    assert_eq!(loan.grant.load(Ordering::Relaxed), 0);
+    loan.grant.store(grant, Ordering::Relaxed);
+    loan.payer.store(space.cpu_domain(), Ordering::Relaxed);
     // SAFETY: A free record belongs to the lock holder.
     unsafe {
         loan.slot.get().write(slot);
@@ -372,6 +387,7 @@ pub(crate) struct Returned {
 /// The caller's exchange to `FREE` made it the record's owner, and the
 /// record held a loan.
 unsafe fn returned(loan: &Loan) -> Returned {
+    loan.refund();
     // SAFETY: As above. `offer` initialized the context before publishing
     // the loan, and the AP wrote `restart` before returning it; an
     // untouched offer keeps the false that `offer` wrote.
@@ -479,7 +495,10 @@ pub(super) unsafe fn start(cpu: usize, kernel_root: u64, lapic: &lapic::LocalApi
     SLICES.fetch_add(1, Ordering::Relaxed);
     CPUS.insert(cpu, Ordering::Relaxed);
     loan.renewals.store(0, Ordering::Relaxed);
-    lapic.arm_one_shot(SLICE_TICKS);
+    lapic.arm_one_shot(crate::cputime::slice_timer(
+        loan.grant.load(Ordering::Relaxed),
+        SLICE_TICKS,
+    ));
     // SAFETY: The pinned root keeps every AP supervisor mapping. This AP's
     // GDT holds the user segments and every AP gate switches to this AP's
     // IST. The ring-three gates save the context and never return here.
@@ -595,6 +614,7 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
     }
     if vector == u64::from(lapic::TIMER_VECTOR)
         && !loan.wanted.load(Ordering::Acquire)
+        && loan.grant.load(Ordering::Relaxed) == 0
         && loan.renewals.load(Ordering::Relaxed) < nova_abi::time::MAX_RENEWALS
         && !crate::tasks::guaranteed_work()
     {
@@ -720,6 +740,7 @@ pub(crate) unsafe fn consume(cpu: usize) {
     let loan = &LOANS[cpu];
     assert_eq!(loan.state.load(Ordering::Relaxed), RUNNING);
     loan.wanted.store(false, Ordering::Relaxed);
+    loan.refund();
     // A free record belongs to the lock holder, which this AP is.
     loan.state.store(FREE, Ordering::Release);
 }

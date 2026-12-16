@@ -133,3 +133,18 @@ pub fn renewable(path: impl Iterator<Item = (u64, u64, u64)>, quantum: u64) -> b
     }
     quantum != 0 && enough
 }
+
+/// Units are calibrated cycles. Each row contains the path member's
+/// (limit, already charged, outstanding reservations). A zero grant
+/// blocks dispatch. None means no finite limit appeared on this path.
+pub fn slice_budget(path: impl Iterator<Item = (u64, u64, u64)>, quantum: u64) -> Option<u64> {
+    path.filter(|&(limit, _, _)| limit != u64::MAX)
+        .map(|(limit, used, held)| limit.saturating_sub(used).saturating_sub(held).min(quantum))
+        .min()
+}
+
+/// Round up to one tick for a nonempty fractional final slice.
+pub fn timer_ticks(grant: u64, quantum: u64, ticks: u32) -> u32 {
+    assert!(quantum > 0 && ticks > 0 && grant > 0);
+    (u128::from(grant.min(quantum)) * u128::from(ticks)).div_ceil(u128::from(quantum)) as u32
+}

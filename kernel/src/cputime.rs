@@ -55,6 +55,10 @@ static CLOSED: AtomicU64 = AtomicU64::new(0);
 /// Periods rolled, tasks throttled and entitled tasks queued again at a
 /// period's start in the running program.
 static PERIODS: AtomicU64 = AtomicU64::new(0);
+// Only the runtime owner changes reservation totals. Reset before
+// publication and reconcile after the final loan has returned.
+static GRANTED: AtomicU64 = AtomicU64::new(0);
+static RETURNED: AtomicU64 = AtomicU64::new(0);
 static THROTTLES: AtomicU64 = AtomicU64::new(0);
 static PROMOTIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -139,6 +143,8 @@ pub fn begin_program() {
     PERIOD_START.store(now(), Ordering::Relaxed);
     CLOSED.store(0, Ordering::Relaxed);
     PERIODS.store(0, Ordering::Relaxed);
+    GRANTED.store(0, Ordering::Relaxed);
+    RETURNED.store(0, Ordering::Relaxed);
     THROTTLES.store(0, Ordering::Relaxed);
     PROMOTIONS.store(0, Ordering::Relaxed);
     for row in accounts() {
@@ -165,6 +171,11 @@ fn cycles_of(us: Option<u64>) -> u64 {
 /// nothing used.
 /// Call under the kernel lock when the domain is created.
 pub fn add_domain(index: usize, parent: Option<usize>) {
+    assert_eq!(
+        accounts()[index].held.load(Ordering::Relaxed),
+        0,
+        "reusing leased domain"
+    );
     accounts()[index].parent.store(
         parent.map_or(NO_DOMAIN, |parent| parent as u16),
         Ordering::Relaxed,
@@ -331,6 +342,7 @@ pub fn over_limit(domain: u16, extra: u64) -> bool {
             && accounts()[index]
                 .used
                 .load(Ordering::Relaxed)
+                .saturating_add(accounts()[index].held.load(Ordering::Relaxed))
                 .saturating_add(extra)
                 >= limit
         {
@@ -426,6 +438,18 @@ pub unsafe fn report(serial: &mut Serial, domains: Option<u64>) {
     if hz() == 0 {
         return;
     }
+    assert!(
+        accounts()
+            .iter()
+            .all(|a| a.held.load(Ordering::Relaxed) == 0),
+        "unsettled AP budget"
+    );
+    let issued = GRANTED.load(Ordering::Relaxed);
+    let settled = RETURNED.load(Ordering::Relaxed);
+    assert_eq!(issued, settled, "AP reservations out of balance");
+    if issued != 0 {
+        writeln!(serial, "AP reserved cycles: {issued} settled {settled}").unwrap();
+    }
     let elapsed = now().wrapping_sub(PROGRAM_START.load(Ordering::Relaxed));
     let bsp = CHARGED[crate::tasks::BOOTSTRAP_CPU_SLOT].load(Ordering::Relaxed);
     let (mut aps, mut busiest, mut cpus) = (0_u64, 0_u64, 0);
@@ -483,4 +507,59 @@ pub unsafe fn report(serial: &mut Serial, domains: Option<u64>) {
     .unwrap();
     #[cfg(feature = "serial-console")]
     crate::cpusets::report(serial);
+}
+
+/// Reserve one AP dispatch while holding the runtime lock. Path membership
+/// is stable until the matching return. Uncapped loans have zero escrow.
+pub fn reserve_slice(domain: u16) -> Option<u64> {
+    let (ids, n) = path(domain);
+    let rows = || ids[..n].iter().map(|&id| &accounts()[usize::from(id)]);
+    let quantum = cycles_of(Some(nova_abi::time::AP_QUANTUM_US));
+    let available = nova_abi::time::slice_budget(
+        rows().map(|a| {
+            (
+                a.limit.load(Ordering::Relaxed),
+                a.used.load(Ordering::Relaxed),
+                a.held.load(Ordering::Relaxed),
+            )
+        }),
+        quantum,
+    );
+    match available {
+        None => Some(0),
+        Some(0) => None,
+        Some(grant) => {
+            // Include uncapped ancestors too. A policy change while this
+            // slice runs must not change which rows receive the refund.
+            for a in rows() {
+                a.held.fetch_add(grant, Ordering::Relaxed);
+            }
+            GRANTED.fetch_add(grant, Ordering::Relaxed);
+            Some(grant)
+        }
+    }
+}
+
+/// Release the reservation under the runtime lock. Running time has its
+/// own ledger entry, including time beyond the programmed timer.
+pub fn return_slice(domain: u16, grant: u64) {
+    if grant == 0 {
+        return;
+    }
+    RETURNED.fetch_add(grant, Ordering::Relaxed);
+    let (ids, n) = path(domain);
+    for &id in &ids[..n] {
+        let row = &accounts()[usize::from(id)];
+        assert!(
+            row.held.fetch_sub(grant, Ordering::Relaxed) >= grant,
+            "unmatched AP budget return"
+        );
+    }
+}
+
+pub fn slice_timer(grant: u64, ticks: u32) -> u32 {
+    if grant == 0 {
+        return ticks;
+    }
+    nova_abi::time::timer_ticks(grant, cycles_of(Some(nova_abi::time::AP_QUANTUM_US)), ticks)
 }

@@ -79,3 +79,45 @@ fn renewals_require_a_full_quantum_and_no_cap_on_the_path() {
     assert!(!renewable([spare].into_iter(), 0));
     assert_eq!((u64::from(MAX_RENEWALS) + 1) * AP_QUANTUM_US, CPU_PERIOD_US);
 }
+
+#[test]
+fn last_slice_is_shared_across_siblings_and_reclaimed_after_cancel() {
+    use nova_abi::time::{slice_budget, timer_ticks};
+    let grant = |spent, held| {
+        slice_budget(
+            [(u64::MAX, 0, 0), (20_000, spent, held), (8_000, 0, 0)].into_iter(),
+            4_000,
+        )
+    };
+    assert_eq!(grant(15_000, 0), Some(4_000));
+    assert_eq!(grant(15_000, 4_000), Some(1_000));
+    assert_eq!(grant(15_000, 5_000), Some(0));
+    assert_eq!(timer_ticks(1_000, 4_000, 250_000), 62_500);
+    assert_eq!(timer_ticks(1, u64::MAX, 250_000), 1);
+    // First CPU returns after spending only 500. Cancel the other offer.
+    assert_eq!(grant(15_500, 1_000), Some(3_500));
+    assert_eq!(grant(15_500, 0), Some(4_000));
+    assert_eq!(grant(u64::MAX, u64::MAX), Some(0));
+    // Outstanding work spans a rollover, with no carry-over of spent time.
+    assert_eq!(grant(0, 19_000), Some(1_000));
+    assert_eq!(slice_budget([(u64::MAX, 20, 0)].into_iter(), 4), None);
+}
+
+#[test]
+fn concurrent_last_slice_claims_never_duplicate_escrow() {
+    use nova_abi::time::slice_budget;
+    use std::sync::{Barrier, Mutex};
+    let outstanding = Mutex::new(0);
+    let gate = Barrier::new(16);
+    std::thread::scope(|s| {
+        for _ in 0..16 {
+            s.spawn(|| {
+                gate.wait();
+                let mut held = outstanding.lock().unwrap();
+                let grant = slice_budget([(10_000, 3_999, *held)].into_iter(), 4_000).unwrap();
+                *held += grant;
+            });
+        }
+    });
+    assert_eq!(*outstanding.lock().unwrap(), 6_001);
+}

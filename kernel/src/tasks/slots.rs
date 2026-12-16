@@ -742,11 +742,17 @@ impl Tasks {
             return false;
         };
         let space = self.space(slot).expect("a runnable task is live");
+        let Some(grant) = crate::cputime::reserve_slice(space.cpu_domain()) else {
+            // A concurrent execution published its charge since dequeue.
+            // The normal placement gate parks this task until rollover.
+            self.place(slot, context, Some(cpu));
+            return false;
+        };
         // SAFETY: The caller holds the kernel lock. The task left the run
         // queue, and its record stays live until `recall` or `settle_loan`
         // takes it back: retirement and every change of its space recall it
         // first.
-        unsafe { loans::offer(cpu, slot, space, context) };
+        unsafe { loans::offer(cpu, slot, space, context, grant) };
         let task = self.task_mut(slot);
         task.lent = Some(cpu as u16);
         task.home = Some(cpu as u16);

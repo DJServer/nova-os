@@ -14,6 +14,9 @@ static READY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct Account {
     pub used: AtomicU64,
+    // Only runtime lock holders modify escrow. It survives rollover
+    // until every corresponding AP loan returns.
+    pub held: AtomicU64,
     pub limit: AtomicU64,
     pub guarantee: AtomicU64,
     pub weight: AtomicU64,
@@ -25,6 +28,7 @@ impl Account {
     fn new() -> Self {
         Self {
             used: AtomicU64::new(0),
+            held: AtomicU64::new(0),
             limit: AtomicU64::new(u64::MAX),
             guarantee: AtomicU64::new(0),
             weight: AtomicU64::new(nova_abi::domains::DEFAULT_CPU_WEIGHT),
@@ -38,7 +42,7 @@ const _: () =
     assert!(4096 % align_of::<Account>() == 0 && align_of::<Account>() >= align_of::<Link>());
 
 // The independent physical-frame probe also checks this layout.
-const _: () = assert!(size_of::<Account>() == 40 && size_of::<Link>() == 6);
+const _: () = assert!(size_of::<Account>() == 48 && size_of::<Link>() == 6);
 
 pub(crate) fn pages(layout: Layout) -> usize {
     (layout.domains() * size_of::<Account>() + 2 * layout.tasks() * size_of::<Link>())

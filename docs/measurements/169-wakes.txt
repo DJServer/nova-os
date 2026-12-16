@@ -1,0 +1,37 @@
+image=serial-console-domains-probe.img
+kernel=serial-console-probe
+user=default
+loader=boot/limine-console.conf
+sha256=102881c848c9a7579289b947476c816f524a8359de8545b9865710a754568cf4
+Domains: APs ran 163 slices of ordinary tasks, 56 preempted, and served 109 calls, 10 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 157 times, woken 55 times by APs and 103 times by the PIT, and recalled 12 running tasks.
+Domains: a tenant limited to 20 ms per 100 ms used 198143 us of CPU time in 970413 us.
+Idle without loans: 86 2
+AP reserved cycles: 166392379 settled 166392379
+CPU limits: 14 periods of 100 ms rolled, tasks were throttled 18 times and entitled tasks were moved ahead 0 times.
+QEMU exit status: 59
+domains-wake-2: mixed wake ratio missed, AP 51 PIT 104, without loans AP 1 PIT 88
+Domains: APs ran 110 slices of ordinary tasks, 54 preempted, and served 67 calls, 9 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 152 times, woken 51 times by APs and 104 times by the PIT, and recalled 9 running tasks.
+Domains: a tenant limited to 20 ms per 100 ms used 213002 us of CPU time in 990967 us.
+Idle without loans: 88 1
+AP reserved cycles: 174471867 settled 174471867
+CPU limits: 13 periods of 100 ms rolled, tasks were throttled 20 times and entitled tasks were moved ahead 0 times.
+QEMU exit status: 59
+Domains: APs ran 126 slices of ordinary tasks, 54 preempted, and served 82 calls, 9 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 150 times, woken 57 times by APs and 95 times by the PIT, and recalled 10 running tasks.
+Domains: a tenant limited to 20 ms per 100 ms used 197968 us of CPU time in 934716 us.
+Idle without loans: 83 2
+AP reserved cycles: 168476127 settled 168476127
+CPU limits: 12 periods of 100 ms rolled, tasks were throttled 18 times and entitled tasks were moved ahead 1 times.
+QEMU exit status: 59
+Domains: APs ran 121 slices of ordinary tasks, 55 preempted, and served 76 calls, 9 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 151 times, woken 60 times by APs and 96 times by the PIT, and recalled 8 running tasks.
+Domains: a tenant limited to 20 ms per 100 ms used 195927 us of CPU time in 900307 us.
+Idle without loans: 80 1
+AP reserved cycles: 165714081 settled 165714081
+CPU limits: 12 periods of 100 ms rolled, tasks were throttled 18 times and entitled tasks were moved ahead 1 times.
+QEMU exit status: 59
+domains-wake-5: mixed wake ratio missed, AP 46 PIT 95, without loans AP 0 PIT 82
+Domains: APs ran 129 slices of ordinary tasks, 56 preempted, and served 85 calls, 9 of them mailbox waits and 3 heap changes, on four CPUs; the BSP idled 139 times, woken 46 times by APs and 95 times by the PIT, and recalled 10 running tasks.
+Domains: a tenant limited to 20 ms per 100 ms used 209530 us of CPU time in 927089 us.
+Idle without loans: 82 0
+AP reserved cycles: 169860128 settled 169860128
+CPU limits: 12 periods of 100 ms rolled, tasks were throttled 18 times and entitled tasks were moved ahead 1 times.
+QEMU exit status: 59

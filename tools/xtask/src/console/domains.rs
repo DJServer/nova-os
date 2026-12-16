@@ -75,6 +75,10 @@ fn smp_case(disk: &Path, case: &str) -> Result<()> {
         )
         .into());
     }
+    let budgets = numbers_after(&trace, "AP reserved cycles: ")?;
+    if !matches!(budgets[..], [issued,settled] if issued>0 && issued==settled) {
+        return Err(format!("missing or unbalanced AP reservations {budgets:?}").into());
+    }
     let quota = numbers_after(&trace, "Idle without loans: ")?;
     let [ticks, wakes] = quota[..] else {
         return Err("malformed idle classification".into());

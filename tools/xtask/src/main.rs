@@ -1188,11 +1188,11 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     {
         return Err("invalid private address-space transition".into());
     }
-    // Reconstruct the two 6-byte links and one 40-byte domain account
+    // Reconstruct the two 6-byte links and one 48-byte domain account
     // independently of the kernel's reported allocation (ADR 0154).
     let layout = nova_abi::objects::Layout::for_frames(frames);
     let scheduler_pages =
-        ((12 * layout.tasks() + 40 * layout.domains()) as u64).div_ceil(FRAME_SIZE);
+        ((12 * layout.tasks() + 48 * layout.domains()) as u64).div_ceil(FRAME_SIZE);
     if serial_value(after_switch, "Scheduler storage: ")? != format!("{scheduler_pages} frames") {
         return Err("inconsistent scheduler storage report".into());
     }

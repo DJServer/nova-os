@@ -88,3 +88,14 @@ for the entire lifetime of an exclusive set. An attempted grant or quota
 change with a larger or smaller reservation fails with overcommit and
 leaves the existing allocation unchanged. Shared domains retain ordinary
 hierarchical admission. Release before resizing.
+
+## M169 in-flight reservations
+
+For a newly lent task, compute the minimum of the AP quantum and
+each finite non-root ancestor's limit less published and outstanding
+cycles, flooring each difference at zero. Park on zero. There is no
+reservation on an entirely uncapped path. All capped grants stay
+outstanding across rollover until normal return, cancellation, recall,
+failed start or exit. A partial grant shortens the timer. Never renew
+a grant. Real consumption is charged independently of the grant size.
+See [ADR 0169](../adr/0169-ap-budgets.md) for concurrency and tolerance.
