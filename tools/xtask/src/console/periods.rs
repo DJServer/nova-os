@@ -43,7 +43,7 @@ fn reports(trace: &str, guarantee: u64) -> Result<Vec<[u64; 6]>> {
                         800_000_000
                     }
             {
-                return Err(format!("incomplete period coverage {row:?}").into());
+                return Err(format!("incomplete period coverage {row:?}: head={head} covered={covered} tail={tail} window={window} ns").into());
             }
             // At least one complete period had the reported maximum duration.
             let shortest_total = u128::from(count - 1) * 99_999_999
@@ -227,6 +227,17 @@ fn cpu_period_contract_boundaries() {
     ] {
         assert!(check(&invalid).is_err(), "{invalid}");
     }
+}
+
+// M176, demand-2-16. Even a valid service minimum cannot cover a late start.
+#[test]
+fn late_window_edge_reports_the_missing_interval() {
+    let row = "Periods: 13 103964 144856 0 0 0 159302772 1316334702 24362526 1500000000 2258508";
+    let error = cpu(&format!("{row}\n{row}"), 140_000)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("head=159302772"));
+    assert!(error.contains("tail=24362526"));
 }
 
 // M165, demand-1-16 and demand-3-16. Both aggregate rates passed.
