@@ -15,6 +15,8 @@ core::arch::global_asm!(
     run_service = const user::RUN_SERVICE_VECTOR,
     start_async = const user::START_ASYNC,
     denied = const ipc::DENIED,
+    task_console_write = const user::TASK_CONSOLE_WRITE,
+    task_invalid_operation = const user::TASK_INVALID_OPERATION,
     task_control = const user::TASK_CONTROL_VECTOR,
     task_spawn = const user::TASK_SPAWN,
     task_wait = const user::TASK_WAIT,

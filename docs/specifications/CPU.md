@@ -139,3 +139,10 @@ one-successor rule. An AP can keep eight independently revocable
 contexts, redispatch stopped contexts of the same payer and rotate
 on a timer when no other AP-ready work is visible and the BSP is
 active. Initial admission and refilling still require RUNTIME.
+
+[AP task queues](../adr/0176-task-queues.md) retain ordinary task
+contexts beyond the eight admission records. The queue's unlinker
+owns the context. An eligible AP may requeue and claim the next slot
+after a yield or timer without RUNTIME. Policy and CPU set writers
+recall local work before returning. Admission, stealing, new shared
+work and guaranteed or capped scheduling still use RUNTIME.

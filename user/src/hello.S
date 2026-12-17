@@ -62,6 +62,23 @@ _start:
     cmp eax, {invalid_byte}
     jne .Lfailure
 
+    // Write a whole line before the parent can preempt and log.
+    sub rsp, 32
+    lea rsi, [rip + .Lmessage]
+    mov rdi, rsp
+    mov ecx, OFFSET LINE_BYTES
+    cld
+    rep movsb
+    mov rsi, OFFSET LINE_BYTES
+    mov rdi, rsp
+    mov eax, {task_console_write}
+    int {task_control}
+    add rsp, 32
+    cmp rax, {task_ok}
+    je .Ldone
+    // Kernels without serial-console only provide the byte gate.
+    cmp rax, {task_invalid_operation}
+    jne .Lfailure
     lea rbx, [rip + .Lmessage]
 .Lprint:
     movzx edi, byte ptr [rbx]
@@ -242,6 +259,10 @@ _start:
     jmp .Lfailure
 
 .Lmessage: .asciz "Hello from NovaOS user space!\n"
+.equ LINE_BYTES, . - .Lmessage - 1
+.if LINE_BYTES > 32
+.error "Console line exceeds stack buffer"
+.endif
 .section .data.user,"aw"
 .Linitialized: .byte 0x5a
 .section .bss.user,"aw",@nobits

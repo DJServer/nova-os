@@ -468,7 +468,7 @@ fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
                 // that the last lent task parked instead of queuing. Tasks
                 // placed on APs wait for those APs.
                 crate::ap::loans::set_bsp_idle(true, lent);
-                while slots::Tasks::bsp_queue_is_empty() {
+                if slots::Tasks::bsp_queue_is_empty() {
                     let before = crate::ap::loans::idle_interrupts();
                     // SAFETY: The BSP is in ring zero with interrupts masked.
                     // Only IRQ0 and the AP wake are unmasked, and both gates
@@ -476,11 +476,19 @@ fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
                     unsafe { x86::wait_for_interrupt() };
                     // The final queue check can skip HLT altogether. Count
                     // only completed waits, including repeated ones.
-                    if crate::ap::loans::note_idle(before) {
-                        break;
+                    if !crate::ap::loans::note_idle(before) {
+                        // A virtual CPU may leave HLT before the guest
+                        // observes delivery. Give pending IRQs a bounded
+                        // window without another halt or runtime ticket.
+                        for _ in 0..64 {
+                            // SAFETY: Same idle stack and enabled gates
+                            // as above. No scheduler lock is held.
+                            unsafe { x86::poll_interrupts() };
+                            if crate::ap::loans::idle_interrupts() != before {
+                                break;
+                            }
+                        }
                     }
-                    // A return without a registered interrupt must still
-                    // recheck the queue before waiting for the next tick.
                 }
                 crate::ap::loans::set_bsp_idle(false, false);
             }
@@ -2107,6 +2115,8 @@ fn report_loans(serial: &mut Serial) {
     )
     .unwrap();
     writeln!(serial, "BSP unconfirmed halts: {}", loans.unconfirmed).unwrap();
+    writeln!(serial, "AP policy recalls: {}", loans.policy_recalls).unwrap();
+    writeln!(serial, "AP task queue switches: {}", loans.local_queue).unwrap();
     writeln!(serial, "AP resident switches: {}", loans.reused).unwrap();
     writeln!(serial, "AP timer switches: {}", loans.timer_switches).unwrap();
     writeln!(serial, "AP direct switches: {}", loans.direct).unwrap();

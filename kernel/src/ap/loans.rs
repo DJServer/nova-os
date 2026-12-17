@@ -141,8 +141,17 @@ pub(super) unsafe fn initialize(cpu: usize, base: u64) {
     BANKS[cpu].store(ptr, Ordering::Release);
 }
 
+mod ready;
+pub(super) use ready::initialize as initialize_pool;
+pub(crate) use ready::pages;
+#[cfg(feature = "serial-console")]
+pub(crate) use ready::recall_for_policy;
+pub(crate) use ready::{can_admit, enqueue, has_local, runs_before, steal_local, stopped};
+
 fn record(id: usize) -> &'static Loan {
-    assert!(id < RECORDS);
+    if id >= RECORDS {
+        return ready::record_for(id - RECORDS);
+    }
     let ptr = BANKS[id % MAX_CPUS].load(Ordering::Acquire);
     assert!(!ptr.is_null(), "uninitialized dispatch queue");
     // SAFETY: initialize publishes all lanes together. Banks never move
@@ -166,6 +175,9 @@ pub(crate) fn records(cpu: usize) -> impl Iterator<Item = usize> {
 }
 
 fn pending(cpu: usize) -> bool {
+    if has_local(cpu) {
+        return true;
+    }
     records(cpu).any(|id| matches!(record(id).state.load(Ordering::Acquire), OFFERED | RESIDENT))
 }
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -218,6 +230,7 @@ pub(crate) fn enable() {
 
 /// Reset the counts at a program start, when no task is lent.
 pub(crate) fn reset() {
+    ready::reset();
     for counter in [
         &SLICES,
         &CALLS,
@@ -278,7 +291,7 @@ pub(crate) fn take_idle() -> Option<usize> {
     // An AP can announce between checking for an offer and checking
     // again before sleep. Only the kernel lock holder can leave FREE.
     super::queue_probe::IDLE.take_eligible(|&cpu| {
-        records(cpu).all(|id| record(id).state.load(Ordering::Acquire) == FREE)
+        !has_local(cpu) && records(cpu).all(|id| record(id).state.load(Ordering::Acquire) == FREE)
     })
 }
 
@@ -357,6 +370,7 @@ pub(crate) unsafe fn offer(
     loan.payer.store(space.cpu_domain(), Ordering::Relaxed);
     // SAFETY: A free record belongs to the lock holder.
     unsafe {
+        loan.stop.get().write(0);
         loan.slot.get().write(slot);
         loan.space.get().write(space);
         loan.context.get().write(MaybeUninit::new(context));
@@ -489,6 +503,7 @@ pub(crate) fn wake(cpus: CpuMask) {
 
 /// A task taken back from an AP.
 pub(crate) struct Returned {
+    pub timer: bool,
     pub yielded: bool,
     pub slot: usize,
     pub context: UserContext,
@@ -509,6 +524,7 @@ unsafe fn returned(loan: &Loan) -> Returned {
     // untouched offer keeps the false that `offer` wrote.
     unsafe {
         Returned {
+            timer: loan.stop.get().read() == u64::from(lapic::TIMER_VECTOR),
             yielded: loan.yielded.load(Ordering::Relaxed),
             slot: loan.slot.get().read(),
             context: loan.context.get().read().assume_init(),
@@ -527,6 +543,10 @@ pub(crate) unsafe fn recall(cpu: usize) -> Returned {
     // A queued AP can publish the unserved call before taking its ticket.
     loan.wanted.store(true, Ordering::Release);
     loop {
+        if cpu >= RECORDS && ready::withdraw(cpu - RECORDS) {
+            RECALLED.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
         if loan
             .state
             .compare_exchange(OFFERED, FREE, Ordering::Acquire, Ordering::Acquire)
@@ -572,6 +592,9 @@ fn reclaim_return(loan: &Loan) -> bool {
 
 /// Include orphaned offers when a recall took the primary before start.
 pub(super) fn offered(cpu: usize) -> bool {
+    if has_local(cpu) {
+        return true;
+    }
     records(cpu).any(|id| record(id).state.load(Ordering::SeqCst) == OFFERED)
 }
 
@@ -587,6 +610,11 @@ pub(super) unsafe fn start(cpu: usize, kernel_root: u64, lapic: &lapic::LocalApi
         .compare_exchange(OFFERED, RUNNING, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
+        if let Some(next) = ready::claim(cpu) {
+            // SAFETY: The AP removed the task from its queue on the
+            // bootstrap stack and owns its RUNNING record.
+            return unsafe { run_claimed(cpu, kernel_root, lapic, next, None) };
+        }
         return pending(cpu);
     }
     CURRENT[cpu].store(cpu as u16, Ordering::Relaxed);
@@ -615,26 +643,31 @@ unsafe fn run_claimed(
             loan.context.get().read().assume_init(),
         )
     };
-    if handoff.is_some()
+    let local = usize::from(CURRENT[cpu].load(Ordering::Relaxed)) >= RECORDS;
+    if (local || handoff.is_some())
         && (loan.wanted.load(Ordering::Acquire)
             || crate::tasks::guaranteed_work()
             || !crate::cpusets::allows(cpu, space.cpu_domain())
             || space.cpu_entitled()
-            || !crate::cputime::can_renew(space.cpu_domain(), true))
+            || !crate::cputime::can_renew(space.cpu_domain(), true)
+            || (local && !can_admit(space.cpu_domain())))
     {
-        give_up(loan);
+        give_up(cpu, loan);
         return true;
     }
     if !space.claim_execution(cpu) {
-        give_up(loan);
+        give_up(cpu, loan);
         return true;
     }
     // The AP's own check of the exclusive CPU sets (ADR 0125).
     crate::cpusets::note_run(cpu, space.cpu_domain());
     if !space.pin_on(cpu) {
         assert!(space.release_execution(cpu));
-        give_up(loan);
+        give_up(cpu, loan);
         return true;
+    }
+    if local && handoff.is_some() {
+        ready::note_switch();
     }
     if let Some((reused, timer)) = handoff {
         DIRECT.fetch_add(1, Ordering::Relaxed);
@@ -663,7 +696,8 @@ unsafe fn run_claimed(
 }
 
 /// Return an untouched loan that this AP could not start.
-fn give_up(loan: &Loan) {
+fn give_up(cpu: usize, loan: &Loan) {
+    ready::stop(cpu);
     // SAFETY: This AP owns the running record.
     unsafe { loan.stop.get().write(0) };
     loan.state.store(RETURNED, Ordering::Release);
@@ -985,6 +1019,13 @@ pub(super) unsafe fn depart(cpu: usize, kernel_root: u64) -> bool {
     // still exclusively owns this record until publication below.
     let timer = unsafe { loan.stop.get().read() } == u64::from(lapic::TIMER_VECTOR);
     let payer = space.cpu_domain();
+    let current = usize::from(CURRENT[cpu].load(Ordering::Relaxed));
+    if current >= RECORDS {
+        // SAFETY: This AP still owns the stopped record on its bootstrap
+        // stack and has released both the task root and execution claim.
+        unsafe { ready::depart(cpu, current, kernel_root, timer) };
+        return true;
+    }
     let rotate = !crate::tasks::placed_work() && !BSP_IDLE.load(Ordering::SeqCst);
     let direct = (loan.yielded.load(Ordering::Relaxed) || (timer && rotate))
         && !loan.wanted.load(Ordering::Acquire)
@@ -993,7 +1034,6 @@ pub(super) unsafe fn depart(cpu: usize, kernel_root: u64) -> bool {
         && !crate::tasks::guaranteed_work()
         && !space.cpu_entitled()
         && crate::cputime::can_renew(payer, true);
-    let current = usize::from(CURRENT[cpu].load(Ordering::Relaxed));
     loan.state.store(
         if direct && rotate { RESIDENT } else { RETURNED },
         Ordering::Release,
@@ -1055,6 +1095,8 @@ pub(crate) struct Counts {
     pub served: u64,
     pub deferred: u64,
     pub transfers: u64,
+    pub policy_recalls: u64,
+    pub local_queue: u64,
     pub direct: u64,
     pub reused: u64,
     pub timer_switches: u64,
@@ -1094,6 +1136,8 @@ pub(crate) fn counts() -> Option<Counts> {
         cancelled: CANCELLED.load(Ordering::Relaxed),
         served: SERVED.load(Ordering::Relaxed),
         deferred: DEFERRED.load(Ordering::Relaxed),
+        policy_recalls: ready::policy_recalls(),
+        local_queue: ready::switches(),
         direct: DIRECT.load(Ordering::Relaxed),
         reused: REUSED.load(Ordering::Relaxed),
         timer_switches: TIMER_SWITCHES.load(Ordering::Relaxed),

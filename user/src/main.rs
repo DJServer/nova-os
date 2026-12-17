@@ -54,6 +54,7 @@ core::arch::global_asm!(
     task_spawn = const user::TASK_SPAWN,
     task_wait = const user::TASK_WAIT,
     task_yield = const user::TASK_YIELD,
+    task_console_write = const user::TASK_CONSOLE_WRITE,
     task_grant_ipc = const user::TASK_GRANT_IPC,
     child_request_send = const user::CHILD_REQUEST_SEND,
     child_request_receive = const user::CHILD_REQUEST_RECEIVE,

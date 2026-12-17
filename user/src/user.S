@@ -322,9 +322,30 @@ _start:
 .Lresult_prefix: .asciz "Result: "
 .Lworker_prefix: .asciz "Worker result: "
 .Lhealth_online: .asciz "Health service online.\n"
+.equ LINE_BYTES, . - .Lhealth_online - 1
+.if LINE_BYTES > 32
+.error "Console line exceeds stack buffer"
+.endif
 .Lhealth_service:
     mov r15, rsi
     TASK_CONTROL {task_spawn}, {worker_executable}, {task_denied}
+    // Write a whole line before the parent can preempt and log.
+    sub rsp, 32
+    lea rsi, [rip + .Lhealth_online]
+    mov rdi, rsp
+    mov ecx, OFFSET LINE_BYTES
+    cld
+    rep movsb
+    mov rsi, OFFSET LINE_BYTES
+    mov rdi, rsp
+    mov eax, {task_console_write}
+    int {task_control}
+    add rsp, 32
+    cmp rax, {task_ok}
+    je .Lhealth_yield
+    // Kernels without serial-console only provide the byte gate.
+    cmp rax, {task_invalid_operation}
+    jne .Luser_failure
     lea rbx, [rip + .Lhealth_online]
     call .Lwrite_string
 .Lhealth_yield:

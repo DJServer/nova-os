@@ -1534,6 +1534,7 @@ fn configure_cpu(
         let capacity = state.tree.cpu_quota(ROOT).limit;
         crate::cputime::set_limit(domain, (limit < capacity).then_some(limit));
         crate::cputime::set_guarantee(domain, guarantee);
+        runtime.tasks.reclassify(|id| state.tree.within(id, domain));
         Ok(domain)
     });
     match result {
@@ -1617,6 +1618,7 @@ fn cpu_weight(
             .set_cpu_weight(domain, weight)
             .map_err(|error| quota_status(Resource::Tasks, error))?;
         crate::cputime::set_weight(domain, weight);
+        runtime.tasks.reclassify(|id| state.tree.within(id, domain));
         Ok((domain, weight, true))
     });
     match result {
@@ -1785,6 +1787,9 @@ fn manager_commit(
         }
         if let Some(w) = policy.weight {
             crate::cputime::set_weight(domain, w);
+        }
+        if policy.cpu.is_some() || policy.weight.is_some() {
+            runtime.tasks.reclassify(|id| tree.within(id, domain));
         }
         if let Some((child, id, context)) = pending {
             runtime.tasks.task_mut(child).child = children::State::Running { id };

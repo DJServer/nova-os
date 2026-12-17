@@ -132,6 +132,14 @@ pub(super) fn run() -> Result<(), &'static str> {
     if charged(Resource::Grants, ROOT, "drained grants")? != TOTAL * 2 {
         return Err("shared grant leak");
     }
+    // Change live scheduling policy while all workers are still present.
+    // The subsequent round trip tests progress after both reclassifications.
+    for weight in [DEFAULT_CPU_WEIGHT * 2, DEFAULT_CPU_WEIGHT] {
+        expect(domain::cpu_weight(slots[0], weight), "set live weight")?;
+        if expect(domain::cpu_weight(slots[0], 0), "read live weight")? != weight {
+            return Err("stale live weight");
+        }
+    }
     let start_time = expect(domain::clock(), "peak clock")?;
     for (i, (park, _)) in handles.iter().copied().enumerate() {
         expect(domain::send(park, 1000 + i as u64), "peak request")?;

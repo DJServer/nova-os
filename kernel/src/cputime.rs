@@ -215,6 +215,19 @@ fn path(domain: u16) -> ([u16; nova_abi::domains::MAX_DEPTH as usize + 1], usize
     (path, length)
 }
 
+/// Only unreserved default-weight work may stay in the local queues.
+/// Rechecked on each dispatch so changed policy returns to placement.
+pub(crate) fn ordinary_path(domain: u16) -> bool {
+    let (ids, n) = path(domain);
+    n != 0
+        && ids[..n].iter().all(|&id| {
+            let row = &accounts()[usize::from(id)];
+            row.guarantee.load(Ordering::Relaxed) == 0
+                && row.weight.load(Ordering::Relaxed) == nova_abi::domains::DEFAULT_CPU_WEIGHT
+                && row.limit.load(Ordering::Relaxed) == u64::MAX
+        })
+}
+
 /// The domain below the root on domain `domain`'s path, or [`NO_DOMAIN`]
 /// for the root and for tasks without a domain: the tenant that may hold
 /// an exclusive CPU set for it (ADR 0125).

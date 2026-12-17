@@ -236,6 +236,9 @@ pub unsafe fn launch(
         APIC_MODE.store(word, Ordering::Release);
     }
     if count != 0 {
+        // SAFETY: The private root maps one permanent record per task
+        // slot when the validated handoff includes secondary processors.
+        unsafe { loans::initialize_pool() };
         // SAFETY: No AP has been released and the shared AP-only IDT is immutable afterward.
         unsafe { ap::prepare_idt() };
     }

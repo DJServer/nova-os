@@ -392,3 +392,9 @@ collection and refill after period processing. Compare it separately
 from the overall HOLD distribution. Check `BSP unconfirmed halts`
 even on a passing run. The wake ratio and aggregate halt coverage
 gates remain unchanged.
+
+The 1280-worker workload changes the first tenant's live weight,
+reads it back, restores it, and checks mailbox progress and reclamation.
+The lock profile additionally requires nonzero AP task queue switches
+within resident reuses and nonzero policy recalls. Counts cover the
+whole epoch. Compare them with [the local data](measurements/176-task-queues.txt).

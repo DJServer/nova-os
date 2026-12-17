@@ -66,7 +66,7 @@ pub(super) struct Task {
     /// scheduled, whose slot is queued exactly while it is not parked, or
     /// one parked on a mailbox.
     saved: Option<x86::UserContext>,
-    /// Loan record ID. Its residue modulo MAX_CPUS owns execution. A lent task
+    /// Bank ID or RECORDS + slot for an AP queue owned by home. A lent task
     /// is neither runnable nor current, and its address space does not
     /// change (ADR 0112).
     lent: Option<u16>,
@@ -269,6 +269,7 @@ pub(super) struct Tasks {
     pub(super) early_retries: u64,
     /// Reciprocal slot for each primary or staged loan record.
     loans: [Option<u16>; loans::RECORDS],
+    local: [u16; MAX_CPUS],
     /// The paged slots that hold a record.
     #[cfg(feature = "serial-console")]
     paged: super::objects::Index,
@@ -285,6 +286,7 @@ impl Tasks {
             #[cfg(feature = "period-probe")]
             early_retries: 0,
             loans: [None; loans::RECORDS],
+            local: [0; MAX_CPUS],
             #[cfg(feature = "serial-console")]
             paged: super::objects::Index::new(object_page, nova_abi::objects::Layout::tasks),
         }
@@ -517,6 +519,11 @@ impl Tasks {
     /// task.
     fn serving(&self) -> CpuMask {
         let mut cpus = loans::idle_cpus();
+        for (cpu, &count) in self.local.iter().enumerate() {
+            if count != 0 {
+                cpus.insert(cpu);
+            }
+        }
         for (cpu, loan) in self.loans.iter().enumerate() {
             if loan.is_some() {
                 cpus.insert(cpu % MAX_CPUS);
@@ -786,21 +793,58 @@ impl Tasks {
     /// Offer AP `cpu`, whose loan record is free, the next lendable task.
     /// Return false if there is none.
     fn lend_to(&mut self, cpu: usize) -> bool {
-        let Some((slot, context)) = self.pop_placed(cpu).or_else(|| self.pop_lendable(cpu)) else {
+        let Some((slot, context)) = self
+            .pop_placed(cpu)
+            .or_else(|| self.pop_lendable(cpu))
+            .or_else(|| {
+                if loans::has_local(cpu) {
+                    return None;
+                }
+                let id = loans::steal_local(cpu)?;
+                let (slot, context) = self.recall_from(id);
+                loans::note_stolen();
+                Some((slot, context.expect("queued local task cannot park")))
+            })
+        else {
             return false;
         };
         let space = self.space(slot).expect("a runnable task is live");
+        if loans::has_local(cpu) && !space.cpu_entitled() {
+            let domain = space.cpu_domain();
+            // Admit a competing ordinary task once, then rank it against
+            // the resident tasks inside the owning CPU's queue. Repeated
+            // rejection back to READY would cause a ticket on every yield.
+            if loans::can_admit(domain)
+                && !self.bound_to_bsp(slot)
+                && cpusets::allows(cpu, domain)
+                && crate::cputime::can_renew(domain, true)
+            {
+                self.publish(cpu, loans::RECORDS + slot, slot, context, 0);
+                return false;
+            }
+            if loans::runs_before(cpu, domain) {
+                self.place(slot, context, Some(cpu));
+                return false;
+            }
+        }
         let Some(grant) = crate::cputime::reserve_slice(space.cpu_domain()) else {
             // A concurrent execution published its charge since dequeue.
             // The normal placement gate parks this task until rollover.
             self.place(slot, context, Some(cpu));
             return false;
         };
-        self.publish(cpu, slot, context, grant);
+        self.publish(cpu, cpu, slot, context, grant);
         true
     }
 
-    fn publish(&mut self, cpu: usize, slot: usize, context: x86::UserContext, grant: u64) {
+    fn publish(
+        &mut self,
+        owner: usize,
+        cpu: usize,
+        slot: usize,
+        context: x86::UserContext,
+        grant: u64,
+    ) {
         let space = self.space(slot).expect("a scheduled task is live");
         // SAFETY: The caller holds the kernel lock. The task left the run
         // queue, and its record stays live until `recall` or `settle_loan`
@@ -821,8 +865,14 @@ impl Tasks {
         };
         let task = self.task_mut(slot);
         task.lent = Some(cpu as u16);
-        task.home = Some((cpu % MAX_CPUS) as u16);
-        self.loans[cpu] = Some(slot as u16);
+        task.home = Some(owner as u16);
+        if cpu < loans::RECORDS {
+            self.loans[cpu] = Some(slot as u16);
+        } else {
+            assert_eq!(cpu, loans::RECORDS + slot);
+            self.local[owner] += 1;
+            loans::enqueue(owner, slot);
+        }
     }
 
     /// Take the head of AP `cpu`'s own run queue, or steal the head of
@@ -1033,6 +1083,20 @@ impl Tasks {
                 }
             }
         }
+        // Local queues have one stable ID per task, independent of CPU.
+        for slot in 0..crate::paging::object_layout().tasks() {
+            let id = loans::RECORDS + slot;
+            let Some(task) = self.get(slot).filter(|t| t.lent == Some(id as u16)) else {
+                continue;
+            };
+            let owner = usize::from(task.home.expect("local queue owner"));
+            if cpus.contains(owner) || crate::cputime::tenant_of(self.cpu_domain(slot)) == tenant {
+                let (slot, context) = self.recall_from(id);
+                if let Some(context) = context {
+                    self.place(slot, context, Some(super::BOOTSTRAP_CPU_SLOT));
+                }
+            }
+        }
         change();
         for band in bands() {
             for cpu in band.queued_cpus().iter() {
@@ -1058,14 +1122,52 @@ impl Tasks {
         }
     }
 
+    /// Called by BSP policy writers with RUNTIME held. Reclassify
+    /// queued and running records before acknowledging the new policy.
+    #[cfg(feature = "serial-console")]
+    pub(super) fn reclassify(&mut self, affected: impl Fn(usize) -> bool) {
+        for slot in 0..crate::paging::object_layout().tasks() {
+            let Some(task) = self.get(slot) else { continue };
+            let Some(id) = task.lent.map(usize::from) else {
+                continue;
+            };
+            let domain = self.cpu_domain(slot);
+            if domain == crate::cputime::NO_DOMAIN || !affected(usize::from(domain)) {
+                continue;
+            }
+            let owner = task.home.map(usize::from);
+            if id >= loans::RECORDS {
+                loans::recall_for_policy();
+            }
+            let (_, context) = self.recall_from(id);
+            if let Some(context) = context {
+                self.place(slot, context, owner);
+            }
+        }
+    }
+
+    fn forget_loan(&mut self, id: usize) -> usize {
+        if id < loans::RECORDS {
+            return usize::from(self.loans[id].take().expect("missing loan"));
+        }
+        let slot = id - loans::RECORDS;
+        let task = self.task(slot);
+        assert_eq!(task.lent, Some(id as u16));
+        let owner = usize::from(task.home.expect("local task owner"));
+        self.local[owner] = self.local[owner]
+            .checked_sub(1)
+            .expect("missing local task");
+        slot
+    }
+
     /// Take back the task lent to AP `cpu`, waiting for its slice to end.
     /// A waiting task's context stays parked in its record instead.
     fn recall_from(&mut self, cpu: usize) -> (usize, Option<x86::UserContext>) {
-        let expected = self.loans[cpu].take().expect("no task lent to the AP");
+        let expected = self.forget_loan(cpu);
         // SAFETY: The caller holds the kernel lock and lent the task.
         let returned = unsafe { loans::recall(cpu) };
         let slot = returned.slot;
-        assert_eq!(slot, usize::from(expected), "the AP returned another task");
+        assert_eq!(slot, expected, "the AP returned another task");
         let task = self.task_mut(slot);
         task.lent = None;
         task.restart = returned.restart;
@@ -1182,6 +1284,16 @@ impl Tasks {
         // The lock profile uses SELECT for AP collection and refill only.
         #[cfg(feature = "lock-profile")]
         let _dispatch = super::metrics::Timer::new(super::metrics::SELECT);
+        if let Some(id) = loans::stopped(cpu) {
+            // A competing recall can retire and reuse the slot before
+            // this AP enters the runtime. Never collect another AP's return.
+            if self
+                .get(id - loans::RECORDS)
+                .is_some_and(|task| task.lent == Some(id as u16) && task.home == Some(cpu as u16))
+            {
+                self.collect_return(id);
+            }
+        }
         let mut yielded = self.collect_return(cpu).unwrap_or(false);
         for id in loans::records(cpu).skip(1) {
             if let Some(done) = self.collect_return(id) {
@@ -1190,6 +1302,11 @@ impl Tasks {
                 let (slot, context) = self.recall_from(id);
                 self.place(slot, context.expect("unused offer cannot park"), Some(cpu));
             }
+        }
+        // Give admitted local work a turn after a yielding primary.
+        // A local return with competing arrivals goes to shared selection.
+        if yielded && loans::has_local(cpu) && !Self::guaranteed_work() {
+            return;
         }
         if !again || self.loans[cpu].is_some() || !self.lendable() || !self.lend_to(cpu) || !yielded
         {
@@ -1229,7 +1346,7 @@ impl Tasks {
         let context = self.task_mut(slot).saved.take().expect("queued task");
         // The runtime owner excludes changes to all ancestor limits.
         assert_eq!(crate::cputime::reserve_slice(domain), Some(0));
-        self.publish(id, slot, context, 0);
+        self.publish(cpu, id, slot, context, 0);
         true
     }
 
@@ -1237,13 +1354,25 @@ impl Tasks {
         // SAFETY: The caller holds the kernel lock.
         if let Some(returned) = unsafe { loans::take_returned(cpu) } {
             let slot = returned.slot;
-            let expected = self.loans[cpu].take().expect("no task lent to the AP");
-            assert_eq!(slot, usize::from(expected), "the AP returned another task");
+            let expected = self.forget_loan(cpu);
+            assert_eq!(slot, expected, "the AP returned another task");
             let task = self.task_mut(slot);
             task.lent = None;
             task.restart = returned.restart;
+            let owner = usize::from(task.home.expect("returned task owner"));
             if let Some(context) = self.returned(slot, returned.context) {
-                self.place(slot, context, Some(cpu % MAX_CPUS));
+                let domain = self.cpu_domain(slot);
+                if cpu < loans::RECORDS
+                    && (returned.yielded || (returned.timer && !Self::placed_work()))
+                    && !self.bound_to_bsp(slot)
+                    && loans::can_admit(domain)
+                    && cpusets::allows(owner, domain)
+                    && crate::cputime::can_renew(domain, true)
+                {
+                    self.publish(owner, loans::RECORDS + slot, slot, context, 0);
+                } else {
+                    self.place(slot, context, Some(owner));
+                }
             }
             return Some(returned.yielded);
         }
@@ -1259,7 +1388,7 @@ impl Tasks {
             "an AP consumed a task it does not hold"
         );
         let cpu = usize::from(self.task(slot).lent.expect("missing loan"));
-        self.loans[cpu] = None;
+        assert_eq!(self.forget_loan(cpu), slot);
         self.task_mut(slot).lent = None;
         // SAFETY: The caller holds the kernel lock on AP `cpu`, which left
         // the task's root and released its execution.
@@ -1271,14 +1400,18 @@ impl Tasks {
     pub(super) fn is_lent_to(&self, slot: usize, cpu: usize) -> bool {
         self.get(slot).and_then(|task| task.lent).is_some_and(|id| {
             let id = usize::from(id);
-            id % MAX_CPUS == cpu && self.loans[id] == Some(slot as u16)
+            if id >= loans::RECORDS {
+                id == loans::RECORDS + slot && self.task(slot).home == Some(cpu as u16)
+            } else {
+                id % MAX_CPUS == cpu && self.loans[id] == Some(slot as u16)
+            }
         })
     }
 
     /// Whether any task is lent, which no program outlives.
     #[cfg(feature = "serial-console")]
     pub(super) fn any_lent(&self) -> bool {
-        self.loans.iter().any(Option::is_some)
+        self.loans.iter().any(Option::is_some) || self.local.iter().any(|&count| count != 0)
     }
 
     /// Check that a slot is runnable exactly when it is queued, only live
@@ -1287,14 +1420,25 @@ impl Tasks {
     /// live and runnable slots. Any CPU may check under the kernel lock.
     pub(super) fn check_queue(&self) -> Result<(usize, usize), &'static str> {
         let (mut live, mut runnable) = (0, 0);
+        let mut local = [0u16; MAX_CPUS];
         for slot in self.slots() {
             let task = self.task(slot);
             if let Some(cpu) = task.lent
                 && (task.saved.is_some()
                     || task.space.is_none()
-                    || self.loans[usize::from(cpu)] != Some(slot as u16))
+                    || if usize::from(cpu) >= loans::RECORDS {
+                        usize::from(cpu) != loans::RECORDS + slot || task.home.is_none()
+                    } else {
+                        self.loans[usize::from(cpu)] != Some(slot as u16)
+                    })
             {
                 return Err("a lent task is runnable, retired or unrecorded");
+            }
+            if task
+                .lent
+                .is_some_and(|id| usize::from(id) >= loans::RECORDS)
+            {
+                local[usize::from(task.home.expect("local owner"))] += 1;
             }
             if task.is_runnable() != queue_of(slot).is_some() {
                 return Err("a slot is runnable but not queued, or the reverse");
@@ -1333,6 +1477,9 @@ impl Tasks {
             != runnable
         {
             return Err("the run queues' lengths differ from the runnable slots");
+        }
+        if local != self.local {
+            return Err("local task ownership count mismatch");
         }
         Ok((live, runnable))
     }

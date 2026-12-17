@@ -687,6 +687,17 @@ pub fn connection_nonce() -> u32 {
     0
 }
 
+/// Allow a pending interrupt through without executing another HLT.
+///
+/// # Safety
+/// The caller owns an interrupt-safe ring-zero stack, has IF clear and
+/// holds no resource required by an enabled handler.
+pub unsafe fn poll_interrupts() {
+    // SAFETY: The caller permits delivery after the STI shadow and all
+    // enabled gates return with this stack and the original context.
+    unsafe { core::arch::asm!("sti", "nop", "pause", "cli", options(nostack)) }
+}
+
 /// Halt until the next interrupt, then mask interrupts again. The one
 /// instruction shadow of STI delays a pending interrupt until HLT, so an
 /// interrupt that arrived before the call still ends the halt.

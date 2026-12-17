@@ -248,3 +248,61 @@ storage guest reported one unconfirmed HLT despite aggregate coverage.
 The final local check and test passed with 424 host passes, one ignored
 and 120 guest exits. Final acceptance reported four retired tasks,
 replies 42 and 118, CPL=0 HLT=1 IF=0.
+
+## Per-task execution records on AP queues
+
+[Decision](../adr/0176-task-queues.md) and [samples](../measurements/176-task-queues.txt).
+Same Apple M3 Pro host, macOS arm64, QEMU 11.1.4 x86_64 TCG, 256 MiB,
+1280 workers. Run with NOVA_LOCAL_SMP=1. All four pool4 profiles
+exited 59. Each includes a live weight change and restore for the first
+tenant, followed by all 64 mailbox replies and teardown. Each reported
+19 local policy recalls across both changes.
+
+|vCPU|observer|AP slices|local queue starts|timer switches|non-observer tickets|collection p99 ms|AP call wait p99 ms|64 replies ms|
+|---:|:---|---:|---:|---:|---:|---:|---:|---:|
+|4|off|920623|915322|86|98423|0.090|2.621|205.5|
+|4|on|1099402|1093980|23|99421|0.100|2.665|225.0|
+|8|off|927741|914700|465|107308|0.123|7.338|222.5|
+|8|on|1414283|1397661|380|111086|0.114|6.784|236.3|
+
+The first version (pool2) lacked the live weight test. In pool3
+a local winner repeatedly sent an eligible competitor back to shared
+placement. At 8 CPUs without observation that took 1715322 tickets.
+In pool4 a competing ordinary task can join the same local queue.
+At 8 CPUs without observation 98.59% of AP slices began there.
+A local start can resume the same task. Runtime ticket counts include
+other BSP and AP operations. At 4956c31 the corresponding counts were
+577352 tickets and 3540495 AP slices without live policy changes.
+Counts of polling retries differ. No end-to-end speedup is established.
+AP call wait p99 did not consistently improve.
+
+The 128 MiB demand series passed nine guests, with a minimum 189880 us
+at 8 CPUs and longest complete period 111005 us across the series.
+Five wake and two storage progress guests passed. The final profile
+reported 19, 18, 53 and 53 unconfirmed HLT returns respectively.
+Aggregate interrupt coverage passed. Individual returns remain open.
+A suite attempt failed when the repository guest reported an unavailable
+UTC clock before checking the package digest. No repository assertion
+or date validation was relaxed.
+
+### Replay after bounded IRQ polling and whole-line writes
+
+Same host and guest configurations. The local check and test passed
+(424 host tests passed, one ignored, 120 QEMU exits). Five wake,
+nine demand, two storage progress and four profile guests passed.
+The longest complete demand period was 112416 us. The lowest 8 CPU
+sample was 184250 us. All profiles exited 59 with 19 policy recalls.
+
+|vCPU|observer|AP slices|local queue starts|timer switches|non-observer tickets|collection p99 ms|AP call wait p99 ms|64 replies ms|
+|---:|:---|---:|---:|---:|---:|---:|---:|---:|
+|4|off|921984|916519|46|98831|0.090|37.746|173.1|
+|4|on|1166482|1161046|38|99788|0.131|3.143|224.1|
+|8|off|850085|836839|461|107838|0.115|41.935|170.1|
+|8|on|1386617|1369857|322|111256|0.106|5.242|213.8|
+
+Unconfirmed halts were 32, 19, 39 and 28 in table order.
+The unobserved 8 CPU run started 98.44% of AP slices locally.
+The long AP call wait tail recurred on both sizes. Separate time
+spent waiting for BSP service from waiting for the runtime before
+attributing this to a particular lock. Neither this replay nor the
+earlier pool4 run establishes a latency improvement.

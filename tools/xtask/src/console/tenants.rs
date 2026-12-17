@@ -280,9 +280,17 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
     if profile {
         let attempts = check_profile(&trace, observed)?;
         let loans = super::verify_loans(&trace)?;
+        let queued = crate::serial_value(&trace, "AP task queue switches: ")?.parse::<u64>()?;
+        let recalled = crate::serial_value(&trace, "AP policy recalls: ")?.parse::<u64>()?;
         let direct = crate::serial_value(&trace, "AP direct switches: ")?.parse::<u64>()?;
         let reused = crate::serial_value(&trace, "AP resident switches: ")?.parse::<u64>()?;
         let timers = crate::serial_value(&trace, "AP timer switches: ")?.parse::<u64>()?;
+        if queued == 0 || queued > reused || recalled == 0 {
+            return Err(format!(
+                "task queue coverage: {queued} switches, {reused} reuses, {recalled} recalls"
+            )
+            .into());
+        }
         verify_direct(
             loans.slices,
             loans.yielded,

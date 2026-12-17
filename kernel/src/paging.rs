@@ -1563,6 +1563,12 @@ impl KernelPageTables {
         let usable = builder.allocator.summary().usable_bytes / FRAME_SIZE;
         let layout = nova_abi::objects::Layout::for_frames(usable);
         assert_eq!(OBJECT_FRAMES.swap(usable, Ordering::Release), 0);
+        if secondary_count != 0 {
+            for address in crate::ap::loans::pages(layout.tasks()) {
+                let frame = allocate_frame(builder.allocator)?;
+                builder.map(root, address, frame.start(), WRITE | NO_EXECUTE)?;
+            }
+        }
         for table in 0..layout.tables() as u64 {
             let leaf = builder.leaf_table(root, OBJECT_REGION_ADDRESS + table * LEAF_SPAN, 0)?;
             builder.map(
