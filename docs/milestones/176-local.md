@@ -74,3 +74,38 @@ Delivery passed 14/15, including all six disk cases. The first CPU-16
 run recorded 148740 us against the 125000 us deadline even though its
 minimum service was 269621 us. This is the separate delivery workload.
 The earlier wall-disk failure did not recur here. Keep both gates open.
+
+## Runtime lock follow-up on 126b979
+
+[Raw results](../measurements/176-runtime-lock.txt) for [local yield and
+BSP program lookup](../adr/0176-local-yield.md). Apple M3 Pro (5 performance
+and 6 efficiency cores), macOS arm64, QEMU 11.1.4 TCG x86_64, 256 MiB
+lock profile. NOVA_LOCAL_SMP=1 for every command. The baseline used the
+original kernel and the same local topology selection. One cold boot per
+cell with 1280 workers. Host tests ran during part of the baseline.
+Observer tickets are excluded. Each cell gives baseline then modified.
+
+| CPUs | Observer | Runtime acquisitions | AP call attempts | AP call wait p99 ms | Queued wait p99 ms |
+| --- | --- | --- | --- | --- | --- |
+| 4 | off | 1165320 / 883755 | 351834 / 206846 | 2.107 / 2.096 | 0.296 / 0.590 |
+| 4 | on | 849377 / 582195 | 190132 / 104976 | 8.368 / 9.428 | 1.569 / 1.702 |
+| 8 | off | 889671 / 632948 | 250586 / 144342 | 7.337 / 11.517 | 0.524 / 0.785 |
+| 8 | on | 784405 / 551077 | 171628 / 102552 | 25.169 / 29.328 | 1.704 / 1.702 |
+
+All eight guests exited 59. Each modified guest passed the AP call
+accounting invariant. At 8 CPUs without the observer, 286632 calls
+included 142364 local yields, leaving 144268 shared calls and 144342
+poll attempts. Retry and yield counts vary with scheduling. The number
+of acquisitions fell in all four runs. The remaining calls have a
+different operation mix. Three AP p99 values rose. Do not claim faster
+service or infer a cause from a single pair. The runtime lock still
+serializes placement, IPC and object lifecycle. Separate mailbox polling
+from exit waits and measure lock hold by operation before splitting
+ownership. Keep recall progress and teardown tests as acceptance gates.
+
+Local check and test passed with 422 host tests, one ignored, 120 QEMU
+exits and final acceptance (four tasks retired, replies 42 and 118,
+CPL=0 HLT=1 IF=0). Demand passed nine 128 MiB boots. Minimum service
+at 1/4/8 CPUs was 79741/161417/187398 us. The highest measured full
+period was 111094 us. This local matrix excludes larger machines and
+leaves the original release gates open.

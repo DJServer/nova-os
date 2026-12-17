@@ -364,7 +364,37 @@ fn qemu_with_threads(
     Ok(command)
 }
 
+/// Explicit small-host matrix. Keep release and CI defaults unchanged.
+fn local_smp() -> bool {
+    env::var_os("NOVA_LOCAL_SMP").is_some()
+}
+
+fn matrix_high() -> u32 {
+    if local_smp() { 8 } else { 16 }
+}
+
+fn check_local_smp(smp: &str) -> Result<()> {
+    let cpus = smp.split(',').next().unwrap_or_default().parse::<u32>()?;
+    if !(1..=8).contains(&cpus) {
+        return Err(format!("local profile refuses {cpus} vCPUs (maximum 8)").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn local_smp_bounds_plain_and_threaded_guests() {
+    for spec in ["1", "8,sockets=1,cores=4,threads=2"] {
+        check_local_smp(spec).unwrap();
+    }
+    for spec in ["0", "9", "16,cores=8,threads=2", "256", "invalid"] {
+        assert!(check_local_smp(spec).is_err());
+    }
+}
+
 fn qemu_with_smp(img: &Path, ram: u32, display: &str, smp: &str) -> Result<Command> {
+    if local_smp() {
+        check_local_smp(smp)?;
+    }
     let (code, template) = firmware()?;
     let vars = Path::new(OUTPUT).join("vars.fd");
     fs::copy(template, &vars)?;
@@ -1362,6 +1392,9 @@ fn test_desktop() -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    if local_smp() {
+        eprintln!("Local SMP profile: maximum 8 vCPUs; release scale checks excluded");
+    }
     let invoked_from = env::current_dir()?;
     env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
     fs::create_dir_all(OUTPUT)?;
@@ -1546,7 +1579,11 @@ fn main() -> Result<()> {
                     &image(Some("serial-console-no-rsdp-probe"))?,
                     &image(Some("serial-console-tlb-timeout-probe"))?,
                 )?;
-                console::test_cpu_scale(&console_image)?;
+                if local_smp() {
+                    console::test_cpu_inventory(&console_image)?;
+                } else {
+                    console::test_cpu_scale(&console_image)?;
+                }
                 test_vfs()?;
                 test_vfs_data()?;
                 test_volume_v2()?;

@@ -116,6 +116,26 @@ pub enum Program {
 }
 
 impl Program {
+    /// Program identity is fixed until all loans have been recalled.
+    fn allows_yield(self) -> bool {
+        #[cfg(feature = "serial-console")]
+        return matches!(
+            self,
+            Self::Init
+                | Self::Buffers
+                | Self::Desktop
+                | Self::Domains
+                | Self::Tenants
+                | Self::Cpu
+                | Self::Namespaces
+                | Self::Disk
+                | Self::Io
+                | Self::Manager
+        );
+        #[cfg(not(feature = "serial-console"))]
+        false
+    }
+
     fn uses_services(self) -> bool {
         match self {
             Self::Demo => true,
@@ -489,7 +509,7 @@ pub unsafe fn start(
         RUNTIME.with(this_cpu(), |slot| slot.0.is_none()),
         "a program is already running"
     );
-    let mut tasks = slots::Tasks::new();
+    let mut tasks = slots::Tasks::new(program.allows_yield());
     #[cfg(feature = "serial-console")]
     let recycled = programs.allocator.recycled_frames();
     let template = match program {
@@ -783,7 +803,7 @@ pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
 
 /// Serve on AP `cpu` the system call in `context` of task `slot`, which is
 /// lent to that AP, if the call needs nothing but the runtime: a mailbox
-/// send, receive or wait, or a yield. Poll the kernel lock until it is
+/// send, receive or wait, a heap change or an object operation. Poll the kernel lock until it is
 /// free, and give up when `wanted` says that its holder is recalling the
 /// task. Run `enter` once the lock is held. Return how the served call goes
 /// on, or `None` to restart the call on the BSP (ADR 0113, ADR 0114).
@@ -798,7 +818,7 @@ pub(crate) fn serve_lent_call(
     use nova_abi::user::{
         TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE,
         TASK_HEAP_GROW, TASK_HEAP_SHRINK, TASK_MAILBOX_CREATE, TASK_MAILBOX_DESTROY,
-        TASK_MAILBOX_GRANT, TASK_MAILBOX_RECEIVE, TASK_MAILBOX_SEND, TASK_MAILBOX_WAIT, TASK_YIELD,
+        TASK_MAILBOX_GRANT, TASK_MAILBOX_RECEIVE, TASK_MAILBOX_SEND, TASK_MAILBOX_WAIT,
     };
     let operation = context.operation();
     if !matches!(
@@ -806,7 +826,6 @@ pub(crate) fn serve_lent_call(
         TASK_MAILBOX_SEND
             | TASK_MAILBOX_RECEIVE
             | TASK_MAILBOX_WAIT
-            | TASK_YIELD
             | TASK_HEAP_GROW
             | TASK_HEAP_SHRINK
             | TASK_MAILBOX_CREATE
@@ -842,28 +861,6 @@ pub(crate) fn serve_lent_call(
         runtime.tasks.is_lent_to(slot, cpu),
         "an AP served a task it does not hold"
     );
-    if operation == TASK_YIELD {
-        // The programs whose tasks may yield on the BSP; see
-        // `nova_task_control_handler`.
-        if !matches!(
-            runtime.program,
-            Program::Init
-                | Program::Buffers
-                | Program::Desktop
-                | Program::Domains
-                | Program::Tenants
-                | Program::Cpu
-                | Program::Namespaces
-                | Program::Disk
-                | Program::Io
-                | Program::Manager
-        ) {
-            return None;
-        }
-        context.set_status(nova_abi::user::TASK_OK);
-        context.set_value(0);
-        return Some(Served::Yield);
-    }
     if matches!(operation, TASK_HEAP_GROW | TASK_HEAP_SHRINK) {
         serve_heap(runtime, context, cpu, slot);
         return Some(Served::Heap);
@@ -1045,8 +1042,6 @@ pub(crate) enum Served {
     /// A mailbox or domain object call was served, and the slice goes on
     /// (ADR 0119).
     Object,
-    /// The task yielded, which ends the slice.
-    Yield,
     /// The task waits on a mailbox, which ends the slice; its AP's return
     /// parks it (ADR 0114).
     Wait,
@@ -2182,20 +2177,27 @@ fn finish_terminal(clean: bool, page_fault: bool, clients_clean: bool) -> ! {
 }
 
 pub fn current_task(frame_rsp: u64) -> (usize, u64) {
+    let (index, root, _) = current_task_program(frame_rsp);
+    (index, root)
+}
+
+// Program identity is immutable for the lifetime of the trapped task.
+// Read it during the required ownership check. Mutable rights still
+// require the runtime lock at the point of use.
+fn current_task_program(frame_rsp: u64) -> (usize, u64, Program) {
     let bottom = kernel_stack_bottom() as u64;
     assert!((bottom..bottom + STACK_SIZE as u64).contains(&frame_rsp));
     // SAFETY: The ring-zero trap handler runs with PCID disabled.
     let root = unsafe { x86::active_root() };
     let cpu = this_cpu();
-    let index = with_runtime(|runtime| {
+    with_runtime(|runtime| {
         let index = runtime.current(cpu).expect("trap without current task");
         let task = runtime.task(index);
         assert_eq!(task.execution_cpu(), Some(cpu));
         assert_eq!(task.root(), root);
         assert!(task.resident_cpus().contains(cpu));
-        index
-    });
-    (index, root)
+        (index, root, runtime.program)
+    })
 }
 
 /// Probe-image control. Only the I/O scenario leader owns the epochs.

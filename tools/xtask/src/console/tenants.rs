@@ -243,14 +243,14 @@ fn number_after(trace: &str, prefix: &str, key: &str) -> Result<u64> {
 }
 
 pub fn test_task_scale(disk: &Path) -> Result<()> {
-    for cpus in [1, 4, 16] {
+    for cpus in [1, 4, crate::matrix_high()] {
         run_scale(disk, cpus, true, false)?;
     }
     Ok(())
 }
 
 pub fn profile_lock(disk: &Path) -> Result<()> {
-    for cpus in [4, 16] {
+    for cpus in [4, crate::matrix_high()] {
         for observed in [false, true] {
             run_scale(disk, cpus, observed, true)?;
         }
@@ -278,7 +278,9 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         super::verify_runtime_lock(&trace, 1)?;
     }
     if profile {
-        check_profile(&trace, observed)?;
+        let attempts = check_profile(&trace, observed)?;
+        let loans = super::verify_loans(&trace)?;
+        verify_call_attempts(loans.served, loans.yielded, loans.calls, attempts)?;
         println!("Lock profile: {cpus} CPUs observer={observed}");
     }
     if trace.matches("Domain spawn: task=").count() != 1280 + TENANTS + 16
@@ -301,7 +303,32 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
     Ok(())
 }
 
-fn check_profile(trace: &str, observed: bool) -> Result<()> {
+// Each served non-yield call takes the AP call path once. A restarted
+// operation may also have polled before recall. Require enough yields
+// that counting one extra acquisition per yield could never pass.
+fn verify_call_attempts(served: u64, yielded: u64, restarted: u64, attempts: u64) -> Result<()> {
+    let shared = served
+        .checked_sub(yielded)
+        .ok_or("more yields than served calls")?;
+    if yielded <= restarted || !(shared..=shared.saturating_add(restarted)).contains(&attempts) {
+        return Err(format!("AP lock profile: {attempts} attempts, {served} served, {yielded} yielded, {restarted} restarted").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn yields_bypass_the_call_lock_even_with_restarts() {
+    for attempts in [60, 61, 62] {
+        verify_call_attempts(100, 40, 2, attempts).unwrap();
+    }
+    for attempts in [59, 63, 100] {
+        assert!(verify_call_attempts(100, 40, 2, attempts).is_err());
+    }
+    assert!(verify_call_attempts(100, 2, 2, 98).is_err());
+    assert!(verify_call_attempts(100, 101, 0, 0).is_err());
+}
+
+fn check_profile(trace: &str, observed: bool) -> Result<u64> {
     if !observed {
         if trace.contains("Runtime lock:") || trace.contains("Runtime tickets:") {
             return Err("unexpected observer".into());
@@ -318,6 +345,7 @@ fn check_profile(trace: &str, observed: bool) -> Result<()> {
     } else if trace.contains("Unobserved tickets:") {
         return Err("mixed observer modes".into());
     }
+    let mut attempts = 0;
     for name in ["wait", "hold", "ap_wait"] {
         let prefix = format!("METRIC {name} ");
         let mut rows = trace.lines().filter_map(|l| l.strip_prefix(&prefix));
@@ -334,8 +362,11 @@ fn check_profile(trace: &str, observed: bool) -> Result<()> {
         {
             return Err(format!("invalid {name} histogram").into());
         }
+        if name == "ap_wait" {
+            attempts = values[0];
+        }
     }
-    Ok(())
+    Ok(attempts)
 }
 
 #[test]

@@ -27,19 +27,22 @@ pub fn test(disk: &Path) -> Result<()> {
 }
 
 pub(super) fn run(disk: &Path, periods: bool) -> Result<()> {
-    for cpus in [1_u64, 4, 16] {
+    for cpus in [1_u64, 4, u64::from(crate::matrix_high())] {
         run_case(disk, periods, cpus, &format!("cpu-isolation-{cpus}"))?;
     }
     Ok(())
 }
 
 pub fn test_cpu_demand(disk: &Path) -> Result<()> {
-    demand_cases(disk, "demand", &[1, 4, 16], 3)
+    demand_cases(disk, "demand", &[1, 4, u64::from(crate::matrix_high())], 3)
 }
 
 /// Extra topologies. The weight probe needs three workers per CPU and
 /// caps its larger group at 64, so 32 is the largest comparable case.
 pub fn test_cpu_topologies(disk: &Path) -> Result<()> {
+    if crate::local_smp() {
+        return demand_cases(disk, "scale", &[8], 1);
+    }
     demand_cases(disk, "scale", &[8, 12, 24, 32], 1)
 }
 

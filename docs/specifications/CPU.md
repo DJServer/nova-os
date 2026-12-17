@@ -107,3 +107,7 @@ Collect published returns through the same single-owner exchange and
 placement checks as ordinary settlement. Do not recall a running task
 or offer it replacement work during this scan. [ADR 0176](../adr/0176-returned-loans.md)
 describes the ownership and timing observations.
+
+An AP completes a permitted voluntary yield against its loan-local
+program policy and saved frame. The normal return path still charges
+the slice and serializes queue placement. See [M176 local yield](../adr/0176-local-yield.md).

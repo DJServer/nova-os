@@ -385,6 +385,9 @@ pub fn test_cpu_scale(disk: &Path) -> Result<()> {
 }
 
 pub fn test_cpu_inventory(disk: &Path) -> Result<()> {
+    if crate::local_smp() {
+        return cpu_inventory(disk, &[2, 3, 6, 8]);
+    }
     cpu_inventory(disk, &[2, 3, 6, 8, 12, 24, 32, 64])
 }
 
@@ -534,6 +537,7 @@ pub(crate) fn four_cpus<T>(result: Result<T>, log: &Path) -> Result<T> {
 pub(crate) struct Loans {
     pub slices: u64,
     pub served: u64,
+    pub yielded: u64,
     pub waited: u64,
     pub calls: u64,
     pub preempted: u64,
@@ -627,6 +631,7 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
     Ok(Loans {
         slices,
         served,
+        yielded,
         waited,
         calls,
         preempted,

@@ -165,18 +165,21 @@ enum Scenario {
 }
 
 pub fn test_delivery(disk: &std::path::Path) -> Result<()> {
-    delivery_matrix(|scenario, case| match scenario {
-        Scenario::Cpu(cpus) => super::cpu::run_case(disk, true, cpus, case),
-        Scenario::VirtualDisk => super::io::run_case(disk, true, false, case),
-        Scenario::WallDisk => super::io::run_case(disk, true, true, case),
-    })
+    delivery_matrix(
+        u64::from(crate::matrix_high()),
+        |scenario, case| match scenario {
+            Scenario::Cpu(cpus) => super::cpu::run_case(disk, true, cpus, case),
+            Scenario::VirtualDisk => super::io::run_case(disk, true, false, case),
+            Scenario::WallDisk => super::io::run_case(disk, true, true, case),
+        },
+    )
 }
 
-fn delivery_matrix(mut run: impl FnMut(Scenario, &str) -> Result<()>) -> Result<()> {
+fn delivery_matrix(high: u64, mut run: impl FnMut(Scenario, &str) -> Result<()>) -> Result<()> {
     use Scenario::*;
     let mut failures = Vec::new();
     for round in 1..=3 {
-        for scenario in [VirtualDisk, WallDisk, Cpu(1), Cpu(4), Cpu(16)] {
+        for scenario in [VirtualDisk, WallDisk, Cpu(1), Cpu(4), Cpu(high)] {
             let label = match scenario {
                 VirtualDisk => "virtual-disk".to_owned(),
                 WallDisk => "wall-disk".to_owned(),
@@ -202,7 +205,7 @@ fn delivery_matrix(mut run: impl FnMut(Scenario, &str) -> Result<()>) -> Result<
 #[test]
 fn delivery_keeps_early_failures_and_distinct_logs() {
     let mut logs = std::collections::BTreeSet::new();
-    let result = delivery_matrix(|_, case| {
+    let result = delivery_matrix(16, |_, case| {
         assert!(logs.insert(case.to_owned()));
         if case == "delivery-1-wall-disk" || case == "delivery-2-cpu-16" {
             return Err("missed period".into());

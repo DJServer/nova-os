@@ -1,0 +1,162 @@
+Apple M3 Pro 5P + 6E, macOS arm64, QEMU 11.1.4 x86_64 TCG, 256 MiB
+NOVA_LOCAL_SMP=1 cargo xtask profile-lock
+base
+image=lock-profile.img
+kernel=lock-profile
+user=task-scale
+loader=boot/limine-console.conf
+sha256=e6c302cf1c97bb61b83f4a35b683e8f74af1a0a792bd9faa54efe9d581d16d1c
+Lock profile: 4 CPUs observer=false
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 398680653 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 176255 slices of ordinary tasks ran on 3 APs; the APs served 351801 system calls, 0 of them heap changes and 0 object calls, 175520 slices ended at a served yield, 141 at a served mailbox wait and 16 at a served exit; 102 system calls and 0 faults restart on the BSP, 33 of the calls given back for a recall; 476 slices were preempted; the BSP recalled 40 running and cancelled 0 offered, and idled 46 times beside lent tasks, woken 56 times by APs and 0 times by the PIT.
+Unobserved tickets: 639374 waits in 1165320.
+PROFILE hz=995184986 bytes=16464
+METRIC wait 813517 11317 123473 296337 186812504
+METRIC hold 1165318 6172 82315 230484 386344252
+METRIC ap_wait 351834 90546 658529 2107297 186928061
+QEMU exit status: 59
+Lock profile: 4 CPUs observer=true
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 5322592019 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 110620 slices of ordinary tasks ran on 2 APs; the APs served 190114 system calls, 0 of them heap changes and 0 object calls, 95461 slices ended at a served yield, 122 at a served mailbox wait and 10 at a served exit; 86 system calls and 0 faults restart on the BSP, 18 of the calls given back for a recall; 14941 slices were preempted; the BSP recalled 21 running and cancelled 0 offered, and idled 21 times beside lent tasks, woken 24 times by APs and 0 times by the PIT.
+Runtime tickets: observer 220090 waits in 225703, other 543526 waits in 849377.
+PROFILE hz=1002484876 bytes=16464
+METRIC wait 659261 73544 980602 1568964 237649470
+METRIC hold 849375 7149 81715 522987 334742207
+METRIC ap_wait 190132 915228 4706894 8367814 374872488
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=false
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 914941831 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 134691 slices of ordinary tasks ran on 7 APs; the APs served 250516 system calls, 0 of them heap changes and 0 object calls, 124717 slices ended at a served yield, 131 at a served mailbox wait and 14 at a served exit; 144 system calls and 0 faults restart on the BSP, 70 of the calls given back for a recall; 9685 slices were preempted; the BSP recalled 79 running and cancelled 0 offered, and idled 80 times beside lent tasks, woken 94 times by APs and 1 times by the PIT.
+Unobserved tickets: 445703 waits in 889671.
+PROFILE hz=1000384908 bytes=16464
+METRIC wait 639153 22518 245664 524085 50348620
+METRIC hold 889669 8187 131020 360308 299998528
+METRIC ap_wait 250586 589596 3406559 7337206 235914194
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=true
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 4321814372 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 139494 slices of ordinary tasks ran on 6 APs; the APs served 171570 system calls, 0 of them heap changes and 0 object calls, 83269 slices ended at a served yield, 123 at a served mailbox wait and 17 at a served exit; 131 system calls and 0 faults restart on the BSP, 58 of the calls given back for a recall; 55954 slices were preempted; the BSP recalled 68 running and cancelled 0 offered, and idled 71 times beside lent tasks, woken 79 times by APs and 0 times by the PIT.
+Runtime tickets: observer 117461 waits in 119553, other 473707 waits in 784405.
+PROFILE hz=999884916 bytes=16464
+METRIC wait 612833 53253 1048695 1704131 73697481
+METRIC hold 784403 10240 163857 589890 391397043
+METRIC ap_wait 171628 2359566 13633055 25168719 318508655
+QEMU exit status: 59
+new
+image=lock-profile.img
+kernel=lock-profile
+user=task-scale
+loader=boot/limine-console.conf
+sha256=e5261bbf8cf3f0581aff5e467bfcbf600f1b614271a190913ccef8e56666679b
+Lock profile: 4 CPUs observer=false
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 581786066 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 206408 slices of ordinary tasks ran on 3 APs; the APs served 412773 system calls, 0 of them heap changes and 0 object calls, 205951 slices ended at a served yield, 162 at a served mailbox wait and 18 at a served exit; 89 system calls and 0 faults restart on the BSP, 24 of the calls given back for a recall; 188 slices were preempted; the BSP recalled 36 running and cancelled 0 offered, and idled 29 times beside lent tasks, woken 32 times by APs and 0 times by the PIT.
+Unobserved tickets: 564278 waits in 883755.
+PROFILE hz=1000384908 bytes=16464
+METRIC wait 676931 18423 147398 589596 44124016
+METRIC hold 883753 9211 81887 327552 319504020
+METRIC ap_wait 206846 131020 786128 2096344 44249967
+QEMU exit status: 59
+Lock profile: 4 CPUs observer=true
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 2928406815 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 110647 slices of ordinary tasks ran on 2 APs; the APs served 209575 system calls, 0 of them heap changes and 0 object calls, 104606 slices ended at a served yield, 137 at a served mailbox wait and 12 at a served exit; 68 system calls and 0 faults restart on the BSP, 7 of the calls given back for a recall; 5824 slices were preempted; the BSP recalled 15 running and cancelled 0 offered, and idled 22 times beside lent tasks, woken 22 times by APs and 0 times by the PIT.
+Runtime tickets: observer 160377 waits in 164050, other 401771 waits in 582195.
+PROFILE hz=1000984899 bytes=16464
+METRIC wait 477224 163677 1047543 1702258 63593366
+METRIC hold 582193 10228 81838 654714 402040031
+METRIC ap_wait 104976 916600 5237720 9427897 169419139
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=false
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 523938010 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 151331 slices of ordinary tasks ran on 7 APs; the APs served 286632 system calls, 0 of them heap changes and 0 object calls, 142364 slices ended at a served yield, 145 at a served mailbox wait and 22 at a served exit; 152 system calls and 0 faults restart on the BSP, 74 of the calls given back for a recall; 8648 slices were preempted; the BSP recalled 82 running and cancelled 0 offered, and idled 76 times beside lent tasks, woken 103 times by APs and 0 times by the PIT.
+Unobserved tickets: 378474 waits in 632948.
+PROFILE hz=1001484891 bytes=16464
+METRIC wait 488678 44988 327193 785264 60178641
+METRIC hold 632946 11246 163596 588948 283964343
+METRIC ap_wait 144342 916142 5235105 11517233 400748931
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=true
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 1939389962 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 130160 slices of ordinary tasks ran on 6 APs; the APs served 199789 system calls, 0 of them heap changes and 0 object calls, 97286 slices ended at a served yield, 139 at a served mailbox wait and 19 at a served exit; 134 system calls and 0 faults restart on the BSP, 49 of the calls given back for a recall; 32582 slices were preempted; the BSP recalled 59 running and cancelled 0 offered, and idled 62 times beside lent tasks, woken 73 times by APs and 1 times by the PIT.
+Runtime tickets: observer 89569 waits in 91494, other 363432 waits in 551077.
+PROFILE hz=1001084897 bytes=16464
+METRIC wait 448572 106379 1047438 1702088 63835744
+METRIC hold 551075 13296 180027 720113 343887917
+METRIC ap_wait 102552 2880457 16759033 29328308 295835049
+QEMU exit status: 59
+NOVA_LOCAL_SMP=1 cargo xtask test-cpu-demand
+image=cpu-demand.img
+kernel=period-probe
+user=cpu-demand
+loader=boot/limine-console.conf
+sha256=5dba2cd1e93ee5921a1c7b48ff643e3575d1e8f72ea5b3f52600376ad6cde76c
+CPU demand start: demand-1-1
+Periods: 13 111020 80114 0 0 0 88288550 1388032333 23679117 1500000000 1132386
+Dispatch: peak wait 0 us, first minimum CPU period 100778 us, wait 0 us, collected 0
+Periods: 13 111020 80114 0 0 0 88288550 1388032333 23679117 1500000000 1132386
+Dispatch: peak wait 0 us, first minimum CPU period 100778 us, wait 0 us, collected 0
+QEMU exit status: 59
+CPU demand start: demand-1-4
+Periods: 14 104774 165048 0 0 0 40650307 1416867952 42481741 1500000000 2367401
+Dispatch: peak wait 516 us, first minimum CPU period 100136 us, wait 117 us, collected 19
+Periods: 14 104774 165048 0 0 0 40650307 1416867952 42481741 1500000000 2367401
+Dispatch: peak wait 516 us, first minimum CPU period 100136 us, wait 117 us, collected 19
+QEMU exit status: 59
+CPU demand start: demand-1-8
+Periods: 14 104540 194064 0 0 0 77306072 1420897823 1796105 1500000000 2797104
+Dispatch: peak wait 7844 us, first minimum CPU period 100075 us, wait 418 us, collected 15
+Periods: 14 104540 194064 0 0 0 77306072 1420897823 1796105 1500000000 2797104
+Dispatch: peak wait 7844 us, first minimum CPU period 100075 us, wait 418 us, collected 15
+QEMU exit status: 59
+CPU demand start: demand-2-1
+Periods: 14 111094 79741 0 0 0 15689881 1477658020 6652099 1500000000 1210475
+Dispatch: peak wait 0 us, first minimum CPU period 100700 us, wait 0 us, collected 0
+Periods: 14 111094 79741 0 0 0 15689881 1477658020 6652099 1500000000 1210475
+Dispatch: peak wait 0 us, first minimum CPU period 100700 us, wait 0 us, collected 0
+QEMU exit status: 59
+CPU demand start: demand-2-4
+Periods: 13 103021 164700 0 0 0 86894328 1311806790 101298882 1500000000 2185320
+Dispatch: peak wait 328 us, first minimum CPU period 101676 us, wait 328 us, collected 3
+Periods: 13 103021 164700 0 0 0 86894328 1311806790 101298882 1500000000 2185320
+Dispatch: peak wait 328 us, first minimum CPU period 101676 us, wait 328 us, collected 3
+QEMU exit status: 59
+CPU demand start: demand-2-8
+Periods: 13 107395 187398 0 0 0 98866306 1324320968 76812726 1500000000 2595089
+Dispatch: peak wait 5609 us, first minimum CPU period 101117 us, wait 583 us, collected 18
+Periods: 13 107395 187398 0 0 0 98866306 1324320968 76812726 1500000000 2595089
+Dispatch: peak wait 5609 us, first minimum CPU period 101117 us, wait 583 us, collected 18
+QEMU exit status: 59
+CPU demand start: demand-3-1
+Periods: 14 110821 80327 0 0 0 5842260 1487142770 7014970 1500000000 1220140
+Dispatch: peak wait 0 us, first minimum CPU period 100859 us, wait 0 us, collected 0
+Periods: 14 110821 80327 0 0 0 5842260 1487142770 7014970 1500000000 1220140
+Dispatch: peak wait 0 us, first minimum CPU period 100859 us, wait 0 us, collected 0
+QEMU exit status: 59
+CPU demand start: demand-3-4
+Periods: 13 104701 161417 0 0 0 98808106 1316223755 84968139 1500000000 2185081
+Dispatch: peak wait 280 us, first minimum CPU period 100425 us, wait 280 us, collected 7
+Periods: 13 104701 161417 0 0 0 98808106 1316223755 84968139 1500000000 2185081
+Dispatch: peak wait 280 us, first minimum CPU period 100425 us, wait 280 us, collected 7
+QEMU exit status: 59
+CPU demand start: demand-3-8
+Periods: 14 104036 188381 0 0 0 69663647 1420561513 9774840 1500000000 2781250
+Dispatch: peak wait 1425 us, first minimum CPU period 100596 us, wait 506 us, collected 19
+Periods: 14 104036 188381 0 0 0 69663647 1420561513 9774840 1500000000 2781250
+Dispatch: peak wait 1425 us, first minimum CPU period 100596 us, wait 506 us, collected 19
+QEMU exit status: 59

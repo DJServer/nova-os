@@ -354,3 +354,26 @@ even when a service check subsequently fails. The host verdict also
 requires every timing and service check. Inspect `Dispatch:` alongside
 `Periods:` in the serial log. [Wait attribution](adr/0176-returned-loans.md)
 is global. A zero count on one CPU is expected because there are no APs.
+
+### Small-host runtime lock checks
+
+Set `NOVA_LOCAL_SMP=1` for the local eight-vCPU ceiling. Presence of
+the variable enables the profile. Unset it for the release matrix.
+The QEMU builder checks the count before spawning any guest.
+Use the same profile for both arms of a comparison.
+
+```sh
+export NOVA_LOCAL_SMP=1
+cargo xtask check
+cargo xtask profile-lock
+cargo xtask test
+cargo xtask test-cpu-demand
+```
+
+Lock profiles use 4 and 8 CPUs with the observer off and on. Demand,
+isolation, delivery and task scale use 1/4/8. The extra topology
+sweep uses 8 only. The local test suite substitutes 2/3/6/8 inventory
+for the release 256/16 scale pair. Explicit oversized requests such
+as test-cpu-scale are rejected. Local results do not certify release
+topologies. Compare [call counts](adr/0176-local-yield.md) separately
+from latency distributions and observer effects.

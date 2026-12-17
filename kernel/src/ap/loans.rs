@@ -10,8 +10,9 @@
 //! it exactly as before. See ADR 0112.
 //!
 //! The AP serves some system calls itself under the kernel lock (ADR 0113):
-//! a mailbox send or receive continues the slice, and a yield ends it with
-//! the call complete. The AP polls the lock instead of queueing for it,
+//! a mailbox send or receive continues the slice. A permitted yield only
+//! updates the local context and ends the slice without the call lock.
+//! For shared operations the AP polls the lock instead of queueing for it,
 //! because the holder may be the BSP waiting in [`recall`] for this very
 //! slice to end. A recall raises the loan's `wanted` flag, and an AP that
 //! sees it stops polling and returns the call to the BSP unserved.
@@ -71,6 +72,8 @@ struct Loan {
     /// Raised by the lock holder that waits in [`recall`] for the slice to
     /// end, so that the AP does not wait for the lock that holder keeps.
     wanted: AtomicBool,
+    // Published by the runtime with OFFERED and immutable while RUNNING.
+    allows_yield: AtomicBool,
     // The owning AP resets this on dispatch and checks it on timer entry.
     renewals: AtomicU8,
     // Published with OFFERED. Only the runtime owner reserves and
@@ -98,6 +101,7 @@ impl Loan {
             stop: UnsafeCell::new(0),
             restart: UnsafeCell::new(false),
             wanted: AtomicBool::new(false),
+            allows_yield: AtomicBool::new(false),
             renewals: AtomicU8::new(0),
             grant: AtomicU64::new(0),
             payer: AtomicU16::new(crate::cputime::NO_DOMAIN),
@@ -268,10 +272,12 @@ pub(crate) unsafe fn offer(
     space: &TaskAddressSpace,
     context: UserContext,
     grant: u64,
+    allows_yield: bool,
 ) {
     let loan = &LOANS[cpu];
     assert_eq!(loan.state.load(Ordering::Acquire), FREE);
     assert_eq!(loan.grant.load(Ordering::Relaxed), 0);
+    loan.allows_yield.store(allows_yield, Ordering::Relaxed);
     loan.grant.store(grant, Ordering::Relaxed);
     loan.payer.store(space.cpu_domain(), Ordering::Relaxed);
     // SAFETY: A free record belongs to the lock holder.
@@ -653,6 +659,17 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
     if vector != nova_abi::user::TASK_CONTROL_VECTOR {
         return Call::Restart;
     }
+    // The acquire claim in start() covers the per-offer policy. A yield
+    // touches only the AP-owned frame. Settlement still charges the slice,
+    // queues the task under the runtime lock and wakes the BSP afterwards.
+    if context.operation() == nova_abi::user::TASK_YIELD
+        && loan.allows_yield.load(Ordering::Relaxed)
+    {
+        context.set_status(nova_abi::user::TASK_OK);
+        context.set_value(0);
+        SERVED.fetch_add(1, Ordering::Relaxed);
+        return Call::Yielded;
+    }
     // SAFETY: This AP owns the running record and the space stays live.
     let (slot, space) = unsafe { (loan.slot.get().read(), &*loan.space.get().read()) };
     let root = space.root();
@@ -681,7 +698,6 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
                     OBJECTS.fetch_add(1, Ordering::Relaxed);
                     Call::Resume
                 }
-                crate::tasks::Served::Yield => Call::Yielded,
                 crate::tasks::Served::Wait => Call::Waited,
             }
         }

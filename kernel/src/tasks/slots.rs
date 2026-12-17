@@ -259,6 +259,7 @@ const _: () = assert!(super::TASK_COUNT <= MAX_SLOTS);
 
 /// The records of the running program.
 pub(super) struct Tasks {
+    allows_yield: bool,
     fixed: [Task; TASK_COUNT],
     // Advisory. Cancellation may leave it set until the next wake scan.
     deferred_writes: bool,
@@ -274,8 +275,9 @@ pub(super) struct Tasks {
 }
 
 impl Tasks {
-    pub(super) const fn new() -> Self {
+    pub(super) const fn new(allows_yield: bool) -> Self {
         Self {
+            allows_yield,
             fixed: [const { Task::new() }; TASK_COUNT],
             deferred_writes: false,
             #[cfg(feature = "period-probe")]
@@ -778,7 +780,7 @@ impl Tasks {
         // queue, and its record stays live until `recall` or `settle_loan`
         // takes it back: retirement and every change of its space recall it
         // first.
-        unsafe { loans::offer(cpu, slot, space, context, grant) };
+        unsafe { loans::offer(cpu, slot, space, context, grant, self.allows_yield) };
         let task = self.task_mut(slot);
         task.lent = Some(cpu as u16);
         task.home = Some(cpu as u16);
