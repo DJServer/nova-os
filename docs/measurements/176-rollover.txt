@@ -1,0 +1,192 @@
+M176 follow-up / Apple M3 Pro macOS arm64 QEMU 11.1.4 TCG x86_64, 128 MiB, two threads per core for SMP
+A: discarded depth-four experiment; 8,12,24,32 vCPUs
+image=cpu-demand.img
+kernel=period-probe
+user=cpu-demand
+loader=boot/limine-console.conf
+sha256=a9c4b071ebe6b2d2fd675495bfe49452b35b509f354be2d785088f999db9174d
+CPU demand: 2 sustained workers.
+Periods: 14 141717 184277 0 0 0 597670 1469987197 29415133 1500000000 2824263
+Periods: 14 141717 184277 0 0 0 597670 1469987197 29415133 1500000000 2824263
+CPU demand: 2 sustained workers.
+Periods: 14 101497 179675 0 0 0 32212748 1409198658 58588594 1500000000 2714909
+Periods: 14 101497 179675 0 0 0 32212748 1409198658 58588594 1500000000 2714909
+CPU demand: 2 sustained workers.
+Periods: 12 177196 0 0 0 0 10958698 1425198041 63843261 1500000000 1501165
+Periods: 12 177196 0 0 0 0 10958698 1425198041 63843261 1500000000 1501165
+CPU demand: 2 sustained workers.
+Periods: 12 149303 0 0 0 0 48228278 1358971817 92799905 1500000000 1228224
+Periods: 12 149303 0 0 0 0 48228278 1358971817 92799905 1500000000 1228224
+CPU demand failed: scale-1-8: longest period 141717 us exceeds 125000 us
+CPU demand failed: scale-1-24: longest period 177196 us exceeds 125000 us
+CPU demand failed: scale-1-32: longest period 149303 us exceeds 125000 us
+B: original policy with wait timing
+image=cpu-demand.img
+kernel=period-probe
+user=cpu-demand
+loader=boot/limine-console.conf
+sha256=8475bfa3eeeb17394422225497e84c93b290d7f889bb82b82f0df804ac05e8f7
+CPU demand start: scale-1-8
+Periods: 13 105138 184763 0 0 0 99168015 1331494202 69337783 1500000000 2598438
+Dispatch: peak wait 2285 us, first minimum CPU period 100405 us, wait 514 us
+Periods: 13 105138 184763 0 0 0 99168015 1331494202 69337783 1500000000 2598438
+Dispatch: peak wait 2285 us, first minimum CPU period 100405 us, wait 514 us
+QEMU exit status: 59
+CPU demand start: scale-1-12
+Periods: 14 103982 181612 0 0 0 3382716 1413607891 83009393 1500000000 2717980
+Dispatch: peak wait 6130 us, first minimum CPU period 100313 us, wait 6006 us
+Periods: 14 103982 181612 0 0 0 3382716 1413607891 83009393 1500000000 2717980
+Dispatch: peak wait 6130 us, first minimum CPU period 100313 us, wait 6006 us
+QEMU exit status: 59
+CPU demand start: scale-1-24
+Periods: 9 364949 0 0 0 0 107599843 1390986502 1413655 1500000000 579423
+Dispatch: peak wait 919829 us, first minimum CPU period 140168 us, wait 280901 us
+QEMU exit status: 59
+CPU demand failed: scale-1-24: longest period 364949 us exceeds 125000 us, CPU minimum 0 us against 140000 us
+CPU demand start: scale-1-32
+CPU demand failed: scale-1-32: console did not reach prompt 2. See target/genesis/cpu-demand.scale-1-32.serial
+32 timeout extract
+Periods: 12 143935 0 0 0 0 53942256 1344734401 101323343 1500000000 955028
+Dispatch: peak wait 418852 us, first minimum CPU period 100056 us, wait 347688 us
+C: rollover collection
+image=cpu-demand.img
+kernel=period-probe
+user=cpu-demand
+loader=boot/limine-console.conf
+sha256=c6de8c811fe144a5f8782e62ecc42ee081d420b63f48eb688172ffc9c8cf0499
+CPU demand start: scale-1-8
+Periods: 14 103576 184195 0 0 0 17476818 1421616214 60906968 1500000000 2785253
+Dispatch: peak wait 4246 us, first minimum CPU period 100085 us, wait 782 us, collected 22
+Periods: 14 103576 184195 0 0 0 17476818 1421616214 60906968 1500000000 2785253
+Dispatch: peak wait 4246 us, first minimum CPU period 100085 us, wait 782 us, collected 22
+QEMU exit status: 59
+CPU demand start: scale-1-12
+Periods: 14 104627 177148 0 0 0 63327308 1413556618 23116074 1500000000 2724047
+Dispatch: peak wait 7299 us, first minimum CPU period 100045 us, wait 7299 us, collected 8
+Periods: 14 104627 177148 0 0 0 63327308 1413556618 23116074 1500000000 2724047
+Dispatch: peak wait 7299 us, first minimum CPU period 100045 us, wait 7299 us, collected 8
+QEMU exit status: 59
+CPU demand start: scale-1-24
+Periods: 9 167720 37872 0 0 0 382882069 1016429486 100688445 1500000000 1343280
+Dispatch: peak wait 297439 us, first minimum CPU period 107282 us, wait 128986 us, collected 32
+QEMU exit status: 59
+CPU demand failed: scale-1-24: longest period 167720 us exceeds 125000 us, CPU minimum 37872 us against 140000 us
+CPU demand start: scale-1-32
+CPU demand failed: scale-1-32: console did not reach prompt 2. See target/genesis/cpu-demand.scale-1-32.serial
+32 timeout extract
+Periods: 12 190310 89955 0 0 0 58286412 1413793198 27920390 1500000000 1914573
+Dispatch: peak wait 721568 us, first minimum CPU period 103834 us, wait 544724 us, collected 62
+Task 22 reclaim: retired=0x9e2000 active=0x0 frames=10
+Task 22 reuse: 10 zeroed frames
+Task cancel: id=19
+CPU demand start: demand-1-1
+Periods: 13 110142 80105 0 0 0 103038257 1375977505 20984238 1500000000 1129384
+Dispatch: peak wait 0 us, first minimum CPU period 101163 us, wait 0 us, collected 0
+Periods: 13 110142 80105 0 0 0 103038257 1375977505 20984238 1500000000 1129384
+Dispatch: peak wait 0 us, first minimum CPU period 101163 us, wait 0 us, collected 0
+QEMU exit status: 59
+CPU demand start: demand-1-4
+Periods: 13 103450 166759 0 0 0 78016597 1321620183 100363220 1500000000 2183002
+Dispatch: peak wait 104 us, first minimum CPU period 101561 us, wait 49 us, collected 7
+Periods: 13 103450 166759 0 0 0 78016597 1321620183 100363220 1500000000 2183002
+Dispatch: peak wait 104 us, first minimum CPU period 101561 us, wait 49 us, collected 7
+QEMU exit status: 59
+CPU demand start: demand-1-16
+Periods: 14 113535 149505 0 0 0 15020234 1425370294 59609472 1500000000 2486374
+Dispatch: peak wait 67276 us, first minimum CPU period 103056 us, wait 48022 us, collected 18
+Periods: 14 113535 149505 0 0 0 15020234 1425370294 59609472 1500000000 2486374
+Dispatch: peak wait 67276 us, first minimum CPU period 103056 us, wait 48022 us, collected 19
+QEMU exit status: 59
+CPU demand start: demand-2-1
+Periods: 13 112394 79642 0 0 0 61290526 1388440685 50268789 1500000000 1137278
+Dispatch: peak wait 0 us, first minimum CPU period 100931 us, wait 0 us, collected 0
+Periods: 13 112394 79642 0 0 0 61290526 1388440685 50268789 1500000000 1137278
+Dispatch: peak wait 0 us, first minimum CPU period 100931 us, wait 0 us, collected 0
+QEMU exit status: 59
+CPU demand start: demand-2-4
+Periods: 14 104835 161262 0 0 0 8785272 1420207406 71007322 1500000000 2368318
+Dispatch: peak wait 259 us, first minimum CPU period 101543 us, wait 152 us, collected 17
+Periods: 14 104835 161262 0 0 0 8785272 1420207406 71007322 1500000000 2368318
+Dispatch: peak wait 259 us, first minimum CPU period 101543 us, wait 152 us, collected 17
+QEMU exit status: 59
+CPU demand start: demand-2-16
+Periods: 14 103438 167967 0 0 0 55804958 1412712967 31482075 1500000000 2479182
+Dispatch: peak wait 13580 us, first minimum CPU period 100291 us, wait 10072 us, collected 23
+Periods: 14 103438 167967 0 0 0 55804958 1412712967 31482075 1500000000 2479182
+Dispatch: peak wait 13580 us, first minimum CPU period 100291 us, wait 10072 us, collected 23
+QEMU exit status: 59
+CPU demand start: demand-3-1
+Periods: 13 110920 78872 0 0 0 87972125 1380122882 31904993 1500000000 1123243
+Dispatch: peak wait 0 us, first minimum CPU period 100263 us, wait 0 us, collected 0
+Periods: 13 110920 78872 0 0 0 87972125 1380122882 31904993 1500000000 1123243
+Dispatch: peak wait 0 us, first minimum CPU period 100263 us, wait 0 us, collected 0
+QEMU exit status: 59
+CPU demand start: demand-3-4
+Periods: 14 104964 165681 0 0 0 72841307 1425513324 1645369 1500000000 2378290
+Dispatch: peak wait 214 us, first minimum CPU period 100561 us, wait 106 us, collected 12
+Periods: 14 104964 165681 0 0 0 72841307 1425513324 1645369 1500000000 2378290
+Dispatch: peak wait 214 us, first minimum CPU period 100561 us, wait 106 us, collected 12
+QEMU exit status: 59
+CPU demand start: demand-3-16
+Periods: 13 104834 146004 0 0 0 83424882 1322200421 94374697 1500000000 2287648
+Dispatch: peak wait 33365 us, first minimum CPU period 100061 us, wait 11776 us, collected 14
+Periods: 13 104834 146004 0 0 0 83424882 1322200421 94374697 1500000000 2287648
+Dispatch: peak wait 33365 us, first minimum CPU period 100061 us, wait 11776 us, collected 14
+QEMU exit status: 59
+Delivery matrix
+image=period-probe.img
+kernel=period-probe
+user=period-probe
+loader=boot/limine-console.conf
+sha256=705f728b1a7b8b78e517970798f558d843a3aa80df9933db0367bbb218864f72
+Delivery start: delivery-1-virtual-disk
+QEMU exit status: 59
+Delivery passed: delivery-1-virtual-disk
+Delivery start: delivery-1-wall-disk
+QEMU exit status: 59
+Delivery passed: delivery-1-wall-disk
+Delivery start: delivery-1-cpu-1
+QEMU exit status: 59
+Delivery passed: delivery-1-cpu-1
+Delivery start: delivery-1-cpu-4
+QEMU exit status: 59
+Delivery passed: delivery-1-cpu-4
+Delivery start: delivery-1-cpu-16
+QEMU exit status: 59
+Delivery failed: delivery-1-cpu-16: longest period 148740 us exceeds 125000 us, CPU minimum 269621 us against 140000 us
+Delivery start: delivery-2-virtual-disk
+QEMU exit status: 59
+Delivery passed: delivery-2-virtual-disk
+Delivery start: delivery-2-wall-disk
+QEMU exit status: 59
+Delivery passed: delivery-2-wall-disk
+Delivery start: delivery-2-cpu-1
+QEMU exit status: 59
+Delivery passed: delivery-2-cpu-1
+Delivery start: delivery-2-cpu-4
+QEMU exit status: 59
+Delivery passed: delivery-2-cpu-4
+Delivery start: delivery-2-cpu-16
+QEMU exit status: 59
+Delivery passed: delivery-2-cpu-16
+Delivery start: delivery-3-virtual-disk
+QEMU exit status: 59
+Delivery passed: delivery-3-virtual-disk
+Delivery start: delivery-3-wall-disk
+QEMU exit status: 59
+Delivery passed: delivery-3-wall-disk
+Delivery start: delivery-3-cpu-1
+QEMU exit status: 59
+Delivery passed: delivery-3-cpu-1
+Delivery start: delivery-3-cpu-4
+QEMU exit status: 59
+Delivery passed: delivery-3-cpu-4
+Delivery start: delivery-3-cpu-16
+QEMU exit status: 59
+Delivery passed: delivery-3-cpu-16
+Error: "delivery failures: delivery-1-cpu-16"
+delivery-1-cpu-16
+Periods: 14 148740 269621 0 0 0 30689206 1457488001 11822793 1500000000 4355032
+Dispatch: peak wait 56975 us, first minimum CPU period 100866 us, wait 56975 us, collected 23
+Periods: 14 148740 269621 0 0 0 30689206 1457488001 11822793 1500000000 4355032
+Dispatch: peak wait 56975 us, first minimum CPU period 100866 us, wait 56975 us, collected 25

@@ -762,7 +762,11 @@ pub(crate) fn check_runtime(
 pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::WAIT);
+    #[cfg(feature = "period-probe")]
+    let requested = crate::cputime::now();
     let mut slot = RUNTIME.dispatch_lock(cpu);
+    #[cfg(feature = "period-probe")]
+    let waited = crate::cputime::now().wrapping_sub(requested);
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     drop(wait);
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
@@ -770,6 +774,8 @@ pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
     enter();
     // The runtime recalls every lent task before its program ends.
     if let Some(runtime) = slot.0.as_mut() {
+        #[cfg(feature = "period-probe")]
+        runtime.domains.note_dispatch(waited);
         runtime.roll_cpu_period();
         runtime.tasks.settle_loan(cpu, again);
     }

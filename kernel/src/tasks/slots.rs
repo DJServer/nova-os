@@ -914,6 +914,23 @@ impl Tasks {
         self.place(slot, context, None);
     }
 
+    /// An AP may have published its return but still be waiting for the
+    /// runtime lock. At rollover make such entitled tasks available for
+    /// stealing without waiting for that AP's ticket. Never recall a
+    /// running loan or offer a replacement on another AP's behalf.
+    pub(super) fn settle_entitled_returns(&mut self) -> usize {
+        let mut collected = 0;
+        for cpu in 0..self.loans.len() {
+            if let Some(slot) = self.loans[cpu]
+                && self.task(usize::from(slot)).entitled()
+            {
+                self.settle_loan(cpu, false);
+                collected += usize::from(self.loans[cpu].is_none());
+            }
+        }
+        collected
+    }
+
     /// Move every queued task that is entitled again, at the start of a
     /// period, to the guaranteed band of the same CPU (ADR 0123).
     pub(super) fn promote_entitled(&mut self) {

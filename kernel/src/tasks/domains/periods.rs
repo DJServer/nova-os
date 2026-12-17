@@ -15,9 +15,27 @@ pub(super) struct Sample {
     last: u64,
     covered: u64,
     service: u64,
+    collected: usize,
+    pending_wait: u64,
+    peak_wait: u64,
+    weakest_wait: u64,
+    weakest_duration: u64,
 }
 
 impl State {
+    pub(in crate::tasks) fn note_collected(&mut self, count: usize) {
+        for sample in self.samples.iter_mut().flatten() {
+            sample.collected += count;
+        }
+    }
+
+    // Global AP dispatch delay for context, not a charge to either observer.
+    pub(in crate::tasks) fn note_dispatch(&mut self, cycles: u64) {
+        for sample in self.samples.iter_mut().flatten() {
+            sample.pending_wait = sample.pending_wait.max(cycles);
+        }
+    }
+
     pub(in crate::tasks) fn write_completed(&mut self, index: usize, bytes: u64) {
         for sample in self.samples.iter_mut().flatten() {
             if self.tree.id(index) == Some(sample.id) {
@@ -28,6 +46,7 @@ impl State {
 
     pub(in crate::tasks) fn sample_period(&mut self, from: u64, to: u64) {
         for sample in self.samples.iter_mut().flatten() {
+            let wait = core::mem::take(&mut sample.pending_wait);
             let bytes = core::mem::take(&mut sample.bytes);
             let index = sample.id.index();
             if from < sample.start || to > sample.end || self.tree.id(index) != Some(sample.id) {
@@ -39,6 +58,11 @@ impl State {
                 sample.first = from;
             } else {
                 assert_eq!(sample.last, from, "non-contiguous sample");
+            }
+            sample.peak_wait = sample.peak_wait.max(wait);
+            if cpu < sample.minimum[0] {
+                sample.weakest_wait = wait;
+                sample.weakest_duration = to - from;
             }
             sample.last = to;
             sample.covered += to - from;
@@ -83,6 +107,11 @@ pub(in crate::tasks) fn observe(index: usize, slot: u64, start: u64, end: u64) -
                 last: 0,
                 covered: 0,
                 service: 0,
+                collected: 0,
+                pending_wait: 0,
+                peak_wait: 0,
+                weakest_wait: 0,
+                weakest_duration: 0,
             });
             return Ok(0);
         }
@@ -110,6 +139,16 @@ pub(in crate::tasks) fn observe(index: usize, slot: u64, start: u64, end: u64) -
             sample.end - sample.last,
             sample.end - sample.start,
             sample.service
+        );
+        // SAFETY: The same privileged gate still owns the initialized console.
+        // Emit once after sampling to avoid serial I/O in the timed path.
+        let _ = writeln!(
+            unsafe { Serial::use_initialized() },
+            "Dispatch: peak wait {} us, first minimum CPU period {} us, wait {} us, collected {}",
+            crate::cputime::as_nanoseconds(sample.peak_wait) / 1000,
+            sample.weakest_duration / 1000,
+            crate::cputime::as_nanoseconds(sample.weakest_wait) / 1000,
+            sample.collected,
         );
         Ok(sample.count)
     })

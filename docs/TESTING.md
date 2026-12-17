@@ -347,3 +347,10 @@ Run `cargo xtask test-cpu-inventory` for additional x2APIC guests with
 the 64 CPU guest uses 256 MiB. This exercises the same boot and task
 checks as `test-cpu-scale`, including the [single AP case](adr/0175-ap-probe.md).
 Use `cargo xtask test-cpu-topologies` separately for sustained CPU demand.
+
+For M176 replay `cargo xtask test-cpu-topologies` and
+`cargo xtask test-cpu-demand`. A completed CPU scenario must exit 59
+even when a service check subsequently fails. The host verdict also
+requires every timing and service check. Inspect `Dispatch:` alongside
+`Periods:` in the serial log. [Wait attribution](adr/0176-returned-loans.md)
+is global. A zero count on one CPU is expected because there are no APs.

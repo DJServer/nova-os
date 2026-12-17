@@ -26,7 +26,12 @@ fn reports(trace: &str, guarantee: u64) -> Result<Vec<[u64; 6]>> {
             ]: [u64; 11] = values.try_into().map_err(|_| "malformed period report")?;
             let row = [count, longest, cpu, requests, sectors, bytes];
             if longest > 125_000 {
-                return Err(format!("longest period {longest} us exceeds 125000 us").into());
+                let detail = if cpu_window {
+                    format!(", CPU minimum {cpu} us against {guarantee} us")
+                } else {
+                    format!(", minimum {requests} requests, {sectors} sectors, {bytes} bytes")
+                };
+                return Err(format!("longest period {longest} us exceeds 125000 us{detail}").into());
             }
             // Reject missing time even if the nominal minimum looks healthy.
             if count < 5
@@ -253,4 +258,14 @@ fn sustained_average_cannot_hide_a_missed_period() {
         assert!(rows[0][0] >= 10);
         assert!(cpu(&trace, 140_000).is_err());
     }
+}
+
+#[test]
+fn late_period_does_not_hide_zero_service() {
+    let row = "Periods: 12 176187 0 0 0 0 3594635 1483472999 12932366 1500000000 1164241";
+    let error = cpu(&format!("{row}\n{row}"), 140_000)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("176187 us exceeds 125000 us"));
+    assert!(error.contains("CPU minimum 0 us against 140000 us"));
 }

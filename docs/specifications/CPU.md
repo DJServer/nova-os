@@ -99,3 +99,11 @@ outstanding across rollover until normal return, cancellation, recall,
 failed start or exit. A partial grant shortens the timer. Never renew
 a grant. Real consumption is charged independently of the grant size.
 See [ADR 0169](../adr/0169-ap-budgets.md) for concurrency and tolerance.
+
+## M176 rollover and returned tasks
+
+After regular promotion, check outstanding loans for renewed entitlement.
+Collect published returns through the same single-owner exchange and
+placement checks as ordinary settlement. Do not recall a running task
+or offer it replacement work during this scan. [ADR 0176](../adr/0176-returned-loans.md)
+describes the ownership and timing observations.

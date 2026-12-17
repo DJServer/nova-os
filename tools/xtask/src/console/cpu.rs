@@ -76,6 +76,10 @@ fn measure(disk: &Path, periods: bool, cpus: u64, case: &str, matched: bool) -> 
     guest.deadline = std::time::Instant::now() + Duration::from_secs(240);
     guest.prompt(1)?;
     let trace = guest.command(b"run cpu\r", 1)?;
+    // Capture the serial evidence and require a clean halt even when the
+    // completed measurement later fails a timing or service requirement.
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
     if matched {
         if cpus > 1 && crate::serial_value(&trace, "AP renewals: ")?.parse::<u64>()? == 0 {
             return Err("no AP renewed a guaranteed task".into());
@@ -118,8 +122,6 @@ fn measure(disk: &Path, periods: bool, cpus: u64, case: &str, matched: bool) -> 
             sets.own_runs,
         ),
     }
-    guest.send(b"halt\r")?;
-    guest.exit(59)?;
     Ok(())
 }
 

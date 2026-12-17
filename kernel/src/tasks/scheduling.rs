@@ -20,6 +20,9 @@ impl Runtime {
             self.domains.roll_io();
             self.tasks.unthrottle_all();
             self.tasks.promote_entitled();
+            let _collected = self.tasks.settle_entitled_returns();
+            #[cfg(feature = "period-probe")]
+            self.domains.note_collected(_collected);
         } else {
             #[cfg(feature = "serial-console")]
             self.tasks.retry_shared_writes(&self.domains);

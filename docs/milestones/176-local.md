@@ -40,3 +40,37 @@ capacity bounds and verify 64-tenant churn. Repeat driver containment,
 service restart and disk recovery with counters on the candidate.
 Independent isolation review, physical inventory and SMT/NUMA costs,
 matched Linux comparison and a 24-hour reference soak remain open.
+
+## Rollover follow-up on fc24df6 plus ADR 0176
+
+[Serial extracts and image hashes](../measurements/176-rollover.txt)
+on the same host. Compare the first observed minimum across complete
+periods in a single cold run per topology. Values in microseconds.
+The wait is the largest AP dispatch wait observed in that minimum
+period. [ADR 0176](../adr/0176-returned-loans.md) explains why it can
+exceed the period length and why this is not tenant wait time.
+
+| vCPUs | Original minimum / wait | Collection minimum / wait | Collected | Result with collection |
+| --- | --- | --- | --- | --- |
+| 8 | 184763 / 514 | 184195 / 782 | 22 | pass |
+| 12 | 181612 / 6006 | 177148 / 7299 | 8 | pass |
+| 24 | 0 / 280901 | 37872 / 128986 | 32 | failed, only nine periods and a 383 ms leading gap |
+| 32 | 0 / 347688 | 89955 / 544724 | 62 | failed, timeout during cancellation, partial evidence only |
+
+Both 32 CPU runs timed out. A successful halt on 24 CPUs returned 59
+even though the guest reported errors and the host rejected the samples.
+The two high-count runs exceed the 125 ms ceiling and miss 140 ms of
+combined service. These samples do not establish a speedup. Instrument
+time spent waiting for the next ticket holder separately from lock hold
+time before deciding whether a different admission policy is warranted.
+
+The separate three-round demand run passed all nine boots. Lowest
+reported service was 78872 us on one CPU, 161262 us on four and
+146004 us on sixteen. The full suite passed 420 host tests with one
+ignored and 118 guest exits including expected panic 35. The ordinary
+image retired four tasks, replies 42 and 118, CPL=0 HLT=1 IF=0.
+
+Delivery passed 14/15, including all six disk cases. The first CPU-16
+run recorded 148740 us against the 125000 us deadline even though its
+minimum service was 269621 us. This is the separate delivery workload.
+The earlier wall-disk failure did not recur here. Keep both gates open.
