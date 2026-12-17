@@ -281,7 +281,16 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         let attempts = check_profile(&trace, observed)?;
         let loans = super::verify_loans(&trace)?;
         let direct = crate::serial_value(&trace, "AP direct switches: ")?.parse::<u64>()?;
-        verify_direct(loans.slices, loans.yielded, direct)?;
+        let reused = crate::serial_value(&trace, "AP resident switches: ")?.parse::<u64>()?;
+        let timers = crate::serial_value(&trace, "AP timer switches: ")?.parse::<u64>()?;
+        verify_direct(
+            loans.slices,
+            loans.yielded,
+            loans.preempted,
+            direct,
+            reused,
+            timers,
+        )?;
         let transfers = crate::serial_value(&trace, "AP mailbox transfers without runtime: ")?
             .parse::<u64>()?;
         let local = crate::serial_value(&trace, "AP yields within slice: ")?.parse::<u64>()?;
@@ -317,21 +326,39 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
     Ok(())
 }
 
-// Each direct switch follows a distinct primary yield
-// and starts a separate slice. Require actual coverage in every profile.
-fn verify_direct(slices: u64, yielded: u64, direct: u64) -> Result<()> {
-    if direct == 0 || direct > slices / 2 || direct > yielded {
+// Every first pass has one primary and at most seven fresh successors.
+// Reclaimed resident turns can exceed the number of fresh offers.
+fn verify_direct(
+    slices: u64,
+    yielded: u64,
+    preempted: u64,
+    direct: u64,
+    reused: u64,
+    timers: u64,
+) -> Result<()> {
+    if reused == 0
+        || direct == 0
+        || direct >= slices
+        || timers > direct
+        || timers > preempted
+        || direct - timers > yielded
+        || reused > direct
+        || direct - reused > (slices - direct).saturating_mul(7)
+    {
         return Err(format!("invalid direct switch count {direct} for {slices} slices").into());
     }
     Ok(())
 }
 
 #[test]
-fn direct_switches_require_distinct_primary_and_successor_slices() {
-    assert!(verify_direct(20, 10, 10).is_ok());
-    assert!(verify_direct(20, 10, 0).is_err());
-    assert!(verify_direct(19, 10, 10).is_err());
-    assert!(verify_direct(20, 9, 10).is_err());
+fn direct_switches_require_a_primary_and_a_valid_stop() {
+    assert!(verify_direct(10, 8, 1, 9, 2, 1).is_ok());
+    assert!(verify_direct(10, 8, 1, 7, 0, 1).is_err());
+    assert!(verify_direct(10, 8, 1, 9, 1, 1).is_err());
+    assert!(verify_direct(10, 8, 1, 9, 2, 2).is_err());
+    assert!(verify_direct(10, 7, 1, 9, 2, 1).is_err());
+    assert!(verify_direct(10, 8, 1, 9, 10, 1).is_err());
+    assert!(verify_direct(10, 8, 1, 0, 0, 0).is_err());
 }
 
 // A worker retries occupied mailboxes by yielding. That workload must
@@ -389,7 +416,7 @@ fn check_profile(trace: &str, observed: bool) -> Result<u64> {
         return Err("mixed observer modes".into());
     }
     let mut attempts = 0;
-    for name in ["wait", "hold", "ap_wait"] {
+    for name in ["wait", "hold", "select", "ap_wait"] {
         let prefix = format!("METRIC {name} ");
         let mut rows = trace.lines().filter_map(|l| l.strip_prefix(&prefix));
         let row = rows.next().ok_or_else(|| format!("missing {name}"))?;
@@ -414,7 +441,7 @@ fn check_profile(trace: &str, observed: bool) -> Result<u64> {
 
 #[test]
 fn profile_requires_complete_distributions_and_separate_modes() {
-    let rows = "METRIC wait 10 2 4 6 8\nMETRIC hold 8 1 3 3 5\nMETRIC ap_wait 1 3 3 3 3\n";
+    let rows = "METRIC wait 10 2 4 6 8\nMETRIC hold 8 1 3 3 5\nMETRIC select 6 1 2 3 4\nMETRIC ap_wait 1 3 3 3 3\n";
     let off = format!("Unobserved tickets: 4 waits in 9.\n{rows}");
     assert!(check_profile(&off, false).is_ok());
     assert!(check_profile(&off, true).is_err());
@@ -423,6 +450,7 @@ fn profile_requires_complete_distributions_and_separate_modes() {
     assert!(check_profile(&off.replace("hold 8", "hold 0"), false).is_err());
     assert!(check_profile(&off.replace("1 3 3 5", "1 4 3 5"), false).is_err());
     assert!(check_profile(&off.replace("ap_wait", "hold"), false).is_err());
+    assert!(check_profile(&off.replace("select", "hold"), false).is_err());
     assert!(
         check_profile(
             &format!("{off}Runtime lock: AP 1 observes the program."),

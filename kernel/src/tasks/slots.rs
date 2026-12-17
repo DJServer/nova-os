@@ -1179,22 +1179,20 @@ impl Tasks {
     /// it need not wait for the BSP's next tick or yield (ADR 0113): its own
     /// queue's head first (ADR 0118).
     pub(super) fn settle_loan(&mut self, cpu: usize, again: bool) {
-        let primary = self.collect_return(cpu);
-        let next = cpu + MAX_CPUS;
-        let yielded = self.collect_return(next).or(primary).unwrap_or(false);
-        // Only the dispatching AP stages a successor. If the primary
-        // stopped early, return the unused offer to ordinary placement.
-        if self.loans[next].is_some() {
-            let (slot, context) = self.recall_from(next);
-            self.place(slot, context.expect("unused offer cannot park"), Some(cpu));
+        // The lock profile uses SELECT for AP collection and refill only.
+        #[cfg(feature = "lock-profile")]
+        let _dispatch = super::metrics::Timer::new(super::metrics::SELECT);
+        let mut yielded = self.collect_return(cpu).unwrap_or(false);
+        for id in loans::records(cpu).skip(1) {
+            if let Some(done) = self.collect_return(id) {
+                yielded = done;
+            } else if self.loans[id].is_some() {
+                let (slot, context) = self.recall_from(id);
+                self.place(slot, context.expect("unused offer cannot park"), Some(cpu));
+            }
         }
-        if again && self.loans[cpu].is_none() && self.lendable() && self.lend_to(cpu) && yielded {
-            self.stage_next(cpu);
-        }
-    }
-
-    fn stage_next(&mut self, cpu: usize) {
-        if READY.len(cpu) < 2 || Self::guaranteed_work() {
+        if !again || self.loans[cpu].is_some() || !self.lendable() || !self.lend_to(cpu) || !yielded
+        {
             return;
         }
         let current = usize::from(self.loans[cpu].expect("missing primary"));
@@ -1202,11 +1200,23 @@ impl Tasks {
         if self.task(current).entitled() || !crate::cputime::can_renew(domain, true) {
             return;
         }
+        for id in loans::records(cpu).skip(1) {
+            if !self.stage_next(cpu, id) {
+                break;
+            }
+        }
+    }
+
+    fn stage_next(&mut self, cpu: usize, id: usize) -> bool {
+        let len = READY.len(cpu);
+        if len == 0 || (len == 1 && !loans::idle_cpus().is_empty()) || Self::guaranteed_work() {
+            return false;
+        }
         // Preserve local weight order and leave work visible to thieves.
         #[cfg(feature = "benchmark")]
         let selecting = super::domain_metrics::stamp();
         let Some((slot, stolen)) = self.select_ordinary(cpu, true) else {
-            return;
+            return false;
         };
         let domain = self.cpu_domain(slot);
         #[cfg(feature = "benchmark")]
@@ -1219,7 +1229,8 @@ impl Tasks {
         let context = self.task_mut(slot).saved.take().expect("queued task");
         // The runtime owner excludes changes to all ancestor limits.
         assert_eq!(crate::cputime::reserve_slice(domain), Some(0));
-        self.publish(cpu + MAX_CPUS, slot, context, 0);
+        self.publish(id, slot, context, 0);
+        true
     }
 
     fn collect_return(&mut self, cpu: usize) -> Option<bool> {

@@ -133,3 +133,9 @@ switch to one separately owned, uncapped ordinary successor following
 a primary yield. The two loan records share a physical CPU but never
 an execution claim. Timer preemption, parking, recall and replenishing
 the pair retain the shared scheduling transaction.
+
+[Resident AP queues](../adr/0176-resident-queues.md) replace the
+one-successor rule. An AP can keep eight independently revocable
+contexts, redispatch stopped contexts of the same payer and rotate
+on a timer when no other AP-ready work is visible and the BSP is
+active. Initial admission and refilling still require RUNTIME.

@@ -48,7 +48,11 @@ const PAGE_FAULT: u64 = 14;
 // stack, a guard page and the emergency stack used by IST entries.
 const STACK_OFFSET: usize = PAGE;
 const EMERGENCY_OFFSET: usize = STACK_OFFSET + STACK_BYTES + PAGE;
-const STACK_SLOT_BYTES: usize = EMERGENCY_OFFSET + EMERGENCY_BYTES;
+// Place permanent dispatch storage above the emergency stack. Neither
+// stack guard nor the range checks in slot_for_stack include this bank.
+const BANK_OFFSET: usize = EMERGENCY_OFFSET + EMERGENCY_BYTES;
+const BANK_BYTES: usize = loans::BANK_BYTES.next_multiple_of(PAGE);
+const STACK_SLOT_BYTES: usize = BANK_OFFSET + BANK_BYTES;
 const _: () = assert!(
     MAX_SECONDARIES * STACK_SLOT_BYTES <= 1 << 39
         && STACK_BYTES.is_multiple_of(PAGE)
@@ -67,6 +71,7 @@ pub fn stack_pages(index: usize) -> impl Iterator<Item = u64> {
     [
         (STACK_OFFSET, STACK_BYTES),
         (EMERGENCY_OFFSET, EMERGENCY_BYTES),
+        (BANK_OFFSET, BANK_BYTES),
     ]
     .into_iter()
     .flat_map(move |(offset, bytes)| {
@@ -240,6 +245,9 @@ pub unsafe fn launch(
         let slot = unsafe { slots.add(index) };
         // The private root maps this slot's stacks for every reported AP.
         let base = stack_slot(index);
+        // SAFETY: The active private root mapped a distinct, page-aligned
+        // bank for this AP. The BSP owns it until this one-time release.
+        unsafe { loans::initialize(index + 1, base + BANK_OFFSET as u64) };
         crate::cpusets::record_cpu(index + 1, cpu.processor.apic_id);
         let launch = Launch {
             root,

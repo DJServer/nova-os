@@ -240,12 +240,24 @@ pub fn runs_before(a: u16, b: u16) -> bool {
     if a == b {
         return false;
     }
+    // Siblings diverge at the leaves. Avoid building both full paths
+    // for every peer comparison during a local queue refill.
+    if a == NO_DOMAIN || b == NO_DOMAIN {
+        return false;
+    }
+    let parent = accounts()[usize::from(a)].parent.load(Ordering::Relaxed);
+    if parent != NO_DOMAIN && parent == accounts()[usize::from(b)].parent.load(Ordering::Relaxed) {
+        return lighter(usize::from(a), usize::from(b));
+    }
     let ((left, left_length), (right, right_length)) = (path(a), path(b));
     let Some(level) = (0..left_length.min(right_length)).find(|&level| left[level] != right[level])
     else {
         return false;
     };
-    let (a, b) = (usize::from(left[level]), usize::from(right[level]));
+    lighter(usize::from(left[level]), usize::from(right[level]))
+}
+
+fn lighter(a: usize, b: usize) -> bool {
     // a's spare per weight below b's: spare(a) * weight(b) < spare(b) * weight(a).
     u128::from(spare(a)) * u128::from(accounts()[b].weight.load(Ordering::Relaxed))
         < u128::from(spare(b)) * u128::from(accounts()[a].weight.load(Ordering::Relaxed))

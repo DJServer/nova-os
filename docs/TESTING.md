@@ -381,7 +381,14 @@ topologies. Compare [call counts](adr/0176-local-yield.md) separately
 from latency distributions and observer effects.
 
 With `NOVA_LOCAL_SMP=1 cargo xtask profile-lock`, every 1280-worker
-profile must report direct AP switches. Their count cannot exceed
-either completed slice-ending yields or half of all started slices.
+profile must report direct AP switches and nonzero resident reuses.
+Each primary permits up to seven fresh successors. Timer switches
+cannot exceed preemptions and other switches require served yields.
 Also run `NOVA_LOCAL_SMP=1 cargo xtask test-cpu-demand` to check
 weighted and guaranteed service under sustained compute load.
+
+The lock profile also requires a nonempty SELECT histogram for
+collection and refill after period processing. Compare it separately
+from the overall HOLD distribution. Check `BSP unconfirmed halts`
+even on a passing run. The wake ratio and aggregate halt coverage
+gates remain unchanged.

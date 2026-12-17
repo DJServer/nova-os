@@ -213,3 +213,38 @@ scenario failed releasing the ready marker. A reader can hold that
 marker across a tick. Retry only Busy on the marker up to eight times,
 preserving the separate open-file protection assertion. The original
 failure did not include the precise VFS error.
+
+## Resident queues
+
+[Decision](../adr/0176-resident-queues.md) and [serial samples](../measurements/176-resident.txt).
+Apple M3 Pro, macOS arm64, x86_64 QEMU 11.1.4 TCG, 256 MiB, 1280
+workers. Both static storage experiments stalled before kernel serial
+output on a 128 MiB guest and were stopped (143). Provisioning queue
+pages per reported AP restored boot. The first ring experiment
+registered 142 HLT returns against 141 interrupts in domains-smp.
+The diagnostic revision adds per-wait observation, a sibling weight
+comparison and separate AP collection timing. All four final lock
+profiles exited 59.
+
+|vCPU|observer|slices|direct|reused|timer switches|non-observer tickets|collection p99 ms|AP wait p99 ms|
+|---:|:---|---:|---:|---:|---:|---:|---:|---:|
+|4|off|742078|643538|1640|1|253758|0.458|2.879|
+|4|on|704357|612796|2194|1|212805|0.459|2.358|
+|8|off|3540495|3084873|2241|0|577352|0.983|6.814|
+|8|on|3264791|2844603|2687|0|544795|0.983|6.814|
+
+At eight CPUs without observation, 87.1% of AP slices started directly.
+Only 2241 switches reused a resident context. Most switches still use
+freshly prepared offers. AP call wait p99 rose from 4.190 ms on b5e0f03.
+The time for 64 peak replies was 539 ms without observation and 2150 ms
+with observation, previously 836 ms and 952 ms respectively. One sample
+per mode cannot establish an overall speedup. In particular, refill
+under RUNTIME remains a high-volume bottleneck. Timer rotation was
+observed only at four CPUs. The nine demand guests passed with an
+8 CPU minimum of 190956 us and longest period across guests of
+111250 us. Five wake and two storage progress guests passed. One
+storage guest reported one unconfirmed HLT despite aggregate coverage.
+
+The final local check and test passed with 424 host passes, one ignored
+and 120 guest exits. Final acceptance reported four retired tasks,
+replies 42 and 118, CPL=0 HLT=1 IF=0.

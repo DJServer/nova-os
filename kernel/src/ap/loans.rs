@@ -16,16 +16,16 @@
 //! queues behind a recalling holder it defers the same ticket until
 //! settlement, after publishing the unserved call to the BSP.
 //!
-//! Each AP has a primary record and one independently revocable successor.
-//! Only the AP stages the latter under the runtime lock. A completed
-//! yield can transfer execution directly after releasing the
-//! outgoing root. Each record has its own ownership state:
+//! Each AP has a fixed ring of independently revocable records.
+//! Only its owner can start a slice. The runtime may reclaim a stopped
+//! record without waiting for the rest of the ring.
 //!
 //! - `FREE`: the holder of the kernel lock.
 //! - `OFFERED`: published to the AP, which claims it by moving it to
 //!   `RUNNING`. The lock holder may cancel an offer by moving it back to
 //!   `FREE`.
 //! - `RUNNING`: the AP.
+//! - `RESIDENT`: the AP may claim it again, or the runtime may reclaim it.
 //! - `RETURNED`: published back. The lock holder takes it by moving it to
 //!   `FREE`.
 //!
@@ -35,7 +35,9 @@
 use core::{
     cell::UnsafeCell,
     mem::MaybeUninit,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence},
+    sync::atomic::{
+        AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence,
+    },
 };
 
 use nova_abi::smp::{AtomicCpuMask, CpuMask, MAX_CPUS};
@@ -47,6 +49,9 @@ const FREE: u8 = 0;
 const OFFERED: u8 = 1;
 const RUNNING: u8 = 2;
 const RETURNED: u8 = 3;
+// Released context in this AP's rotation. Reclaim and redispatch
+// compete through the same atomic ownership transition.
+const RESIDENT: u8 = 4;
 
 /// LAPIC timer ticks of one lent slice: 4 ms at QEMU's 1 GHz APIC clock
 /// divided by 16, less than the BSP's 10 ms PIT period.
@@ -109,22 +114,59 @@ impl Loan {
             yielded: AtomicBool::new(false),
             renewals: AtomicU8::new(0),
             grant: AtomicU64::new(0),
-            payer: AtomicU16::new(crate::cputime::NO_DOMAIN),
+            // FREE has no payer. offer writes the domain before publication.
+            payer: AtomicU16::new(0),
         }
     }
 }
 
-pub(crate) const RECORDS: usize = 2 * MAX_CPUS;
-static LOANS: [Loan; RECORDS] = [const { Loan::new() }; RECORDS];
-static DIRECT: AtomicU64 = AtomicU64::new(0);
+pub(crate) const LANES: usize = 8;
+pub(crate) const RECORDS: usize = LANES * MAX_CPUS;
+const _: () = assert!(RECORDS <= u16::MAX as usize);
+pub(super) const BANK_BYTES: usize = size_of::<[Loan; LANES]>();
+const _: () = assert!(super::PAGE.is_multiple_of(align_of::<Loan>()));
+static BANKS: [AtomicPtr<Loan>; MAX_CPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
 
-// Only this AP claims RUNNING. Recall cannot change that state.
-fn active(cpu: usize) -> &'static Loan {
-    if LOANS[cpu].state.load(Ordering::Relaxed) == RUNNING {
-        &LOANS[cpu]
-    } else {
-        &LOANS[cpu + MAX_CPUS]
+/// # Safety
+/// The BSP exclusively owns BANK_BYTES at this page-aligned address.
+/// Every task root shares these writable supervisor pages for the boot.
+pub(super) unsafe fn initialize(cpu: usize, base: u64) {
+    assert!(BANKS[cpu].load(Ordering::Relaxed).is_null());
+    let ptr = base as *mut Loan;
+    for lane in 0..LANES {
+        // SAFETY: Each distinct element fits inside the unpublished bank.
+        unsafe { ptr.add(lane).write(Loan::new()) };
     }
+    BANKS[cpu].store(ptr, Ordering::Release);
+}
+
+fn record(id: usize) -> &'static Loan {
+    assert!(id < RECORDS);
+    let ptr = BANKS[id % MAX_CPUS].load(Ordering::Acquire);
+    assert!(!ptr.is_null(), "uninitialized dispatch queue");
+    // SAFETY: initialize publishes all lanes together. Banks never move
+    // or retire. Loan's ownership protocol protects interior mutation.
+    unsafe { &*ptr.add(id / MAX_CPUS) }
+}
+static DIRECT: AtomicU64 = AtomicU64::new(0);
+static REUSED: AtomicU64 = AtomicU64::new(0);
+static TIMER_SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+// Written and read only by this AP with interrupts masked. The index
+// is valid from successful claim through departure or in-place exit.
+static CURRENT: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(0) }; MAX_CPUS];
+
+fn active(cpu: usize) -> &'static Loan {
+    record(usize::from(CURRENT[cpu].load(Ordering::Relaxed)))
+}
+
+pub(crate) fn records(cpu: usize) -> impl Iterator<Item = usize> {
+    (0..LANES).map(move |lane| cpu + lane * MAX_CPUS)
+}
+
+fn pending(cpu: usize) -> bool {
+    records(cpu).any(|id| matches!(record(id).state.load(Ordering::Acquire), OFFERED | RESIDENT))
 }
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -146,6 +188,7 @@ static TRANSFERS: AtomicU64 = AtomicU64::new(0);
 static YIELDED: AtomicU64 = AtomicU64::new(0);
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static EXITED: AtomicU64 = AtomicU64::new(0);
+static UNCONFIRMED: AtomicU64 = AtomicU64::new(0);
 static IDLED: AtomicU64 = AtomicU64::new(0);
 static HEAPS: AtomicU64 = AtomicU64::new(0);
 /// Placement counts (ADR 0118).
@@ -188,11 +231,14 @@ pub(crate) fn reset() {
         &DEFERRED,
         &TRANSFERS,
         &DIRECT,
+        &REUSED,
+        &TIMER_SWITCHES,
         &LOCAL_YIELDS,
         &YIELDED,
         &WAITED,
         &EXITED,
         &IDLED,
+        &UNCONFIRMED,
         &PIC_SPURIOUS,
         &APIC_SPURIOUS,
         &QUOTA_TICKS,
@@ -215,9 +261,10 @@ pub(crate) fn reset() {
         CPUS.remove(cpu, Ordering::Relaxed);
     }
     assert!(
-        LOANS
-            .iter()
-            .all(|loan| loan.state.load(Ordering::Acquire) == FREE),
+        BANKS.iter().enumerate().all(|(cpu, bank)| {
+            bank.load(Ordering::Acquire).is_null()
+                || records(cpu).all(|id| record(id).state.load(Ordering::Acquire) == FREE)
+        }),
         "a loan outlived its program"
     );
 }
@@ -231,8 +278,7 @@ pub(crate) fn take_idle() -> Option<usize> {
     // An AP can announce between checking for an offer and checking
     // again before sleep. Only the kernel lock holder can leave FREE.
     super::queue_probe::IDLE.take_eligible(|&cpu| {
-        LOANS[cpu].state.load(Ordering::Acquire) == FREE
-            && LOANS[cpu + MAX_CPUS].state.load(Ordering::Acquire) == FREE
+        records(cpu).all(|id| record(id).state.load(Ordering::Acquire) == FREE)
     })
 }
 
@@ -301,7 +347,7 @@ pub(crate) unsafe fn offer(
     allows_yield: bool,
     domains: bool,
 ) {
-    let loan = &LOANS[cpu];
+    let loan = record(cpu);
     assert_eq!(loan.state.load(Ordering::Acquire), FREE);
     assert_eq!(loan.grant.load(Ordering::Relaxed), 0);
     loan.yielded.store(false, Ordering::Relaxed);
@@ -322,8 +368,23 @@ pub(crate) unsafe fn offer(
 }
 
 /// Count one completed scheduler halt beside lent tasks (ADR 0156).
-pub(crate) fn note_idle() {
+pub(crate) fn note_idle(before: u64) -> bool {
+    // Preserve the raw HLT count for the existing aggregate host gate.
     IDLED.fetch_add(1, Ordering::Relaxed);
+    if idle_interrupts() == before {
+        UNCONFIRMED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+// Only BSP gates increment these counters. The BSP samples with IF clear.
+pub(crate) fn idle_interrupts() -> u64 {
+    BSP_WAKES
+        .load(Ordering::Relaxed)
+        .wrapping_add(IDLE_TICKS.load(Ordering::Relaxed))
+        .wrapping_add(PIC_SPURIOUS.load(Ordering::Relaxed))
+        .wrapping_add(APIC_SPURIOUS.load(Ordering::Relaxed))
 }
 
 /// Whether the BSP halts in its idle loop and wants a wake from the AP
@@ -462,7 +523,7 @@ unsafe fn returned(loan: &Loan) -> Returned {
 /// # Safety
 /// The caller holds the kernel lock and lent a task to `cpu`.
 pub(crate) unsafe fn recall(cpu: usize) -> Returned {
-    let loan = &LOANS[cpu];
+    let loan = record(cpu);
     // A queued AP can publish the unserved call before taking its ticket.
     loan.wanted.store(true, Ordering::Release);
     loop {
@@ -474,11 +535,7 @@ pub(crate) unsafe fn recall(cpu: usize) -> Returned {
             CANCELLED.fetch_add(1, Ordering::Relaxed);
             break;
         }
-        if loan
-            .state
-            .compare_exchange(RETURNED, FREE, Ordering::Acquire, Ordering::Acquire)
-            .is_ok()
-        {
+        if reclaim_return(loan) {
             RECALLED.fetch_add(1, Ordering::Relaxed);
             break;
         }
@@ -496,18 +553,26 @@ pub(crate) unsafe fn recall(cpu: usize) -> Returned {
 /// # Safety
 /// The caller holds the kernel lock.
 pub(crate) unsafe fn take_returned(cpu: usize) -> Option<Returned> {
-    let loan = &LOANS[cpu];
-    loan.state
-        .compare_exchange(RETURNED, FREE, Ordering::Acquire, Ordering::Relaxed)
-        .ok()?;
+    let loan = record(cpu);
+    if !reclaim_return(loan) {
+        return None;
+    }
     // SAFETY: The exchange to FREE made the lock holder the owner.
     Some(unsafe { returned(loan) })
 }
 
-/// Whether a task is offered to AP `cpu`. The AP checks this after
-/// announcing idleness and before halting.
+fn reclaim_return(loan: &Loan) -> bool {
+    let state = loan.state.load(Ordering::Acquire);
+    matches!(state, RETURNED | RESIDENT)
+        && loan
+            .state
+            .compare_exchange(state, FREE, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Include orphaned offers when a recall took the primary before start.
 pub(super) fn offered(cpu: usize) -> bool {
-    LOANS[cpu].state.load(Ordering::SeqCst) == OFFERED
+    records(cpu).any(|id| record(id).state.load(Ordering::SeqCst) == OFFERED)
 }
 
 /// Start the task offered to this AP, or return false if none is. Returns
@@ -517,21 +582,27 @@ pub(super) fn offered(cpu: usize) -> bool {
 /// Call on AP `cpu` in ring zero on the bootstrap root `kernel_root` with
 /// interrupts masked, after recording `running` for the ring-three entry.
 pub(super) unsafe fn start(cpu: usize, kernel_root: u64, lapic: &lapic::LocalApic) -> bool {
-    // SAFETY: The caller is on this AP's bootstrap stack.
-    unsafe { start_record(cpu, cpu, kernel_root, lapic) }
-}
-
-// SAFETY: Same entry conditions as start, for either record of this AP.
-unsafe fn start_record(cpu: usize, id: usize, kernel_root: u64, lapic: &lapic::LocalApic) -> bool {
-    let loan = &LOANS[id];
-    if loan
+    if record(cpu)
         .state
         .compare_exchange(OFFERED, RUNNING, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        // A recalled primary can leave a staged offer to settle.
-        return id == cpu && LOANS[cpu + MAX_CPUS].state.load(Ordering::Acquire) == OFFERED;
+        return pending(cpu);
     }
+    CURRENT[cpu].store(cpu as u16, Ordering::Relaxed);
+    // SAFETY: This AP acquired the primary on its bootstrap stack.
+    unsafe { run_claimed(cpu, kernel_root, lapic, record(cpu), None) }
+}
+
+// Only the serving AP can claim RUNNING. A direct handoff records
+// whether the next context was resident and whether a tick ended the last slice.
+unsafe fn run_claimed(
+    cpu: usize,
+    kernel_root: u64,
+    lapic: &lapic::LocalApic,
+    loan: &Loan,
+    handoff: Option<(bool, bool)>,
+) -> bool {
     // SAFETY: The AP stays on the bootstrap root. Reloading it drops stale
     // translations of the object page that holds the task's record.
     unsafe { x86::switch_root(kernel_root) };
@@ -544,7 +615,7 @@ unsafe fn start_record(cpu: usize, id: usize, kernel_root: u64, lapic: &lapic::L
             loan.context.get().read().assume_init(),
         )
     };
-    if id != cpu
+    if handoff.is_some()
         && (loan.wanted.load(Ordering::Acquire)
             || crate::tasks::guaranteed_work()
             || !crate::cpusets::allows(cpu, space.cpu_domain())
@@ -565,8 +636,14 @@ unsafe fn start_record(cpu: usize, id: usize, kernel_root: u64, lapic: &lapic::L
         give_up(loan);
         return true;
     }
-    if id != cpu {
+    if let Some((reused, timer)) = handoff {
         DIRECT.fetch_add(1, Ordering::Relaxed);
+        if reused {
+            REUSED.fetch_add(1, Ordering::Relaxed);
+        }
+        if timer {
+            TIMER_SWITCHES.fetch_add(1, Ordering::Relaxed);
+        }
     }
     SLICES.fetch_add(1, Ordering::Relaxed);
     CPUS.insert(cpu, Ordering::Relaxed);
@@ -690,7 +767,7 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
         return Call::Restart;
     }
     if vector == u64::from(lapic::TIMER_VECTOR)
-        && LOANS[cpu + MAX_CPUS].state.load(Ordering::Acquire) != OFFERED
+        && !pending(cpu)
         && !loan.wanted.load(Ordering::Acquire)
         && loan.grant.load(Ordering::Relaxed) == 0
         && loan.renewals.load(Ordering::Relaxed) < nova_abi::time::MAX_RENEWALS
@@ -743,7 +820,7 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
         // With no replacement, retain the original one-shot deadline.
         // A concurrent arrival can therefore wait only the rest of the
         // slice. No grant, idle supervisor or recall may be bypassed.
-        if LOANS[cpu + MAX_CPUS].state.load(Ordering::Acquire) != OFFERED
+        if !pending(cpu)
             && loan.grant.load(Ordering::Relaxed) == 0
             && !loan.wanted.load(Ordering::Acquire)
             && !BSP_IDLE.load(Ordering::SeqCst)
@@ -867,7 +944,7 @@ unsafe fn serve_exit(cpu: usize, context: &UserContext) -> Call {
 /// record, and the AP left the task's root and released its execution.
 #[cfg(feature = "serial-console")]
 pub(crate) unsafe fn consume(cpu: usize) {
-    let loan = &LOANS[cpu];
+    let loan = record(cpu);
     assert_eq!(loan.state.load(Ordering::Relaxed), RUNNING);
     loan.wanted.store(false, Ordering::Relaxed);
     loan.refund();
@@ -904,16 +981,61 @@ pub(super) unsafe fn depart(cpu: usize, kernel_root: u64) -> bool {
     if !unsafe { space.unpin_after_switch(cpu) } || !space.release_execution(cpu) {
         return false;
     }
-    let direct = core::ptr::eq(loan, &LOANS[cpu])
-        && loan.yielded.load(Ordering::Relaxed)
+    // SAFETY: suspend wrote the vector before switching roots. The AP
+    // still exclusively owns this record until publication below.
+    let timer = unsafe { loan.stop.get().read() } == u64::from(lapic::TIMER_VECTOR);
+    let payer = space.cpu_domain();
+    let rotate = !crate::tasks::placed_work() && !BSP_IDLE.load(Ordering::SeqCst);
+    let direct = (loan.yielded.load(Ordering::Relaxed) || (timer && rotate))
         && !loan.wanted.load(Ordering::Acquire)
-        && LOANS[cpu + MAX_CPUS].state.load(Ordering::Acquire) == OFFERED;
-    loan.state.store(RETURNED, Ordering::Release);
+        && loan.grant.load(Ordering::Relaxed) == 0
+        && pending(cpu)
+        && !crate::tasks::guaranteed_work()
+        && !space.cpu_entitled()
+        && crate::cputime::can_renew(payer, true);
+    let current = usize::from(CURRENT[cpu].load(Ordering::Relaxed));
+    loan.state.store(
+        if direct && rotate { RESIDENT } else { RETURNED },
+        Ordering::Release,
+    );
     if direct {
-        // SAFETY: The previous pin and execution claim are gone. We are
-        // on the bootstrap stack with IRQs masked and LOAN_GENERATION
-        // still installed. A successful switch never returns here.
-        unsafe { start_record(cpu, cpu + MAX_CPUS, kernel_root, &super::this_apic()) };
+        for distance in 1..LANES {
+            let id = (current + distance * MAX_CPUS) % RECORDS;
+            let next = record(id);
+            let state = next.state.load(Ordering::Acquire);
+            // Pre-ranked offers may cross domains once. A repeated turn
+            // must compete again if the payer changes or other work arrives.
+            let reuse = state == RESIDENT;
+            if reuse
+                && (!rotate
+                    || next.payer.load(Ordering::Relaxed) != payer
+                    || crate::tasks::placed_work()
+                    || BSP_IDLE.load(Ordering::SeqCst))
+            {
+                break;
+            }
+            if (state == OFFERED || reuse)
+                && next
+                    .state
+                    .compare_exchange(state, RUNNING, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                CURRENT[cpu].store(id as u16, Ordering::Relaxed);
+                // SAFETY: The previous claim and pin are gone. This AP
+                // acquired the next record on its bootstrap stack with
+                // masked IRQs. No prior context is touched again.
+                unsafe {
+                    run_claimed(
+                        cpu,
+                        kernel_root,
+                        &super::this_apic(),
+                        next,
+                        Some((reuse, timer)),
+                    )
+                };
+                break;
+            }
+        }
     }
     true
 }
@@ -934,11 +1056,14 @@ pub(crate) struct Counts {
     pub deferred: u64,
     pub transfers: u64,
     pub direct: u64,
+    pub reused: u64,
+    pub timer_switches: u64,
     pub local_yields: u64,
     pub yielded: u64,
     pub waited: u64,
     pub exited: u64,
     pub idled: u64,
+    pub unconfirmed: u64,
     pub quota_ticks: u64,
     pub quota_wakes: u64,
     pub idle_ticks: u64,
@@ -970,11 +1095,14 @@ pub(crate) fn counts() -> Option<Counts> {
         served: SERVED.load(Ordering::Relaxed),
         deferred: DEFERRED.load(Ordering::Relaxed),
         direct: DIRECT.load(Ordering::Relaxed),
+        reused: REUSED.load(Ordering::Relaxed),
+        timer_switches: TIMER_SWITCHES.load(Ordering::Relaxed),
         local_yields: LOCAL_YIELDS.load(Ordering::Relaxed),
         transfers: TRANSFERS.load(Ordering::Relaxed),
         yielded: YIELDED.load(Ordering::Relaxed),
         waited: WAITED.load(Ordering::Relaxed),
         exited: EXITED.load(Ordering::Relaxed),
+        unconfirmed: UNCONFIRMED.load(Ordering::Relaxed),
         idled: IDLED.load(Ordering::Relaxed),
         quota_ticks: QUOTA_TICKS.load(Ordering::Relaxed),
         quota_wakes: QUOTA_WAKES.load(Ordering::Relaxed),
