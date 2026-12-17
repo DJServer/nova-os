@@ -92,7 +92,7 @@ pub fn test_cpu_topology(disk: &Path, no_rsdp: &Path, tlb_timeout: &Path) -> Res
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
             verify_task_residency(&boot)
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
-            verify_user_dispatch(&boot)
+            verify_user_dispatch(&boot, count)
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
             verify_run_queue(&boot, count)
                 .map_err(|error| format!("{error}. See {}", guest.log.display()))?;
@@ -211,9 +211,14 @@ fn verify_run_queue(boot: &str, cpus: u32) -> Result<()> {
         .split_once(" migrations; ")
         .ok_or("missing the queued task migrations")?;
     let (used, steals) = (used.parse::<u32>()?, steals.parse::<u32>()?);
-    migrations.parse::<u32>()?;
+    let migrations = migrations.parse::<u32>()?;
     // The batch starts on the first AP's queue, so other APs must steal.
-    if !(2..cpus).contains(&used) || steals == 0 {
+    let valid = if cpus == 2 {
+        used == 1 && steals == 0 && migrations == 0
+    } else {
+        (2..cpus).contains(&used) && steals > 0
+    };
+    if !valid {
         return Err(
             format!("queued tasks did not spread over APs: {used} APs, {steals} steals").into(),
         );
@@ -311,12 +316,13 @@ fn verify_ipc(boot: &str, cpus: u32) -> Result<()> {
     Ok(())
 }
 
-fn verify_user_dispatch(boot: &str) -> Result<()> {
+fn verify_user_dispatch(boot: &str, cpus: u32) -> Result<()> {
+    let peer = if cpus == 2 { 1 } else { 2 };
     expect_ordered_lines(
         boot,
-        &[
-            "AP user dispatch: AP 1 returned a system call, AP 2 preempted the task by timer, AP 1 resumed it to exit.",
-        ],
+        &[&format!(
+            "AP user dispatch: AP 1 returned a system call, AP {peer} preempted the task by timer, AP 1 resumed it to exit."
+        )],
     )?;
     let frames = serial_value(
         boot,
@@ -375,11 +381,20 @@ fn verify_ap_interrupts(boot: &str, ap_count: u32) -> Result<()> {
 /// IDs reach 255 and need x2APIC, in two NUMA nodes with SLIT distances.
 /// A second boot runs 16 x2APIC CPUs without an SRAT.
 pub fn test_cpu_scale(disk: &Path) -> Result<()> {
+    cpu_inventory(disk, &[256, 16])
+}
+
+pub fn test_cpu_inventory(disk: &Path) -> Result<()> {
+    cpu_inventory(disk, &[2, 3, 6, 8, 12, 24, 32, 64])
+}
+
+fn cpu_inventory(disk: &Path, counts: &[u32]) -> Result<()> {
     const NODE_BYTES: u64 = 128 << 20;
     // QEMU leaves the legacy hole from 640 KiB to 1 MiB out of node 0.
     const LEGACY_HOLE: u64 = 384 << 10;
-    for (count, numa) in [(256_u32, true), (16, false)] {
-        let ram = if numa { 256 } else { 128 };
+    for &count in counts {
+        let numa = count == 256;
+        let ram = if count >= 64 { 256 } else { 128 };
         let mut command = crate::qemu_with_cpus(disk, ram, "none", count)?;
         command.args(["-cpu", "qemu64,x2apic=on"]);
         if numa {
@@ -441,7 +456,7 @@ pub fn test_cpu_scale(disk: &Path) -> Result<()> {
         check(verify_ap_interrupts(&boot, count - 1))?;
         check(verify_shared_tlb(&boot, count - 1))?;
         check(verify_task_residency(&boot))?;
-        check(verify_user_dispatch(&boot))?;
+        check(verify_user_dispatch(&boot, count))?;
         check(verify_run_queue(&boot, count))?;
         check(verify_system_calls(&boot, count))?;
         check(verify_ipc(&boot, count))?;

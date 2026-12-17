@@ -20,7 +20,7 @@ rules, regression tests and review before deployment.
 | [M172](adr/0172-domain-timing.md) | Measure runnable wait, throttling, service deficit, p99 and p99.9 request latency and scheduling cost by domain. Reconcile totals without logging payloads. |
 | [M173](adr/0173-periods.md) | Compare 5–10, 10–20, 20–50 and 100 ms periods and bounded burst policies under interactive, server and batch demand. Keep defaults until overhead and tail data justify changes. |
 | [M174](milestones/174-linux.md) | Run matched workloads against default Linux, configured cgroups and dedicated CPUs. Publish scripts, configurations, raw samples and unsuccessful runs. Separate emulation from hardware. |
-| M175 | Validate SMT sibling placement, NUMA locality and migration cost with synthetic topology then real inventory. Measure cache and bandwidth interference separately. |
+| [M175](adr/0175-ap-probe.md) | Validate SMT sibling placement, NUMA locality and migration cost with synthetic topology then real inventory. Measure cache and bandwidth interference separately. |
 | M176 | Repeat all original release gates on one candidate including physical 64-tenant tests, object growth, driver containment, restart, disk recovery, review and a 24-hour soak. Record every unresolved gate. |
 
 M171 is preparatory. Production service integration belongs to 0.3.

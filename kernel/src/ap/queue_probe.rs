@@ -301,10 +301,10 @@ pub(crate) fn verify(
     };
     let result =
         wait(&batch, |_| Err("a queued task made a forwarded call")).and_then(|outcomes| {
-            if outcomes.steals == 0 {
+            if ap.count > 1 && outcomes.steals == 0 {
                 return Err("no AP stole a task");
             }
-            check(&batch).map(|summary| (summary, outcomes.steals))
+            check(&batch, ap.count).map(|summary| (summary, outcomes.steals))
         });
     let ((cpus, migrations, slices), steals) = match result {
         Ok(summary) => summary,
@@ -327,7 +327,7 @@ pub(crate) fn verify(
 /// Check every finished task and return the CPUs used, the migrations and
 /// the slices run. A task finishes on its last slice unless an interrupt
 /// ends that slice first.
-fn check(batch: &Batch) -> Result<(CpuMask, u32, u32), &'static str> {
+fn check(batch: &Batch, aps: usize) -> Result<(CpuMask, u32, u32), &'static str> {
     let mut used = CpuMask::EMPTY;
     let mut migrations = 0;
     let mut slices = 0;
@@ -348,7 +348,10 @@ fn check(batch: &Batch) -> Result<(CpuMask, u32, u32), &'static str> {
         slices += ran;
         migrations += cpus.count() as u32 - 1;
     }
-    if used.count() < 2 {
+    if aps == 1 && (used.count() != 1 || migrations != 0) {
+        return Err("invalid single AP placement");
+    }
+    if aps > 1 && used.count() < 2 {
         return Err("the tasks did not spread over APs");
     }
     Ok((used, migrations, slices))

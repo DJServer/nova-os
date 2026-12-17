@@ -690,6 +690,14 @@ extern "C" fn nova_ap_user_trap(context: *const x86::UserContext, vector: u64, e
     };
     // SAFETY: Only this AP accesses its running record.
     let (task, generation) = unsafe { (&raw const (*slot).running).read() };
+    // The mailbox command can start before its wake IPI arrives. For the
+    // single-command user probe the acknowledged wake carries no new work.
+    // Keep its original timer armed. Queue and loan wakes have separate policy.
+    if generation != 0 && generation != LOAN_GENERATION && vector == u64::from(lapic::WAKE_VECTOR) {
+        // SAFETY: The probe still owns this pinned root and the saved user
+        // context. recover_user_entry acknowledged the IPI with IRQs masked.
+        unsafe { x86::resume_user(&saved) }
+    }
     #[cfg(feature = "serial-console")]
     if generation == LOAN_GENERATION && vector == nova_abi::user::EXIT_VECTOR {
         // Retiring a task needs more stack than the interrupt stack has, so

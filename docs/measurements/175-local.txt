@@ -1,0 +1,62 @@
+Apple M3 Pro, macOS arm64, QEMU 11.1.4 TCG x86_64 x2APIC, 2026-12-17
+image=serial-console-probe.img
+kernel=serial-console-probe
+user=default
+loader=boot/limine-console.conf
+sha256=1bded8b1c71bf91946cdb491eb4091d1957b2d902021fbc67a04a6eb8dedec1c
+Initial 2 CPU failure: probe expected 241, got 240. Initial 64 CPU 128 MiB run stopped after BdsDxe with no prompt. Cause unknown.
+Retest: 128 MiB below 64 CPUs, 256 MiB otherwise.
+AP user dispatch: AP 1 returned a system call, AP 1 preempted the task by timer, AP 1 resumed it to exit.
+Run queue: 2 tasks finished 8 slices on 1 APs with 0 steals and 0 migrations; 12 frames reclaimed.
+AP IPC: 1 pairs exchanged 32 messages on 1 APs; 32 receives parked and 32 woken, 0 on another CPU; 1 receivers saw the sender's exit; 12 frames reclaimed.
+QEMU exit status: 59
+CPU scale: 2 CPUs reached the prompt in 2.6 s.
+AP user dispatch: AP 1 returned a system call, AP 2 preempted the task by timer, AP 1 resumed it to exit.
+Run queue: 3 tasks finished 12 slices on 2 APs with 2 steals and 1 migrations; 18 frames reclaimed.
+AP IPC: 1 pairs exchanged 32 messages on 2 APs; 30 receives parked and 30 woken, 28 on another CPU; 1 receivers saw the sender's exit; 12 frames reclaimed.
+QEMU exit status: 59
+CPU scale: 3 CPUs reached the prompt in 2.9 s.
+AP user dispatch: AP 1 returned a system call, AP 2 preempted the task by timer, AP 1 resumed it to exit.
+Run queue: 6 tasks finished 24 slices on 5 APs with 5 steals and 1 migrations; 36 frames reclaimed.
+AP IPC: 3 pairs exchanged 96 messages on 5 APs; 86 receives parked and 86 woken, 21 on another CPU; 3 receivers saw the sender's exit; 36 frames reclaimed.
+QEMU exit status: 59
+CPU scale: 6 CPUs reached the prompt in 2.8 s.
+AP user dispatch: AP 1 returned a system call, AP 2 preempted the task by timer, AP 1 resumed it to exit.
+Run queue: 8 tasks finished 32 slices on 7 APs with 7 steals and 1 migrations; 48 frames reclaimed.
+AP IPC: 4 pairs exchanged 128 messages on 7 APs; 89 receives parked and 89 woken, 79 on another CPU; 4 receivers saw the sender's exit; 48 frames reclaimed.
+QEMU exit status: 59
+CPU scale: 8 CPUs reached the prompt in 2.9 s.
+AP user dispatch: AP 1 returned a system call, AP 2 preempted the task by timer, AP 1 resumed it to exit.
+Run queue: 8 tasks finished 32 slices on 8 APs with 7 steals and 0 migrations; 48 frames reclaimed.
+AP IPC: 4 pairs exchanged 128 messages on 11 APs; 85 receives parked and 85 woken, 77 on another CPU; 4 receivers saw the sender's exit; 48 frames reclaimed.
+QEMU exit status: 59
+CPU scale: 12 CPUs reached the prompt in 3.0 s.
+AP user dispatch: AP 1 returned a system call, AP 2 preempted the task by timer, AP 1 resumed it to exit.
+Run queue: 8 tasks finished 32 slices on 8 APs with 7 steals and 0 migrations; 48 frames reclaimed.
+AP IPC: 4 pairs exchanged 128 messages on 11 APs; 93 receives parked and 93 woken, 86 on another CPU; 4 receivers saw the sender's exit; 48 frames reclaimed.
+QEMU exit status: 59
+CPU scale: 24 CPUs reached the prompt in 4.1 s.
+AP user dispatch: AP 1 returned a system call, AP 2 preempted the task by timer, AP 1 resumed it to exit.
+Run queue: 8 tasks finished 32 slices on 8 APs with 7 steals and 0 migrations; 48 frames reclaimed.
+AP IPC: 4 pairs exchanged 128 messages on 11 APs; 85 receives parked and 85 woken, 81 on another CPU; 4 receivers saw the sender's exit; 48 frames reclaimed.
+QEMU exit status: 59
+CPU scale: 32 CPUs reached the prompt in 4.5 s.
+AP user dispatch: AP 1 returned a system call, AP 2 preempted the task by timer, AP 1 resumed it to exit.
+Run queue: 8 tasks finished 32 slices on 8 APs with 7 steals and 0 migrations; 48 frames reclaimed.
+AP IPC: 4 pairs exchanged 128 messages on 12 APs; 98 receives parked and 98 woken, 86 on another CPU; 4 receivers saw the sender's exit; 48 frames reclaimed.
+QEMU exit status: 59
+CPU scale: 64 CPUs reached the prompt in 7.5 s.
+NUMA node 0: proximity 0, 128 CPUs, 133824512 bytes, distances 10 21.
+NUMA node 1: proximity 1, 128 CPUs, 134217728 bytes, distances 21 10.
+AP user dispatch: AP 1 returned a system call, AP 2 preempted the task by timer, AP 1 resumed it to exit.
+Run queue: 8 tasks finished 32 slices on 8 APs with 7 steals and 0 migrations; 48 frames reclaimed.
+AP IPC: 4 pairs exchanged 128 messages on 11 APs; 86 receives parked and 86 woken, 77 on another CPU; 4 receivers saw the sender's exit; 48 frames reclaimed.
+NUMA node 0: proximity 0, 128 CPUs, 133824512 bytes, distances 10 21.
+NUMA node 1: proximity 1, 128 CPUs, 134217728 bytes, distances 21 10.
+QEMU exit status: 59
+CPU scale: 256 CPUs reached the prompt in 29.5 s.
+AP user dispatch: AP 1 returned a system call, AP 2 preempted the task by timer, AP 1 resumed it to exit.
+Run queue: 8 tasks finished 32 slices on 8 APs with 7 steals and 0 migrations; 48 frames reclaimed.
+AP IPC: 4 pairs exchanged 128 messages on 11 APs; 97 receives parked and 97 woken, 90 on another CPU; 4 receivers saw the sender's exit; 48 frames reclaimed.
+QEMU exit status: 59
+CPU scale: 16 CPUs reached the prompt in 3.7 s.

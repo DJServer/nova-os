@@ -1420,6 +1420,7 @@ fn main() -> Result<()> {
             "test-volume-v2" => test_volume_v2(),
             "test-block-cache" => test_block_cache(),
             "test-package-reclamation" => test_package_reclamation(),
+            "test-cpu-inventory" => console::test_cpu_inventory(&image(Some("serial-console-probe"))?),
             "test-cpu-scale" => console::test_cpu_scale(&image(Some("serial-console-probe"))?),
             "test-zero-filled" => {
                 let image = image(Some("serial-console-probe"))?;
@@ -1598,7 +1599,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, benchmark, test-storage-progress, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-wakes, test-tenants, profile-lock, test-task-scale, test-delivery, test-cpu-demand, test-cpu-topologies, test-periods, test-disk-wall, test-disk-reopen, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, server-image, server --volume PATH, test-server, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-idle-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
+            _ => Err("expected build, image, benchmark, test-storage-progress, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-inventory, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-wakes, test-tenants, profile-lock, test-task-scale, test-delivery, test-cpu-demand, test-cpu-topologies, test-periods, test-disk-wall, test-disk-reopen, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, server-image, server --volume PATH, test-server, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-idle-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
         },
         [task, path] if task == "sdk-init" => {
             let destination = invoked_from.join(path);

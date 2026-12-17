@@ -520,3 +520,59 @@ fn xapic_mmio_requires_a_page_outside_named_allocations() {
         assert!(!acpi::xapic_page_available(address, &[]));
     }
 }
+
+#[test]
+fn local_and_remote_steals_preserve_exclusive_smt_pairs() {
+    use nova_abi::smp::{CpuMask, CpuQueues, choose_cores};
+
+    // Alternate nodes in firmware order, keep each physical core intact.
+    let ids = [0_u32, 1, 4, 5, 2, 3, 6, 7];
+    let cpus = ids.map(|id| x2apic(id, id, 1));
+    let affinity = ids.map(|id| x2apic_affinity(id / 4, id, 1));
+    let low = memory_affinity(0, 0, 1 << 30, 1);
+    let high = memory_affinity(1, 1 << 30, 1 << 30, 1);
+    let mut records: Vec<&[u8]> = affinity.iter().map(|a| a.as_slice()).collect();
+    records.extend([low.as_slice(), high.as_slice()]);
+    let madt: Vec<&[u8]> = cpus.iter().map(|a| a.as_slice()).collect();
+    let fixture = numa_fixture(
+        &madt,
+        true,
+        &[
+            (SRAT, srat(&records)),
+            (SLIT, slit(2, |a, b| if a == b { 10 } else { 21 })),
+        ],
+    );
+    let topology = discover(&fixture, 0).unwrap();
+    let numa = topology.numa.unwrap();
+    let apics: Vec<_> = topology
+        .processors()
+        .iter()
+        .map(|cpu| Some(cpu.apic_id))
+        .collect();
+    let mut peers = CpuMask::EMPTY;
+    for i in 1..8 {
+        peers.insert(i);
+    }
+    let dedicated = choose_cores(&apics, &peers, 1, 1).unwrap();
+    assert_eq!(dedicated.iter().collect::<Vec<_>>(), [2, 3]);
+    let peers = peers.without(&dedicated);
+    let queues = CpuQueues::<16>::new();
+    for (cpu, task) in [(2, 1), (6, 2), (5, 3)] {
+        queues.push(cpu, task);
+    }
+    let mut near = CpuMask::EMPTY;
+    let node = numa.processor_node(4);
+    for cpu in peers.iter() {
+        if numa.processor_node(cpu) == node {
+            near.insert(cpu);
+        }
+    }
+    assert_eq!(queues.steal_among(4, &near), Some((3, 5)));
+    assert_eq!(queues.steal_among(4, &near), None);
+    assert_eq!(queues.steal_among(4, &peers), Some((2, 6)));
+    assert_eq!(numa.distance(node, numa.processor_node(6)), Some(21));
+    assert_eq!(queues.steal_among(4, &peers), None);
+    assert_eq!(queues.queue_of(1), Some(2));
+    assert_eq!(queues.steal_among(3, &dedicated), Some((1, 2)));
+    assert!(!queues.has_work());
+}

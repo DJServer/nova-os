@@ -341,3 +341,9 @@ early failures. Serial logs in target/genesis use scale-1-N and
 domains-wake-N suffixes. Archive them before repeating a run. The wake
 ratio spans the complete domains workload. A pass cannot identify which
 individual wake source caused a delay. See [ADR 0168](adr/0168-local-dispatch.md).
+
+Run `cargo xtask test-cpu-inventory` for additional x2APIC guests with
+2, 3, 6, 8, 12, 24, 32 and 64 vCPUs. Guests below 64 use 128 MiB,
+the 64 CPU guest uses 256 MiB. This exercises the same boot and task
+checks as `test-cpu-scale`, including the [single AP case](adr/0175-ap-probe.md).
+Use `cargo xtask test-cpu-topologies` separately for sustained CPU demand.
