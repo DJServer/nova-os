@@ -146,3 +146,7 @@ owns the context. An eligible AP may requeue and claim the next slot
 after a yield or timer without RUNTIME. Policy and CPU set writers
 recall local work before returning. Admission, stealing, new shared
 work and guaranteed or capped scheduling still use RUNTIME.
+
+The BSP checks handoff in the selection transaction on a tick or
+a contended yield. Wakeups and any subsequent idle wait occur after
+release. The BSP timer still needs RUNTIME for accounting and retries.

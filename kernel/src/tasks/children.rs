@@ -2119,8 +2119,10 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
     if super::queues_empty() {
         return;
     }
-    let next = with_runtime_mut(|runtime| {
-        let (slot, root, next) = runtime.take_next()?;
+    let (next, offered) = with_runtime_mut(|runtime| {
+        let Some((slot, root, next)) = runtime.take_next() else {
+            return (None, runtime.hand_off(current, *context));
+        };
         let task_id = if slot == PARENT_SLOT {
             1
         } else {
@@ -2145,10 +2147,14 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
                 | Program::Manager
         );
         // A yield also offers runnable tasks to idle APs (ADR 0112).
-        Some((slot, task_id, root, next, quiet, runtime.tasks.lend()))
+        (
+            Some((slot, task_id, root, next, quiet)),
+            Some(runtime.tasks.lend()),
+        )
     });
-    if let Some((slot, task_id, root, next, quiet, offered)) = next {
-        crate::ap::loans::wake(offered);
+    let Some(offered) = offered else { return };
+    crate::ap::loans::wake(offered);
+    if let Some((slot, task_id, root, next, quiet)) = next {
         // The desktop server yields whenever it is idle; do not log those.
         if current == PARENT_SLOT && !quiet {
             // SAFETY: The sole CPU owns the initialized UART with interrupts masked.
@@ -2158,6 +2164,6 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
         switch_user_frame(context, slot, root, next);
     } else {
         // A yield hands an ordinary task the BSP ran to an AP (ADR 0118).
-        super::hand_off_current(context, current);
+        super::resume_after_requeue(context);
     }
 }

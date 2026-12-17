@@ -302,7 +302,29 @@ sample was 184250 us. All profiles exited 59 with 19 policy recalls.
 
 Unconfirmed halts were 32, 19, 39 and 28 in table order.
 The unobserved 8 CPU run started 98.44% of AP slices locally.
-The long AP call wait tail recurred on both sizes. Separate time
-spent waiting for BSP service from waiting for the runtime before
-attributing this to a particular lock. Neither this replay nor the
+The long AP call wait tail recurred on both sizes. AP_WAIT covers the
+runtime ticket attempt in call_guard, including attempts cut short
+by recall. It excludes subsequent BSP service. Determining which
+holder delayed a particular attempt needs separate tracing. Neither this replay nor the
 earlier pool4 run establishes a latency improvement.
+
+### BSP single handoff transaction, December 18
+
+Same configuration. Check and test passed again (424 host tests,
+one ignored and 120 QEMU exits). All five wake, nine CPU demand,
+two storage progress and four lock profile guests passed. Each
+profile recorded 19 policy recalls and exited 59.
+
+|vCPU|observer|AP slices|local queue starts|timer switches|non-observer tickets|collection p99 ms|AP call wait p99 ms|64 replies ms|
+|---:|:---|---:|---:|---:|---:|---:|---:|---:|
+|4|off|955492|950079|81|97791|0.098|2.621|190.7|
+|4|on|1090270|1084898|26|97811|0.098|2.883|221.8|
+|8|off|867823|855051|526|106010|0.115|3.666|215.8|
+|8|on|1384053|1367183|309|109945|0.106|46.120|204.2|
+
+The 8 CPU observer run still has a long tail. Unconfirmed HLT
+returns in table order were 36, 14, 62 and 46. Compare repeated
+runs before drawing conclusions about latency. The removal of a
+second acquisition for BSP handoff is a code path property.
+The number of acquisitions in a full run also depends on how often
+tasks poll and how many calls need shared state. M176 remains open.

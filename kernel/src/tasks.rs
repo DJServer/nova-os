@@ -390,18 +390,11 @@ impl Runtime {
     }
 }
 
-/// Hand the BSP's current ordinary task to an AP at a tick or yield that
-/// found nothing else for the BSP, and switch to the BSP's next task, idling
-/// first if none is left (ADR 0118). Return false if the task stays.
-#[cfg(feature = "serial-console")]
-fn hand_off_current(context: &mut x86::UserContext, current: usize) -> bool {
-    let Some(offered) = with_runtime_mut(|runtime| runtime.hand_off(current, *context)) else {
-        return false;
-    };
-    crate::ap::loans::wake(offered);
-    let (next_slot, root, next) = next_for_bsp().expect("the handed task is live");
-    switch_user_frame(context, next_slot, root, next);
-    true
+/// Finish a tick or yield that queued the running task. Callers wake APs
+/// and leave the old root only after the scheduling guard is gone.
+fn resume_after_requeue(context: &mut x86::UserContext) {
+    let (slot, root, next) = next_for_bsp().expect("the requeued task is live");
+    switch_user_frame(context, slot, root, next);
 }
 
 /// An advisory read of the published queue mask, without taking the runtime.
@@ -1605,7 +1598,7 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     // SAFETY: This ring-zero interrupt gate masks interrupts and handles IRQ0.
     unsafe { x86::acknowledge_timer() };
 
-    let (next, offered, throttled) = with_runtime_mut(|runtime| {
+    let (next, offered, requeued) = with_runtime_mut(|runtime| {
         // The tick charges the running task first, so that the limits see
         // its time before the next task is chosen (ADR 0122).
         runtime.task(current).charge_running(BOOTSTRAP_CPU_SLOT);
@@ -1622,21 +1615,23 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
             assert!(!waiting);
             runtime.tasks.set_runnable(current, *context);
         }
-        // Each tick offers runnable tasks to idle APs (ADR 0112).
+        // Decide handoff under the same guard as selection. A new
+        // placement can then participate in this tick's single lend.
+        #[cfg(feature = "serial-console")]
+        if next.is_none()
+            && !throttled
+            && let Some(offered) = runtime.hand_off(current, *context)
+        {
+            return (None, offered, true);
+        }
         (next, runtime.tasks.lend(), throttled)
     });
     crate::ap::loans::wake(offered);
-    if throttled {
-        // The BSP runs another task, or idles until one is runnable.
-        let (next_task, next_root, next) =
-            next_for_bsp().expect("a throttled task keeps the program alive");
-        switch_user_frame(context, next_task, next_root, next);
+    if requeued {
+        resume_after_requeue(context);
         return;
     }
     let Some((next_task, next_root, next)) = next else {
-        // A tick hands an ordinary task the BSP ran to an AP.
-        #[cfg(feature = "serial-console")]
-        hand_off_current(context, current);
         return;
     };
     if cfg!(feature = "scheduler-probe") {
