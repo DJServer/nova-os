@@ -214,12 +214,14 @@ nova_bsp_wake_stub:
 
 .global nova_bsp_spurious_stub
 nova_bsp_spurious_stub:
-    iretq
+    CALL_WITH_CONTEXT nova_idle_apic_spurious
+    jmp .Lrestore_registers
 
 .global nova_spurious_pic_stub
 nova_spurious_pic_stub:
     // This is the master PIC's spurious IRQ7. Its in-service bit is already clear.
-    iretq
+    CALL_WITH_CONTEXT nova_idle_pic_spurious
+    jmp .Lrestore_registers
 
 .global nova_user_ipc_stub
 nova_user_ipc_stub:

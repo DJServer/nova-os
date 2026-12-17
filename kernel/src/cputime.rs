@@ -281,6 +281,12 @@ pub fn entitled(domain: u16) -> bool {
 /// The running loan keeps its ancestor path alive. As for ordinary
 /// entitlement, concurrent charges can change this advisory decision.
 pub fn can_renew(domain: u16, uncontested: bool) -> bool {
+    // An expired ledger needs a scheduler transaction. Never extend
+    // execution on the strength of the previous period's guarantees.
+    let start = PERIOD_START.load(Ordering::Relaxed);
+    if now().wrapping_sub(start) >= cycles_of(Some(CPU_PERIOD_US)) {
+        return false;
+    }
     let mut current = domain;
     let mut path = core::iter::from_fn(|| {
         if current == NO_DOMAIN {

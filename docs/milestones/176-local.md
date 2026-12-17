@@ -140,3 +140,37 @@ but only 45 AP and 91 PIT interrupts. PIC and APIC spurious gates also
 return without counting. The cause remains unconfirmed. An unchanged
 repeat passed all five guests, storage progress passed two and CPU
 demand passed nine. Retain the strict wake check.
+
+## BSP trap publication
+
+[Decision](../adr/0176-bsp-trap.md) and [measurements](../measurements/176-bsp-trap.txt)
+on the same host. Check, 423 host tests (one ignored), 120 guest exits,
+five wake guests, four lock profiles and two storage progress guests
+passed. Neither spurious handler recorded an idle event during the
+five wake guests. The previous discrepancy remains unexplained.
+
+At eight CPUs without observation there were 931701 acquisitions and
+768138 completed AP yields. AP call p99 rose to 3.669 ms. At four
+CPUs without observation the maximum hold sample was 457829398271 ns,
+an extreme outlier that requires a timing investigation. Do not use
+these runs as evidence of a latency improvement. The second eight CPU
+demand guest failed at 129503 us against a 140000 us threshold across
+13 periods. Keep this gate open.
+
+A repeat gave 182177 us in the same guest but reached a 133244 us
+period (limit 125000 us). After checking the period before renewal
+and handling idle-queue AP yields locally, all nine demand guests
+passed with a longest period of 111122 us. The 8 CPU minimum was
+190562 us. Five wake guests recorded 996, 573, 674, 415 and 435
+in-slice yields. Check, test (423 host passes, one ignored and 120
+guest exits), storage progress and four lock profiles passed.
+
+The unobserved 8 CPU run completed 7277 in-slice yields but still ended
+793488 slices with a yield. There were 963537 runtime acquisitions.
+AP call wait p99 reached 23.062 ms without observation and 11.533 ms
+with observation. The observed variability precludes a speedup claim.
+The remaining high-volume dependency is the return of an AP context,
+its requeue and selection of a replacement when other work exists.
+
+The additional wake coverage gate passed five guests and the second
+nine-guest demand sweep passed unchanged.

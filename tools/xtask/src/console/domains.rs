@@ -28,26 +28,33 @@ pub fn test(disk: &Path) -> Result<()> {
     guest.send(b"halt\r")?;
     guest.exit(59)?;
 
-    smp_case(disk, "domains-smp")
+    smp_case(disk, "domains-smp").map(|_| ())
 }
 
 /// Repeat the original mixed workload without changing its wake threshold.
 pub fn test_wakes(disk: &Path) -> Result<()> {
     let mut failed = Vec::new();
+    let mut exercised = false;
     for round in 1..=5 {
         let case = format!("domains-wake-{round}");
-        if let Err(error) = smp_case(disk, &case) {
-            eprintln!("{case}: {error}");
-            failed.push(case);
+        match smp_case(disk, &case) {
+            Ok(local) => exercised |= local != 0,
+            Err(error) => {
+                eprintln!("{case}: {error}");
+                failed.push(case);
+            }
         }
     }
     if !failed.is_empty() {
         return Err(format!("failed wake cases: {failed:?}").into());
     }
+    if !exercised {
+        return Err("no in-slice AP yield across five wake guests".into());
+    }
     Ok(())
 }
 
-fn smp_case(disk: &Path, case: &str) -> Result<()> {
+fn smp_case(disk: &Path, case: &str) -> Result<u64> {
     // With four CPUs, idle APs run the children's user time, and the BSP
     // takes lent children back to wait for, cancel or change them
     // (ADR 0112).
@@ -147,7 +154,11 @@ fn smp_case(disk: &Path, case: &str) -> Result<()> {
     super::four_cpus(super::verify_runtime_lock(&trace, 2), &log)?;
     guest.send(b"halt\r")?;
     guest.exit(59)?;
-    Ok(())
+    let local = crate::serial_value(&trace, "AP yields within slice: ")?.parse::<u64>()?;
+    if local > loans.served.saturating_sub(loans.yielded) {
+        return Err("AP yields exceed served calls".into());
+    }
+    Ok(local)
 }
 
 fn verify(trace: &str) -> Result<()> {

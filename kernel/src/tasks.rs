@@ -45,10 +45,7 @@ pub const TASK_COUNT: usize = 2 * SERVICE_COUNT;
 const EXIT_MARKERS: [u64; TASK_COUNT] = [0x4e4f5641, 0x4e4f5642, 0x4e4f5643, 0x4e4f5644];
 pub(crate) const BOOTSTRAP_CPU_SLOT: usize = 0;
 
-/// The CPU slot of the CPU running this kernel path. Only the BSP runs
-/// ordinary tasks and their system calls so far, so every path that reaches
-/// the runtime runs on slot 0. The per-CPU state below is indexed by this
-/// slot, so that APs can take the same paths once they run ordinary tasks.
+/// BSP scheduler and trap paths only. APs pass their slot explicitly.
 fn this_cpu() -> usize {
     BOOTSTRAP_CPU_SLOT
 }
@@ -366,6 +363,8 @@ impl Runtime {
 
     fn release_current(&mut self, cpu: usize) {
         if let Some(index) = self.current[cpu].take().map(usize::from) {
+            assert_eq!(cpu, BOOTSTRAP_CPU_SLOT);
+            BSP_TRAP.with(|entry| assert_ne!(entry.map(|identity| identity.0), Some(index)));
             let task = self.task(index);
             assert!(!task.resident_cpus().contains(cpu));
             assert!(task.release_execution(cpu));
@@ -488,10 +487,12 @@ fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
 /// release the task's execution.
 fn leave_current() {
     let cpu = this_cpu();
-    if with_runtime(|runtime| runtime.current(cpu).is_some()) {
-        enter_bootstrap_root();
-        with_runtime_mut(|runtime| runtime.release_current(cpu));
-    }
+    with_runtime_mut(|runtime| {
+        if runtime.current(cpu).is_some() {
+            load_tracked_root(runtime, cpu, None);
+            runtime.release_current(cpu);
+        }
+    });
 }
 
 /// # Safety
@@ -1477,14 +1478,14 @@ fn schedule_root(index: usize, root: u64) {
         let incoming = runtime.task(index);
         assert_eq!(incoming.root(), root, "selected slot changed address space");
         if runtime.current(cpu) == Some(index) {
-            load_tracked_root(runtime, cpu, Some(incoming));
+            load_tracked_root(runtime, cpu, Some((index, incoming)));
             return;
         }
         assert!(
             incoming.claim_execution(cpu),
             "task execution already owned"
         );
-        load_tracked_root(runtime, cpu, Some(incoming));
+        load_tracked_root(runtime, cpu, Some((index, incoming)));
         runtime.release_current(cpu);
         runtime.current[cpu] = Some(u16::try_from(index).expect("task slot out of range"));
     });
@@ -1494,9 +1495,10 @@ fn switch_tracked_root(root: u64) {
     let cpu = this_cpu();
     with_runtime(|runtime| {
         let incoming = (root != runtime.programs.kernel_root).then(|| {
-            let task = runtime.task(runtime.current(cpu).expect("no current task"));
+            let index = runtime.current(cpu).expect("no current task");
+            let task = runtime.task(index);
             assert_eq!(task.root(), root);
-            task
+            (index, task)
         });
         load_tracked_root(runtime, cpu, incoming);
     });
@@ -1504,17 +1506,18 @@ fn switch_tracked_root(root: u64) {
 
 /// Switch CPU `cpu`, the caller, to `incoming`'s root or the kernel root,
 /// keeping the pins of the outgoing and incoming tasks exact.
-fn load_tracked_root(runtime: &Runtime, cpu: usize, incoming: Option<&TaskAddressSpace>) {
+fn load_tracked_root(runtime: &Runtime, cpu: usize, incoming: Option<(usize, &TaskAddressSpace)>) {
     // SAFETY: The CPU runs these transitions in ring zero with IF masked.
     let previous = unsafe { x86::active_root() };
     let kernel_root = runtime.programs.kernel_root;
-    let root = incoming.map_or(kernel_root, TaskAddressSpace::root);
+    assert_eq!(cpu, BOOTSTRAP_CPU_SLOT);
+    let root = incoming.map_or(kernel_root, |(_, task)| task.root());
     let outgoing = (previous != kernel_root).then(|| {
         let task = runtime.task(runtime.current(cpu).expect("no current task"));
         assert_eq!(task.root(), previous);
         task
     });
-    if let Some(task) = incoming {
+    if let Some((_, task)) = incoming {
         assert_eq!(task.execution_cpu(), Some(cpu));
         if previous != root {
             assert!(task.pin_on(cpu), "task root cannot be entered");
@@ -1523,6 +1526,11 @@ fn load_tracked_root(runtime: &Runtime, cpu: usize, incoming: Option<&TaskAddres
     // SAFETY: Both known roots preserve the supervisor stack and PCID and
     // global pages are disabled. The outgoing pin stays set through MOV CR3.
     unsafe { x86::switch_root(root) };
+    let identity = incoming.map(|(index, task)| {
+        assert!(task.resident_cpus().contains(cpu));
+        (index, root, runtime.program, runtime.authority(index))
+    });
+    BSP_TRAP.with(|entry| *entry = identity);
     if previous != root
         && let Some(task) = outgoing
     {
@@ -2093,6 +2101,7 @@ fn report_loans(serial: &mut Serial) {
         loans.transfers
     )
     .unwrap();
+    writeln!(serial, "AP yields within slice: {}", loans.local_yields).unwrap();
     if loans.local != 0 {
         writeln!(serial, "AP local continuations: {}", loans.local).unwrap();
     }
@@ -2101,7 +2110,7 @@ fn report_loans(serial: &mut Serial) {
     }
     writeln!(
         serial,
-        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes and {} object calls, {} slices ended at a served yield, {} at a served mailbox wait and {} at a served exit; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
+        "AP loans: {} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes and {} object calls, {} slices ended at a served yield, {} at a served mailbox wait and {} at a served exit; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT, with {} spurious PIC and {} spurious APIC interrupts.",
         loans.slices,
         loans.cpus,
         loans.served,
@@ -2118,7 +2127,9 @@ fn report_loans(serial: &mut Serial) {
         loans.cancelled,
         loans.idled,
         loans.wakes,
-        loans.idle_ticks
+        loans.idle_ticks,
+        loans.pic_spurious,
+        loans.apic_spurious
     )
     .unwrap();
     writeln!(
@@ -2209,23 +2220,20 @@ pub fn current_task(frame_rsp: u64) -> (usize, u64) {
     (index, root)
 }
 
-// Program identity is immutable for the lifetime of the trapped task.
-// Read it during the required ownership check. Mutable rights still
-// require the runtime lock at the point of use.
-fn current_task_program(frame_rsp: u64) -> (usize, u64, Program, authority::Authority) {
+// Only the BSP publishes or reads this value with IRQs masked. Root
+// transitions publish after the execution claim and pin, before releasing
+// the old owner. No pointer into a reclaimable object page escapes.
+type TrapIdentity = (usize, u64, Program, authority::Authority);
+static BSP_TRAP: nova_abi::smp::SpinLock<Option<TrapIdentity>> = nova_abi::smp::SpinLock::new(None);
+
+fn current_task_program(frame_rsp: u64) -> TrapIdentity {
     let bottom = kernel_stack_bottom() as u64;
     assert!((bottom..bottom + STACK_SIZE as u64).contains(&frame_rsp));
     // SAFETY: The ring-zero trap handler runs with PCID disabled.
     let root = unsafe { x86::active_root() };
-    let cpu = this_cpu();
-    with_runtime(|runtime| {
-        let index = runtime.current(cpu).expect("trap without current task");
-        let task = runtime.task(index);
-        assert_eq!(task.execution_cpu(), Some(cpu));
-        assert_eq!(task.root(), root);
-        assert!(task.resident_cpus().contains(cpu));
-        (index, root, runtime.program, runtime.authority(index))
-    })
+    let identity = BSP_TRAP.with(|entry| entry.expect("trap without current task"));
+    assert_eq!(identity.1, root);
+    identity
 }
 
 /// Probe-image control. Only the I/O scenario leader owns the epochs.

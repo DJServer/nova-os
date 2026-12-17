@@ -282,8 +282,12 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         let loans = super::verify_loans(&trace)?;
         let transfers = crate::serial_value(&trace, "AP mailbox transfers without runtime: ")?
             .parse::<u64>()?;
+        let local = crate::serial_value(&trace, "AP yields within slice: ")?.parse::<u64>()?;
         verify_call_attempts(
-            loans.served,
+            loans
+                .served
+                .checked_sub(local)
+                .ok_or("invalid local yield count")?,
             loans.yielded,
             transfers,
             loans.calls,

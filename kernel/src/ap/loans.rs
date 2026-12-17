@@ -126,6 +126,7 @@ static RECALLED: AtomicU64 = AtomicU64::new(0);
 static CANCELLED: AtomicU64 = AtomicU64::new(0);
 static SERVED: AtomicU64 = AtomicU64::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
+static LOCAL_YIELDS: AtomicU64 = AtomicU64::new(0);
 static TRANSFERS: AtomicU64 = AtomicU64::new(0);
 static YIELDED: AtomicU64 = AtomicU64::new(0);
 static WAITED: AtomicU64 = AtomicU64::new(0);
@@ -171,10 +172,13 @@ pub(crate) fn reset() {
         &SERVED,
         &DEFERRED,
         &TRANSFERS,
+        &LOCAL_YIELDS,
         &YIELDED,
         &WAITED,
         &EXITED,
         &IDLED,
+        &PIC_SPURIOUS,
+        &APIC_SPURIOUS,
         &QUOTA_TICKS,
         &QUOTA_WAKES,
         &IDLE_TICKS,
@@ -349,6 +353,25 @@ pub(crate) fn note_idle_tick() {
             QUOTA_TICKS.fetch_add(1, Ordering::Relaxed);
         }
         IDLE_TICKS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// Neither spurious vector requires EOI. Only count events while
+// the BSP is waiting, separately from useful IPIs and PIT ticks.
+static PIC_SPURIOUS: AtomicU64 = AtomicU64::new(0);
+static APIC_SPURIOUS: AtomicU64 = AtomicU64::new(0);
+
+#[unsafe(no_mangle)]
+extern "C" fn nova_idle_pic_spurious() {
+    if BSP_IDLE.load(Ordering::Relaxed) {
+        PIC_SPURIOUS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nova_idle_apic_spurious() {
+    if BSP_IDLE.load(Ordering::Relaxed) {
+        APIC_SPURIOUS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -673,6 +696,26 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
         context.set_status(nova_abi::user::TASK_OK);
         context.set_value(0);
         SERVED.fetch_add(1, Ordering::Relaxed);
+        // With no replacement, retain the original one-shot deadline.
+        // A concurrent arrival can therefore wait only the rest of the
+        // slice. No grant, idle supervisor or recall may be bypassed.
+        if loan.grant.load(Ordering::Relaxed) == 0
+            && !loan.wanted.load(Ordering::Acquire)
+            && !BSP_IDLE.load(Ordering::SeqCst)
+            && crate::tasks::queues_empty()
+        {
+            // SAFETY: RUNNING keeps the space pinned until this AP departs.
+            let space = unsafe { &*loan.space.get().read() };
+            space.charge_running(cpu);
+            if crate::cputime::can_renew(space.cpu_domain(), true)
+                && !loan.wanted.load(Ordering::Acquire)
+                && !BSP_IDLE.load(Ordering::SeqCst)
+                && crate::tasks::queues_empty()
+            {
+                LOCAL_YIELDS.fetch_add(1, Ordering::Relaxed);
+                return Call::Resume;
+            }
+        }
         return Call::Yielded;
     }
     // SAFETY: This AP owns the running record and the space stays live.
@@ -835,6 +878,7 @@ pub(crate) struct Counts {
     pub served: u64,
     pub deferred: u64,
     pub transfers: u64,
+    pub local_yields: u64,
     pub yielded: u64,
     pub waited: u64,
     pub exited: u64,
@@ -842,6 +886,8 @@ pub(crate) struct Counts {
     pub quota_ticks: u64,
     pub quota_wakes: u64,
     pub idle_ticks: u64,
+    pub pic_spurious: u64,
+    pub apic_spurious: u64,
     pub wakes: u64,
     pub heaps: u64,
     pub placed: u64,
@@ -867,6 +913,7 @@ pub(crate) fn counts() -> Option<Counts> {
         cancelled: CANCELLED.load(Ordering::Relaxed),
         served: SERVED.load(Ordering::Relaxed),
         deferred: DEFERRED.load(Ordering::Relaxed),
+        local_yields: LOCAL_YIELDS.load(Ordering::Relaxed),
         transfers: TRANSFERS.load(Ordering::Relaxed),
         yielded: YIELDED.load(Ordering::Relaxed),
         waited: WAITED.load(Ordering::Relaxed),
@@ -874,6 +921,8 @@ pub(crate) fn counts() -> Option<Counts> {
         idled: IDLED.load(Ordering::Relaxed),
         quota_ticks: QUOTA_TICKS.load(Ordering::Relaxed),
         quota_wakes: QUOTA_WAKES.load(Ordering::Relaxed),
+        pic_spurious: PIC_SPURIOUS.load(Ordering::Relaxed),
+        apic_spurious: APIC_SPURIOUS.load(Ordering::Relaxed),
         idle_ticks: IDLE_TICKS.load(Ordering::Relaxed),
         wakes: BSP_WAKES.load(Ordering::Relaxed),
         heaps: HEAPS.load(Ordering::Relaxed),

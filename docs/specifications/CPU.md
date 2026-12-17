@@ -116,3 +116,14 @@ Shared AP calls queue in the runtime FIFO. On a concurrent recall the
 AP must publish the returned context before consuming its queued ticket
 during settlement. It must not wait for the recalling holder to release
 the runtime first. See [M176 mailbox transfers](../adr/0176-mailbox-transfers.md).
+
+[BSP trap identity](../adr/0176-bsp-trap.md) is published at the tracked
+root switch. Trap entry checks the stack and active root without
+acquiring RUNTIME. A BSP yield observing empty queues returns zero
+without a placement transaction. AP settlement and BSP replacement
+selection still use RUNTIME.
+
+Uncontested AP yields preserve the remaining timer budget and charge
+elapsed cycles. The AP reports these separately from slice-ending
+yields. Expired periods disallow local continuation. Contested yields,
+caps, outstanding grants, recall and BSP idle retain settlement.

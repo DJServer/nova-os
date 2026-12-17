@@ -551,19 +551,21 @@ pub(crate) struct Loans {
     pub exited: u64,
 }
 
-// Either IRQ0 or an AP interrupt can end HLT. More than one interrupt
+// A spurious vector can also end HLT. More than one interrupt
 // may arrive before interrupts are masked again.
-fn wakes_cover_halts(halts: u64, ap: u64, pit: u64) -> bool {
-    halts <= ap.saturating_add(pit)
+fn wakes_cover_halts(halts: u64, ap: u64, pit: u64, spurious: u64) -> bool {
+    halts <= ap.saturating_add(pit).saturating_add(spurious)
 }
 
 #[test]
 fn scheduler_halts_require_an_observed_interrupt() {
-    assert!(wakes_cover_halts(0, 0, 0));
-    assert!(wakes_cover_halts(3, 2, 1));
-    assert!(wakes_cover_halts(1, 0, 1));
-    assert!(!wakes_cover_halts(1, 0, 0));
-    assert!(!wakes_cover_halts(4, 2, 1));
+    assert!(wakes_cover_halts(0, 0, 0, 0));
+    assert!(wakes_cover_halts(3, 2, 1, 0));
+    assert!(wakes_cover_halts(1, 0, 1, 0));
+    assert!(!wakes_cover_halts(1, 0, 0, 0));
+    assert!(!wakes_cover_halts(4, 2, 1, 0));
+    assert!(wakes_cover_halts(4, 2, 1, 1));
+    assert!(!wakes_cover_halts(5, 2, 1, 1));
 }
 
 pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
@@ -575,7 +577,7 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         .collect::<std::result::Result<_, _>>()?;
     let number = |index: usize| numbers.get(index).copied().unwrap_or(0);
     let expected = format!(
-        "{} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes and {} object calls, {} slices ended at a served yield, {} at a served mailbox wait and {} at a served exit; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT.",
+        "{} slices of ordinary tasks ran on {} APs; the APs served {} system calls, {} of them heap changes and {} object calls, {} slices ended at a served yield, {} at a served mailbox wait and {} at a served exit; {} system calls and {} faults restart on the BSP, {} of the calls given back for a recall; {} slices were preempted; the BSP recalled {} running and cancelled {} offered, and idled {} times beside lent tasks, woken {} times by APs and {} times by the PIT, with {} spurious PIC and {} spurious APIC interrupts.",
         number(0),
         number(1),
         number(2),
@@ -593,6 +595,8 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         number(14),
         number(15),
         number(16),
+        number(17),
+        number(18),
     );
     let [
         slices,
@@ -612,6 +616,8 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         idled,
         wakes,
         idle_ticks,
+        pic,
+        apic,
     ] = numbers[..]
     else {
         return Err(format!("unexpected AP loan summary: {summary:?}").into());
@@ -622,7 +628,7 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
         || slices == 0
         || cpus == 0
         || yielded + waited + exited + heaps + objects > served
-        || !wakes_cover_halts(idled, wakes, idle_ticks)
+        || !wakes_cover_halts(idled, wakes, idle_ticks, pic.saturating_add(apic))
         || deferred > calls
         || yielded + waited + exited + calls + faults + preempted != slices
     {

@@ -2114,6 +2114,11 @@ pub(super) fn cancel_all(serial: &mut Serial) {
 
 pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
     set_reply(context, TASK_OK, 0);
+    // No replacement at this snapshot. An enqueue racing the check
+    // remains visible to the next yield or PIT tick.
+    if super::queues_empty() {
+        return;
+    }
     let next = with_runtime_mut(|runtime| {
         let (slot, root, next) = runtime.take_next()?;
         let task_id = if slot == PARENT_SLOT {
