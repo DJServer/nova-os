@@ -2101,6 +2101,7 @@ fn report_loans(serial: &mut Serial) {
         loans.transfers
     )
     .unwrap();
+    writeln!(serial, "AP direct switches: {}", loans.direct).unwrap();
     writeln!(serial, "AP yields within slice: {}", loans.local_yields).unwrap();
     if loans.local != 0 {
         writeln!(serial, "AP local continuations: {}", loans.local).unwrap();

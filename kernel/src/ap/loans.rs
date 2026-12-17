@@ -16,8 +16,10 @@
 //! queues behind a recalling holder it defers the same ticket until
 //! settlement, after publishing the unserved call to the BSP.
 //!
-//! Each AP slot has one loan record. Its state says who owns the record's
-//! fields:
+//! Each AP has a primary record and one independently revocable successor.
+//! Only the AP stages the latter under the runtime lock. A completed
+//! yield can transfer execution directly after releasing the
+//! outgoing root. Each record has its own ownership state:
 //!
 //! - `FREE`: the holder of the kernel lock.
 //! - `OFFERED`: published to the AP, which claims it by moving it to
@@ -75,6 +77,7 @@ struct Loan {
     allows_yield: AtomicBool,
     domains: AtomicBool,
     // The owning AP resets this on dispatch and checks it on timer entry.
+    yielded: AtomicBool,
     renewals: AtomicU8,
     // Published with OFFERED. Only the runtime owner reserves and
     // clears the grant, including cancelled offers and in-place exit.
@@ -103,6 +106,7 @@ impl Loan {
             wanted: AtomicBool::new(false),
             allows_yield: AtomicBool::new(false),
             domains: AtomicBool::new(false),
+            yielded: AtomicBool::new(false),
             renewals: AtomicU8::new(0),
             grant: AtomicU64::new(0),
             payer: AtomicU16::new(crate::cputime::NO_DOMAIN),
@@ -110,7 +114,18 @@ impl Loan {
     }
 }
 
-static LOANS: [Loan; MAX_CPUS] = [const { Loan::new() }; MAX_CPUS];
+pub(crate) const RECORDS: usize = 2 * MAX_CPUS;
+static LOANS: [Loan; RECORDS] = [const { Loan::new() }; RECORDS];
+static DIRECT: AtomicU64 = AtomicU64::new(0);
+
+// Only this AP claims RUNNING. Recall cannot change that state.
+fn active(cpu: usize) -> &'static Loan {
+    if LOANS[cpu].state.load(Ordering::Relaxed) == RUNNING {
+        &LOANS[cpu]
+    } else {
+        &LOANS[cpu + MAX_CPUS]
+    }
+}
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Counted loans of the current program.
@@ -172,6 +187,7 @@ pub(crate) fn reset() {
         &SERVED,
         &DEFERRED,
         &TRANSFERS,
+        &DIRECT,
         &LOCAL_YIELDS,
         &YIELDED,
         &WAITED,
@@ -214,7 +230,10 @@ pub(crate) fn take_idle() -> Option<usize> {
     }
     // An AP can announce between checking for an offer and checking
     // again before sleep. Only the kernel lock holder can leave FREE.
-    super::queue_probe::IDLE.take_eligible(|&cpu| LOANS[cpu].state.load(Ordering::Acquire) == FREE)
+    super::queue_probe::IDLE.take_eligible(|&cpu| {
+        LOANS[cpu].state.load(Ordering::Acquire) == FREE
+            && LOANS[cpu + MAX_CPUS].state.load(Ordering::Acquire) == FREE
+    })
 }
 
 /// The APs announced idle now.
@@ -285,6 +304,7 @@ pub(crate) unsafe fn offer(
     let loan = &LOANS[cpu];
     assert_eq!(loan.state.load(Ordering::Acquire), FREE);
     assert_eq!(loan.grant.load(Ordering::Relaxed), 0);
+    loan.yielded.store(false, Ordering::Relaxed);
     loan.domains.store(domains, Ordering::Relaxed);
     loan.allows_yield.store(allows_yield, Ordering::Relaxed);
     loan.grant.store(grant, Ordering::Relaxed);
@@ -408,6 +428,7 @@ pub(crate) fn wake(cpus: CpuMask) {
 
 /// A task taken back from an AP.
 pub(crate) struct Returned {
+    pub yielded: bool,
     pub slot: usize,
     pub context: UserContext,
     /// The task must execute a system call or fault on the BSP before it is
@@ -427,6 +448,7 @@ unsafe fn returned(loan: &Loan) -> Returned {
     // untouched offer keeps the false that `offer` wrote.
     unsafe {
         Returned {
+            yielded: loan.yielded.load(Ordering::Relaxed),
             slot: loan.slot.get().read(),
             context: loan.context.get().read().assume_init(),
             restart: loan.restart.get().read(),
@@ -495,13 +517,20 @@ pub(super) fn offered(cpu: usize) -> bool {
 /// Call on AP `cpu` in ring zero on the bootstrap root `kernel_root` with
 /// interrupts masked, after recording `running` for the ring-three entry.
 pub(super) unsafe fn start(cpu: usize, kernel_root: u64, lapic: &lapic::LocalApic) -> bool {
-    let loan = &LOANS[cpu];
+    // SAFETY: The caller is on this AP's bootstrap stack.
+    unsafe { start_record(cpu, cpu, kernel_root, lapic) }
+}
+
+// SAFETY: Same entry conditions as start, for either record of this AP.
+unsafe fn start_record(cpu: usize, id: usize, kernel_root: u64, lapic: &lapic::LocalApic) -> bool {
+    let loan = &LOANS[id];
     if loan
         .state
         .compare_exchange(OFFERED, RUNNING, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        return false;
+        // A recalled primary can leave a staged offer to settle.
+        return id == cpu && LOANS[cpu + MAX_CPUS].state.load(Ordering::Acquire) == OFFERED;
     }
     // SAFETY: The AP stays on the bootstrap root. Reloading it drops stale
     // translations of the object page that holds the task's record.
@@ -515,6 +544,16 @@ pub(super) unsafe fn start(cpu: usize, kernel_root: u64, lapic: &lapic::LocalApi
             loan.context.get().read().assume_init(),
         )
     };
+    if id != cpu
+        && (loan.wanted.load(Ordering::Acquire)
+            || crate::tasks::guaranteed_work()
+            || !crate::cpusets::allows(cpu, space.cpu_domain())
+            || space.cpu_entitled()
+            || !crate::cputime::can_renew(space.cpu_domain(), true))
+    {
+        give_up(loan);
+        return true;
+    }
     if !space.claim_execution(cpu) {
         give_up(loan);
         return true;
@@ -525,6 +564,9 @@ pub(super) unsafe fn start(cpu: usize, kernel_root: u64, lapic: &lapic::LocalApi
         assert!(space.release_execution(cpu));
         give_up(loan);
         return true;
+    }
+    if id != cpu {
+        DIRECT.fetch_add(1, Ordering::Relaxed);
     }
     SLICES.fetch_add(1, Ordering::Relaxed);
     CPUS.insert(cpu, Ordering::Relaxed);
@@ -563,7 +605,7 @@ pub(super) unsafe fn suspend(
     vector: u64,
     call: Call,
 ) -> bool {
-    let loan = &LOANS[cpu];
+    let loan = active(cpu);
     if loan.state.load(Ordering::Relaxed) != RUNNING || !context.is_user() {
         return false;
     }
@@ -572,6 +614,7 @@ pub(super) unsafe fn suspend(
     if space.execution_cpu() != Some(cpu) {
         return false;
     }
+    loan.yielded.store(call == Call::Yielded, Ordering::Relaxed);
     let rip = context.instruction_pointer();
     let restart = match vector {
         // The AP completed the call, which ended the slice.
@@ -642,11 +685,12 @@ pub(super) enum Call {
 /// Call on AP `cpu` from its ring-three entry for the loan it started, with
 /// the task's root still active and interrupts masked.
 pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u64) -> Call {
-    let loan = &LOANS[cpu];
+    let loan = active(cpu);
     if loan.state.load(Ordering::Relaxed) != RUNNING || !context.is_user() {
         return Call::Restart;
     }
     if vector == u64::from(lapic::TIMER_VECTOR)
+        && LOANS[cpu + MAX_CPUS].state.load(Ordering::Acquire) != OFFERED
         && !loan.wanted.load(Ordering::Acquire)
         && loan.grant.load(Ordering::Relaxed) == 0
         && loan.renewals.load(Ordering::Relaxed) < nova_abi::time::MAX_RENEWALS
@@ -699,7 +743,8 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
         // With no replacement, retain the original one-shot deadline.
         // A concurrent arrival can therefore wait only the rest of the
         // slice. No grant, idle supervisor or recall may be bypassed.
-        if loan.grant.load(Ordering::Relaxed) == 0
+        if LOANS[cpu + MAX_CPUS].state.load(Ordering::Acquire) != OFFERED
+            && loan.grant.load(Ordering::Relaxed) == 0
             && !loan.wanted.load(Ordering::Acquire)
             && !BSP_IDLE.load(Ordering::SeqCst)
             && crate::tasks::queues_empty()
@@ -789,7 +834,7 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
 /// As [`serve_call`].
 #[cfg(feature = "serial-console")]
 unsafe fn serve_exit(cpu: usize, context: &UserContext) -> Call {
-    let loan = &LOANS[cpu];
+    let loan = active(cpu);
     // SAFETY: This AP owns the running record and the space stays live
     // until the runtime retires it under the lock.
     let (slot, root) = unsafe { (loan.slot.get().read(), (*loan.space.get().read()).root()) };
@@ -848,8 +893,8 @@ pub(super) unsafe fn resume(context: &UserContext) -> ! {
 /// # Safety
 /// The AP switched back to the bootstrap root after `suspend`, which
 /// flushed its translations of the task.
-pub(super) unsafe fn depart(cpu: usize) -> bool {
-    let loan = &LOANS[cpu];
+pub(super) unsafe fn depart(cpu: usize, kernel_root: u64) -> bool {
+    let loan = active(cpu);
     // SAFETY: This AP owns the running record and the space stays live.
     let space = unsafe { &*loan.space.get().read() };
     // The slice ran to here: a task that this CPU stopped allowing while
@@ -859,7 +904,17 @@ pub(super) unsafe fn depart(cpu: usize) -> bool {
     if !unsafe { space.unpin_after_switch(cpu) } || !space.release_execution(cpu) {
         return false;
     }
+    let direct = core::ptr::eq(loan, &LOANS[cpu])
+        && loan.yielded.load(Ordering::Relaxed)
+        && !loan.wanted.load(Ordering::Acquire)
+        && LOANS[cpu + MAX_CPUS].state.load(Ordering::Acquire) == OFFERED;
     loan.state.store(RETURNED, Ordering::Release);
+    if direct {
+        // SAFETY: The previous pin and execution claim are gone. We are
+        // on the bootstrap stack with IRQs masked and LOAN_GENERATION
+        // still installed. A successful switch never returns here.
+        unsafe { start_record(cpu, cpu + MAX_CPUS, kernel_root, &super::this_apic()) };
+    }
     true
 }
 
@@ -878,6 +933,7 @@ pub(crate) struct Counts {
     pub served: u64,
     pub deferred: u64,
     pub transfers: u64,
+    pub direct: u64,
     pub local_yields: u64,
     pub yielded: u64,
     pub waited: u64,
@@ -913,6 +969,7 @@ pub(crate) fn counts() -> Option<Counts> {
         cancelled: CANCELLED.load(Ordering::Relaxed),
         served: SERVED.load(Ordering::Relaxed),
         deferred: DEFERRED.load(Ordering::Relaxed),
+        direct: DIRECT.load(Ordering::Relaxed),
         local_yields: LOCAL_YIELDS.load(Ordering::Relaxed),
         transfers: TRANSFERS.load(Ordering::Relaxed),
         yielded: YIELDED.load(Ordering::Relaxed),

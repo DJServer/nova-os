@@ -127,3 +127,9 @@ Uncontested AP yields preserve the remaining timer budget and charge
 elapsed cycles. The AP reports these separately from slice-ending
 yields. Expired periods disallow local continuation. Contested yields,
 caps, outstanding grants, recall and BSP idle retain settlement.
+
+[Local AP dispatch](../adr/0176-local-dispatch.md) permits a direct
+switch to one separately owned, uncapped ordinary successor following
+a primary yield. The two loan records share a physical CPU but never
+an execution claim. Timer preemption, parking, recall and replenishing
+the pair retain the shared scheduling transaction.

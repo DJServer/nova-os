@@ -2575,7 +2575,17 @@ fn remover() -> Result<(), &'static str> {
         vfs::Error::Busy,
         "a file another task holds open was removed",
     )?;
-    vfs_expect(vfs::remove("/data/ready"), "release the holder")?;
+    // The holder's exists() opens the marker. A tick can preempt it
+    // before Drop closes the handle. Retry only that transient conflict.
+    let mut removed = vfs::remove("/data/ready");
+    for _ in 0..8 {
+        if !matches!(removed, Err(vfs::Error::Busy)) {
+            break;
+        }
+        domain::yield_now();
+        removed = vfs::remove("/data/ready");
+    }
+    vfs_expect(removed, "release the holder")?;
     writeln!(Console, "Namespace A1: an open file stayed.").map_err(|_| "console")
 }
 

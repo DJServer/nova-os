@@ -379,3 +379,9 @@ for the release 256/16 scale pair. Explicit oversized requests such
 as test-cpu-scale are rejected. Local results do not certify release
 topologies. Compare [call counts](adr/0176-local-yield.md) separately
 from latency distributions and observer effects.
+
+With `NOVA_LOCAL_SMP=1 cargo xtask profile-lock`, every 1280-worker
+profile must report direct AP switches. Their count cannot exceed
+either completed slice-ending yields or half of all started slices.
+Also run `NOVA_LOCAL_SMP=1 cargo xtask test-cpu-demand` to check
+weighted and guaranteed service under sustained compute load.

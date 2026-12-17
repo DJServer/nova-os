@@ -66,7 +66,7 @@ pub(super) struct Task {
     /// scheduled, whose slot is queued exactly while it is not parked, or
     /// one parked on a mailbox.
     saved: Option<x86::UserContext>,
-    /// The AP that runs the task's user time while it is lent. A lent task
+    /// Loan record ID. Its residue modulo MAX_CPUS owns execution. A lent task
     /// is neither runnable nor current, and its address space does not
     /// change (ADR 0112).
     lent: Option<u16>,
@@ -267,8 +267,8 @@ pub(super) struct Tasks {
     pub(super) write_deferrals: u64,
     #[cfg(feature = "period-probe")]
     pub(super) early_retries: u64,
-    /// The slot each AP runs on loan.
-    loans: [Option<u16>; MAX_CPUS],
+    /// Reciprocal slot for each primary or staged loan record.
+    loans: [Option<u16>; loans::RECORDS],
     /// The paged slots that hold a record.
     #[cfg(feature = "serial-console")]
     paged: super::objects::Index,
@@ -284,7 +284,7 @@ impl Tasks {
             write_deferrals: 0,
             #[cfg(feature = "period-probe")]
             early_retries: 0,
-            loans: [None; MAX_CPUS],
+            loans: [None; loans::RECORDS],
             #[cfg(feature = "serial-console")]
             paged: super::objects::Index::new(object_page, nova_abi::objects::Layout::tasks),
         }
@@ -519,7 +519,7 @@ impl Tasks {
         let mut cpus = loans::idle_cpus();
         for (cpu, loan) in self.loans.iter().enumerate() {
             if loan.is_some() {
-                cpus.insert(cpu);
+                cpus.insert(cpu % MAX_CPUS);
             }
         }
         cpus.remove(super::BOOTSTRAP_CPU_SLOT);
@@ -651,6 +651,10 @@ impl Tasks {
     /// its own and nothing among the probes, it steals the head of another
     /// AP's queue (ADR 0124). Return the slot and whether it was stolen.
     fn take_ordinary(&self, cpu: usize) -> Option<(usize, bool)> {
+        self.select_ordinary(cpu, false)
+    }
+
+    fn select_ordinary(&self, cpu: usize, stage: bool) -> Option<(usize, bool)> {
         let before = |a: usize, b: usize| {
             crate::cputime::runs_before(self.cpu_domain(a), self.cpu_domain(b))
         };
@@ -677,16 +681,32 @@ impl Tasks {
                 }
             }
         }
-        if let Some(slot) = stolen {
-            READY.remove(slot);
-            return Some((slot, true));
+        if !stage {
+            if let Some(slot) = stolen {
+                READY.remove(slot);
+                return Some((slot, true));
+            }
+            if let Some(slot) = READY.pop_best(cpu, WEIGHT_WINDOW, before, |_| false) {
+                return Some((slot, false));
+            }
+            return READY
+                .steal_among(cpu, &victims)
+                .map(|(slot, _)| (slot, true));
         }
-        if let Some(slot) = READY.pop_best(cpu, WEIGHT_WINDOW, before, |_| false) {
-            return Some((slot, false));
+        // Producers and consumers hold RUNTIME throughout selection.
+        // Check the weighted winner before unlinking it. An ineligible
+        // winner must stay ahead of any eligible but lower-ranked work.
+        let slot = stolen.or(own)?;
+        let payer = self.cpu_domain(slot);
+        if self.bound_to_bsp(slot)
+            || !cpusets::allows(cpu, payer)
+            || self.task(slot).entitled()
+            || !crate::cputime::can_renew(payer, true)
+        {
+            return None;
         }
-        READY
-            .steal_among(cpu, &victims)
-            .map(|(slot, _)| (slot, true))
+        READY.remove(slot).expect("selected task disappeared");
+        Some((slot, stolen.is_some()))
     }
 
     /// Take the head of the BSP's run queue, the guaranteed band first, and
@@ -776,6 +796,12 @@ impl Tasks {
             self.place(slot, context, Some(cpu));
             return false;
         };
+        self.publish(cpu, slot, context, grant);
+        true
+    }
+
+    fn publish(&mut self, cpu: usize, slot: usize, context: x86::UserContext, grant: u64) {
+        let space = self.space(slot).expect("a scheduled task is live");
         // SAFETY: The caller holds the kernel lock. The task left the run
         // queue, and its record stays live until `recall` or `settle_loan`
         // takes it back: retirement and every change of its space recall it
@@ -795,9 +821,8 @@ impl Tasks {
         };
         let task = self.task_mut(slot);
         task.lent = Some(cpu as u16);
-        task.home = Some(cpu as u16);
+        task.home = Some((cpu % MAX_CPUS) as u16);
         self.loans[cpu] = Some(slot as u16);
-        true
     }
 
     /// Take the head of AP `cpu`'s own run queue, or steal the head of
@@ -938,7 +963,7 @@ impl Tasks {
             if let Some(slot) = self.loans[cpu]
                 && self.task(usize::from(slot)).entitled()
             {
-                self.settle_loan(cpu, false);
+                self.collect_return(cpu);
                 collected += usize::from(self.loans[cpu].is_none());
             }
         }
@@ -1000,7 +1025,7 @@ impl Tasks {
                 continue;
             };
             let domain = self.cpu_domain(slot);
-            if cpus.contains(cpu) || crate::cputime::tenant_of(domain) == tenant {
+            if cpus.contains(cpu % MAX_CPUS) || crate::cputime::tenant_of(domain) == tenant {
                 let (slot, context) = self.recall_from(cpu);
                 if let Some(context) = context {
                     // The BSP's queue holds it until the sets change.
@@ -1154,6 +1179,50 @@ impl Tasks {
     /// it need not wait for the BSP's next tick or yield (ADR 0113): its own
     /// queue's head first (ADR 0118).
     pub(super) fn settle_loan(&mut self, cpu: usize, again: bool) {
+        let primary = self.collect_return(cpu);
+        let next = cpu + MAX_CPUS;
+        let yielded = self.collect_return(next).or(primary).unwrap_or(false);
+        // Only the dispatching AP stages a successor. If the primary
+        // stopped early, return the unused offer to ordinary placement.
+        if self.loans[next].is_some() {
+            let (slot, context) = self.recall_from(next);
+            self.place(slot, context.expect("unused offer cannot park"), Some(cpu));
+        }
+        if again && self.loans[cpu].is_none() && self.lendable() && self.lend_to(cpu) && yielded {
+            self.stage_next(cpu);
+        }
+    }
+
+    fn stage_next(&mut self, cpu: usize) {
+        if READY.len(cpu) < 2 || Self::guaranteed_work() {
+            return;
+        }
+        let current = usize::from(self.loans[cpu].expect("missing primary"));
+        let domain = self.cpu_domain(current);
+        if self.task(current).entitled() || !crate::cputime::can_renew(domain, true) {
+            return;
+        }
+        // Preserve local weight order and leave work visible to thieves.
+        #[cfg(feature = "benchmark")]
+        let selecting = super::domain_metrics::stamp();
+        let Some((slot, stolen)) = self.select_ordinary(cpu, true) else {
+            return;
+        };
+        let domain = self.cpu_domain(slot);
+        #[cfg(feature = "benchmark")]
+        super::domain_metrics::dequeue(domain, self.task(slot).queued_at, selecting);
+        if stolen {
+            loans::note_stolen();
+        } else {
+            loans::note_own();
+        }
+        let context = self.task_mut(slot).saved.take().expect("queued task");
+        // The runtime owner excludes changes to all ancestor limits.
+        assert_eq!(crate::cputime::reserve_slice(domain), Some(0));
+        self.publish(cpu + MAX_CPUS, slot, context, 0);
+    }
+
+    fn collect_return(&mut self, cpu: usize) -> Option<bool> {
         // SAFETY: The caller holds the kernel lock.
         if let Some(returned) = unsafe { loans::take_returned(cpu) } {
             let slot = returned.slot;
@@ -1163,12 +1232,11 @@ impl Tasks {
             task.lent = None;
             task.restart = returned.restart;
             if let Some(context) = self.returned(slot, returned.context) {
-                self.place(slot, context, Some(cpu));
+                self.place(slot, context, Some(cpu % MAX_CPUS));
             }
+            return Some(returned.yielded);
         }
-        if again && self.loans[cpu].is_none() && self.lendable() {
-            self.lend_to(cpu);
-        }
+        None
     }
 
     /// End the loan of task `slot` to AP `cpu`, which ran its exit and left
@@ -1179,6 +1247,7 @@ impl Tasks {
             self.is_lent_to(slot, cpu),
             "an AP consumed a task it does not hold"
         );
+        let cpu = usize::from(self.task(slot).lent.expect("missing loan"));
         self.loans[cpu] = None;
         self.task_mut(slot).lent = None;
         // SAFETY: The caller holds the kernel lock on AP `cpu`, which left
@@ -1189,10 +1258,10 @@ impl Tasks {
     /// Whether slot `slot` is lent to AP `cpu`.
     #[cfg(feature = "serial-console")]
     pub(super) fn is_lent_to(&self, slot: usize, cpu: usize) -> bool {
-        self.loans[cpu] == Some(slot as u16)
-            && self
-                .get(slot)
-                .is_some_and(|task| task.lent == Some(cpu as u16))
+        self.get(slot).and_then(|task| task.lent).is_some_and(|id| {
+            let id = usize::from(id);
+            id % MAX_CPUS == cpu && self.loans[id] == Some(slot as u16)
+        })
     }
 
     /// Whether any task is lent, which no program outlives.

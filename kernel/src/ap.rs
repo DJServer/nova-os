@@ -802,7 +802,7 @@ extern "C" fn after_user(_root: u64, slot: *mut ()) -> ! {
     // and still owns the task it just suspended.
     if generation == LOAN_GENERATION {
         // SAFETY: As above.
-        if !unsafe { loans::depart(launch.cpu_slot) } {
+        if !unsafe { loans::depart(launch.cpu_slot, launch.root) } {
             // SAFETY: The slot state is atomic and lives through the boot.
             unsafe { (*slot).state.store(FAILED, Ordering::Release) };
             nova_hal::halt();

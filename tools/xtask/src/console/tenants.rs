@@ -280,6 +280,8 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
     if profile {
         let attempts = check_profile(&trace, observed)?;
         let loans = super::verify_loans(&trace)?;
+        let direct = crate::serial_value(&trace, "AP direct switches: ")?.parse::<u64>()?;
+        verify_direct(loans.slices, loans.yielded, direct)?;
         let transfers = crate::serial_value(&trace, "AP mailbox transfers without runtime: ")?
             .parse::<u64>()?;
         let local = crate::serial_value(&trace, "AP yields within slice: ")?.parse::<u64>()?;
@@ -313,6 +315,23 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
     guest.send(b"halt\r")?;
     guest.exit(59)?;
     Ok(())
+}
+
+// Each direct switch follows a distinct primary yield
+// and starts a separate slice. Require actual coverage in every profile.
+fn verify_direct(slices: u64, yielded: u64, direct: u64) -> Result<()> {
+    if direct == 0 || direct > slices / 2 || direct > yielded {
+        return Err(format!("invalid direct switch count {direct} for {slices} slices").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_switches_require_distinct_primary_and_successor_slices() {
+    assert!(verify_direct(20, 10, 10).is_ok());
+    assert!(verify_direct(20, 10, 0).is_err());
+    assert!(verify_direct(19, 10, 10).is_err());
+    assert!(verify_direct(20, 9, 10).is_err());
 }
 
 // A worker retries occupied mailboxes by yielding. That workload must

@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+use core::fmt::Write;
 use nova_user::{
     console,
     net::{self, UDP_MAX_PAYLOAD, UdpError},
@@ -18,12 +19,7 @@ fn main(args: Args<'_>) -> u64 {
     match net::exchange(message.as_bytes(), &mut reply) {
         Ok(count) => {
             let text = core::str::from_utf8(&reply[..count]).unwrap_or("<binary reply>");
-            u64::from(
-                console::write("UDP reply: ")
-                    .and_then(|()| console::write(text))
-                    .and_then(|()| console::write("\n"))
-                    .is_err(),
-            )
+            u64::from(writeln!(console::Console, "UDP reply: {text}").is_err())
         }
         Err(error) => {
             let message = match error {

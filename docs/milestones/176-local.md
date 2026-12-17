@@ -174,3 +174,42 @@ its requeue and selection of a replacement when other work exists.
 
 The additional wake coverage gate passed five guests and the second
 nine-guest demand sweep passed unchanged.
+
+## Direct dispatch after a yield
+
+[Decision](../adr/0176-local-dispatch.md) and [serial samples](../measurements/176-dispatch.txt).
+Same M3 Pro host, TCG, 256 MiB, 1280 workers. The first experiment
+(lanes) required a common domain and achieved 78419 switches in
+918803 slices on eight CPUs without observation. Allowing independent
+domains with timer handoff failed weighted service with local-only
+selection (paired) and with peer comparison (ranked). The retained
+variant (yieldpair) stages after a returned yield and hands off only
+after another yield. Demand gates were unchanged.
+
+| vCPU | observer | direct switches | AP slices | runtime acquisitions excluding observer | AP call p99 ms |
+|---:|:---|---:|---:|---:|---:|
+|4|off|249463|524681|480552|2.356|
+|4|on|146364|298757|304137|2.356|
+|8|off|626626|1294347|815067|4.190|
+|8|on|543801|1119928|720997|5.238|
+
+All four profiles exited 59. At eight CPUs without observation the
+previous run at 88b1e62 took 963537 tickets for 794207 AP slices.
+Tickets include other activity and the worker retry count varies.
+These are individual samples. No throughput claim follows. In the
+nine demand guests (128 MiB) the 8 CPU minimum was 191336 us and
+the maximum period across all guests was 112499 us. These compute
+guests recorded zero direct switches, so this checks the fallback.
+Mixed weighted compute and yielding tasks still need dedicated coverage.
+
+Check and the full local test passed (424 host tests, one ignored,
+120 guest exits, final replies 42 and 118). Five wake guests, two
+storage progress guests, three namespace guests and a second nine
+guest demand sweep also passed. Two previous suite runs exposed
+timing dependencies. A wait trace split a UDP reply across its three
+console calls. The client now formats the line through Console, and
+the unchanged gateway assertion passed. The single CPU namespace
+scenario failed releasing the ready marker. A reader can hold that
+marker across a tick. Retry only Busy on the marker up to eight times,
+preserving the separate open-file protection assertion. The original
+failure did not include the precise VFS error.
