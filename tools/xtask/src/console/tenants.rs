@@ -280,7 +280,15 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
     if profile {
         let attempts = check_profile(&trace, observed)?;
         let loans = super::verify_loans(&trace)?;
-        verify_call_attempts(loans.served, loans.yielded, loans.calls, attempts)?;
+        let transfers = crate::serial_value(&trace, "AP mailbox transfers without runtime: ")?
+            .parse::<u64>()?;
+        verify_call_attempts(
+            loans.served,
+            loans.yielded,
+            transfers,
+            loans.calls,
+            attempts,
+        )?;
         println!("Lock profile: {cpus} CPUs observer={observed}");
     }
     if trace.matches("Domain spawn: task=").count() != 1280 + TENANTS + 16
@@ -303,29 +311,41 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
     Ok(())
 }
 
-// Each served non-yield call takes the AP call path once. A restarted
-// operation may also have polled before recall. Require enough yields
-// that counting one extra acquisition per yield could never pass.
-fn verify_call_attempts(served: u64, yielded: u64, restarted: u64, attempts: u64) -> Result<()> {
+// A worker retries occupied mailboxes by yielding. That workload must
+// finish more table-only calls than runtime call attempts. Restarts may
+// have polled before recall, or bypassed the shared path entirely.
+fn verify_call_attempts(
+    served: u64,
+    yielded: u64,
+    transfers: u64,
+    restarted: u64,
+    attempts: u64,
+) -> Result<()> {
     let shared = served
         .checked_sub(yielded)
-        .ok_or("more yields than served calls")?;
-    if yielded <= restarted || !(shared..=shared.saturating_add(restarted)).contains(&attempts) {
-        return Err(format!("AP lock profile: {attempts} attempts, {served} served, {yielded} yielded, {restarted} restarted").into());
+        .and_then(|n| n.checked_sub(transfers))
+        .ok_or("local calls exceed served calls")?;
+    if yielded <= restarted
+        || transfers <= restarted
+        || transfers <= attempts
+        || !(shared..=shared.saturating_add(restarted)).contains(&attempts)
+    {
+        return Err(format!("AP lock profile: {attempts} attempts, {served} served, {yielded} yielded, {transfers} table-only, {restarted} restarted").into());
     }
     Ok(())
 }
 
 #[test]
-fn yields_bypass_the_call_lock_even_with_restarts() {
-    for attempts in [60, 61, 62] {
-        verify_call_attempts(100, 40, 2, attempts).unwrap();
+fn local_calls_bypass_the_runtime_even_with_restarts() {
+    for attempts in [10, 11, 12] {
+        verify_call_attempts(100, 40, 50, 2, attempts).unwrap();
     }
-    for attempts in [59, 63, 100] {
-        assert!(verify_call_attempts(100, 40, 2, attempts).is_err());
+    for attempts in [9, 13, 50, 60, 100] {
+        assert!(verify_call_attempts(100, 40, 50, 2, attempts).is_err());
     }
-    assert!(verify_call_attempts(100, 2, 2, 98).is_err());
-    assert!(verify_call_attempts(100, 101, 0, 0).is_err());
+    assert!(verify_call_attempts(100, 40, 61, 2, 0).is_err());
+    assert!(verify_call_attempts(100, 2, 90, 2, 8).is_err());
+    assert!(verify_call_attempts(100, 40, 3, 2, 57).is_err());
 }
 
 fn check_profile(trace: &str, observed: bool) -> Result<u64> {

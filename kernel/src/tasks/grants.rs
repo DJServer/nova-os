@@ -1,4 +1,5 @@
-//! Sparse grant leaves owned by a single live object under the runtime lock.
+//! Sparse grant leaves owned by a single live object. Mutation requires the runtime lock
+//! and, for mailboxes, the table lock. Mailbox lookups need only the table lock.
 use super::{Programs, domains::State, objects};
 use crate::paging;
 use core::ptr;
@@ -19,7 +20,7 @@ pub(super) struct Grants<T> {
 impl<T: Grantee> Grants<T> {
     /// # Safety
     /// Caller exclusively owns this record and its unmapped grant range
-    /// until all grants have been removed. Access requires the runtime lock.
+    /// until all grants have been removed. Access follows the module lock rules.
     pub(super) unsafe fn new(record: usize, owner: usize) -> Self {
         const {
             assert!(size_of::<Leaf<T>>() <= 4096 && align_of::<Leaf<T>>() <= 4096);

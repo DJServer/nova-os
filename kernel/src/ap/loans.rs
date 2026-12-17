@@ -12,10 +12,9 @@
 //! The AP serves some system calls itself under the kernel lock (ADR 0113):
 //! a mailbox send or receive continues the slice. A permitted yield only
 //! updates the local context and ends the slice without the call lock.
-//! For shared operations the AP polls the lock instead of queueing for it,
-//! because the holder may be the BSP waiting in [`recall`] for this very
-//! slice to end. A recall raises the loan's `wanted` flag, and an AP that
-//! sees it stops polling and returns the call to the BSP unserved.
+//! Ordinary mailbox transfers use the table lock. If a runtime call
+//! queues behind a recalling holder it defers the same ticket until
+//! settlement, after publishing the unserved call to the BSP.
 //!
 //! Each AP slot has one loan record. Its state says who owns the record's
 //! fields:
@@ -74,6 +73,7 @@ struct Loan {
     wanted: AtomicBool,
     // Published by the runtime with OFFERED and immutable while RUNNING.
     allows_yield: AtomicBool,
+    domains: AtomicBool,
     // The owning AP resets this on dispatch and checks it on timer entry.
     renewals: AtomicU8,
     // Published with OFFERED. Only the runtime owner reserves and
@@ -102,6 +102,7 @@ impl Loan {
             restart: UnsafeCell::new(false),
             wanted: AtomicBool::new(false),
             allows_yield: AtomicBool::new(false),
+            domains: AtomicBool::new(false),
             renewals: AtomicU8::new(0),
             grant: AtomicU64::new(0),
             payer: AtomicU16::new(crate::cputime::NO_DOMAIN),
@@ -125,6 +126,7 @@ static RECALLED: AtomicU64 = AtomicU64::new(0);
 static CANCELLED: AtomicU64 = AtomicU64::new(0);
 static SERVED: AtomicU64 = AtomicU64::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
+static TRANSFERS: AtomicU64 = AtomicU64::new(0);
 static YIELDED: AtomicU64 = AtomicU64::new(0);
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static EXITED: AtomicU64 = AtomicU64::new(0);
@@ -168,6 +170,7 @@ pub(crate) fn reset() {
         &CANCELLED,
         &SERVED,
         &DEFERRED,
+        &TRANSFERS,
         &YIELDED,
         &WAITED,
         &EXITED,
@@ -273,10 +276,12 @@ pub(crate) unsafe fn offer(
     context: UserContext,
     grant: u64,
     allows_yield: bool,
+    domains: bool,
 ) {
     let loan = &LOANS[cpu];
     assert_eq!(loan.state.load(Ordering::Acquire), FREE);
     assert_eq!(loan.grant.load(Ordering::Relaxed), 0);
+    loan.domains.store(domains, Ordering::Relaxed);
     loan.allows_yield.store(allows_yield, Ordering::Relaxed);
     loan.grant.store(grant, Ordering::Relaxed);
     loan.payer.store(space.cpu_domain(), Ordering::Relaxed);
@@ -413,7 +418,7 @@ unsafe fn returned(loan: &Loan) -> Returned {
 /// The caller holds the kernel lock and lent a task to `cpu`.
 pub(crate) unsafe fn recall(cpu: usize) -> Returned {
     let loan = &LOANS[cpu];
-    // An AP that polls the kernel lock for a call gives the call back.
+    // A queued AP can publish the unserved call before taking its ticket.
     loan.wanted.store(true, Ordering::Release);
     loop {
         if loan
@@ -433,7 +438,7 @@ pub(crate) unsafe fn recall(cpu: usize) -> Returned {
             break;
         }
         // The slice ends at the AP's timer at the latest, since the AP
-        // polls the lock this CPU holds only until it sees `wanted`.
+        // defers its runtime ticket when it sees `wanted`.
         core::hint::spin_loop();
     }
     loan.wanted.store(false, Ordering::Relaxed);
@@ -673,6 +678,27 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
     // SAFETY: This AP owns the running record and the space stays live.
     let (slot, space) = unsafe { (loan.slot.get().read(), &*loan.space.get().read()) };
     let root = space.root();
+    // The task's role is fixed until retirement, which must recall this
+    // loan first. Handle rights and record lifetime are checked under TABLE.
+    #[cfg(feature = "serial-console")]
+    if loan.domains.load(Ordering::Relaxed)
+        && !loan.wanted.load(Ordering::Acquire)
+        && crate::tasks::mailboxes::transfer(
+            cpu,
+            slot,
+            context,
+            || loan.wanted.load(Ordering::Acquire),
+            || {
+                // SAFETY: This AP still pins the active root. Reload after
+                // taking TABLE to discard stale mailbox and grant mappings.
+                unsafe { x86::switch_root(root) }
+            },
+        )
+    {
+        TRANSFERS.fetch_add(1, Ordering::Relaxed);
+        SERVED.fetch_add(1, Ordering::Relaxed);
+        return Call::Resume;
+    }
     let served = crate::tasks::serve_lent_call(
         cpu,
         slot,
@@ -808,6 +834,7 @@ pub(crate) struct Counts {
     pub cancelled: u64,
     pub served: u64,
     pub deferred: u64,
+    pub transfers: u64,
     pub yielded: u64,
     pub waited: u64,
     pub exited: u64,
@@ -840,6 +867,7 @@ pub(crate) fn counts() -> Option<Counts> {
         cancelled: CANCELLED.load(Ordering::Relaxed),
         served: SERVED.load(Ordering::Relaxed),
         deferred: DEFERRED.load(Ordering::Relaxed),
+        transfers: TRANSFERS.load(Ordering::Relaxed),
         yielded: YIELDED.load(Ordering::Relaxed),
         waited: WAITED.load(Ordering::Relaxed),
         exited: EXITED.load(Ordering::Relaxed),

@@ -33,7 +33,7 @@ mod domains;
 #[cfg(feature = "serial-console")]
 mod grants;
 #[cfg(feature = "serial-console")]
-mod mailboxes;
+pub(crate) mod mailboxes;
 #[cfg(feature = "serial-console")]
 mod objects;
 mod slots;
@@ -291,8 +291,6 @@ struct Runtime {
     children: children::Children,
     #[cfg(feature = "serial-console")]
     buffers: buffers::Buffers,
-    #[cfg(feature = "serial-console")]
-    mailboxes: mailboxes::Mailboxes,
     /// The task that holds the display grant.
     #[cfg(feature = "serial-console")]
     display_owner: Option<usize>,
@@ -626,6 +624,8 @@ pub unsafe fn start(
     crate::ap::loans::reset();
     let mut slot = RUNTIME.lock(this_cpu());
     assert!(slot.0.is_none());
+    #[cfg(feature = "serial-console")]
+    mailboxes::reset();
     slot.0 = Some(Runtime {
         programs,
         program,
@@ -635,8 +635,6 @@ pub unsafe fn start(
         children: children::Children::new(),
         #[cfg(feature = "serial-console")]
         buffers: buffers::Buffers::new(),
-        #[cfg(feature = "serial-console")]
-        mailboxes: mailboxes::Mailboxes::new(),
         #[cfg(feature = "serial-console")]
         display_owner: None,
         #[cfg(feature = "serial-console")]
@@ -777,6 +775,38 @@ pub(crate) fn check_runtime(
     slot.0.as_ref().map(Runtime::check)
 }
 
+// Each AP alone writes and drains its own cell with IRQs masked. The
+// guard never crosses the root switch. Only the FIFO position survives.
+#[cfg(feature = "serial-console")]
+type CallTicket = nova_abi::smp::KernelTicket<'static, RuntimeSlot>;
+#[cfg(feature = "serial-console")]
+static RETURN_TICKETS: [nova_abi::smp::SpinLock<Option<CallTicket>>; MAX_CPUS] =
+    [const { nova_abi::smp::SpinLock::new(None) }; MAX_CPUS];
+
+#[cfg(feature = "serial-console")]
+fn call_guard(
+    cpu: usize,
+    wanted: impl Fn() -> bool,
+) -> Option<nova_abi::smp::KernelGuard<'static, RuntimeSlot>> {
+    if wanted() {
+        return None;
+    }
+    let (ticket, _) = RUNTIME.reserve(cpu);
+    while !ticket.ready() {
+        // The current owner can be waiting for us to leave the user root.
+        // Publish the return first, then reuse our place for settlement.
+        if wanted() {
+            RETURN_TICKETS[cpu].with(|cell| {
+                assert!(cell.is_none());
+                *cell = Some(ticket);
+            });
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+    Some(ticket.enter())
+}
+
 /// Queue the task that AP `cpu` returned after a lent slice, under the
 /// kernel lock. `enter` runs first under the lock, as in `check_runtime`.
 pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
@@ -784,6 +814,12 @@ pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
     let wait = metrics::Timer::new(metrics::WAIT);
     #[cfg(feature = "period-probe")]
     let requested = crate::cputime::now();
+    #[cfg(feature = "serial-console")]
+    let mut slot = match RETURN_TICKETS[cpu].with(Option::take) {
+        Some(ticket) => ticket.enter(),
+        None => RUNTIME.dispatch_lock(cpu),
+    };
+    #[cfg(not(feature = "serial-console"))]
     let mut slot = RUNTIME.dispatch_lock(cpu);
     #[cfg(feature = "period-probe")]
     let waited = crate::cputime::now().wrapping_sub(requested);
@@ -803,8 +839,8 @@ pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
 
 /// Serve on AP `cpu` the system call in `context` of task `slot`, which is
 /// lent to that AP, if the call needs nothing but the runtime: a mailbox
-/// send, receive or wait, a heap change or an object operation. Poll the kernel lock until it is
-/// free, and give up when `wanted` says that its holder is recalling the
+/// send, receive or wait, a heap change or an object operation. Queue for the runtime
+/// and defer acquisition to settlement when `wanted` says that its holder is recalling the
 /// task. Run `enter` once the lock is held. Return how the served call goes
 /// on, or `None` to restart the call on the BSP (ADR 0113, ADR 0114).
 #[cfg(feature = "serial-console")]
@@ -840,15 +876,7 @@ pub(crate) fn serve_lent_call(
     }
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::AP_WAIT);
-    let mut guard = loop {
-        if let Some(guard) = RUNTIME.try_lock(cpu) {
-            break guard;
-        }
-        if wanted() {
-            return None;
-        }
-        core::hint::spin_loop();
-    };
+    let mut guard = call_guard(cpu, wanted)?;
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     drop(wait);
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
@@ -913,14 +941,8 @@ pub(crate) fn serve_lent_exit(
     use nova_abi::user::{TASK_EXITED, TASK_FAILED};
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::AP_WAIT);
-    let mut guard = loop {
-        if let Some(guard) = RUNTIME.try_lock(cpu) {
-            break guard;
-        }
-        if wanted() {
-            return false;
-        }
-        core::hint::spin_loop();
+    let Some(mut guard) = call_guard(cpu, wanted) else {
+        return false;
     };
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     drop(wait);
@@ -2065,6 +2087,12 @@ fn report_loans(serial: &mut Serial) {
         loans.quota_ticks, loans.quota_wakes
     )
     .unwrap();
+    writeln!(
+        serial,
+        "AP mailbox transfers without runtime: {}",
+        loans.transfers
+    )
+    .unwrap();
     if loans.local != 0 {
         writeln!(serial, "AP local continuations: {}", loans.local).unwrap();
     }
@@ -2177,14 +2205,14 @@ fn finish_terminal(clean: bool, page_fault: bool, clients_clean: bool) -> ! {
 }
 
 pub fn current_task(frame_rsp: u64) -> (usize, u64) {
-    let (index, root, _) = current_task_program(frame_rsp);
+    let (index, root, ..) = current_task_program(frame_rsp);
     (index, root)
 }
 
 // Program identity is immutable for the lifetime of the trapped task.
 // Read it during the required ownership check. Mutable rights still
 // require the runtime lock at the point of use.
-fn current_task_program(frame_rsp: u64) -> (usize, u64, Program) {
+fn current_task_program(frame_rsp: u64) -> (usize, u64, Program, authority::Authority) {
     let bottom = kernel_stack_bottom() as u64;
     assert!((bottom..bottom + STACK_SIZE as u64).contains(&frame_rsp));
     // SAFETY: The ring-zero trap handler runs with PCID disabled.
@@ -2196,7 +2224,7 @@ fn current_task_program(frame_rsp: u64) -> (usize, u64, Program) {
         assert_eq!(task.execution_cpu(), Some(cpu));
         assert_eq!(task.root(), root);
         assert!(task.resident_cpus().contains(cpu));
-        (index, root, runtime.program)
+        (index, root, runtime.program, runtime.authority(index))
     })
 }
 

@@ -780,7 +780,19 @@ impl Tasks {
         // queue, and its record stays live until `recall` or `settle_loan`
         // takes it back: retirement and every change of its space recall it
         // first.
-        unsafe { loans::offer(cpu, slot, space, context, grant, self.allows_yield) };
+        unsafe {
+            loans::offer(
+                cpu,
+                slot,
+                space,
+                context,
+                grant,
+                self.allows_yield,
+                self.task(slot)
+                    .authority
+                    .contains(super::authority::Authority::DOMAINS),
+            )
+        };
         let task = self.task_mut(slot);
         task.lent = Some(cpu as u16);
         task.home = Some(cpu as u16);

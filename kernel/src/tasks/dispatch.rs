@@ -4,7 +4,7 @@ use super::*;
 #[unsafe(no_mangle)]
 extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     assert!(context.is_user());
-    let (index, root, _program) =
+    let (index, root, _program, _role) =
         current_task_program((context as *mut x86::UserContext).addr() as u64);
     let operation = context.operation();
     // A call that may reach the data volume's device is admitted for the
@@ -204,7 +204,8 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     #[cfg(feature = "serial-console")]
     {
         let program = _program;
-        if domains::control(context, index, root) || mailboxes::control(context, index, root) {
+        if domains::control(context, index, root) || mailboxes::control(context, index, root, _role)
+        {
             return;
         }
         if program.allows_yield() && operation == nova_abi::user::TASK_YIELD {

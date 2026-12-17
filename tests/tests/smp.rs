@@ -938,6 +938,30 @@ mod kernel_lock {
     }
 
     #[test]
+    fn deferred_call_ticket_survives_recall_and_precedes_new_dispatch() {
+        let lock = KernelLock::new(0_u64);
+        let mut owner = lock.lock(0);
+        let (deferred, waited) = lock.reserve(1);
+        assert!(waited && !deferred.ready());
+        let (later, _) = lock.reserve(2);
+        assert!(!later.ready());
+        *owner = 41;
+        drop(owner);
+        assert!(deferred.ready() && !later.ready());
+        assert!(lock.try_lock(3).is_none());
+        *deferred.enter() += 1;
+        assert!(later.ready());
+        assert_eq!(*later.enter(), 42);
+        assert_eq!(
+            lock.counts(),
+            LockCounts {
+                acquisitions: 3,
+                waits: 2
+            }
+        );
+    }
+
+    #[test]
     fn acquisition_reports_match_contended_tickets() {
         let lock = KernelLock::new(());
         thread::scope(|scope| {

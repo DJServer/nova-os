@@ -13,9 +13,9 @@
 //! end answers the wait with not found. The waiter's record keeps it off
 //! the run queues meanwhile (ADR 0114).
 //!
-//! Each record lives in its own page of kernel object memory. The BSP owns
-//! the records as part of the runtime and changes them only in task gates
-//! with interrupts masked.
+//! The table lock protects its index, mapped records, grants and pending
+//! messages. Task transitions and object lifecycle take the runtime first.
+//! No table-only path acquires the runtime or waits for a task to return.
 
 use core::{fmt::Write, ptr};
 use nova_abi::{
@@ -42,9 +42,28 @@ impl Grantee for Grant {
     }
 }
 
+// One active program. The runtime owner initializes its empty table before
+// publishing the first loan. No task or grant outlives that program.
+static TABLE: nova_abi::smp::KernelLock<Mailboxes> =
+    nova_abi::smp::KernelLock::new(Mailboxes::new());
+
+fn locked() -> nova_abi::smp::KernelGuard<'static, Mailboxes> {
+    TABLE.lock(
+        super::RUNTIME
+            .holder()
+            .expect("mailbox lifecycle outside runtime"),
+    )
+}
+
+pub(super) fn reset() {
+    let mut table = locked();
+    assert!(table.filled.is_empty(), "mailbox survived program teardown");
+    *table = Mailboxes::new();
+}
+
 /// The mailboxes of the running program. An entry is filled while its
 /// object page is mapped and holds its record.
-pub(super) struct Mailboxes {
+struct Mailboxes {
     filled: super::objects::Index,
     /// The handle of the next mailbox. Handles are never reused, so a
     /// handle of a destroyed mailbox stays unknown.
@@ -105,7 +124,7 @@ fn page(entry: usize) -> *mut Page {
 }
 
 impl Mailboxes {
-    pub(super) const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             filled: super::objects::Index::new(object_page, nova_abi::objects::Layout::mailboxes),
             next_handle: 1,
@@ -116,7 +135,7 @@ impl Mailboxes {
     fn get(&self, entry: usize) -> Option<&Mailbox> {
         self.filled.contains(entry).then(|| {
             // SAFETY: A filled entry's page is mapped and holds an initialized
-            // record that only this table, owned by the BSP runtime, reaches.
+            // record that only this table, under TABLE, reaches.
             unsafe { &(*page(entry)).mailbox }
         })
     }
@@ -190,7 +209,12 @@ impl Mailboxes {
 
 /// Serve a mailbox operation for task `index` of the running program.
 /// Return false for any other operation.
-pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root: u64) -> bool {
+pub(super) fn control(
+    context: &mut x86::UserContext,
+    index: usize,
+    caller_root: u64,
+    role: Authority,
+) -> bool {
     let operation = context.operation();
     if !matches!(
         operation,
@@ -205,19 +229,32 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
     }
     let (first, second) = context.arguments();
     let third = context.value();
-    let (status, value) =
-        if !with_runtime(|runtime| runtime.authority(index).contains(Authority::DOMAINS)) {
-            (TASK_DENIED, 0)
-        } else {
-            match operation {
-                TASK_MAILBOX_SEND => {
-                    with_runtime_mut(|runtime| reported(send(runtime, index, first, second)))
-                }
-                TASK_MAILBOX_RECEIVE => {
-                    with_runtime_mut(|runtime| reported(receive(runtime, index, first)))
-                }
-                TASK_MAILBOX_WAIT => {
-                    let waited = with_runtime_mut(|runtime| match wait(runtime, index, first) {
+    let (status, value) = if !role.contains(Authority::DOMAINS) {
+        (TASK_DENIED, 0)
+    } else {
+        if transfer(
+            super::BOOTSTRAP_CPU_SLOT,
+            index,
+            context,
+            || false,
+            || {
+                // SAFETY: The validated, pinned BSP root stays active with IRQs
+                // masked. Discard stale object translations after acquiring TABLE.
+                unsafe { x86::switch_root(caller_root) }
+            },
+        ) {
+            return true;
+        }
+        match operation {
+            TASK_MAILBOX_SEND => with_runtime_mut(|runtime| {
+                reported(send(&mut locked(), runtime, index, first, second))
+            }),
+            TASK_MAILBOX_RECEIVE => {
+                with_runtime(|_| reported(receive(&mut locked(), index, first, false)))
+            }
+            TASK_MAILBOX_WAIT => {
+                let waited =
+                    with_runtime_mut(|runtime| match wait(&mut locked(), runtime, index, first) {
                         Ok(Some(taken)) => Err(reported(Ok(taken))),
                         Err(status) => Err((status, 0)),
                         Ok(None) => {
@@ -225,38 +262,88 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
                             Ok(runtime.tasks.lend())
                         }
                     });
-                    match waited {
-                        Err(reply) => reply,
-                        Ok(offered) => {
-                            crate::ap::loans::wake(offered);
-                            // The waiter itself can be answered, so some task
-                            // always runs next.
-                            let (slot, root, next) = next_for_bsp().expect("no task can run");
-                            switch_user_frame(context, slot, root, next);
-                            return true;
-                        }
+                match waited {
+                    Err(reply) => reply,
+                    Ok(offered) => {
+                        crate::ap::loans::wake(offered);
+                        // The waiter itself can be answered, so some task
+                        // always runs next.
+                        let (slot, root, next) = next_for_bsp().expect("no task can run");
+                        switch_user_frame(context, slot, root, next);
+                        return true;
                     }
                 }
-                _ => {
-                    // Record pages are zeroed and scrubbed through the frame
-                    // window, which only the bootstrap root maps.
-                    enter_bootstrap_root();
-                    let result = with_runtime_mut(|runtime| {
-                        reported(if operation == TASK_MAILBOX_CREATE {
-                            create(runtime, index, first)
-                        } else if operation == TASK_MAILBOX_GRANT {
-                            grant(runtime, index, first, second, third)
-                        } else {
-                            destroy(runtime, index, first)
-                        })
-                    });
-                    switch_tracked_root(caller_root);
-                    result
-                }
             }
-        };
+            _ => {
+                // Record pages are zeroed and scrubbed through the frame
+                // window, which only the bootstrap root maps.
+                enter_bootstrap_root();
+                let result = with_runtime_mut(|runtime| {
+                    reported(if operation == TASK_MAILBOX_CREATE {
+                        create(&mut locked(), runtime, index, first)
+                    } else if operation == TASK_MAILBOX_GRANT {
+                        grant(&mut locked(), runtime, index, first, second, third)
+                    } else {
+                        destroy(&mut locked(), runtime, index, first)
+                    })
+                });
+                switch_tracked_root(caller_root);
+                result
+            }
+        }
+    };
     context.set_status(status);
     context.set_value(value);
+    true
+}
+
+/// Try a transfer without task or lifecycle mutations. A miss has no
+/// side effects. The runtime path must revalidate the entire operation.
+pub(crate) fn transfer(
+    cpu: usize,
+    caller: usize,
+    context: &mut x86::UserContext,
+    recalled: impl Fn() -> bool,
+    refresh: impl FnOnce(),
+) -> bool {
+    let operation = context.operation();
+    if !matches!(
+        operation,
+        TASK_MAILBOX_SEND | TASK_MAILBOX_RECEIVE | TASK_MAILBOX_WAIT
+    ) {
+        return false;
+    }
+    // A recalling CPU may already hold both locks. Never queue behind it.
+    let mut table = if cpu == super::BOOTSTRAP_CPU_SLOT {
+        TABLE.lock(cpu)
+    } else {
+        loop {
+            if let Some(guard) = TABLE.try_lock(cpu) {
+                break guard;
+            }
+            if recalled() {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    };
+    refresh();
+    let (handle, value) = context.arguments();
+    let result = if operation == TASK_MAILBOX_SEND {
+        match post(&mut table, None, caller, handle, value) {
+            Ok(None) => return false,
+            Ok(Some(sent)) => Ok(sent),
+            Err(status) => Err(status),
+        }
+    } else {
+        let result = receive(&mut table, caller, handle, operation == TASK_MAILBOX_WAIT);
+        if operation == TASK_MAILBOX_WAIT && matches!(result, Err(TASK_EMPTY)) {
+            return false;
+        }
+        result
+    };
+    let (status, value) = reported(result);
+    finish_transfer(context, status, value);
     true
 }
 
@@ -270,22 +357,26 @@ pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index
         (TASK_DENIED, 0)
     } else {
         match context.operation() {
-            TASK_MAILBOX_SEND => reported(send(runtime, index, first, second)),
-            TASK_MAILBOX_WAIT => match wait(runtime, index, first) {
+            TASK_MAILBOX_SEND => reported(send(&mut locked(), runtime, index, first, second)),
+            TASK_MAILBOX_WAIT => match wait(&mut locked(), runtime, index, first) {
                 Ok(Some(taken)) => reported(Ok(taken)),
                 Ok(None) => return true,
                 Err(status) => (status, 0),
             },
-            _ => reported(receive(runtime, index, first)),
+            _ => reported(receive(&mut locked(), index, first, false)),
         }
     };
+    finish_transfer(context, status, value);
+    false
+}
+
+fn finish_transfer(context: &mut x86::UserContext, status: u64, value: u64) {
     #[cfg(feature = "storage-progress")]
     if context.operation() == TASK_MAILBOX_RECEIVE && status == TASK_OK {
         nova_hal::progress::RECEIVES.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
     }
     context.set_status(status);
     context.set_value(value);
-    false
 }
 
 /// Serve a mailbox create, grant or destroy of task `index` from its lent
@@ -298,9 +389,9 @@ pub(super) fn serve_object(runtime: &mut Runtime, context: &mut x86::UserContext
         (TASK_DENIED, 0)
     } else {
         reported(match context.operation() {
-            TASK_MAILBOX_CREATE => create(runtime, index, first),
-            TASK_MAILBOX_GRANT => grant(runtime, index, first, second, third),
-            _ => destroy(runtime, index, first),
+            TASK_MAILBOX_CREATE => create(&mut locked(), runtime, index, first),
+            TASK_MAILBOX_GRANT => grant(&mut locked(), runtime, index, first, second, third),
+            _ => destroy(&mut locked(), runtime, index, first),
         })
     };
     context.set_status(status);
@@ -308,7 +399,7 @@ pub(super) fn serve_object(runtime: &mut Runtime, context: &mut x86::UserContext
 }
 
 /// Report a successful operation while the caller still holds the kernel
-/// lock, so that reports from different CPUs follow the order of the
+/// or table lock, so that reports from different CPUs follow the order of the
 /// operations. Return the call's status and value.
 fn reported(result: Result<(u64, Report), u64>) -> (u64, u64) {
     match result {
@@ -408,12 +499,17 @@ impl Report {
 
 /// Create a mailbox in the domain of `caller`'s capability `slot`, which
 /// is charged one Mailboxes entry and the record's frame.
-fn create(runtime: &mut Runtime, caller: usize, slot: u64) -> Result<(u64, Report), u64> {
+fn create(
+    table: &mut Mailboxes,
+    runtime: &mut Runtime,
+    caller: usize,
+    slot: u64,
+) -> Result<(u64, Report), u64> {
     let domain = runtime.domains.checked(caller, slot, rights::CREATE)?;
     runtime.domains.admit(Resource::Mailboxes, domain, 1)?;
     runtime.domains.admit(Resource::Frames, domain, 1)?;
-    let entry = runtime.mailboxes.filled.first_empty(0).ok_or(TASK_BUSY)?;
-    let handle = runtime.mailboxes.next_handle;
+    let entry = table.filled.first_empty(0).ok_or(TASK_BUSY)?;
+    let handle = table.next_handle;
     let mailbox = Mailbox {
         handle,
         creator: caller,
@@ -424,10 +520,8 @@ fn create(runtime: &mut Runtime, caller: usize, slot: u64) -> Result<(u64, Repor
         // owner drained all leaves before releasing the record.
         grants: unsafe { Grants::new(object_page(entry), domain) },
     };
-    let reused = runtime
-        .mailboxes
-        .put(&mut runtime.programs, entry, mailbox)?;
-    runtime.mailboxes.next_handle += 1;
+    let reused = table.put(&mut runtime.programs, entry, mailbox)?;
+    table.next_handle += 1;
     runtime.domains.charge(Resource::Mailboxes, domain, 1);
     runtime.domains.charge(Resource::Frames, domain, 1);
     // Every frame returns to the pool at the end; a reused one was there.
@@ -445,6 +539,7 @@ fn create(runtime: &mut Runtime, caller: usize, slot: u64) -> Result<(u64, Repor
 /// Grant the live child `id` the `rights` of the mailbox `handle`, which
 /// only its creator may do. The grantee's domain is charged one grant.
 fn grant(
+    table: &mut Mailboxes,
     runtime: &mut Runtime,
     caller: usize,
     handle: u64,
@@ -454,9 +549,9 @@ fn grant(
     if !(1..=MAILBOX_SEND | MAILBOX_RECEIVE).contains(&rights) {
         return Err(TASK_BAD_ARGUMENT);
     }
-    let entry = runtime.mailboxes.find(handle)?;
+    let entry = table.find(handle)?;
     let slot = children::live_slot(runtime, id).ok_or(TASK_NOT_FOUND)?;
-    let mailbox = runtime.mailboxes.get(entry).expect("a found mailbox");
+    let mailbox = table.get(entry).expect("a found mailbox");
     if mailbox.creator != caller {
         return Err(TASK_DENIED);
     }
@@ -466,7 +561,7 @@ fn grant(
     }
     let domain = domains::domain_of(&runtime.tasks, slot);
     runtime.domains.admit(Resource::Grants, domain, 1)?;
-    let mailbox = runtime.mailboxes.get_mut(entry).expect("a found mailbox");
+    let mailbox = table.get_mut(entry).expect("a found mailbox");
     mailbox.grants.insert(
         Grant {
             slot,
@@ -483,13 +578,28 @@ fn grant(
 }
 
 fn send(
+    table: &mut Mailboxes,
     runtime: &mut Runtime,
     caller: usize,
     handle: u64,
     value: u64,
 ) -> Result<(u64, Report), u64> {
-    let entry = runtime.mailboxes.find(handle)?;
-    let mailbox = runtime.mailboxes.get_mut(entry).expect("a found mailbox");
+    Ok(
+        post(table, Some(runtime), caller, handle, value)?
+            .expect("runtime can deliver to a waiter"),
+    )
+}
+
+/// None requests a retry with the runtime. Leave the waiter untouched.
+fn post(
+    table: &mut Mailboxes,
+    runtime: Option<&mut Runtime>,
+    caller: usize,
+    handle: u64,
+    value: u64,
+) -> Result<Option<(u64, Report)>, u64> {
+    let entry = table.find(handle)?;
+    let mailbox = table.get_mut(entry).expect("a found mailbox");
     if mailbox.rights(caller) & MAILBOX_SEND == 0 {
         return Err(TASK_DENIED);
     }
@@ -497,8 +607,12 @@ fn send(
         return Err(TASK_BUSY);
     }
     // A waiter takes the value at once; the mailbox stays empty.
-    let delivered = match mailbox.waiter.take() {
+    let delivered = match mailbox.waiter {
         Some(waiter) => {
+            let Some(runtime) = runtime else {
+                return Ok(None);
+            };
+            mailbox.waiter = None;
             runtime.tasks.answer(waiter, entry, TASK_OK, value);
             true
         }
@@ -507,32 +621,50 @@ fn send(
             false
         }
     };
-    Ok((
+    Ok(Some((
         0,
         Report::Send {
             handle,
             value,
             delivered,
         },
-    ))
+    )))
 }
 
-fn receive(runtime: &mut Runtime, caller: usize, handle: u64) -> Result<(u64, Report), u64> {
-    let entry = runtime.mailboxes.find(handle)?;
-    let mailbox = runtime.mailboxes.get_mut(entry).expect("a found mailbox");
+fn receive(
+    table: &mut Mailboxes,
+    caller: usize,
+    handle: u64,
+    waiting: bool,
+) -> Result<(u64, Report), u64> {
+    let entry = table.find(handle)?;
+    let mailbox = table.get_mut(entry).expect("a found mailbox");
     if mailbox.rights(caller) & MAILBOX_RECEIVE == 0 {
         return Err(TASK_DENIED);
     }
-    let value = mailbox.pending.take().ok_or(TASK_EMPTY)?;
+    // There is only one waiter. Reject a second wait here, after
+    // validating rights, without requesting a scheduler transition.
+    let value = mailbox.pending.take().ok_or_else(|| {
+        if waiting && mailbox.waiter.is_some() {
+            TASK_BUSY
+        } else {
+            TASK_EMPTY
+        }
+    })?;
     Ok((value, Report::Receive { handle, value }))
 }
 
 /// Take the pending value of mailbox `handle` for `caller`, or make the
 /// caller its waiter while it is empty and return `None`. The caller, which
 /// a CPU runs, then stops (ADR 0114).
-fn wait(runtime: &mut Runtime, caller: usize, handle: u64) -> Result<Option<(u64, Report)>, u64> {
-    let entry = runtime.mailboxes.find(handle)?;
-    let mailbox = runtime.mailboxes.get_mut(entry).expect("a found mailbox");
+fn wait(
+    table: &mut Mailboxes,
+    runtime: &mut Runtime,
+    caller: usize,
+    handle: u64,
+) -> Result<Option<(u64, Report)>, u64> {
+    let entry = table.find(handle)?;
+    let mailbox = table.get_mut(entry).expect("a found mailbox");
     if mailbox.rights(caller) & MAILBOX_RECEIVE == 0 {
         return Err(TASK_DENIED);
     }
@@ -561,13 +693,11 @@ fn wait(runtime: &mut Runtime, caller: usize, handle: u64) -> Result<Option<(u64
 /// has no other task to run: every live task waits, so no send can come.
 /// Return whether a waiter was answered.
 pub(super) fn break_wait(runtime: &mut Runtime) -> bool {
+    let mut table = locked();
     let Some((slot, entry)) = runtime.tasks.first_parked() else {
         return false;
     };
-    let mailbox = runtime
-        .mailboxes
-        .get_mut(entry)
-        .expect("a waiter's mailbox");
+    let mailbox = table.get_mut(entry).expect("a waiter's mailbox");
     assert_eq!(
         mailbox.waiter.take(),
         Some(slot),
@@ -586,11 +716,9 @@ pub(super) fn break_wait(runtime: &mut Runtime) -> bool {
 
 /// Forget task `slot`, which retires, as the waiter of mailbox entry
 /// `entry`.
-pub(super) fn forget_waiter(runtime: &mut Runtime, entry: usize, slot: usize) {
-    let mailbox = runtime
-        .mailboxes
-        .get_mut(entry)
-        .expect("a waiter's mailbox");
+pub(super) fn forget_waiter(_runtime: &mut Runtime, entry: usize, slot: usize) {
+    let mut table = locked();
+    let mailbox = table.get_mut(entry).expect("a waiter's mailbox");
     assert_eq!(
         mailbox.waiter.take(),
         Some(slot),
@@ -598,25 +726,24 @@ pub(super) fn forget_waiter(runtime: &mut Runtime, entry: usize, slot: usize) {
     );
 }
 
-fn destroy(runtime: &mut Runtime, caller: usize, handle: u64) -> Result<(u64, Report), u64> {
-    let entry = runtime.mailboxes.find(handle)?;
-    if runtime
-        .mailboxes
-        .get(entry)
-        .expect("a found mailbox")
-        .creator
-        != caller
-    {
+fn destroy(
+    table: &mut Mailboxes,
+    runtime: &mut Runtime,
+    caller: usize,
+    handle: u64,
+) -> Result<(u64, Report), u64> {
+    let entry = table.find(handle)?;
+    if table.get(entry).expect("a found mailbox").creator != caller {
         return Err(TASK_DENIED);
     }
-    Ok((0, free(runtime, entry)))
+    Ok((0, free(table, runtime, entry)))
 }
 
 /// Remove mailbox entry `entry`: end its wait with not found, revoke its
 /// grants, return its charges and its record page. Return the report of the
 /// destroy. The caller runs under the bootstrap root.
-fn free(runtime: &mut Runtime, entry: usize) -> Report {
-    let mut mailbox = runtime.mailboxes.take(&mut runtime.programs, entry);
+fn free(table: &mut Mailboxes, runtime: &mut Runtime, entry: usize) -> Report {
+    let mut mailbox = table.take(&mut runtime.programs, entry);
     if let Some(waiter) = mailbox.waiter {
         runtime.tasks.answer(waiter, entry, TASK_NOT_FOUND, 0);
     }
@@ -644,14 +771,15 @@ fn free(runtime: &mut Runtime, entry: usize) -> Report {
 /// Drop the mailboxes and grants of a task that just retired, under the
 /// bootstrap root.
 pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
-    for group in runtime.mailboxes.filled.groups() {
-        for entry in runtime.mailboxes.filled.group(group) {
-            let Some(mailbox) = runtime.mailboxes.get_mut(entry) else {
+    let mut table = locked();
+    for group in table.filled.groups() {
+        for entry in table.filled.group(group) {
+            let Some(mailbox) = table.get_mut(entry) else {
                 continue;
             };
             let handle = mailbox.handle;
             if mailbox.creator == slot {
-                free(runtime, entry).write(serial);
+                free(&mut table, runtime, entry).write(serial);
             } else if let Some(grant) =
                 mailbox
                     .grants
@@ -667,14 +795,15 @@ pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
 /// Remove the mailboxes of domains that a destroy just removed, after their
 /// tasks were cancelled, under the bootstrap root. Return how many went.
 pub(super) fn destroy_removed(runtime: &mut Runtime, serial: &mut Serial) -> usize {
+    let mut table = locked();
     let mut removed = 0;
-    for group in runtime.mailboxes.filled.groups() {
-        for entry in runtime.mailboxes.filled.group(group) {
-            let Some(mailbox) = runtime.mailboxes.get(entry) else {
+    for group in table.filled.groups() {
+        for entry in table.filled.group(group) {
+            let Some(mailbox) = table.get(entry) else {
                 continue;
             };
             if runtime.domains.removed(mailbox.domain) {
-                free(runtime, entry).write(serial);
+                free(&mut table, runtime, entry).write(serial);
                 removed += 1;
             }
         }
@@ -684,27 +813,27 @@ pub(super) fn destroy_removed(runtime: &mut Runtime, serial: &mut Serial) -> usi
 
 /// The mailboxes, each with its record frame, charged to the domain slots
 /// that `inside` accepts.
-pub(super) fn charged_mailboxes(runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
-    runtime
-        .mailboxes
+pub(super) fn charged_mailboxes(_runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
+    let table = locked();
+    table
         .iter()
         .filter(|mailbox| inside(mailbox.domain))
         .count() as u64
 }
 
 /// The mailbox grants charged to the domain slots that `inside` accepts.
-pub(super) fn charged_grants(runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
-    runtime
-        .mailboxes
+pub(super) fn charged_grants(_runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
+    let table = locked();
+    table
         .iter()
         .flat_map(|mailbox| mailbox.grants.iter())
         .filter(|grant| inside(grant.domain))
         .count() as u64
 }
 
-pub(super) fn charged_pages(runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
-    runtime
-        .mailboxes
+pub(super) fn charged_pages(_runtime: &Runtime, inside: impl Fn(usize) -> bool) -> u64 {
+    let table = locked();
+    table
         .iter()
         .filter(|m| inside(m.domain))
         .map(|m| 1 + m.grants.pages())

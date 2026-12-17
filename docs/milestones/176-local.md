@@ -109,3 +109,34 @@ CPL=0 HLT=1 IF=0). Demand passed nine 128 MiB boots. Minimum service
 at 1/4/8 CPUs was 79741/161417/187398 us. The highest measured full
 period was 111094 us. This local matrix excludes larger machines and
 leaves the original release gates open.
+
+## Mailbox transfers and FIFO recall
+
+See [ownership](../adr/0176-mailbox-transfers.md) and
+[raw samples](../measurements/176-mailbox.txt). Same local profile as
+above, 1280 workers. The baseline is 95e416d. Times are AP call wait
+histogram p99 in milliseconds. Each row is one pair of runs.
+
+| vCPU | observer | baseline attempts | FIFO attempts | baseline p99 | FIFO p99 |
+|---:|:---|---:|---:|---:|---:|
+|4|off|206846|1339|2.096|2.096|
+|4|on|104976|1225|9.428|2.358|
+|8|off|144342|1816|11.517|2.619|
+|8|on|102552|1661|29.328|4.713|
+
+After moving busy replies to TABLE, polling for an empty runtime queue
+stalled at 79 spawns on 8 CPUs (600 s timeout). Retaining FIFO position
+through recall completed all four profiles. On 8 CPUs without the
+observer, 864015 calls completed under TABLE and 864764 yielded.
+These are retry-sensitive counts. Total acquisitions rose from 632948
+to 1049358 and queued wait p99 rose from 0.785 to 3.143 ms. AP call
+attempts alone do not establish a speedup. Settlement still serializes
+every returned slice. Next isolate trap validation and local scheduling
+from placement, keeping recall and accounting tests mandatory.
+
+Check and test passed (423 host tests, one ignored, 120 guest exits).
+The first wake sweep failed domains-wake-2 at 4 CPUs with 137 waits
+but only 45 AP and 91 PIT interrupts. PIC and APIC spurious gates also
+return without counting. The cause remains unconfirmed. An unchanged
+repeat passed all five guests, storage progress passed two and CPU
+demand passed nine. Retain the strict wake check.

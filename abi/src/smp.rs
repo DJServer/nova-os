@@ -1043,6 +1043,32 @@ pub struct LockCounts {
     pub waits: u64,
 }
 
+/// A reserved FIFO position without access to the protected data.
+/// A caller may finish an independent operation before taking its turn.
+/// Never discard a reservation, reserve a second ticket on the same CPU,
+/// or wait for a later ticket before entering this one.
+#[must_use = "every reserved ticket must enter exactly once"]
+pub struct KernelTicket<'a, T> {
+    lock: &'a KernelLock<T>,
+    number: u32,
+    owner: u32,
+}
+
+impl<'a, T> KernelTicket<'a, T> {
+    pub fn ready(&self) -> bool {
+        self.lock.serving.load(Ordering::Acquire) == self.number
+    }
+
+    pub fn enter(self) -> KernelGuard<'a, T> {
+        while !self.ready() {
+            core::hint::spin_loop();
+        }
+        self.lock.holder.store(self.owner, Ordering::Relaxed);
+        self.lock.acquisitions.fetch_add(1, Ordering::Relaxed);
+        KernelGuard { lock: self.lock }
+    }
+}
+
 /// Exclusive use of a [`KernelLock`]'s data until the guard drops.
 pub struct KernelGuard<'a, T> {
     lock: &'a KernelLock<T>,
@@ -1133,6 +1159,13 @@ impl<T> KernelLock<T> {
     /// Acquire as in [`Self::lock`] and report whether this ticket had to
     /// wait. The flag uses the same initial observation as the global count.
     pub fn lock_with_wait(&self, cpu: usize) -> (KernelGuard<'_, T>, bool) {
+        let (ticket, waited) = self.reserve(cpu);
+        (ticket.enter(), waited)
+    }
+
+    /// Join the FIFO. The flag reports initial contention. The caller
+    /// must enter the returned ticket, even if its original work is gone.
+    pub fn reserve(&self, cpu: usize) -> (KernelTicket<'_, T>, bool) {
         assert!(cpu < MAX_CPUS, "CPU slot out of range");
         let me = cpu as u32 + 1;
         // Only this CPU can store its own slot, so this read is exact.
@@ -1141,18 +1174,38 @@ impl<T> KernelLock<T> {
             me,
             "kernel lock re-entered on its holder"
         );
-        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        // Reservations may outlive a stack frame. Never allocate a
+        // duplicate live ticket, even if a caller forgets a reservation.
+        // A correct CPU holds at most one position in this FIFO.
+        let ticket = loop {
+            let next = self.next.load(Ordering::Relaxed);
+            if next.wrapping_sub(self.serving.load(Ordering::Acquire)) < MAX_CPUS as u32
+                && self
+                    .next
+                    .compare_exchange_weak(
+                        next,
+                        next.wrapping_add(1),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                break next;
+            }
+            core::hint::spin_loop();
+        };
         let waited = self.serving.load(Ordering::Acquire) != ticket;
         if waited {
             self.waits.fetch_add(1, Ordering::Relaxed);
-            while self.serving.load(Ordering::Acquire) != ticket {
-                core::hint::spin_loop();
-            }
         }
-        self.holder.store(me, Ordering::Relaxed);
-        self.acquisitions.fetch_add(1, Ordering::Relaxed);
-        // The ticket grants exclusive access until the guard drops.
-        (KernelGuard { lock: self }, waited)
+        (
+            KernelTicket {
+                lock: self,
+                number: ticket,
+                owner: me,
+            },
+            waited,
+        )
     }
 
     /// Take the lock on CPU slot `cpu` only if no CPU holds it or waits for

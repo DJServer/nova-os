@@ -111,3 +111,8 @@ describes the ownership and timing observations.
 An AP completes a permitted voluntary yield against its loan-local
 program policy and saved frame. The normal return path still charges
 the slice and serializes queue placement. See [M176 local yield](../adr/0176-local-yield.md).
+
+Shared AP calls queue in the runtime FIFO. On a concurrent recall the
+AP must publish the returned context before consuming its queued ticket
+during settlement. It must not wait for the recalling holder to release
+the runtime first. See [M176 mailbox transfers](../adr/0176-mailbox-transfers.md).

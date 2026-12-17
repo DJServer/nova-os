@@ -287,6 +287,8 @@ The ordinary image and server never enable the task-scale feature.
 
 ## M159 — Paired runtime measurements
 
+See [local mailbox and recall results](milestones/176-local.md#mailbox-transfers-and-fifo-recall) for the 4 and 8 CPU comparison.
+
 Run `cargo xtask profile-lock` from the workspace root. One diagnostic
 image boots twice per topology (4 and 16 vCPUs, 256 MiB), first without
 and then with AP observation. Each boot must pass the scale checks,
