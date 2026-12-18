@@ -37,15 +37,16 @@ reconciliation or isolation. No comparative results exist yet.
 ## Architecture review before M177
 
 **M177 paused at ab02b67.** The [source audit](audit/ARCHITECTURE-AUDIT.md)
-and initial engineering contracts are recorded. Implementation of the
-following checks is still open. Preserve the current candidate as the
-reference. Do not resume scheduler changes until AR1–AR3 have evidence.
+and AR1–AR3 development evidence are recorded. Preserve the baseline.
+The two-CPU demand failure and D16 accounting mismatch remain release
+blockers. The next implementation decision is recorded in the
+[M177 log](milestones/177-local.md#ar3-decision).
 
 | Step | Deliverable | Exit condition |
 | --- | --- | --- |
 | [AR1 Ownership review](architecture/HANDOFF.md) — design recorded | Trace local, fallback, error, policy and teardown paths against the [owner map](architecture/OWNERSHIP.md) and [wait graph](architecture/LOCKING.md). | Record a reviewed handoff design with generation, commit, rollback, lifetime and bounded progress for D01–D05. Identify each existing exception and independent escape path. |
 | [AR2 Concurrency validation](architecture/INTERLEAVINGS.md) — bounded models passed | Implement deterministic small models for [I1–I6](architecture/INVARIANTS.md). Prioritize recall with a reserved ticket, simultaneous last-slice claims and close during wait. | Replay both event orders, show each oracle catches a deliberately invalid transition, archive minimized traces and map transitions to kernel probes. |
-| AR3 Baseline and automation | Add bounded automated checks for the [scale matrix](audit/SCALABILITY-AUDIT.md), with phase markers, attempted and missed decisions, waits by cause and reproducible inputs. | Publish a 1/2/4/8 baseline where applicable, label AP-only cases, preserve failures and verify CI rejects a missing sample or invalid conservation result. No unlabelled aggregation across images. |
+| [AR3 Baseline and automation](measurements/ar3/README.md) — recorded with failures | Add bounded automated checks for the [scale matrix](audit/SCALABILITY-AUDIT.md), with phase markers, attempted and missed decisions, waits by cause and reproducible inputs. | Publish a 1/2/4/8 baseline where applicable, label AP-only cases, preserve failures and verify CI rejects a missing sample or invalid conservation result. No unlabelled aggregation across images. |
 
 AR3 establishes a baseline even when existing performance gates fail.
 It does not authorize loosening any threshold. Record the resumption
@@ -60,10 +61,10 @@ Keep the M176 release criteria. Limit local runs to at most eight vCPUs.
 
 | Stage | Required evidence before advancing |
 | --- | --- |
-| M177 CPU-local dispatch (D01) | BSP and AP queues own runnable contexts. Switch competing tasks on timer and yield with zero runtime attempts. Check single execution ownership and root pins. |
-| M178 CPU accounting (D03, D09) | Charge hierarchical leases and renew periods independently of task selection. Race exhaustion, rollover and cancellation and reconcile every ancestor. |
+| M177 CPU-local dispatch (D01, D16, D18) | BSP and AP queues own runnable contexts. Switch competing tasks on timer and yield with zero runtime attempts. Check single execution ownership and root pins. |
+| M178 CPU accounting (D03, D09, D16, D17) | Charge hierarchical leases and renew periods independently of task selection. Race exhaustion, rollover and cancellation and reconcile every ancestor. |
 | M179 Remote wake and migration (D02, D04) | Transfer a generation-tagged execution claim exactly once. Race idle entry, steal, affinity changes and recall. Check lost wakes and duplicate starts. |
-| M180 IPC (D07) | Synchronize endpoints independently. Race send, receive, close and revocation under pressure. Preserve capability checks and payer identity. |
+| M180 IPC (D07, D19) | Synchronize endpoints independently. Race send, receive, close and revocation under pressure. Preserve capability checks and payer identity. |
 | M181 Lifecycle (D02, D05, D06, D08) | Separate task and domain registries. Grow object and grant storage beyond the old layout limits with failure rollback. Race exit, join, fault, restart and slot reuse. Reject stale references and drain execution pins. |
 | M182 Reclamation (D05, D06, D09) | Bound deferred cleanup of frames, buffers and I/O. Retain charges until release. Test backlog saturation and failed teardown while a victim progresses. |
 | M183 Remove Runtime Lock (D01–D09) | Remove the global guard and accessors including administrative paths. Review lock ordering, interrupt safety and absence of equivalent global serialization. |

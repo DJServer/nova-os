@@ -514,6 +514,12 @@ fn read_commands(
                 return Ok(Program::Tenants);
             }
             "run tenants" => terminal.write_str("Domain programs are unavailable.\r\n")?,
+            #[cfg(feature = "period-probe")]
+            "run cpu unobserved" if has_domains => {
+                crate::ap::observer::disable_for_boot();
+                terminal.write_str("Starting CPU isolation without observer.\r\n")?;
+                return Ok(Program::Cpu);
+            }
             "run cpu" if has_domains => {
                 terminal.write_str("Starting CPU isolation.\r\n")?;
                 return Ok(Program::Cpu);

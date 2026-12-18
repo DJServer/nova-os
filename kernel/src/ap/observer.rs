@@ -70,7 +70,7 @@ pub(crate) fn enable() {
 
 /// The BSP selects the control arm before starting the scenario. This
 /// diagnostic boot runs one workload and never requests another observer.
-#[cfg(feature = "lock-profile")]
+#[cfg(any(feature = "lock-profile", feature = "period-probe"))]
 pub(crate) fn disable_for_boot() {
     assert_eq!(STATE.load(Ordering::Acquire), IDLE);
     AVAILABLE.store(false, Ordering::Relaxed);

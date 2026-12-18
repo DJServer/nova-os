@@ -34,7 +34,12 @@ pub(super) fn run(disk: &Path, periods: bool) -> Result<()> {
 }
 
 pub fn test_cpu_demand(disk: &Path) -> Result<()> {
-    demand_cases(disk, "demand", &[1, 4, u64::from(crate::matrix_high())], 3)
+    demand_cases(
+        disk,
+        "demand",
+        &[1, 2, 4, u64::from(crate::matrix_high())],
+        3,
+    )
 }
 
 /// Extra topologies. The weight probe needs three workers per CPU and
@@ -78,11 +83,24 @@ fn measure(disk: &Path, periods: bool, cpus: u64, case: &str, matched: bool) -> 
     let mut guest = Guest::start_configured(command, disk, case, false)?;
     guest.deadline = std::time::Instant::now() + Duration::from_secs(240);
     guest.prompt(1)?;
-    let trace = guest.command(b"run cpu\r", 1)?;
+    // With two vCPUs an observer would consume the only worker AP.
+    let control = matched && cpus == 2;
+    let command: &[u8] = if control {
+        b"run cpu unobserved\r"
+    } else {
+        b"run cpu\r"
+    };
+    let trace = guest.command(command, 1)?;
     // Capture the serial evidence and require a clean halt even when the
     // completed measurement later fails a timing or service requirement.
     guest.send(b"halt\r")?;
     guest.exit(59)?;
+    if control
+        && (trace.contains("Runtime lock:")
+            || !trace.contains("Starting CPU isolation without observer."))
+    {
+        return Err("invalid two-CPU demand control".into());
+    }
     if matched {
         if cpus > 1 && crate::serial_value(&trace, "AP renewals: ")?.parse::<u64>()? == 0 {
             return Err("no AP renewed a guaranteed task".into());
@@ -113,7 +131,7 @@ fn measure(disk: &Path, periods: bool, cpus: u64, case: &str, matched: bool) -> 
     match verify_sets(&trace, cpus)
         .map_err(|error| format!("{cpus} CPUs: {error}. See {}", guest.log.display()))?
     {
-        None => println!("CPU sets: on 1 CPU no core could be dedicated."),
+        None => println!("CPU sets: on {cpus} CPUs no core could be dedicated."),
         Some(sets) => println!(
             "CPU sets: on {cpus} CPUs a tenant held APIC IDs {:?}, used {} us with {} tasks in {} us beside {} spinning tasks, which used {} us; tasks started on its CPUs {} times and other domains' tasks 0 times.",
             sets.apic_ids,
@@ -141,17 +159,18 @@ struct Sets {
     own_runs: u64,
 }
 
-/// Check the CPU set phase (ADR 0125). On one CPU the set is refused. With
+/// Check the CPU set phase (ADR 0125). On a single physical core the set is refused. With
 /// more, the owner was given a quarter of the cores twice, each time every
 /// thread of its cores, its tasks ran on its CPUs only and no other task
 /// started on them, and its tasks, one per core, ran at least half the
 /// window each.
 fn verify_sets(trace: &str, cpus: u64) -> Result<Option<Sets>> {
-    if cpus == 1 {
-        if !trace.contains("\nCPU: no core can be dedicated on 1 CPUs.\r\n")
-            || !trace.contains("\nDomain configure refused: cpu set=1 status=")
+    if cpus <= 2 {
+        if !trace.contains(&format!(
+            "\nCPU: no core can be dedicated on {cpus} CPUs.\r\n"
+        )) || !trace.contains("\nDomain configure refused: cpu set=1 status=")
         {
-            return Err("a set was not refused on one CPU".into());
+            return Err("a set was not refused on the BSP core".into());
         }
         return Ok(None);
     }

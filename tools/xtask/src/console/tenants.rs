@@ -243,7 +243,7 @@ fn number_after(trace: &str, prefix: &str, key: &str) -> Result<u64> {
 }
 
 pub fn test_task_scale(disk: &Path) -> Result<()> {
-    for cpus in [1, 4, crate::matrix_high()] {
+    for cpus in [1, 2, 4, crate::matrix_high()] {
         run_scale(disk, cpus, true, false)?;
     }
     Ok(())
@@ -290,6 +290,12 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         let &[yields, timers, overlap, admissions] = counts.as_slice() else {
             return Err("invalid BSP switch counters".into());
         };
+        verify_decisions(
+            crate::serial_value(&trace, "BSP decisions: ")?,
+            yields,
+            timers,
+        )?;
+        super::verify_cpu_time(&trace)?;
         if overlap > yields + timers
             || yields + timers > admissions * 2
             || (!observed && (yields == 0 || timers == 0 || overlap == 0))
@@ -503,4 +509,41 @@ fn profile_requires_complete_distributions_and_separate_modes() {
         )
         .is_err()
     );
+}
+
+fn verify_decisions(line: &str, yields: u64, timers: u64) -> Result<()> {
+    let rows = line
+        .split_whitespace()
+        .map(str::parse::<u64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let [attempts, inactive, withdrawn, turns, policy, priority] = rows[..] else {
+        return Err("incomplete decision sample".into());
+    };
+    let sum = [inactive, withdrawn, turns, policy, priority, yields, timers]
+        .into_iter()
+        .try_fold(0_u64, u64::checked_add);
+    if attempts == 0 || Some(attempts) != sum {
+        return Err("dispatch decisions do not reconcile".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn decision_conservation() {
+    assert!(verify_decisions("9 1 1 2 1 1", 2, 1).is_ok());
+    for row in [
+        "9 1 1 2 1",
+        "10 1 1 2 1 1",
+        "9 1 1 2 1 1 0",
+        "2 18446744073709551615 0 0 0 0",
+    ] {
+        assert!(verify_decisions(row, 2, 1).is_err());
+    }
+}
+
+#[test]
+fn profile_rejects_unbalanced_payer() {
+    let line = "CPU time: tasks were charged 40 us on the BSP and 60 us on 2 APs, at most 35 us on one, of 80 us elapsed; retired tasks held 100 us and their domains 100 us; a 10 ms PIT window measured 10000 us.";
+    assert!(super::verify_cpu_time(line).is_ok());
+    assert!(super::verify_cpu_time(&line.replace("domains 100", "domains 99")).is_err());
 }

@@ -711,6 +711,9 @@ pub unsafe fn start(
     #[cfg(feature = "lock-profile")]
     {
         LOCAL_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+        for count in &rotation::DECISIONS {
+            count.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
         contention::reset();
         WINDOW_CALLS.store(0, core::sync::atomic::Ordering::Relaxed);
     }
@@ -2331,6 +2334,19 @@ fn report_loans(serial: &mut Serial) {
         rotation::INSPECTIONS.load(core::sync::atomic::Ordering::Relaxed)
     )
     .unwrap();
+    #[cfg(feature = "lock-profile")]
+    {
+        write!(serial, "BSP decisions:").unwrap();
+        for count in &rotation::DECISIONS {
+            write!(
+                serial,
+                " {}",
+                count.load(core::sync::atomic::Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        writeln!(serial).unwrap();
+    }
     let Some(loans) = crate::ap::loans::counts() else {
         return;
     };

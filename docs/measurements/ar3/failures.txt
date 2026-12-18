@@ -1,0 +1,8 @@
+CPU demand failed: demand-1-2: missing serial line beginning with "AP renewals: "
+CPU demand failed: demand-2-2: missing serial line beginning with "AP renewals: "
+CPU demand failed: demand-2-8: longest period 133053 us exceeds 125000 us, CPU minimum 152912 us against 140000 us
+CPU demand failed: demand-3-2: missing serial line beginning with "AP renewals: "
+Error: "missing wait: SAMPLE idle 0 1 109465812 0 0 1024 102971 110968 133962 236932 263924"
+CPU demand failed: demand-1-2: CPU service 1369166 us over 1428523692 ns below 140000 us per 100 ms, minimum 93665 us
+CPU demand failed: demand-2-2: CPU service 1403568 us over 1417524879 ns below 140000 us per 100 ms, minimum 94908 us
+CPU demand failed: demand-3-2: CPU service 1300012 us over 1322598179 ns below 140000 us per 100 ms, minimum 95519 us

@@ -127,14 +127,29 @@ pub(super) fn restore(runtime: &mut Runtime) {
     });
 }
 
+// BSP alone counts trap decisions with IF masked. Per-program reset
+// and readout happen outside dispatch. No changes to policy or ordering.
+#[cfg(feature = "lock-profile")]
+pub(super) static DECISIONS: [core::sync::atomic::AtomicU64; 6] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[inline]
+fn miss(_reason: usize) -> bool {
+    #[cfg(feature = "lock-profile")]
+    DECISIONS[_reason].fetch_add(1, Ordering::Relaxed);
+    false
+}
+
 /// Called with IF masked. A racing withdrawal either observes the whole
 /// switch or removes the pair before this CPU can inspect either member.
 pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool) -> bool {
+    #[cfg(feature = "lock-profile")]
+    DECISIONS[0].fetch_add(1, Ordering::Relaxed);
     if !active() {
-        return false;
+        return miss(1);
     }
     PAIR.with(|cell| {
-        let Some(pair) = cell else { return false };
+        let Some(pair) = cell else { return miss(2) };
         let outgoing = &pair.members[pair.running];
         let incoming = &pair.members[1 - pair.running];
         assert_eq!(outgoing.slot, current);
@@ -143,15 +158,17 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
         let new = incoming.space.as_ref().expect("waiting space");
         let a = old.cpu_domain();
         let b = new.cpu_domain();
-        if pair.turns >= 2
-            || mailboxes::reply_ready()
+        if pair.turns >= 2 {
+            return miss(3);
+        }
+        if mailboxes::reply_ready()
             || slots::deferred_writes()
             || guaranteed_work()
             || placed_work()
             || !crate::cputime::can_renew(a, true)
             || !crate::cputime::can_renew(b, true)
         {
-            return false;
+            return miss(4);
         }
         if timer {
             old.charge_running(cpu);
@@ -159,7 +176,7 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
                 || (!crate::cputime::entitled(b) && crate::cputime::runs_before(a, b))
                 || !crate::cputime::can_renew(b, true)
             {
-                return false;
+                return miss(5);
             }
         }
         let root = new.root();

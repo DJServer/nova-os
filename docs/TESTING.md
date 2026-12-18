@@ -459,3 +459,35 @@ The diagnostic observer now inspects the pair in place. The lock
 profile requires nonzero BSP pair inspections with the observer on
 and zero with it off. The counter is per program and counts validated
 snapshots, including repeated observations of the same pair.
+
+## AR2 and AR3 development checks
+
+Run from a fresh workspace with QEMU, firmware and image tools available.
+Use one xtask at a time. The matrix is limited to eight vCPUs.
+
+```sh
+export NOVA_LOCAL_SMP=1
+cargo test --locked -p nova-tests --test handoff
+cargo test --locked -p xtask console::
+cargo xtask test-task-scale
+cargo xtask benchmark
+cargo xtask profile-lock
+cargo xtask test-cpu-demand
+python3 tools/ar3.py
+```
+
+Keep individual exit statuses and failed serial traces. The report reads
+the most recent artifacts under target/genesis. Do not mix old and new
+files after a partial run. The workflow retains a failing status if any
+command fails. The extractor checks sample completeness and CPU ledger
+conservation. Charged time exceeding elapsed time is reported separately
+as D16 and blocks release. No old period threshold was relaxed.
+
+Benchmark windows each cover 1,024 IPC round trips after 32 warmups.
+One vCPU uses the private BSP borrow. Wait and hold histograms must be
+absent there and are mandatory on SMP. The local scale test runs with
+one observer where available. The two-vCPU demand control uses the
+period probe's single-workload command `run cpu unobserved` to leave an
+AP available. It still requires AP renewal and the full two-worker
+guarantee. Observer suppression lasts until the end of that guest boot.
+See the [AR3 report](measurements/ar3/README.md).

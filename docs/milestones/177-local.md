@@ -126,3 +126,13 @@ On the preceding candidate all five wake runs missed the diagnostic
 mixed ratio despite passing the required non-quota gate. No wake
 threshold changed. Mutating entrants still withdraw the pair and
 observers still take a ticket to stabilize shared records.
+
+## AR3 decision
+
+[AR1](../architecture/HANDOFF.md), [AR2](../architecture/INTERLEAVINGS.md)
+and [AR3](../measurements/ar3/README.md) supply the development review
+evidence. Keep M177 paused for this review. On resumption first separate
+the accounting boundary from execution pin transfer (D16), then trace
+two-CPU demand with and without a spare AP (D17–D18). Require the same
+period and conservation gates before lengthening local ownership.
+The original stall, unmatched wakes and physical gates remain open.

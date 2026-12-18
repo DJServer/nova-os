@@ -18,7 +18,12 @@ pub fn benchmark(disk: &Path) -> Result<()> {
     let mut csv = String::from(
         "cpus,load,trial,enabled,elapsed_ns,neighbor_cpu_ns,neighbor_io,metric,n,p50_ns,p95_ns,p99_ns,max_ns,p999_ns\n",
     );
-    for cpus in [1, 4, 16] {
+    let matrix: &[u32] = if crate::local_smp() {
+        &[1, 2, 4, 8]
+    } else {
+        &[1, 4, 16]
+    };
+    for &cpus in matrix {
         let path = disk.with_extension(format!("bench-{cpus}-{}.img", std::process::id()));
         let _scratch = Scratch::new(&path);
         vfs_disk::create_version(&path, Format::Raw, Version::V2(8 << 20))?;
@@ -109,6 +114,13 @@ pub fn benchmark(disk: &Path) -> Result<()> {
                         for key in [
                             "wait", "hold", "select", "admit", "storage", "poll", "orphan",
                         ] {
+                            // The one-CPU unobserved benchmark uses bsp::PRIVATE.
+                            if cpus == 1 && matches!(key, "wait" | "hold") {
+                                if metrics.iter().any(|(metric, _)| *metric == key) {
+                                    return Err("runtime acquisition in private benchmark".into());
+                                }
+                                continue;
+                            }
                             if (*load == "storage" || matches!(key, "wait" | "hold" | "select"))
                                 && !metrics.iter().any(|(metric, _)| *metric == key)
                             {
@@ -139,6 +151,7 @@ pub fn benchmark(disk: &Path) -> Result<()> {
                 _ => {}
             }
         }
+        complete_windows(&rows)?;
         if rows.len() != 18 || !metrics.is_empty() || !stats.is_empty() {
             return Err("incomplete benchmark".into());
         }
@@ -181,4 +194,32 @@ pub fn progress(disk: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn complete_windows(rows: &std::collections::BTreeSet<(&str, &str, &str)>) -> Result<()> {
+    for load in ["idle", "cpu", "storage"] {
+        for trial in ["0", "1", "2"] {
+            for mode in ["0", "1"] {
+                if !rows.contains(&(load, trial, mode)) {
+                    return Err(format!("missing benchmark window {load}/{trial}/{mode}").into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_phase_sample_is_rejected() {
+    let mut rows = std::collections::BTreeSet::new();
+    for load in ["idle", "cpu", "storage"] {
+        for trial in ["0", "1", "2"] {
+            for mode in ["0", "1"] {
+                rows.insert((load, trial, mode));
+            }
+        }
+    }
+    assert!(complete_windows(&rows).is_ok());
+    rows.remove(&("cpu", "2", "0"));
+    assert!(complete_windows(&rows).is_err());
 }

@@ -48,7 +48,6 @@ jobs:
       - run: cargo xtask test-storage-progress
       - run: cargo xtask test-manager-scale
       - run: cargo xtask test-server
-      - run: cargo xtask test-task-scale
       - run: cargo xtask test-periods
       - run: cargo xtask test-disk-reopen
       - run: cargo xtask release
@@ -72,3 +71,46 @@ jobs:
             target/genesis/release.monitor
             target/genesis/release-screen.ppm
           if-no-files-found: error
+  architecture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install QEMU, UEFI firmware and image and repository tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-x86 ovmf mtools openssl curl python3
+      - name: Verify loader and select repository toolchain
+        run: |
+          sha256sum -c boot/vendor/limine/SHA256SUMS
+          rustc -Vv
+          qemu-system-x86_64 --version
+          mformat -V
+          dpkg-query -W ovmf
+      - name: AR2 bounded interleavings
+        run: cargo test --locked -p nova-tests --test handoff
+      - name: AR3 rejection tests
+        run: "cargo test --locked -p xtask console::"
+      - name: AR3 local matrix
+        timeout-minutes: 45
+        run: |
+          status=0
+          for task in test-task-scale benchmark profile-lock test-cpu-demand; do
+            cargo xtask "$task" || status=1
+          done
+          python3 tools/ar3.py > target/genesis/ar3.txt || status=1
+          cat target/genesis/ar3.txt
+          exit "$status"
+      - name: Preserve AR3 measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ar3-measurements
+          if-no-files-found: warn
+          path: |
+            target/genesis/ar3.txt
+            target/genesis/benchmark*.csv
+            target/genesis/benchmark.bench-*.serial
+            target/genesis/task-scale.task-scale-*.serial
+            target/genesis/lock-profile.lock-*.serial
+            target/genesis/cpu-demand.demand-*.serial

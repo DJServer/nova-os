@@ -1,0 +1,69 @@
+CPU demand start: demand-1-1
+Dispatch: peak wait 0 us, first minimum CPU period 104218 us, wait 0 us, collected 0
+Dispatch: peak wait 0 us, first minimum CPU period 104218 us, wait 0 us, collected 0
+CPU time: tasks were charged 8041151 us on the BSP and 0 us on 0 APs, at most 0 us on one, of 8020878 us elapsed; retired tasks held 8041151 us and their domains 8041151 us; a 10 ms PIT window measured 10017 us.
+QEMU exit status: 59
+CPU demand start: demand-1-2
+Dispatch: peak wait 922 us, first minimum CPU period 101938 us, wait 57 us, collected 12
+Dispatch: peak wait 922 us, first minimum CPU period 101938 us, wait 57 us, collected 12
+AP renewals: 92
+CPU time: tasks were charged 8568127 us on the BSP and 8210265 us on 1 APs, at most 8210265 us on one, of 8581983 us elapsed; retired tasks held 16778392 us and their domains 16778392 us; a 10 ms PIT window measured 9958 us.
+QEMU exit status: 59
+CPU demand start: demand-1-4
+Dispatch: peak wait 307 us, first minimum CPU period 103466 us, wait 119 us, collected 14
+Dispatch: peak wait 307 us, first minimum CPU period 103466 us, wait 119 us, collected 14
+AP renewals: 201
+CPU time: tasks were charged 9019938 us on the BSP and 16681788 us on 2 APs, at most 8419487 us on one, of 9043116 us elapsed; retired tasks held 25701726 us and their domains 25701726 us; a 10 ms PIT window measured 9994 us.
+QEMU exit status: 59
+CPU demand start: demand-1-8
+Dispatch: peak wait 587 us, first minimum CPU period 102044 us, wait 587 us, collected 21
+Dispatch: peak wait 587 us, first minimum CPU period 102044 us, wait 587 us, collected 21
+AP renewals: 216
+CPU time: tasks were charged 9307853 us on the BSP and 53416780 us on 6 APs, at most 9167214 us on one, of 9794256 us elapsed; retired tasks held 62724633 us and their domains 62724633 us; a 10 ms PIT window measured 10001 us.
+QEMU exit status: 59
+CPU demand start: demand-2-1
+Dispatch: peak wait 0 us, first minimum CPU period 101533 us, wait 0 us, collected 0
+Dispatch: peak wait 0 us, first minimum CPU period 101533 us, wait 0 us, collected 0
+CPU time: tasks were charged 8039504 us on the BSP and 0 us on 0 APs, at most 0 us on one, of 8018624 us elapsed; retired tasks held 8039504 us and their domains 8039504 us; a 10 ms PIT window measured 10008 us.
+QEMU exit status: 59
+CPU demand start: demand-2-2
+Dispatch: peak wait 85 us, first minimum CPU period 100870 us, wait 0 us, collected 14
+Dispatch: peak wait 85 us, first minimum CPU period 100870 us, wait 0 us, collected 14
+AP renewals: 20
+CPU time: tasks were charged 7936973 us on the BSP and 7701747 us on 1 APs, at most 7701747 us on one, of 7953387 us elapsed; retired tasks held 15638721 us and their domains 15638721 us; a 10 ms PIT window measured 9998 us.
+QEMU exit status: 59
+CPU demand start: demand-2-4
+Dispatch: peak wait 92 us, first minimum CPU period 101061 us, wait 38 us, collected 12
+Dispatch: peak wait 92 us, first minimum CPU period 101061 us, wait 38 us, collected 12
+AP renewals: 211
+CPU time: tasks were charged 8963803 us on the BSP and 16697924 us on 2 APs, at most 8531411 us on one, of 8978364 us elapsed; retired tasks held 25661727 us and their domains 25661727 us; a 10 ms PIT window measured 10005 us.
+QEMU exit status: 59
+CPU demand start: demand-2-8
+Dispatch: peak wait 1320 us, first minimum CPU period 102521 us, wait 501 us, collected 24
+Dispatch: peak wait 1320 us, first minimum CPU period 102521 us, wait 501 us, collected 24
+AP renewals: 222
+CPU time: tasks were charged 9464553 us on the BSP and 53543260 us on 6 APs, at most 9209733 us on one, of 9780387 us elapsed; retired tasks held 63007813 us and their domains 63007813 us; a 10 ms PIT window measured 10050 us.
+QEMU exit status: 59
+CPU demand start: demand-3-1
+Dispatch: peak wait 0 us, first minimum CPU period 110080 us, wait 0 us, collected 0
+Dispatch: peak wait 0 us, first minimum CPU period 110080 us, wait 0 us, collected 0
+CPU time: tasks were charged 8073273 us on the BSP and 0 us on 0 APs, at most 0 us on one, of 8056133 us elapsed; retired tasks held 8073273 us and their domains 8073273 us; a 10 ms PIT window measured 10000 us.
+QEMU exit status: 59
+CPU demand start: demand-3-2
+Dispatch: peak wait 106 us, first minimum CPU period 102510 us, wait 2 us, collected 14
+Dispatch: peak wait 106 us, first minimum CPU period 102510 us, wait 2 us, collected 14
+AP renewals: 55
+CPU time: tasks were charged 7944529 us on the BSP and 7758576 us on 1 APs, at most 7758576 us on one, of 7962801 us elapsed; retired tasks held 15703106 us and their domains 15703106 us; a 10 ms PIT window measured 10019 us.
+QEMU exit status: 59
+CPU demand start: demand-3-4
+Dispatch: peak wait 2577 us, first minimum CPU period 105325 us, wait 602 us, collected 14
+Dispatch: peak wait 2577 us, first minimum CPU period 105325 us, wait 602 us, collected 16
+AP renewals: 227
+CPU time: tasks were charged 9487543 us on the BSP and 17360514 us on 2 APs, at most 8867599 us on one, of 9512438 us elapsed; retired tasks held 26848058 us and their domains 26848058 us; a 10 ms PIT window measured 10015 us.
+QEMU exit status: 59
+CPU demand start: demand-3-8
+Dispatch: peak wait 1080 us, first minimum CPU period 100918 us, wait 158 us, collected 17
+Dispatch: peak wait 1080 us, first minimum CPU period 100918 us, wait 158 us, collected 17
+AP renewals: 289
+CPU time: tasks were charged 9744020 us on the BSP and 55376993 us on 6 APs, at most 9515054 us on one, of 10102047 us elapsed; retired tasks held 65121014 us and their domains 65121014 us; a 10 ms PIT window measured 10011 us.
+QEMU exit status: 59

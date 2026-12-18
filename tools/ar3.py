@@ -1,0 +1,89 @@
+"""Extract numeric AR3 evidence from a fresh, successful local matrix."""
+import csv
+import hashlib
+import itertools
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path("target/genesis")
+CPUS = (1, 2, 4, 8)
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def sample(text, prefix):
+    rows = [s.removeprefix(prefix) for s in text.splitlines() if s.startswith(prefix)]
+    require(len(rows) == 1, f"{prefix} expected one row, got {len(rows)}")
+    return rows[0]
+
+
+def ledger(text):
+    row = sample(text, "CPU time: tasks were charged ")
+    bsp, aps, _, busiest, elapsed, retired, domains, _, _ = map(int, re.findall(r"\d+", row))
+    require(retired == domains and abs(bsp + aps - retired) <= 1 and retired > 0,
+            "CPU conservation failure")
+    if bsp > elapsed or busiest > elapsed:
+        print(f"WARNING: charged CPU exceeds elapsed time: {row}", file=sys.stderr)
+    return bsp, aps, busiest, elapsed, retired
+
+
+def report():
+    for image in ("benchmark", "task-scale", "lock-profile", "cpu-demand"):
+        print(image, hashlib.sha256((ROOT / f"{image}.img").read_bytes()).hexdigest())
+
+    with (ROOT / "benchmark.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    expected = set(itertools.product(CPUS, ("idle", "cpu", "storage"), range(3), range(2)))
+    print("benchmark vCPU load trial enabled elapsed_ns n p50_ns p95_ns p99_ns p999_ns max_ns")
+    for r in rows:
+        if r["metric"] != "ipc":
+            continue
+        key = int(r["cpus"]), r["load"], int(r["trial"]), int(r["enabled"])
+        require(key in expected and r["n"] == "1024", f"unexpected window {key}")
+        expected.remove(key)
+        print("ipc", *key, r["elapsed_ns"], r["n"], r["p50_ns"], r["p95_ns"],
+              r["p99_ns"], r["p999_ns"], r["max_ns"])
+    require(not expected, f"missing windows {expected}")
+
+    print("benchmark-clock vCPU bsp_us aps_us busiest_us elapsed_us retired_us")
+    for cpu in CPUS:
+        text = (ROOT / f"benchmark.bench-{cpu}.serial").read_text(errors="replace")
+        print("benchmark-clock", cpu, *ledger(text))
+
+    print("scale vCPU peak64_ns bsp_us aps_us busiest_us elapsed_us retired_us")
+    for cpu in CPUS:
+        t = (ROOT / f"task-scale.task-scale-{cpu}.serial").read_text(errors="replace")
+        peak = int(sample(t, "Scale: 64 peak replies in ").split()[0])
+        require("1280 cancelled," in t and "1024 live across 16 owners" in t, "missing churn")
+        print("scale", cpu, peak, *ledger(t))
+
+    print("profile vCPU observer attempts inactive withdrawn turns eligibility priority yields timers overlap admissions")
+    for cpu, mode in itertools.product((4, 8), ("false", "true")):
+        t = (ROOT / f"lock-profile.lock-{cpu}-{mode}.serial").read_text(errors="replace")
+        ledger(t)
+        decisions = list(map(int, sample(t, "BSP decisions: ").split()))
+        turns = list(map(int, sample(t, "BSP mixed switches: ").split()))
+        require(len(decisions) == 6 and len(turns) == 4 and
+                decisions[0] == sum(decisions[1:]) + sum(turns[:2]), "decision imbalance")
+        print("profile", cpu, mode, *decisions, *turns)
+        for cause in ("wait", "ap_wait", "hold", "select"):
+            print("ns", cpu, mode, cause, sample(t, f"METRIC {cause} "))
+
+    print("demand vCPU round periods longest_us min_service_us")
+    for cpu, trial in itertools.product(CPUS, range(1, 4)):
+        t = (ROOT / f"cpu-demand.demand-{trial}-{cpu}.serial").read_text(errors="replace")
+        ledger(t)
+        periods = re.findall(r"^Periods: (.+)$", t, re.M)
+        require(len(periods) == 2, f"incomplete periods {cpu}/{trial}")
+        require(periods[0] == periods[1], "period replay mismatch")
+        print("demand", cpu, trial, *periods[0].split()[:3])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 1:
+        raise SystemExit("run from workspace root after the four xtask commands")
+    report()
