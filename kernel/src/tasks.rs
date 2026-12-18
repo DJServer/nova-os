@@ -312,7 +312,12 @@ use nova_hal::metrics;
 /// The ordinary task runtime, from program startup until the last task
 /// retires. Every CPU that reads or changes it holds the kernel lock, with
 /// interrupts masked, for one short access at a time. See ADR 0111.
-static RUNTIME: KernelLock<RuntimeSlot> = KernelLock::new(RuntimeSlot(None));
+static RUNTIME: KernelLock<RuntimeSlot> = {
+    let lock = KernelLock::new(RuntimeSlot(None));
+    #[cfg(feature = "lock-profile")]
+    let lock = lock.tracking(&contention::ATTEMPTS);
+    lock
+};
 
 /// The runtime slot behind the kernel lock.
 struct RuntimeSlot(Option<Runtime>);
@@ -373,7 +378,7 @@ impl Runtime {
 }
 
 #[cfg(feature = "lock-profile")]
-mod contention;
+pub(crate) mod contention;
 mod scheduling;
 
 impl Runtime {
@@ -1655,6 +1660,8 @@ extern "C" fn nova_idle_timer_handler() {
 
 #[unsafe(no_mangle)]
 extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
+    #[cfg(feature = "lock-profile")]
+    contention::mark(BOOTSTRAP_CPU_SLOT);
     assert!(context.is_user());
     let (current, root) = current_task((context as *mut x86::UserContext).addr() as u64);
     // SAFETY: This ring-zero interrupt gate masks interrupts and handles IRQ0.
@@ -1670,7 +1677,10 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         && crate::paging::renew_fixed(current)
     {
         #[cfg(feature = "lock-profile")]
-        LOCAL_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        {
+            contention::verify(BOOTSTRAP_CPU_SLOT);
+            LOCAL_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         return;
     }
 

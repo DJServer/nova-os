@@ -48,3 +48,7 @@ the runtime and table locks in that order. Creation, grant changes,
 revocation and removal use the same order. The AP loan contains the
 task's role permission only. A table hit never substitutes for checking
 the current grant.
+
+Domain teardown commits mailbox removal before printing the batch
+of destruction and wait-end diagnostics. See the
+[bulk cleanup decision](../adr/0176-local-runtime-watch.md).

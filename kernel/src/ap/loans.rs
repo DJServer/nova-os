@@ -703,6 +703,10 @@ unsafe fn run_claimed(
         loan.grant.load(Ordering::Relaxed),
         SLICE_TICKS,
     ));
+    #[cfg(feature = "lock-profile")]
+    if handoff.is_some() {
+        crate::tasks::contention::verify(cpu);
+    }
     // SAFETY: The pinned root keeps every AP supervisor mapping. This AP's
     // GDT holds the user segments and every AP gate switches to this AP's
     // IST. The ring-three gates save the context and never return here.
@@ -814,6 +818,8 @@ pub(super) enum Call {
 /// Call on AP `cpu` from its ring-three entry for the loan it started, with
 /// the task's root still active and interrupts masked.
 pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u64) -> Call {
+    #[cfg(feature = "lock-profile")]
+    crate::tasks::contention::mark(cpu);
     let loan = active(cpu);
     if loan.state.load(Ordering::Relaxed) != RUNNING || !context.is_user() {
         return Call::Restart;
@@ -848,6 +854,8 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
                 // SAFETY: The interrupt gate on this initialized AP has
                 // acknowledged its one-shot timer and still masks IRQs.
                 unsafe { super::this_apic() }.arm_one_shot(SLICE_TICKS);
+                #[cfg(feature = "lock-profile")]
+                crate::tasks::contention::verify(cpu);
                 return Call::Resume;
             }
         }
@@ -887,6 +895,8 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
                 && crate::tasks::queues_empty()
             {
                 LOCAL_YIELDS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "lock-profile")]
+                crate::tasks::contention::verify(cpu);
                 return Call::Resume;
             }
         }
@@ -914,6 +924,8 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
     {
         TRANSFERS.fetch_add(1, Ordering::Relaxed);
         SERVED.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "lock-profile")]
+        crate::tasks::contention::verify(cpu);
         return Call::Resume;
     }
     let served = crate::tasks::serve_lent_call(

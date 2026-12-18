@@ -3,6 +3,8 @@ use super::*;
 
 #[unsafe(no_mangle)]
 extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
+    #[cfg(feature = "lock-profile")]
+    contention::mark(BOOTSTRAP_CPU_SLOT);
     assert!(context.is_user());
     let (index, root, _program, _role) =
         current_task_program((context as *mut x86::UserContext).addr() as u64);

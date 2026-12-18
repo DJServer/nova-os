@@ -1264,13 +1264,15 @@ fn destroy(
     }
     // Teardown returned every task's charges; the records go last, and
     // their pages are scrubbed through the frame window.
+    let mut reports = mailboxes::Removals::new();
     with_bootstrap(caller_root, |runtime| {
         // The removed domains' mailboxes go with them (ADR 0104).
-        mailboxes::destroy_removed(runtime, serial);
+        mailboxes::destroy_removed(runtime, &mut reports);
         let state = &mut runtime.domains;
         state.drop_record_charges(&mut runtime.tasks);
         state.free_removed(&mut runtime.programs, id.index());
     });
+    reports.write(serial);
     writeln!(
         serial,
         "Domain destroy: id={} domains={removed} tasks={cancelled} frames={frames}",

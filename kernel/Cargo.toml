@@ -19,7 +19,7 @@ nova-boot = { path = "../boot" }
 nova-hal = { path = "../hal" }
 
 [features]
-lock-profile = ["task-scale", "nova-hal/benchmark"]
+lock-profile = ["task-scale", "nova-hal/benchmark", "nova-abi/lock-profile"]
 task-scale = ["serial-console-probe"]
 period-probe = ["serial-console-probe"]
 benchmark = ["serial-console-probe", "nova-hal/benchmark"]

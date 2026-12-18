@@ -168,3 +168,8 @@ even when there is no primary loan in its bank.
 [Retirement diagnostics](../adr/0176-runtime-diagnostics.md) defer BSP
 buffer report output until after release of RUNTIME. Buffer mappings
 and resource charges still change under the retirement guard.
+
+The [local runtime watch](../adr/0176-local-runtime-watch.md) rejects
+a runtime reservation or try-lock on a measured local return. The
+coverage excludes slow transitions, including contested selection,
+initial admission, policy change, blocking waits and retirement.

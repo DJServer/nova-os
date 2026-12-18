@@ -422,3 +422,10 @@ Interpret source locations against the exact build. These are whole
 hold times sampled when at least one AP was attempting a runtime
 call near release. Compare with the AP_WAIT and HOLD distributions
 and [diagnostic notes](adr/0176-runtime-diagnostics.md).
+
+[Local runtime watch](adr/0176-local-runtime-watch.md) checks the
+per-CPU runtime sequence at local return points in lock-profile builds.
+A failed try-lock counts as an attempt. The host test
+`runtime_watch_distinguishes_callers_and_counts_deferred_and_failed_attempts`
+checks the counter independently. Positive local path counts and a
+successful guest exit are both necessary.

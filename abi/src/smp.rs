@@ -1023,6 +1023,8 @@ impl<T> SpinLock<T> {
 /// is found at its first execution. The lock counts its acquisitions and
 /// those that had to wait.
 pub struct KernelLock<T> {
+    #[cfg(any(test, feature = "lock-profile"))]
+    attempts: Option<&'static [AtomicU64; MAX_CPUS]>,
     next: AtomicU32,
     serving: AtomicU32,
     /// The holder's CPU slot plus one, or zero while the lock is free.
@@ -1101,6 +1103,8 @@ impl<T> Drop for KernelGuard<'_, T> {
 impl<T> KernelLock<T> {
     pub const fn new(data: T) -> Self {
         Self {
+            #[cfg(any(test, feature = "lock-profile"))]
+            attempts: None,
             next: AtomicU32::new(0),
             serving: AtomicU32::new(0),
             holder: AtomicU32::new(0),
@@ -1108,6 +1112,14 @@ impl<T> KernelLock<T> {
             waits: AtomicU64::new(0),
             data: UnsafeCell::new(data),
         }
+    }
+
+    /// Watch reservation and try-lock attempts, including failed probes.
+    /// The slots are monotonic and independent of reset_counts().
+    #[cfg(any(test, feature = "lock-profile"))]
+    pub const fn tracking(mut self, counters: &'static [AtomicU64; MAX_CPUS]) -> Self {
+        self.attempts = Some(counters);
+        self
     }
 
     /// Run `access` with exclusive use of the data on CPU slot `cpu`.
@@ -1167,6 +1179,10 @@ impl<T> KernelLock<T> {
     /// must enter the returned ticket, even if its original work is gone.
     pub fn reserve(&self, cpu: usize) -> (KernelTicket<'_, T>, bool) {
         assert!(cpu < MAX_CPUS, "CPU slot out of range");
+        #[cfg(any(test, feature = "lock-profile"))]
+        if let Some(attempts) = self.attempts {
+            attempts[cpu].fetch_add(1, Ordering::Relaxed);
+        }
         let me = cpu as u32 + 1;
         // Only this CPU can store its own slot, so this read is exact.
         assert_ne!(
@@ -1216,6 +1232,10 @@ impl<T> KernelLock<T> {
     /// As [`KernelLock::with`].
     pub fn try_lock(&self, cpu: usize) -> Option<KernelGuard<'_, T>> {
         assert!(cpu < MAX_CPUS, "CPU slot out of range");
+        #[cfg(any(test, feature = "lock-profile"))]
+        if let Some(attempts) = self.attempts {
+            attempts[cpu].fetch_add(1, Ordering::Relaxed);
+        }
         let me = cpu as u32 + 1;
         // Only this CPU can store its own slot, so this read is exact.
         assert_ne!(
@@ -1437,4 +1457,23 @@ impl Default for Channel {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_watch_distinguishes_callers_and_counts_deferred_and_failed_attempts() {
+    static WATCH: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+    let runtime = KernelLock::new(()).tracking(&WATCH);
+    let other = KernelLock::new(());
+    let guard = runtime.lock(0);
+    assert!(runtime.try_lock(1).is_none());
+    let (ticket, waited) = runtime.reserve(1);
+    assert!(waited);
+    assert_eq!(WATCH[1].load(Ordering::Relaxed), 2);
+    drop(guard);
+    drop(ticket.enter());
+    other.with(0, |_| ());
+    runtime.reset_counts();
+    assert_eq!(WATCH[0].load(Ordering::Relaxed), 1);
+    assert_eq!(WATCH[1].load(Ordering::Relaxed), 2);
 }

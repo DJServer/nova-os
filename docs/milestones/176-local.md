@@ -431,3 +431,55 @@ sampled hold with an AP caller waiting at release was 5.932 ms on
 the unobserved 8 CPU repeat. HOLD includes sections without any
 AP caller waiting. Its maximum was 272.999 ms on that guest.
 No hard limit or elimination of contention has been established.
+
+### Per-CPU runtime watch and deferred mailbox output, December 18
+
+[Interval definitions and exclusions](../adr/0176-local-runtime-watch.md).
+Apple M3 Pro, macOS arm64, QEMU 11.1.4 TCG x86_64, 256 MiB,
+1280 workers, NOVA_LOCAL_SMP=1. Check, test (426 host tests passed,
+one ignored, 120 QEMU exits), five wake, nine demand and two storage
+progress guests passed. Panic exited 35. The main acceptance marker
+was four retired tasks, replies 42 and 118, CPL=0 HLT=1 IF=0.
+The largest reported kernel stack peak in the main suite was
+186600 of 262144 bytes. The extra bulk report array is bounded, but
+that observation alone cannot rule out deeper untested call chains.
+
+|vCPU|observer|direct AP starts / slices|AP table-only transfers|local BSP ticks|non-observer tickets|AP attempts|AP wait p99 ms|maximum HOLD ms|
+|---:|:---|:---|---:|---:|---:|---:|---:|---:|
+|4|off|666896 / 670386|674696|740|41217|245|6.815|33.750|
+|4|on|735677 / 739132|741231|1004|41207|221|7.339|51.725|
+|8|off|764066 / 770565|804582|874|43659|400|20.970|15.828|
+|8|on|931851 / 941376|963488|1139|46247|413|11.530|15.338|
+
+The per-CPU assertions found no runtime attempts in the checked
+local intervals. Every guest reported 19 policy recalls and exited
+59. Unconfirmed HLT returns were 13, 10, 38 and 42. Aggregate wake
+coverage passed. Direct starts include redispatch of the same task.
+The AP call wait and HOLD histograms measure different populations.
+Waiting can span multiple holds. The observed reduction in maximum
+hold time is consistent with moving bulk serial output outside the
+guard. The instrumented runs do not establish a production speedup.
+
+#### Repeat on the same source
+
+|vCPU|observer|direct AP starts / slices|AP table-only transfers|local BSP ticks|non-observer tickets|AP attempts|AP wait p99 ms|maximum HOLD ms|
+|---:|:---|:---|---:|---:|---:|---:|---:|---:|
+|4|off|665847 / 669382|677086|731|41161|224|6.815|16.588|
+|4|on|733969 / 737425|739606|997|41187|249|5.242|32.763|
+|8|off|772273 / 778665|807771|865|43525|413|18.878|15.995|
+|8|on|909632 / 918981|947213|1111|46079|388|12.583|15.860|
+
+All four exited 59 with no local runtime assertion failure.
+Unconfirmed halts were 19, 24, 39 and 45. Policy recalls were
+18, 19, 19 and 19. In the 8 CPU unobserved run 99.18% of AP
+slices started directly. Total runtime tickets fell from 106010
+at 8d03c34 to 43525 on this replay. Loads have different numbers
+of retries. The earlier unobserved AP wait p99 of 3.666 ms was
+lower, and the previous observer p99 of 46.120 ms was higher.
+No improvement across all latency measures is claimed.
+
+Shared transitions still include cross-CPU placement and stealing,
+BSP selection with competitors, quota and guarantee settlement,
+period and I/O retries, waiter registration, object lifecycle and
+policy changes. A local pass does not close the physical release
+gates or prove bounded latency for those transactions.

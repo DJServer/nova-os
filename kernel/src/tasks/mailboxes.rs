@@ -859,23 +859,76 @@ pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
     }
 }
 
-/// Remove the mailboxes of domains that a destroy just removed, after their
-/// tasks were cancelled, under the bootstrap root. Return how many went.
-pub(super) fn destroy_removed(runtime: &mut Runtime, serial: &mut Serial) -> usize {
+// The BSP destroys at most one table per domain operation. Hold only
+// the report values on its stack, never a pointer to a retired page.
+#[derive(Clone, Copy)]
+struct Removed {
+    handle: u64,
+    revoked: u16,
+    ended: bool,
+}
+
+pub(super) struct Removals {
+    rows: [Removed; nova_abi::objects::MAX_MAILBOXES],
+    len: usize,
+}
+
+impl Removals {
+    pub(super) const fn new() -> Self {
+        Self {
+            rows: [Removed {
+                handle: 0,
+                revoked: 0,
+                ended: false,
+            }; nova_abi::objects::MAX_MAILBOXES],
+            len: 0,
+        }
+    }
+
+    pub(super) fn write(&self, serial: &mut Serial) {
+        for &Removed {
+            handle,
+            revoked,
+            ended,
+        } in &self.rows[..self.len]
+        {
+            Report::Destroy {
+                handle,
+                revoked: usize::from(revoked),
+                ended,
+            }
+            .write(serial);
+        }
+    }
+}
+
+/// Remove the mailboxes of the destroyed domains under both guards.
+/// No caller can see partial revocation while the BSP releases frames.
+pub(super) fn destroy_removed(runtime: &mut Runtime, reports: &mut Removals) {
     let mut table = locked();
-    let mut removed = 0;
     for group in table.filled.groups() {
         for entry in table.filled.group(group) {
             let Some(mailbox) = table.get(entry) else {
                 continue;
             };
             if runtime.domains.removed(mailbox.domain) {
-                free(&mut table, runtime, entry).write(serial);
-                removed += 1;
+                let Report::Destroy {
+                    handle,
+                    revoked,
+                    ended,
+                } = free(&mut table, runtime, entry)
+                else {
+                    unreachable!("free always reports destruction")
+                };
+                reports.rows[reports.len] = Removed {
+                    handle,
+                    revoked: u16::try_from(revoked).expect("one grant per task"),
+                    ended,
+                };
+                reports.len += 1;
             }
         }
     }
-    removed
 }
 
 /// The mailboxes, each with its record frame, charged to the domain slots

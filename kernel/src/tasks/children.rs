@@ -2121,6 +2121,8 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
     if (current < super::TASK_COUNT && super::slots::Tasks::bsp_queue_is_empty())
         || super::queues_empty()
     {
+        #[cfg(feature = "lock-profile")]
+        super::contention::verify(super::BOOTSTRAP_CPU_SLOT);
         return;
     }
     let (next, offered) = with_runtime_mut(|runtime| {
