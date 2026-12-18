@@ -17,7 +17,13 @@
 //! messages. Task transitions and object lifecycle take the runtime first.
 //! No table-only path acquires the runtime or waits for a task to return.
 
-use core::{fmt::Write, ptr};
+#[cfg(feature = "lock-profile")]
+use core::sync::atomic::AtomicU64;
+use core::{
+    fmt::Write,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use nova_abi::{
     PhysicalFrame,
     domains::{Resource, rights},
@@ -47,6 +53,35 @@ impl Grantee for Grant {
 static TABLE: nova_abi::smp::KernelLock<Mailboxes> =
     nova_abi::smp::KernelLock::new(Mailboxes::new());
 
+// Only TABLE owners change the reply. This flag joins the BSP's
+// prepare-to-sleep handshake without taking TABLE inside a queue check.
+static REPLY_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "lock-profile")]
+static REPLIES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn reply_ready() -> bool {
+    REPLY_READY.load(Ordering::SeqCst)
+}
+
+#[cfg(feature = "lock-profile")]
+pub(super) fn replies() -> u64 {
+    REPLIES.load(Ordering::Relaxed)
+}
+
+/// The supervisor cannot migrate, exit or begin another wait while
+/// blocked. Move its committed reply into the scheduler before selection.
+pub(super) fn drain_reply(runtime: &mut Runtime) {
+    if !reply_ready() {
+        return;
+    }
+    let (entry, value) = locked().take_reply().expect("missing supervisor reply");
+    runtime
+        .tasks
+        .answer(children::PARENT_SLOT, entry, TASK_OK, value);
+    #[cfg(feature = "lock-profile")]
+    REPLIES.fetch_add(1, Ordering::Relaxed);
+}
+
 fn locked() -> nova_abi::smp::KernelGuard<'static, Mailboxes> {
     TABLE.lock(
         super::RUNTIME
@@ -58,12 +93,18 @@ fn locked() -> nova_abi::smp::KernelGuard<'static, Mailboxes> {
 pub(super) fn reset() {
     let mut table = locked();
     assert!(table.filled.is_empty(), "mailbox survived program teardown");
+    assert!(!reply_ready() && table.reply.is_none());
+    #[cfg(feature = "lock-profile")]
+    REPLIES.store(0, Ordering::Relaxed);
     *table = Mailboxes::new();
 }
 
 /// The mailboxes of the running program. An entry is filled while its
 /// object page is mapped and holds its record.
 struct Mailboxes {
+    // One in-flight supervisor wait per program. Store the entry number
+    // for task.waiting validation, never dereference a retired mailbox.
+    reply: Option<(usize, u64)>,
     filled: super::objects::Index,
     /// The handle of the next mailbox. Handles are never reused, so a
     /// handle of a destroyed mailbox stays unknown.
@@ -124,8 +165,15 @@ fn page(entry: usize) -> *mut Page {
 }
 
 impl Mailboxes {
+    fn take_reply(&mut self) -> Option<(usize, u64)> {
+        let reply = self.reply.take()?;
+        REPLY_READY.store(false, Ordering::SeqCst);
+        Some(reply)
+    }
+
     const fn new() -> Self {
         Self {
+            reply: None,
             filled: super::objects::Index::new(object_page, nova_abi::objects::Layout::mailboxes),
             next_handle: 1,
             offset: 1,
@@ -327,8 +375,17 @@ pub(crate) fn transfer(
     refresh();
     let (handle, value) = context.arguments();
     let result = if operation == TASK_MAILBOX_SEND {
-        match post(&mut table, None, caller, handle, value) {
+        let ap = cpu != super::BOOTSTRAP_CPU_SLOT;
+        let empty = table.reply.is_none();
+        match post(&mut table, None, ap, caller, handle, value) {
             Ok(None) => return false,
+            Ok(Some(sent)) if empty && table.reply.is_some() => {
+                let (status, value) = reported(Ok(sent));
+                drop(table);
+                finish_transfer(context, status, value);
+                crate::ap::loans::wake_bsp();
+                return true;
+            }
             Ok(Some(sent)) => Ok(sent),
             Err(status) => Err(status),
         }
@@ -581,16 +638,15 @@ fn send(
     handle: u64,
     value: u64,
 ) -> Result<(u64, Report), u64> {
-    Ok(
-        post(table, Some(runtime), caller, handle, value)?
-            .expect("runtime can deliver to a waiter"),
-    )
+    Ok(post(table, Some(runtime), false, caller, handle, value)?
+        .expect("runtime can deliver to a waiter"))
 }
 
 /// None requests a retry with the runtime. Leave the waiter untouched.
 fn post(
     table: &mut Mailboxes,
     runtime: Option<&mut Runtime>,
+    defer_parent: bool,
     caller: usize,
     handle: u64,
     value: u64,
@@ -605,6 +661,14 @@ fn post(
     }
     // A waiter takes the value at once; the mailbox stays empty.
     let delivered = match mailbox.waiter {
+        Some(children::PARENT_SLOT) if defer_parent => {
+            // Consume the waiter exactly once under TABLE. A later send
+            // can use pending even before the BSP schedules the receiver.
+            mailbox.waiter = None;
+            assert!(table.reply.replace((entry, value)).is_none());
+            REPLY_READY.store(true, Ordering::SeqCst);
+            true
+        }
         Some(waiter) => {
             let Some(runtime) = runtime else {
                 return Ok(None);
@@ -715,6 +779,12 @@ pub(super) fn break_wait(runtime: &mut Runtime) -> bool {
 /// `entry`.
 pub(super) fn forget_waiter(_runtime: &mut Runtime, entry: usize, slot: usize) {
     let mut table = locked();
+    if slot == children::PARENT_SLOT
+        && let Some((waiting, _)) = table.take_reply()
+    {
+        assert_eq!(waiting, entry);
+        return;
+    }
     let mailbox = table.get_mut(entry).expect("a waiter's mailbox");
     assert_eq!(
         mailbox.waiter.take(),

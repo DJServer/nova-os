@@ -40,7 +40,10 @@ recipient's domain. Duplicate grants still return TASK_BUSY.
 
 Tenant mailbox word transfers, including waits that can consume a word
 immediately, use the [mailbox table lock](../adr/0176-mailbox-transfers.md).
-A send that can wake a task and a wait that must park revalidate under
+An AP sending to a waiting fixed supervisor commits the word under
+the table lock and wakes the BSP. The BSP consumes the committed reply
+before selection. Later destruction cannot undo completed delivery.
+Other sends that wake a task and waits that must park revalidate under
 the runtime and table locks in that order. Creation, grant changes,
 revocation and removal use the same order. The AP loan contains the
 task's role permission only. A table hit never substitutes for checking

@@ -391,3 +391,21 @@ exited 59 with 19 policy recalls each.
 The first placement path ran on every guest. The 8 CPU unobserved
 AP call wait tail recurred. That guest saw 1516 runtime call attempts
 and 252 wait stops. Unconfirmed halts were 20, 14, 41 and 24.
+
+### Supervisor reply delivery, December 18
+
+Same setup. Check, test (120 QEMU exits), five wake, nine demand and
+two storage progress guests passed. All profiles exited 59 and
+reported 19 policy recalls.
+
+|vCPU|observer|drained replies|AP call attempts|local AP starts / slices|non-observer tickets|AP call wait p99 ms|64 replies ms|
+|---:|:---|---:|---:|:---|---:|---:|---:|
+|4|off|991|269|725666 / 729106|41201|38.769|159.7|
+|4|on|931|248|746400 / 749789|41066|3.145|222.2|
+|8|off|826|451|859446 / 866057|43935|48.681|159.3|
+|8|on|838|478|967146 / 976710|46559|47.597|209.8|
+
+The call histogram now covers a smaller and different subset of AP
+calls. In the unobserved 8 CPU case the count fell from 1516 to 451.
+The remaining attempts still experience long delays. Unconfirmed
+halts were 42, 15, 31 and 38.

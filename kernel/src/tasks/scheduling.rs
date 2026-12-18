@@ -46,6 +46,8 @@ impl Runtime {
     ) -> Option<(usize, u64, x86::UserContext)> {
         #[cfg(feature = "benchmark")]
         let _select = metrics::Timer::new(metrics::SELECT);
+        #[cfg(feature = "serial-console")]
+        mailboxes::drain_reply(self);
         let entitled_only = current.is_some_and(|current| self.tasks.is_entitled(current));
         let (index, context) = self.tasks.pop_runnable(entitled_only, current)?;
         Some((index, self.task(index).root(), context))

@@ -443,7 +443,7 @@ pub(crate) fn set_bsp_idle(idle: bool, lent: bool) {
 
 /// Wake the idle BSP after this AP released the kernel lock, having
 /// returned a task or served a call that may have queued one.
-pub(super) fn wake_bsp() {
+pub(crate) fn wake_bsp() {
     fence(Ordering::SeqCst);
     if !BSP_IDLE.load(Ordering::Relaxed) {
         return;

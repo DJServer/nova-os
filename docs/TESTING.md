@@ -412,3 +412,7 @@ reply and accounting checks still establish workload completion.
 Check for positive `AP empty queue admissions` in each profile. This
 counts insertion into a previously empty AP task queue. It is separate
 from direct switches, which require an actual execution claim.
+
+Every lock profile requires positive `BSP mailbox replies`. This counts
+committed AP replies consumed by the BSP. The existing wait, reply-value,
+AP call conservation, wake coverage and teardown checks remain active.

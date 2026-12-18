@@ -19,8 +19,8 @@ pages. A retiring task cannot release its execution slot early.
 
 Only the runtime owner may change the object graph, resource charges,
 task state or run queues. Such paths acquire RUNTIME then TABLE.
-Ordinary transfers never acquire RUNTIME while holding TABLE. A send
-to a waiter or a wait without data drops TABLE without consuming or
+Ordinary transfers never acquire RUNTIME while holding TABLE. Except for the supervisor
+reply below, a send to a waiter or a wait without data drops TABLE without consuming or
 publishing anything. The regular path reacquires in order and repeats
 lookup, rights and readiness checks. This covers intervening destruction,
 another receiver and a send racing a wait. A polling AP may abandon
@@ -74,3 +74,31 @@ a second runtime ticket between deferral and settlement. The FIFO limits
 outstanding positions to MAX_CPUS to avoid live ticket aliasing on wrap.
 This is still a shared fallback for task state changes. A descheduled
 owner or next ticket holder can still delay progress.
+
+## AP reply to the fixed supervisor
+
+A single active program has one supervisor in fixed slot zero. That
+task cannot issue a second wait while the first is pending. An AP can
+therefore deliver to this waiter using one completion slot in TABLE,
+without polling the runtime. Check the handle, send right and capacity
+first. Clearing the waiter and committing the word are one table
+operation. A subsequent send can fill the mailbox. Destruction of the
+mailbox cannot undo delivery. The saved entry number is only compared
+to the task's outstanding wait, never followed as a pointer.
+
+Publish the ready flag before dropping TABLE. Notify an idle BSP
+after unlocking. The BSP checks the flag alongside the queues when
+preparing to sleep, yielding and deciding to renew a tick. The AP
+does not touch the parent's saved frame. The BSP takes the completion
+under RUNTIME then TABLE before selecting work. It drops TABLE before
+answering the wait via the usual policy and CPU accounting checks.
+Even a reply arriving while the parent is being parked must wait for
+that transaction to finish. With RUNTIME held, an AP capable of posting
+a new reply still has a loan, so the all-blocked fallback cannot
+mistake a racing sender for a deadlock.
+
+A retiring supervisor discards a committed reply before touching the
+mailbox. Reset checks for a leftover completion. This protocol relies
+on the unique, non-migrating program supervisor. Other task slots use
+the existing synchronous answer protocol. A transfer still takes the
+shared table lock and may wait for serial output.

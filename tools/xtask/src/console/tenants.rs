@@ -297,6 +297,10 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         if admissions == 0 {
             return Err("no ordinary admissions to empty AP queues".into());
         }
+        let replies = crate::serial_value(&trace, "BSP mailbox replies: ")?.parse::<u64>()?;
+        if replies == 0 {
+            return Err("no direct mailbox replies delivered to BSP".into());
+        }
         if ticks == 0 {
             return Err("no BSP timer renewal outside the runtime".into());
         }

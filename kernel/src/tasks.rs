@@ -2162,6 +2162,8 @@ static WINDOW_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU
 #[cfg(feature = "serial-console")]
 fn report_loans(serial: &mut Serial) {
     #[cfg(feature = "lock-profile")]
+    writeln!(serial, "BSP mailbox replies: {}", mailboxes::replies()).unwrap();
+    #[cfg(feature = "lock-profile")]
     writeln!(
         serial,
         "AP empty queue admissions: {}",

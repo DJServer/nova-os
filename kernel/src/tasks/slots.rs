@@ -559,6 +559,10 @@ impl Tasks {
     /// Whether the BSP's run queue is empty. Tasks placed on APs wait for
     /// their APs, which wake the idle BSP when they change the runtime.
     pub(super) fn bsp_queue_is_empty() -> bool {
+        #[cfg(feature = "serial-console")]
+        if super::mailboxes::reply_ready() {
+            return false;
+        }
         !queued_cpus().contains(super::BOOTSTRAP_CPU_SLOT)
     }
 
@@ -1512,6 +1516,10 @@ impl Tasks {
     /// Whether no slot is queued, as at program start and after the last
     /// task retires.
     pub(super) fn queue_is_empty() -> bool {
+        #[cfg(feature = "serial-console")]
+        if super::mailboxes::reply_ready() {
+            return false;
+        }
         !READY.has_work() && !GUARANTEED.has_work()
     }
 
