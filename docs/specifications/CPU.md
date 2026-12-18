@@ -159,3 +159,8 @@ The BSP uses the role in its current trap snapshot for domain and
 child dispatch. [Frame-window operations](../adr/0176-frame-window.md)
 can keep one guard across both CR3 switches. These operations still
 serialize access to the allocator and task metadata.
+
+Ordinary AP admission can fill an empty per-task queue directly.
+Initial placement still selects a task in the shared scheduler.
+An AP notified of a local admission checks its queue before sleeping,
+even when there is no primary loan in its bank.

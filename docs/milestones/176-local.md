@@ -374,3 +374,20 @@ replay. Counts include teardown and the number of polling retries
 varies. The AP call wait maximum was 47.955 ms in that guest.
 Unconfirmed HLT returns were 36, 11, 41 and 29. No latency bound
 or general throughput gain is established.
+
+### Empty queue admission, December 18
+
+Same setup. Check, test (120 QEMU exits), five wake, nine demand
+and two storage progress guests passed. All four lock profiles
+exited 59 with 19 policy recalls each.
+
+|vCPU|observer|empty queue admissions|local AP starts / slices|non-observer tickets|AP call wait p99 ms|64 replies ms|
+|---:|:---|---:|:---|---:|---:|---:|
+|4|off|26|848639 / 853133|43683|2.359|149.4|
+|4|on|23|1052236 / 1056752|43759|2.359|256.8|
+|8|off|77|827100 / 838435|50754|46.133|174.1|
+|8|on|74|1238909 / 1253691|54099|4.195|202.7|
+
+The first placement path ran on every guest. The 8 CPU unobserved
+AP call wait tail recurred. That guest saw 1516 runtime call attempts
+and 252 wait stops. Unconfirmed halts were 20, 14, 41 and 24.

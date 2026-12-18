@@ -99,3 +99,20 @@ The BSP timer cannot bypass the guard based on an empty mask alone.
 It charges execution, advances the shared period, retries shared
 writes and can unthrottle or promote tasks. Moving only the queue
 check ahead of those steps could starve deferred work.
+
+## Direct admission to an empty local queue
+
+The first eligible context selected for an AP may now go directly
+to the per-task queue. Selection still owns RUNTIME. Before publishing
+to an empty queue the owner checks the absence of shared guaranteed
+work and an existing execution claim, in addition to the usual
+ancestry, deadline, CPU set and BSP binding checks. The idle claim
+must count as a successful offer so the caller sends its normal wake.
+Refill can now succeed without a bank primary. Only bank primaries
+can stage successors. The AP rechecks eligibility after unlinking
+and acquires the execution claim and pin before entering user mode.
+
+An empty queue admission measures publication, including after migration
+or a fresh refill. It does not establish that the task has never run
+before. A policy writer can recall it before the first instruction.
+The bank remains available for ineligible work and guarantees.

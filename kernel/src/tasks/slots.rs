@@ -819,20 +819,26 @@ impl Tasks {
             return false;
         };
         let space = self.space(slot).expect("a runnable task is live");
-        if loans::has_local(cpu) && !space.cpu_entitled() {
-            let domain = space.cpu_domain();
-            // Admit a competing ordinary task once, then rank it against
-            // the resident tasks inside the owning CPU's queue. Repeated
-            // rejection back to READY would cause a ticket on every yield.
-            if loans::can_admit(domain)
+        let domain = space.cpu_domain();
+        let resident = loans::has_local(cpu);
+        // Use the same queue on the first dispatch and subsequent turns.
+        // A new local queue on an idle AP needs the usual wakeup. Keep
+        // claims in transit and pending guarantees on the bank path.
+        if !space.cpu_entitled() {
+            if (resident || (!Self::guaranteed_work() && space.execution_cpu().is_none()))
+                && loans::can_admit(domain)
                 && !self.bound_to_bsp(slot)
                 && cpusets::allows(cpu, domain)
                 && crate::cputime::can_renew(domain, true)
             {
                 self.publish(cpu, loans::RECORDS + slot, slot, context, 0);
-                return false;
+                #[cfg(feature = "lock-profile")]
+                if !resident {
+                    loans::note_first_local();
+                }
+                return true;
             }
-            if loans::runs_before(cpu, domain) {
+            if resident && loans::runs_before(cpu, domain) {
                 self.place(slot, context, Some(cpu));
                 return false;
             }
@@ -1324,7 +1330,10 @@ impl Tasks {
         {
             return;
         }
-        let current = usize::from(self.loans[cpu].expect("missing primary"));
+        // A local admission needs no primary and no staged bank.
+        let Some(current) = self.loans[cpu].map(usize::from) else {
+            return;
+        };
         let domain = self.cpu_domain(current);
         if self.task(current).entitled() || !crate::cputime::can_renew(domain, true) {
             return;

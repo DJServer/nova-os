@@ -184,6 +184,21 @@ fn pending(cpu: usize) -> bool {
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Counted loans of the current program.
+// Only runtime owners publish admissions. The BSP resets the count
+// before publishing the next program.
+#[cfg(feature = "lock-profile")]
+static FIRST_LOCAL: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "lock-profile")]
+pub(crate) fn note_first_local() {
+    FIRST_LOCAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(feature = "lock-profile")]
+pub(crate) fn first_local() -> u64 {
+    FIRST_LOCAL.load(Ordering::Relaxed)
+}
+
 static SLICES: AtomicU64 = AtomicU64::new(0);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static FAULTS: AtomicU64 = AtomicU64::new(0);
@@ -233,6 +248,8 @@ pub(crate) fn enable() {
 pub(crate) fn reset() {
     ready::reset();
     for counter in [
+        #[cfg(feature = "lock-profile")]
+        &FIRST_LOCAL,
         &SLICES,
         &CALLS,
         &FAULTS,

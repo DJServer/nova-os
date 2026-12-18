@@ -2164,6 +2164,13 @@ fn report_loans(serial: &mut Serial) {
     #[cfg(feature = "lock-profile")]
     writeln!(
         serial,
+        "AP empty queue admissions: {}",
+        crate::ap::loans::first_local()
+    )
+    .unwrap();
+    #[cfg(feature = "lock-profile")]
+    writeln!(
+        serial,
         "BSP window calls: {}",
         WINDOW_CALLS.load(core::sync::atomic::Ordering::Relaxed)
     )

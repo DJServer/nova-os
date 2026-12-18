@@ -408,3 +408,7 @@ Each lock profile must observe at least 1280 completed BSP frame-window
 transactions, one required per successful worker spawn. The count
 includes other calls and error returns. The independent spawn, teardown,
 reply and accounting checks still establish workload completion.
+
+Check for positive `AP empty queue admissions` in each profile. This
+counts insertion into a previously empty AP task queue. It is separate
+from direct switches, which require an actual execution claim.
