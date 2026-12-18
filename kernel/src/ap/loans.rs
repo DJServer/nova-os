@@ -211,6 +211,11 @@ static RECALLED: AtomicU64 = AtomicU64::new(0);
 static CANCELLED: AtomicU64 = AtomicU64::new(0);
 static SERVED: AtomicU64 = AtomicU64::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "dispatch-check", feature = "serial-console"))]
+pub(crate) fn local_yields() -> u64 {
+    LOCAL_YIELDS.load(Ordering::Relaxed)
+}
+
 static LOCAL_YIELDS: AtomicU64 = AtomicU64::new(0);
 static TRANSFERS: AtomicU64 = AtomicU64::new(0);
 static YIELDED: AtomicU64 = AtomicU64::new(0);

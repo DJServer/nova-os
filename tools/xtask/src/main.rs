@@ -171,7 +171,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         Some("server") => (Some("serial-console"), None),
         Some(DESKTOP_BOOT) => (Some("serial-console"), None),
         Some("cpu-demand") => (Some("period-probe"), feature),
-        Some("lock-profile") => (feature, Some("task-scale")),
+        Some("lock-profile") => (feature, Some("mixed-dispatch")),
         Some("cold-io") => (Some("serial-console-probe"), feature),
         Some("task-scale" | "benchmark" | "storage-progress" | "period-probe") => {
             (feature, feature)
@@ -1526,6 +1526,7 @@ fn main() -> Result<()> {
                     None,
                     Some("benchmark"),
                     Some("task-scale"),
+                    Some("mixed-dispatch"),
                     Some("cold-io"),
                     Some("cpu-demand"),
                     Some("period-probe"),

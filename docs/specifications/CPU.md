@@ -216,3 +216,16 @@ slots and rechecks them before collecting each child.
 The BSP publishes idle during selection, before the guard is released,
 and retains the mark across reusable quota ticks. Late IRQ polling
 allows up to two PIT intervals with an independent iteration limit.
+
+### BSP rotation beside AP work
+
+A domain supervisor yielding to a default-weight, unlimited worker can
+retain a two-context BSP rotation during active loans (ADR 0177). The
+PIT can also initiate it after shared selection. An expired period,
+other queued guarantees, AP placement, pending supervisor reply,
+deferred writes or exhausted turns require shared reconsideration.
+A timer charges before testing SYSTEM entitlement and relative weight.
+A yield reports the identity of the selected task. The waiting context
+is unavailable for migration until withdrawal. Every shared task-table
+reader restores the latest execution owner and requeues the waiting
+context first. Neither local turn requires a Runtime ticket.

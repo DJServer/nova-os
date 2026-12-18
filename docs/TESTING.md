@@ -439,3 +439,18 @@ target/genesis. A missing AP, invalid root alternation or runtime
 attempt during local switching fails the probe. Console probes built
 with dispatch-check also verify the BSP attempt count across local
 yield. These checks do not certify shared SMP selection.
+
+The lock-profile image alone also runs a two-worker phase during
+buffer setup, before the 1280-worker peak. One owner keeps yielding
+until cancellation. Another alternates clock calls, compute bursts and
+yields while the supervisor yields and checks its reply. The supervisor
+rejects a mismatched response or a ten-second timeout. The ordinary
+task-scale image retains the original workload.
+
+Read the four BSP mixed switch counters as voluntary switches, PIT
+switches, switches with AP local yield progress since admission or the
+previous switch, and admissions. The unobserved runs require both switch
+kinds and AP progress. Each local return checks the BSP runtime attempt
+counter against trap entry. An observer can withdraw the pair even
+before the first turn. Compare whole-profile ticket distributions only
+against the same workload and observer mode.

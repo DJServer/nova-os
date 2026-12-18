@@ -18,7 +18,32 @@ pub(super) fn worker(reply: &str, park: &str, index: &str) -> Result<(), &'stati
     loop {
         match domain::wait_receive(park) {
             Err(TASK_BUSY | TASK_EMPTY) => domain::yield_now(),
-            Ok(token) => expect(domain::send(reply, token), "peak reply")?,
+            Ok(token) => {
+                #[cfg(feature = "mixed-dispatch")]
+                if token == 4178 {
+                    expect(domain::send(reply, token), "companion ready")?;
+                    // Stay runnable on an AP until normal teardown cancels us.
+                    loop {
+                        domain::yield_now();
+                    }
+                }
+                #[cfg(feature = "mixed-dispatch")]
+                if token == 4177 {
+                    for _ in 0..64 {
+                        expect(domain::clock(), "worker clock")?;
+                        domain::yield_now();
+                    }
+                    let start = expect(domain::clock(), "timer start")?;
+                    while expect(domain::clock(), "timer clock")? - start < 2_000_000_000 {
+                        let burst = expect(domain::clock(), "burst")?;
+                        while expect(domain::clock(), "burst clock")? - burst < 2_000_000 {
+                            core::hint::spin_loop();
+                        }
+                        domain::yield_now();
+                    }
+                }
+                expect(domain::send(reply, token), "peak reply")?;
+            }
             _ => return Err("unexpected wakeup"),
         }
     }
@@ -224,6 +249,26 @@ fn buffer_peak(limit: u64) -> Result<(), &'static str> {
             || charged(Resource::Buffers, pool, "owner buffers")? != ((index + 1) * WINDOW) as u64
         {
             return Err("buffer owner readiness");
+        }
+        #[cfg(feature = "mixed-dispatch")]
+        if index == 1 {
+            expect(domain::send(park, 4178), "companion")?;
+            if wait_value(reply)? != 4178 {
+                return Err("companion reply");
+            }
+            expect(domain::send(park, 4177), "mixed request")?;
+            let start = expect(domain::clock(), "mixed start")?;
+            loop {
+                for _ in 0..16 {
+                    domain::yield_now();
+                }
+                match domain::receive(reply) {
+                    Ok(4177) => break,
+                    Err(TASK_EMPTY | TASK_BUSY)
+                        if expect(domain::clock(), "mixed clock")? - start < 10_000_000_000 => {}
+                    _ => return Err("mixed reply"),
+                }
+            }
         }
     }
     // This caller still has its whole window free. Only global capacity can bind.

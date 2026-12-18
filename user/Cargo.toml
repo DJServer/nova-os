@@ -46,6 +46,7 @@ bench = false
 period-probe = []
 cpu-demand = ["period-probe"]
 task-scale = []
+mixed-dispatch = ["task-scale"]
 cold-io = []
 benchmark = []
 storage-progress = ["benchmark"]

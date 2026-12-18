@@ -1,0 +1,31 @@
+M177 mixed BSP dispatch, Apple M3 Pro arm64, QEMU 11.1.4 TCG q35, 256 MiB
+NOVA_LOCAL_SMP=1 cargo xtask profile-lock
+Rows in order: 4 off, 4 on, 8 off, 8 on (vCPUs and observer)
+BSP mixed switches fields: yield, timer, AP yield progress, admissions
+Two-owner phase before scale. Totals span the whole workload.
+Scale: 64 peak replies in 179022681 ns.
+BSP mixed switches: 145 6 141 997
+BSP unconfirmed halts: 49
+BSP late interrupts: 47
+AP yields within slice: 74974
+Unobserved tickets: 8132 waits in 73575.
+QEMU exit status: 59
+Scale: 64 peak replies in 246411795 ns.
+BSP mixed switches: 30 3 18 1019
+BSP unconfirmed halts: 8
+BSP late interrupts: 8
+AP yields within slice: 19173
+QEMU exit status: 59
+Scale: 64 peak replies in 285578193 ns.
+BSP mixed switches: 185 5 172 997
+BSP unconfirmed halts: 55
+BSP late interrupts: 54
+AP yields within slice: 107274
+Unobserved tickets: 11889 waits in 75478.
+QEMU exit status: 59
+Scale: 64 peak replies in 312579170 ns.
+BSP mixed switches: 4 1 2 1052
+BSP unconfirmed halts: 42
+BSP late interrupts: 40
+AP yields within slice: 44366
+QEMU exit status: 59

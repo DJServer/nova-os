@@ -567,9 +567,20 @@ impl Tasks {
         cpus
     }
 
+    #[cfg(feature = "serial-console")]
+    pub(super) fn sole_bsp_ready(&self, slot: usize) -> bool {
+        let cpu = super::BOOTSTRAP_CPU_SLOT;
+        READY.len(cpu) + GUARANTEED.len(cpu) == 1
+            && bands().iter().any(|band| band.queue_of(slot) == Some(cpu))
+    }
+
     /// Whether the BSP's run queue is empty. Tasks placed on APs wait for
     /// their APs, which wake the idle BSP when they change the runtime.
     pub(super) fn bsp_queue_is_empty() -> bool {
+        #[cfg(feature = "serial-console")]
+        if super::rotation::active() {
+            return false;
+        }
         #[cfg(feature = "serial-console")]
         if super::mailboxes::reply_ready() {
             return false;

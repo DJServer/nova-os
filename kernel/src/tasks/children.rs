@@ -480,7 +480,7 @@ fn desktop_startup(access: Access) -> Option<&'static str> {
 }
 
 impl State {
-    fn id(&self) -> Option<u64> {
+    pub(super) fn id(&self) -> Option<u64> {
         match self {
             Self::Empty => None,
             Self::Pending { id, .. } | Self::Running { id, .. } | Self::Finished { id, .. } => {
@@ -2127,12 +2127,15 @@ pub(super) fn cancel_all(serial: &mut Serial) {
 
 pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
     set_reply(context, TASK_OK, 0);
+    if super::rotation::switch(current, context, false) {
+        return;
+    }
     // No replacement at this snapshot. An enqueue racing the check
     // remains visible to the next yield or PIT tick.
     // A fixed task cannot be handed off. AP-only arrivals cannot
     // satisfy take_next(), which looks exclusively at the BSP bands.
     if (current < super::TASK_COUNT && super::slots::Tasks::bsp_queue_is_empty())
-        || super::queues_empty()
+        || (!super::rotation::active() && super::queues_empty())
     {
         #[cfg(feature = "dispatch-check")]
         super::attempts::verify(super::BOOTSTRAP_CPU_SLOT);
@@ -2167,7 +2170,9 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
         );
         super::activate_selected(runtime, slot, root);
         // A yield also offers runnable tasks to idle APs (ADR 0112).
-        (Some((task_id, next, quiet)), Some(runtime.tasks.lend()))
+        let offered = runtime.tasks.lend();
+        super::rotation::admit(runtime, current, slot);
+        (Some((task_id, next, quiet)), Some(offered))
     });
     let Some(offered) = offered else { return };
     crate::ap::loans::wake(offered);

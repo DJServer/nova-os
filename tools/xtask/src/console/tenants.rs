@@ -278,6 +278,20 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         super::verify_runtime_lock(&trace, 1)?;
     }
     if profile {
+        let mixed = crate::serial_value(&trace, "BSP mixed switches: ")?;
+        let counts = mixed
+            .split_whitespace()
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let &[yields, timers, overlap, admissions] = counts.as_slice() else {
+            return Err("invalid BSP switch counters".into());
+        };
+        if overlap > yields + timers
+            || yields + timers > admissions * 2
+            || (!observed && (yields == 0 || timers == 0 || overlap == 0))
+        {
+            return Err(format!("mixed BSP coverage: {mixed}").into());
+        }
         let attempts = check_profile(&trace, observed)?;
         let loans = super::verify_loans(&trace)?;
         let queued = crate::serial_value(&trace, "AP task queue switches: ")?.parse::<u64>()?;

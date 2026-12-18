@@ -135,3 +135,29 @@ delivery slack, still capped at 65,536 polls and stopping after the
 initial windows on BSP work. AP-only placement does not imply that
 the BSP received an interrupt. Neither change proves the cause of
 the unexplained returns. The aggregate gate remains unchanged.
+
+## Bounded BSP rotation during AP loans
+
+After shared selection from the supervisor to an ordinary worker,
+withdraw the sole waiting BSP context if AP loans exist. Move both
+address spaces into one BSP-owned pair. Keep the running context in
+the trap frame. The waiting context, authority, slot and yield identity
+travel with the pair. No task-page reference escapes scheduler ownership.
+
+Only the BSP switches the pair. Shared entrants acquire scheduler
+ownership, refresh object mappings, then withdraw the pair before
+examining task records. Restore in place to avoid copying the pair onto
+a 16 KiB AP stack. The active bit is a hint. The pair lock serializes
+withdrawal with CR3 changes, trap identity, pin and execution transfer.
+The switch never requests scheduler ownership with this lock held.
+A reader may force a withdrawal, including a diagnostic observer.
+
+The supervisor belongs to SYSTEM. Its permanent reservation makes a
+default-weight-only test on both members reject every selection. Allow
+voluntary yield and recheck entitlement after charging a timer tick.
+Only compare spare service when neither member is entitled. Close the
+rotation after two switches so ordinary placement can reconsider the
+worker. This deliberately limits migration delay while ownership of
+runnable contexts is still split. Period rollover and policy writers
+first withdraw the pair. Dedicated CPU sets and benchmark accounting
+remain on the existing path.

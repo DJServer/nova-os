@@ -310,6 +310,8 @@ struct Runtime {
 use nova_hal::metrics;
 
 mod bsp;
+#[cfg(feature = "serial-console")]
+mod rotation;
 
 #[cfg(feature = "dispatch-check")]
 pub(crate) mod attempts;
@@ -326,6 +328,17 @@ static RUNTIME: KernelLock<RuntimeSlot> = {
 
 /// The runtime slot behind the kernel lock.
 struct RuntimeSlot(Option<Runtime>);
+
+impl RuntimeSlot {
+    /// Caller has refreshed its object translations under the shared
+    /// guard, or exclusively owns the private BSP program.
+    fn synchronized(&mut self) -> Option<&mut Runtime> {
+        let runtime = self.0.as_mut()?;
+        #[cfg(feature = "serial-console")]
+        rotation::restore(runtime);
+        Some(runtime)
+    }
+}
 
 // SAFETY: The lock serializes every access. The frame window maps its
 // scratch page with a local invalidation after each change, which suffices
@@ -701,6 +714,10 @@ pub unsafe fn start(
         contention::reset();
         WINDOW_CALLS.store(0, core::sync::atomic::Ordering::Relaxed);
     }
+    #[cfg(all(feature = "dispatch-check", feature = "serial-console"))]
+    for count in &rotation::SWITCHES {
+        count.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
     crate::cputime::begin_program();
     #[cfg(feature = "lock-profile")]
     if program == Program::Tenants {
@@ -732,7 +749,7 @@ fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
         #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
         let _hold = (!bsp::local()).then(|| metrics::Timer::new(metrics::HOLD));
         let _objects = ObjectView::enter();
-        access(slot.0.as_ref().expect("missing task runtime"))
+        access(slot.synchronized().expect("missing task runtime"))
     })
 }
 
@@ -751,7 +768,7 @@ fn with_runtime_mut<T>(access: impl FnOnce(&mut Runtime) -> T) -> T {
         #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
         let _hold = (!bsp::local()).then(|| metrics::Timer::new(metrics::HOLD));
         let _objects = ObjectView::enter();
-        access(slot.0.as_mut().expect("missing task runtime"))
+        access(slot.synchronized().expect("missing task runtime"))
     })
 }
 
@@ -814,7 +831,7 @@ pub(crate) fn check_runtime(
 ) -> Option<Result<RuntimeView, &'static str>> {
     #[cfg(feature = "benchmark")]
     let wait = metrics::Timer::new(metrics::WAIT);
-    let (slot, waited) = RUNTIME.lock_with_wait(cpu);
+    let (mut slot, waited) = RUNTIME.lock_with_wait(cpu);
     #[cfg(feature = "benchmark")]
     drop(wait);
     #[cfg(feature = "benchmark")]
@@ -824,7 +841,7 @@ pub(crate) fn check_runtime(
     counts.acquisitions += 1;
     counts.waits += u64::from(waited);
     enter();
-    slot.0.as_ref().map(Runtime::check)
+    slot.synchronized().map(|runtime| runtime.check())
 }
 
 // Each AP alone writes and drains its own cell with IRQs masked. The
@@ -885,7 +902,7 @@ pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
     let _site = contention::Hold::begin(core::panic::Location::caller());
     enter();
     // The runtime recalls every lent task before its program ends.
-    if let Some(runtime) = slot.0.as_mut() {
+    if let Some(runtime) = slot.synchronized() {
         #[cfg(feature = "period-probe")]
         runtime.domains.note_dispatch(waited);
         runtime.roll_cpu_period();
@@ -940,7 +957,7 @@ pub(crate) fn serve_lent_call(
     #[cfg(feature = "lock-profile")]
     let _site = contention::Hold::begin(core::panic::Location::caller());
     enter();
-    let runtime = guard.0.as_mut()?;
+    let runtime = guard.synchronized()?;
     // A lent task stays lent until the lock holder takes it back, and this
     // AP has not returned it.
     assert!(
@@ -1009,7 +1026,7 @@ pub(crate) fn serve_lent_exit(
     #[cfg(feature = "lock-profile")]
     let _site = contention::Hold::begin(core::panic::Location::caller());
     enter();
-    let Some(runtime) = guard.0.as_mut() else {
+    let Some(runtime) = guard.synchronized() else {
         return false;
     };
     assert!(
@@ -1678,11 +1695,15 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     // SAFETY: This ring-zero interrupt gate masks interrupts and handles IRQ0.
     unsafe { x86::acknowledge_timer() };
 
+    #[cfg(feature = "serial-console")]
+    if rotation::switch(current, context, true) {
+        return;
+    }
     // Desktop children are pinned at spawn. Other dynamic tasks must
     // retain the handoff opportunity whenever any AP exists.
     let local = current < TASK_COUNT || !crate::cpusets::has_ap();
     #[cfg(feature = "serial-console")]
-    let local = local || _program == Program::Desktop;
+    let local = !rotation::active() && (local || _program == Program::Desktop);
     if local
         && slots::Tasks::bsp_queue_is_empty()
         && !slots::deferred_writes()
@@ -1727,7 +1748,12 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         if let Some((index, root, _)) = &next {
             activate_selected(runtime, *index, *root);
         }
-        (next, runtime.tasks.lend(), throttled)
+        let offered = runtime.tasks.lend();
+        #[cfg(feature = "serial-console")]
+        if let Some((slot, ..)) = &next {
+            rotation::admit(runtime, current, *slot);
+        }
+        (next, offered, throttled)
     });
     crate::ap::loans::wake(offered);
     if requeued {
@@ -2275,6 +2301,16 @@ fn report_loans(serial: &mut Serial) {
         serial,
         "BSP local ticks: {}",
         LOCAL_TICKS.load(core::sync::atomic::Ordering::Relaxed)
+    )
+    .unwrap();
+    #[cfg(feature = "dispatch-check")]
+    writeln!(
+        serial,
+        "BSP mixed switches: {} {} {} {}",
+        rotation::SWITCHES[0].load(core::sync::atomic::Ordering::Relaxed),
+        rotation::SWITCHES[1].load(core::sync::atomic::Ordering::Relaxed),
+        rotation::SWITCHES[2].load(core::sync::atomic::Ordering::Relaxed),
+        rotation::SWITCHES[3].load(core::sync::atomic::Ordering::Relaxed)
     )
     .unwrap();
     let Some(loans) = crate::ap::loans::counts() else {

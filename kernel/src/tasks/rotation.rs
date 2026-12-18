@@ -1,0 +1,197 @@
+//! A BSP supervisor and the worker it selected, while other CPUs serve
+//! loans. Own both address spaces by value. No reference into a task
+//! page or the shared Runtime may survive admission.
+use super::*;
+use core::sync::atomic::{AtomicBool, Ordering};
+use nova_abi::smp::SpinLock;
+
+struct Member {
+    slot: usize,
+    id: u64,
+    role: authority::Authority,
+    space: Option<TaskAddressSpace>,
+}
+
+struct Pair {
+    members: [Member; 2],
+    program: Program,
+    running: usize,
+    waiting: x86::UserContext,
+    turns: u8,
+    #[cfg(feature = "dispatch-check")]
+    ap_yields: u64,
+}
+
+// Scheduler owners publish or withdraw the pair after refreshing their
+// object mappings. The BSP alone rotates it. Never take RUNTIME, TABLE
+// or an allocator lock from inside the local switch.
+static PAIR: SpinLock<Option<Pair>> = SpinLock::new(None);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn active() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "dispatch-check")]
+pub(super) static SWITCHES: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Last action of a shared BSP selection. The supervisor is ready and
+/// the selected worker already holds the BSP execution claim.
+pub(super) fn admit(runtime: &mut Runtime, previous: usize, worker: usize) {
+    if previous != children::PARENT_SLOT
+        || worker < TASK_COUNT
+        || !runtime.program.supervises_domains()
+        || !runtime.tasks.any_lent()
+        || !runtime.tasks.sole_bsp_ready(previous)
+        || slots::deferred_writes()
+        || mailboxes::reply_ready()
+        || !crate::cpusets::dedicated().is_empty()
+        || cfg!(feature = "benchmark")
+    {
+        return;
+    }
+    // The supervisor may yield its reservation voluntarily. A timer
+    // must still prefer it while it has guaranteed time.
+    let parent = runtime.task(previous).cpu_domain();
+    let child = runtime.task(worker).cpu_domain();
+    if parent != nova_abi::domains::SYSTEM as u16
+        || !crate::cputime::ordinary_path(child)
+        || !crate::cputime::can_renew(parent, true)
+        || !crate::cputime::can_renew(child, true)
+    {
+        return;
+    }
+    let id = runtime
+        .tasks
+        .task(worker)
+        .child
+        .id()
+        .expect("selected worker");
+    let waiting = runtime
+        .tasks
+        .take_runnable(previous)
+        .expect("ready supervisor");
+    assert_eq!(runtime.current(BOOTSTRAP_CPU_SLOT), Some(worker));
+    let mut detach = |slot, id| {
+        let task = runtime.tasks.task_mut(slot);
+        Member {
+            slot,
+            id,
+            role: task.authority,
+            space: task.space.take(),
+        }
+    };
+    PAIR.with(|cell| {
+        assert!(cell.is_none());
+        *cell = Some(Pair {
+            members: [detach(worker, id), detach(previous, 1)],
+            program: runtime.program,
+            running: 0,
+            waiting,
+            turns: 0,
+            #[cfg(feature = "dispatch-check")]
+            ap_yields: crate::ap::loans::local_yields(),
+        });
+        #[cfg(feature = "dispatch-check")]
+        SWITCHES[3].fetch_add(1, Ordering::Relaxed);
+        ACTIVE.store(true, Ordering::Release);
+    });
+}
+
+/// Every scheduler entrant, including observers, reunites the pair
+/// before accessing the shared task records. No local switch is possible
+/// between withdrawal and the next admission.
+#[inline(never)]
+pub(super) fn restore(runtime: &mut Runtime) {
+    if !active() {
+        return;
+    }
+    PAIR.with(|cell| {
+        let pair = cell.as_mut().expect("published pair");
+        let current = pair.members[pair.running].slot;
+        let waiting = pair.members[1 - pair.running].slot;
+        for member in &mut pair.members {
+            let space = member.space.as_ref().expect("live member");
+            let running = member.slot == current;
+            assert_eq!(space.execution_cpu(), running.then_some(BOOTSTRAP_CPU_SLOT));
+            assert_eq!(space.resident_cpus().contains(BOOTSTRAP_CPU_SLOT), running);
+            let task = runtime.tasks.task_mut(member.slot);
+            assert!(task.space.is_none());
+            mem::swap(&mut task.space, &mut member.space);
+        }
+        runtime.current[BOOTSTRAP_CPU_SLOT] = Some(current as u16);
+        runtime.tasks.set_runnable(waiting, pair.waiting);
+        *cell = None;
+        ACTIVE.store(false, Ordering::Release);
+    });
+}
+
+/// Called with IF masked. A racing withdrawal either observes the whole
+/// switch or removes the pair before this CPU can inspect either member.
+pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool) -> bool {
+    if !active() {
+        return false;
+    }
+    PAIR.with(|cell| {
+        let Some(pair) = cell else { return false };
+        let outgoing = &pair.members[pair.running];
+        let incoming = &pair.members[1 - pair.running];
+        assert_eq!(outgoing.slot, current);
+        let cpu = BOOTSTRAP_CPU_SLOT;
+        let old = outgoing.space.as_ref().expect("running space");
+        let new = incoming.space.as_ref().expect("waiting space");
+        let a = old.cpu_domain();
+        let b = new.cpu_domain();
+        if pair.turns >= 2
+            || mailboxes::reply_ready()
+            || slots::deferred_writes()
+            || guaranteed_work()
+            || placed_work()
+            || !crate::cputime::can_renew(a, true)
+            || !crate::cputime::can_renew(b, true)
+        {
+            return false;
+        }
+        if timer {
+            old.charge_running(cpu);
+            if crate::cputime::entitled(a)
+                || (!crate::cputime::entitled(b) && crate::cputime::runs_before(a, b))
+                || !crate::cputime::can_renew(b, true)
+            {
+                return false;
+            }
+        }
+        let root = new.root();
+        assert_ne!(root, old.root());
+        assert_eq!(old.execution_cpu(), Some(cpu));
+        assert!(old.resident_cpus().contains(cpu));
+        assert!(new.claim_execution(cpu));
+        assert!(new.pin_on(cpu));
+        // SAFETY: The trap checked the outgoing root. The pair owns both
+        // spaces, the incoming pin is live, IF is clear, and both roots
+        // preserve the supervisor stack with PCID and global pages off.
+        unsafe { x86::switch_root(root) };
+        BSP_TRAP.with(|entry| *entry = Some((incoming.slot, root, pair.program, incoming.role)));
+        // SAFETY: MOV CR3 flushed the outgoing translations on this BSP.
+        assert!(unsafe { old.unpin_after_switch(cpu) });
+        assert!(old.release_execution(cpu));
+        if !timer {
+            context.set_value(incoming.id);
+        }
+        mem::swap(context, &mut pair.waiting);
+        pair.running = 1 - pair.running;
+        pair.turns += 1;
+        #[cfg(feature = "dispatch-check")]
+        {
+            attempts::verify(cpu);
+            let now = crate::ap::loans::local_yields();
+            if now != pair.ap_yields {
+                SWITCHES[2].fetch_add(1, Ordering::Relaxed);
+                pair.ap_yields = now;
+            }
+            SWITCHES[usize::from(timer)].fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    })
+}

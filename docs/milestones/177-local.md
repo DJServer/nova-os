@@ -87,3 +87,27 @@ The cancellation stress test exercises recall and teardown but does
 not deterministically force every ordering of AP exit and cancellation.
 Shared task scheduling, frame windows and resource teardown remain
 serialized. M177 stays open.
+
+## Mixed supervisor and worker dispatch
+
+A shared BSP selection can now publish two contexts during AP loans.
+The first implementation stalled after cancellation of task 2 on four
+CPUs. The guest was terminated. Withdrawal now exchanges address spaces
+in place rather than moving the pair to the AP stack. The original cause
+was not established. Initial profile runs with a strict ordinary-domain
+filter had zero admissions even though guests exited successfully.
+SYSTEM is permanently reserved. The revised path allows voluntary yield
+and respects its remaining entitlement on preemption.
+
+The test isolates dispatch with two buffer owners before the larger
+scale workload. It does not demonstrate that the same switches happen
+at peak occupancy. The first full matrix had 149 and 213 unobserved
+local switches on four and eight CPUs respectively. Of 176 initially
+unconfirmed halts, 169 had a late interrupt. The remaining seven are
+unexplained. Whole-profile ticket counts now include additional work.
+
+M177 remains open. Shared admission, placement, withdrawal by unrelated
+readers, ordinary queue refill, caps and policy transitions still take
+tickets. The two-turn bound is a migration safeguard. The next change
+must distinguish readers of unrelated slots from actual recall and
+prove accounting and cancellation during longer ownership intervals.
