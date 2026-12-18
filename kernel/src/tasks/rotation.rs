@@ -174,11 +174,19 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
         }
         if timer {
             old.charge_running(cpu);
+            if !crate::cputime::can_renew(b, true) {
+                return miss(4);
+            }
             if crate::cputime::entitled(a)
                 || (!crate::cputime::entitled(b) && crate::cputime::runs_before(a, b))
-                || !crate::cputime::can_renew(b, true)
             {
-                return miss(5);
+                // The current owner wins the same comparison as shared
+                // selection. Keep its frame, claim and deadline untouched.
+                #[cfg(feature = "dispatch-check")]
+                attempts::verify(cpu);
+                #[cfg(feature = "lock-profile")]
+                DECISIONS[5].fetch_add(1, Ordering::Relaxed);
+                return true;
             }
         }
         let root = new.root();
@@ -255,3 +263,35 @@ pub(super) fn inspect(runtime: &Runtime) -> Result<bool, &'static str> {
 #[cfg(feature = "dispatch-check")]
 pub(super) static INSPECTIONS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+
+// The BSP alone writes the counters with IF masked. A nested idle
+// wait may reset attempts::BASELINE, so retain our own entry sample.
+#[cfg(feature = "lock-profile")]
+pub(super) static PATHS: [core::sync::atomic::AtomicU64; 6] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(feature = "lock-profile")]
+pub(super) struct Dispatch {
+    start: u64,
+    offset: usize,
+}
+
+#[cfg(feature = "lock-profile")]
+impl Dispatch {
+    pub(super) fn begin(timer: bool) -> Self {
+        attempts::verify(BOOTSTRAP_CPU_SLOT);
+        Self {
+            start: attempts::ATTEMPTS[BOOTSTRAP_CPU_SLOT].load(Ordering::Relaxed),
+            offset: usize::from(timer) * 3,
+        }
+    }
+}
+
+#[cfg(feature = "lock-profile")]
+impl Drop for Dispatch {
+    fn drop(&mut self) {
+        let n = attempts::ATTEMPTS[BOOTSTRAP_CPU_SLOT].load(Ordering::Relaxed) - self.start;
+        PATHS[self.offset + usize::from(n != 0)].fetch_add(1, Ordering::Relaxed);
+        PATHS[self.offset + 2].fetch_add(n, Ordering::Relaxed);
+    }
+}

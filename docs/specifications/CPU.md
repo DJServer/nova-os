@@ -221,16 +221,20 @@ allows up to two PIT intervals with an independent iteration limit.
 
 A domain supervisor yielding to a default-weight, unlimited worker can
 retain a two-context BSP rotation during active loans (ADR 0177). The
-PIT can also initiate it after shared selection. An expired period,
-other queued guarantees, AP placement, pending supervisor reply,
-deferred writes or exhausted turns require shared reconsideration.
-A timer charges before testing SYSTEM entitlement and relative weight.
-A yield reports the identity of the selected task. The waiting context
-is unavailable for migration until withdrawal. Every shared task-table
-reader restores the latest execution owner and requeues the waiting
-context first. Neither local turn requires a Runtime ticket.
+PIT can also initiate it after shared selection. Expiration of the
+period or the 4 ms admission window, either shared queue band on any
+CPU, a pending supervisor reply or deferred writes require shared
+reconsideration. A timer charges before testing SYSTEM entitlement
+and relative weight. A winning current task keeps its frame and original
+deadline. A yield reports the identity of the selected task. Neither
+local decision requires a Runtime ticket.
 
-The AP diagnostic snapshot is the exception to withdrawal. With
+The waiting context is unavailable for migration until withdrawal.
+Writers restore the latest execution owner and requeue the waiting
+context before accessing either member. Open-period AP settlement can
+operate on separate loan records and shared queues while both BSP
+contexts stay detached. The AP diagnostic snapshot also retains the
+pair. With
 membership stable under the runtime guard, it validates both detached
 records and the actual running owner under the pair lock. It adds two
 live tasks and one waiting task to the shared queue totals without

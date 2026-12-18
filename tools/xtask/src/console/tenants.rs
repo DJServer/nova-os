@@ -295,10 +295,17 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         let &[yields, timers, overlap, admissions] = counts.as_slice() else {
             return Err("invalid BSP switch counters".into());
         };
-        verify_decisions(
+        let (decisions, retained) = verify_decisions(
             crate::serial_value(&trace, "BSP decisions: ")?,
             yields,
             timers,
+        )?;
+        verify_paths(
+            crate::serial_value(&trace, "BSP paths: ")?,
+            decisions,
+            yields,
+            timers,
+            retained,
         )?;
         let total = yields.checked_add(timers).ok_or("BSP switch overflow")?;
         verify_turns(
@@ -520,23 +527,63 @@ fn profile_requires_complete_distributions_and_separate_modes() {
     );
 }
 
-fn verify_decisions(line: &str, yields: u64, timers: u64) -> Result<()> {
+fn verify_decisions(line: &str, yields: u64, timers: u64) -> Result<(u64, u64)> {
     let rows = line
         .split_whitespace()
         .map(str::parse::<u64>)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let [attempts, inactive, withdrawn, expired, policy, priority] = rows[..] else {
+    let [attempts, inactive, withdrawn, expired, policy, retained] = rows[..] else {
         return Err("incomplete decision sample".into());
     };
     let sum = [
-        inactive, withdrawn, expired, policy, priority, yields, timers,
+        inactive, withdrawn, expired, policy, retained, yields, timers,
     ]
     .into_iter()
     .try_fold(0_u64, u64::checked_add);
     if attempts == 0 || Some(attempts) != sum {
         return Err("dispatch decisions do not reconcile".into());
     }
+    Ok((attempts, retained))
+}
+
+fn verify_paths(line: &str, total: u64, yields: u64, timers: u64, retained: u64) -> Result<()> {
+    let rows = line
+        .split_whitespace()
+        .map(str::parse::<u64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let [local_y, shared_y, probes_y, local_t, shared_t, probes_t] = rows[..] else {
+        return Err("incomplete BSP path sample".into());
+    };
+    let valid = |shared, probes| shared <= probes && (shared == 0) == (probes == 0);
+    if [local_y, shared_y, local_t, shared_t]
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)
+        != Some(total)
+        || local_y < yields
+        || local_t < timers.checked_add(retained).ok_or("local timer overflow")?
+        || !valid(shared_y, probes_y)
+        || !valid(shared_t, probes_t)
+    {
+        return Err(format!("BSP paths do not reconcile: {line}").into());
+    }
     Ok(())
+}
+
+#[test]
+fn path_accounting_includes_retries_and_retained_ticks() {
+    assert!(verify_paths("3 2 4 3 1 1", 9, 2, 2, 1).is_ok());
+    assert!(verify_paths("3 0 0 6 0 0", 9, 2, 2, 1).is_ok());
+    for row in [
+        "3 2 1 3 1 1",
+        "3 2 4 3 1 0",
+        "3 2 4 3 0 0",
+        "4 2 4 2 1 1",
+        "3 0 1 6 0 0",
+        "3 2 4 3 1",
+        "18446744073709551615 2 4 7 1 1",
+    ] {
+        assert!(verify_paths(row, 9, 2, 2, 1).is_err());
+    }
 }
 
 #[test]

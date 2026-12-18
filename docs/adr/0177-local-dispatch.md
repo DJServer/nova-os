@@ -199,3 +199,22 @@ one decision and remains visible at the next trap. Withdrawal still
 serializes with the whole switch under PAIR. If an AP stalls holding
 the guard, local turns can continue only to the next fallback. D01
 remains open until shared placement and refill are gone.
+
+## Retain a winning timer owner
+
+When no external work is pending, a PIT tick can charge the running
+member and decide to stay under PAIR. The worker admission check
+excludes a guarantee on its entire path. Only SYSTEM can therefore
+win on entitlement. Without entitlement preserve the same strict
+weight comparison as shared selection. Recheck the open period after
+charging. Retention has no transfer, cancellation, new pin, publication
+or deadline reset. A queued restart racing the decision is visible at
+the next trap. The existing placement bound and withdrawal rules apply.
+
+In lock-profile the BSP counts complete yield and timer paths. Each
+scope samples the CPU's monotonic runtime attempts after checking that
+the trap prefix made none. Its exit sample survives nested idle
+baseline resets. Include failed probes and repeat acquisitions. Record
+zero-attempt decisions, positive-attempt decisions and total attempts
+separately by trap. No other CPU updates that BSP row. Reset before
+entering the program and read after it ends with interrupts masked.

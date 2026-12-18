@@ -491,3 +491,15 @@ period probe's single-workload command `run cpu unobserved` to leave an
 AP available. It still requires AP renewal and the full two-worker
 guarantee. Observer suppression lasts until the end of that guest boot.
 See the [AR3 report](measurements/ar3/README.md).
+
+### M177 BSP path coverage
+
+With NOVA_LOCAL_SMP=1, run cargo xtask profile-lock at four and eight
+CPUs with observation off and on. BSP paths has two triples, yield
+then PIT. Each reports zero-attempt decisions, decisions with runtime
+attempts and total attempts including retries. Both decision counts
+together across both traps must match BSP decisions field one. The
+last field of BSP decisions now counts local retained ticks. It was
+a priority fallback in the earlier quantum measurements. Both the
+retained ticks and successful rotations must fit the corresponding
+zero-attempt counts. A zero-attempt decision can have no competition.

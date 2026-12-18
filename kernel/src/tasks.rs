@@ -715,7 +715,7 @@ pub unsafe fn start(
     #[cfg(feature = "lock-profile")]
     {
         LOCAL_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
-        for count in &rotation::DECISIONS {
+        for count in rotation::DECISIONS.iter().chain(&rotation::PATHS) {
             count.store(0, core::sync::atomic::Ordering::Relaxed);
         }
         contention::reset();
@@ -1728,6 +1728,8 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     // SAFETY: This ring-zero interrupt gate masks interrupts and handles IRQ0.
     unsafe { x86::acknowledge_timer() };
 
+    #[cfg(feature = "lock-profile")]
+    let _dispatch = rotation::Dispatch::begin(true);
     #[cfg(feature = "serial-console")]
     if rotation::switch(current, context, true) {
         return;
@@ -2371,6 +2373,16 @@ fn report_loans(serial: &mut Serial) {
     .unwrap();
     #[cfg(feature = "lock-profile")]
     {
+        write!(serial, "BSP paths:").unwrap();
+        for count in &rotation::PATHS {
+            write!(
+                serial,
+                " {}",
+                count.load(core::sync::atomic::Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        writeln!(serial).unwrap();
         write!(serial, "BSP decisions:").unwrap();
         for count in &rotation::DECISIONS {
             write!(

@@ -185,3 +185,21 @@ Local xtask test exited 0 with 439 host tests passed, one ignored
 and 121 QEMU exits. Final acceptance retired four tasks, replies
 42 and 118, CPL=0 HLT=1 IF=0. Repeated check and profile-lock with
 the settlement coverage gate both exited 0.
+
+## Retained timer decisions and actual attempts
+
+[Two profile runs](../measurements/177-paths.txt) now separate the
+number of decisions from the number of lock attempts including retries.
+In the repeat on eight CPUs without observation, 870 of 15,889 yields
+and 139 of 1,292 PIT decisions took the shared path, with 870 and 278
+attempts respectively. Two priority decisions kept the current owner.
+These are whole-program counts including no-work decisions and syscall
+restarts. They do not establish a speedup or zero competitive attempts.
+D01 remains open. The BSP must still readmit a worker after withdrawal
+and global selection still owns migration and competing queue bands.
+
+Local check, profile-lock, test-cpu-demand and test exited 0.
+Four profile boots and twelve demand boots exited 59. The full suite
+had 440 host tests passed, one ignored and 121 QEMU exits, including
+panic exit 35 and final retirement of four tasks with replies 42 and
+118, CPL=0 HLT=1 IF=0.
