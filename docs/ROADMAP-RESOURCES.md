@@ -36,11 +36,10 @@ reconciliation or isolation. No comparative results exist yet.
 
 ## Architecture review before M177
 
-**M177 paused at ab02b67.** The [source audit](audit/ARCHITECTURE-AUDIT.md)
+**M177 resumed after D16–D18.** The [source audit](audit/ARCHITECTURE-AUDIT.md)
 and AR1–AR3 development evidence are recorded. Preserve the baseline.
-The two-CPU demand failure and D16 accounting mismatch remain release
-blockers. The next implementation decision is recorded in the
-[M177 log](milestones/177-local.md#ar3-decision).
+The local D16–D18 corrections and residual scope are recorded in the
+[M177 log](milestones/177-local.md#resume-after-d16-through-d18).
 
 | Step | Deliverable | Exit condition |
 | --- | --- | --- |

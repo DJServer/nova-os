@@ -592,6 +592,12 @@ impl Tasks {
     /// runs it rather than idle (ADR 0120).
     #[cfg(feature = "serial-console")]
     pub(super) fn steal_for_bsp(&mut self) -> Option<(usize, x86::UserContext)> {
+        self.take_peer(false)
+    }
+
+    /// Only a waiting guarantee can compete with a runnable supervisor.
+    #[cfg(feature = "serial-console")]
+    pub(super) fn take_peer(&mut self, guaranteed_only: bool) -> Option<(usize, x86::UserContext)> {
         let slot = loop {
             #[cfg(feature = "benchmark")]
             let selecting = super::domain_metrics::stamp();
@@ -601,6 +607,9 @@ impl Tasks {
                 .steal_among(super::BOOTSTRAP_CPU_SLOT, &victims)
                 .map(|(slot, _)| slot)
                 .or_else(|| {
+                    if guaranteed_only {
+                        return None;
+                    }
                     self.take_ordinary(super::BOOTSTRAP_CPU_SLOT)
                         .map(|(slot, _)| slot)
                 })?;

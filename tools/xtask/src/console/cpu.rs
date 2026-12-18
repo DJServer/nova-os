@@ -119,7 +119,7 @@ fn measure(disk: &Path, periods: bool, cpus: u64, case: &str, matched: bool) -> 
     if periods {
         super::periods::cpu(&trace, GUARANTEE * cpus.min(2))?;
     }
-    let (used, elapsed, rival) = verify(&trace, cpus)
+    let (used, elapsed, rival) = verify(&trace, cpus, control)
         .map_err(|error| format!("{cpus} CPUs: {error}. See {}", guest.log.display()))?;
     println!(
         "CPU isolation: on {cpus} CPUs a victim guaranteed {} ms per {} ms used {used} us of CPU time with {} tasks in {elapsed} us beside {} spinning tasks, which used {rival} us.",
@@ -249,8 +249,13 @@ fn spinners(cpus: u64) -> u64 {
 
 /// Return the victim's and the adversary's CPU time and the window, in
 /// microseconds.
-fn verify(trace: &str, cpus: u64) -> Result<(u64, u64, u64)> {
-    if !trace.starts_with("run cpu\r\nStarting CPU isolation.\r\n")
+fn verify(trace: &str, cpus: u64, control: bool) -> Result<(u64, u64, u64)> {
+    let banner = if control {
+        "run cpu unobserved\r\nStarting CPU isolation without observer.\r\n"
+    } else {
+        "run cpu\r\nStarting CPU isolation.\r\n"
+    };
+    if !trace.starts_with(banner)
         || !trace.ends_with("\r\nCPU isolation completed.\r\n")
         || trace.contains("FAILED")
         || trace.contains("User FAULT")
@@ -306,7 +311,7 @@ fn verify(trace: &str, cpus: u64) -> Result<(u64, u64, u64)> {
     // victim and the adversary must have used half of the rest. With 16
     // vCPUs on a host with fewer cores, QEMU runs them about two thirds of
     // the time.
-    let serving = if cpus == 1 { 1 } else { cpus - 1 };
+    let serving = cpus - u64::from(cpus > 1 && !control);
     if 2 * (used + rival) < serving * elapsed {
         return Err(format!("the victim and the adversary used only {} us", used + rival).into());
     }

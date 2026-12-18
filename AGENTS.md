@@ -10,8 +10,8 @@ Before designing or modifying a subsystem, read [the product vision](docs/VISION
 
 ## Architecture review and regression prevention
 
-M177 is paused at ab02b67. Follow the [review gate](docs/ROADMAP-RESOURCES.md#architecture-review-before-m177)
-before resuming dispatch implementation. Keep local QEMU runs at eight
+M177 resumed after D16–D18. Preserve the [review gate](docs/ROADMAP-RESOURCES.md#architecture-review-before-m177)
+and its regression evidence. Keep local QEMU runs at eight
 vCPUs or fewer. Set `NOVA_LOCAL_SMP=1` for local xtask commands and
 check explicit CPU arguments. Preserve higher-count release requirements.
 

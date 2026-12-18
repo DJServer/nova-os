@@ -1,6 +1,6 @@
 # M177 — CPU-local dispatch
 
-**Paused at ab02b67.** See the [review gate](../ROADMAP-RESOURCES.md#architecture-review-before-m177).
+**Resumed after D16–D18.** See the [review gate](../ROADMAP-RESOURCES.md#architecture-review-before-m177).
 Historical progress below does not close this milestone.
 
 [ADR 0177](../adr/0177-local-dispatch.md) describes the clock
@@ -145,3 +145,19 @@ reconciled and stayed within elapsed bounds. Check and test passed
 including 121 QEMU exits. The host parser also rejects a balanced
 overcharge. This closes the reproduced overlap locally. Repeat the
 bounds during demand testing and hardware qualification.
+
+## Resume after D16 through D18
+
+The D17 admission boundary test and three isolation guests passed.
+The first D18 run met the two-CPU period requirement but the host
+expected the normal command echo for the unobserved control. Require
+the precise selected banner and count both serving CPUs in that arm.
+The [repeat](../measurements/177-d18.txt) passed all twelve boots.
+The original observer configuration is not a two-worker service test.
+
+Resume M177 with the accounting repair and observer reservation in
+place. Preserve the global fallback until quiescence is demonstrated.
+
+On the D18 candidate, local xtask check and test exited 0, including
+121 QEMU exits. Final acceptance retired four tasks with replies 42
+and 118, CPL=0 HLT=1 IF=0.

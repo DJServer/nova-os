@@ -248,3 +248,7 @@ transfer. Billing intervals on the same CPU may not overlap. See the
 The root limit describes installed capacity. Its guarantee excludes the
 AP reserved by a diagnostic observer. Child guarantees including SYSTEM
 must fit the latter. See [D17](../adr/0177-observer-supply.md).
+
+On voluntary supervisor yield, if no local replacement is selected,
+the BSP can serve a guarantee from a peer AP queue subject to affinity
+and normal throttle checks. See [D18](../adr/0177-guaranteed-assist.md).

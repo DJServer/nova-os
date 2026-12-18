@@ -1,0 +1,81 @@
+D17 + D18, M3 Pro arm64 QEMU 11.1.4 x86_64 q35 TCG 128 MiB. Local test-cpu-demand. Three rounds, 12 exits at 59.
+cpu-demand 9d96db743a11dd7dd9f4521f385e47776eec103bcc1f3dfd9454292955f56274
+demand vCPU round periods longest_us min_service_us
+demand 1 1 13 111144 79684
+demand 1 2 14 111274 79691
+demand 1 3 13 112506 79224
+demand 2 1 14 104206 150528
+demand 2 2 13 105115 155151
+demand 2 3 13 105103 150290
+demand 4 1 13 104957 165164
+demand 4 2 14 104623 160690
+demand 4 3 14 102854 165780
+demand 8 1 14 103694 187263
+demand 8 2 14 104257 192509
+demand 8 3 14 123176 182126
+CPU demand start: demand-1-1
+CPU supply: 100000 of 100000 us.
+Dispatch: peak wait 0 us, first minimum CPU period 100577 us, wait 0 us, collected 0
+Dispatch: peak wait 0 us, first minimum CPU period 100577 us, wait 0 us, collected 0
+CPU demand start: demand-1-2
+CPU supply: 200000 of 200000 us.
+Dispatch: peak wait 203 us, first minimum CPU period 102551 us, wait 71 us, collected 9
+Dispatch: peak wait 203 us, first minimum CPU period 102551 us, wait 71 us, collected 9
+AP renewals: 65
+Task placement: 1790 times an ordinary task was queued on an AP; APs took 1490 slices from their own queues and stole 0; the BSP handed 146 running tasks to APs and took 282 from APs' queues.
+CPU demand start: demand-1-4
+CPU supply: 300000 of 400000 us.
+Dispatch: peak wait 225 us, first minimum CPU period 102004 us, wait 131 us, collected 11
+Dispatch: peak wait 225 us, first minimum CPU period 102004 us, wait 131 us, collected 11
+AP renewals: 219
+Task placement: 3393 times an ordinary task was queued on an AP; APs took 3092 slices from their own queues and stole 20; the BSP handed 172 running tasks to APs and took 186 from APs' queues.
+CPU demand start: demand-1-8
+CPU supply: 700000 of 800000 us.
+Dispatch: peak wait 501 us, first minimum CPU period 100961 us, wait 501 us, collected 14
+Dispatch: peak wait 501 us, first minimum CPU period 100961 us, wait 501 us, collected 14
+AP renewals: 365
+Task placement: 7776 times an ordinary task was queued on an AP; APs took 7272 slices from their own queues and stole 192; the BSP handed 265 running tasks to APs and took 266 from APs' queues.
+CPU demand start: demand-2-1
+CPU supply: 100000 of 100000 us.
+Dispatch: peak wait 0 us, first minimum CPU period 100066 us, wait 0 us, collected 0
+Dispatch: peak wait 0 us, first minimum CPU period 100066 us, wait 0 us, collected 0
+CPU demand start: demand-2-2
+CPU supply: 200000 of 200000 us.
+Dispatch: peak wait 105 us, first minimum CPU period 101256 us, wait 27 us, collected 7
+Dispatch: peak wait 105 us, first minimum CPU period 101256 us, wait 27 us, collected 7
+AP renewals: 21
+Task placement: 1816 times an ordinary task was queued on an AP; APs took 1528 slices from their own queues and stole 0; the BSP handed 146 running tasks to APs and took 282 from APs' queues.
+CPU demand start: demand-2-4
+CPU supply: 300000 of 400000 us.
+Dispatch: peak wait 538 us, first minimum CPU period 101873 us, wait 211 us, collected 17
+Dispatch: peak wait 538 us, first minimum CPU period 101873 us, wait 211 us, collected 17
+AP renewals: 122
+Task placement: 3492 times an ordinary task was queued on an AP; APs took 3184 slices from their own queues and stole 14; the BSP handed 172 running tasks to APs and took 187 from APs' queues.
+CPU demand start: demand-2-8
+CPU supply: 700000 of 800000 us.
+Dispatch: peak wait 1997 us, first minimum CPU period 100633 us, wait 549 us, collected 24
+Dispatch: peak wait 1997 us, first minimum CPU period 100633 us, wait 549 us, collected 24
+AP renewals: 226
+Task placement: 7849 times an ordinary task was queued on an AP; APs took 7420 slices from their own queues and stole 186; the BSP handed 197 running tasks to APs and took 198 from APs' queues.
+CPU demand start: demand-3-1
+CPU supply: 100000 of 100000 us.
+Dispatch: peak wait 0 us, first minimum CPU period 100456 us, wait 0 us, collected 0
+Dispatch: peak wait 0 us, first minimum CPU period 100456 us, wait 0 us, collected 0
+CPU demand start: demand-3-2
+CPU supply: 200000 of 200000 us.
+Dispatch: peak wait 136 us, first minimum CPU period 100471 us, wait 37 us, collected 12
+Dispatch: peak wait 136 us, first minimum CPU period 100471 us, wait 37 us, collected 12
+AP renewals: 42
+Task placement: 1803 times an ordinary task was queued on an AP; APs took 1514 slices from their own queues and stole 0; the BSP handed 146 running tasks to APs and took 279 from APs' queues.
+CPU demand start: demand-3-4
+CPU supply: 300000 of 400000 us.
+Dispatch: peak wait 358 us, first minimum CPU period 101837 us, wait 116 us, collected 14
+Dispatch: peak wait 358 us, first minimum CPU period 101837 us, wait 116 us, collected 14
+AP renewals: 162
+Task placement: 3332 times an ordinary task was queued on an AP; APs took 3032 slices from their own queues and stole 39; the BSP handed 166 running tasks to APs and took 165 from APs' queues.
+CPU demand start: demand-3-8
+CPU supply: 700000 of 800000 us.
+Dispatch: peak wait 3209 us, first minimum CPU period 105352 us, wait 3105 us, collected 19
+Dispatch: peak wait 3209 us, first minimum CPU period 105352 us, wait 3105 us, collected 19
+AP renewals: 395
+Task placement: 7754 times an ordinary task was queued on an AP; APs took 7352 slices from their own queues and stole 194; the BSP handed 203 running tasks to APs and took 203 from APs' queues.

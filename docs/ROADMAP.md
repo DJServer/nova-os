@@ -1,6 +1,6 @@
 # Roadmap
 
-**M177 paused.** Start with the [architecture audit](audit/ARCHITECTURE-AUDIT.md)
+**M177 in progress.** Start with the [architecture audit](audit/ARCHITECTURE-AUDIT.md)
 and the [review gate](ROADMAP-RESOURCES.md#architecture-review-before-m177).
 The 0.2.0 acceptance criteria remain in force.
 

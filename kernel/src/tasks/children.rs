@@ -2132,9 +2132,9 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
     }
     // No replacement at this snapshot. An enqueue racing the check
     // remains visible to the next yield or PIT tick.
-    // A fixed task cannot be handed off. AP-only arrivals cannot
-    // satisfy take_next(), which looks exclusively at the BSP bands.
-    if (current < super::TASK_COUNT && super::slots::Tasks::bsp_queue_is_empty())
+    // A supervisor may yield to a shared AP's guaranteed queue.
+    let assist = current == PARENT_SLOT && super::guaranteed_work();
+    if (current < super::TASK_COUNT && !assist && super::slots::Tasks::bsp_queue_is_empty())
         || (!super::rotation::active() && super::queues_empty())
     {
         #[cfg(feature = "dispatch-check")]
@@ -2142,7 +2142,14 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
         return;
     }
     let (next, offered) = with_runtime_mut(|runtime| {
-        let Some((slot, root, next)) = runtime.take_next() else {
+        let selected = runtime.take_next().or_else(|| {
+            if !assist {
+                return None;
+            }
+            let (slot, next) = runtime.tasks.take_peer(true)?;
+            Some((slot, runtime.task(slot).root(), next))
+        });
+        let Some((slot, root, next)) = selected else {
             return (None, runtime.hand_off(current, *context));
         };
         let task_id = if slot == PARENT_SLOT {
