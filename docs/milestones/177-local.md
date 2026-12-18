@@ -1,6 +1,9 @@
 # M177 — CPU-local dispatch
 
-Open. [ADR 0177](../adr/0177-local-dispatch.md) describes the clock
+**Paused at ab02b67.** See the [review gate](../ROADMAP-RESOURCES.md#architecture-review-before-m177).
+Historical progress below does not close this milestone.
+
+[ADR 0177](../adr/0177-local-dispatch.md) describes the clock
 lifetime and placement scope. Local commands use NOVA_LOCAL_SMP=1.
 
 The first full test stopped at tenants-smp (four vCPUs). The guest

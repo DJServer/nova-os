@@ -1,0 +1,35 @@
+# Acceptance obligations for architecture changes
+
+These are required properties and planned checks. A row is not a claim
+that the listed experiment exists or has passed. See [open findings](../audit/TECHNICAL-DEBT.md) and [existing tests](../TESTING.md).
+
+| ID | Property | Counterexample to exercise and oracle |
+| --- | --- | --- |
+| I1 | At most one execution owner per task generation. One authoritative continuation. | Race migration, steal, timer and cancellation. Reject overlapping execution intervals, duplicate queue membership and missing terminal outcomes. |
+| I2 | No reclaimed root or object remains accessible through an old translation. | Delay remote departure during mapping rollback and immediate reuse. Verify last unpin and required invalidations precede recycle. |
+| I3 | Every reserved ticket is consumed once. Recall has a route independent of the waiting holder. | Suspend an AP after reservation and before entry. Recall it, resume it and check settlement and progress of an unrelated tenant. |
+| I4 | Runnable work cannot disappear across idle entry. | Inject arrival before and after final queue check, timer and wake. Match idle epoch with enqueue, gate, rescan and eventual execution. |
+| I5 | CPU time is charged once to a direct payer and once along each ancestor path. | Two siblings claim the last slice, cancel one during rollover. Reconcile grant with spent, unused returned and outstanding residual. Separate period usage from outstanding escrow. |
+| I6 | A committed message has one terminal outcome under live rights. | Race waiter registration, send, close, revoke and reuse. Check delivery or defined failure, no stale recipient, no duplicate charge. |
+| I7 | Retained resources remain charged until their actual release. | Fill reclamation backlog and interrupt teardown. Compare frames, grants, handles and quota before, during and after drain. |
+| I8 | Independent tenants retain admitted service under contention. | Hold one endpoint busy during another tenant's CPU, allocation and disk requests. Check every eligible period, wall-clock edges and declared tolerance. |
+| I9 | Rollback never silently rebinds handles to an older object. | Interrupt writes and reopen after rollback. Verify namespace, owner, quotas, invalidated handles and continued victim progress. |
+| I10 | A payer change conveys no new permissions. | Alternate two tenants on one worker. Cancel nested and delayed work. Validate payer restoration, remaining budget and service authority. |
+
+## Verification layers
+
+Start with deterministic host state machines and generated sequences.
+For I1–I6 include a small bounded model with two CPUs, two tasks, one
+endpoint and one recycled identity where relevant. Enumerate both
+orders around each commit event. Include an intentionally broken model
+to show the oracle detects the missing transition. Record bounds,
+fairness assumptions, seed and a minimized failing trace.
+
+Loom is a candidate for Rust atomic interleavings, Miri for compatible
+host memory code and TLA+ for protocol exploration. No tool was added
+or run by this review. A bounded model cannot establish hardware timing
+or validate CR3, interrupts and DMA. Replay model traces in kernel
+probes, retain the production path and compare observable outcomes.
+A timeout is a failure requiring a trace. Never weaken a gate to make
+a retry pass. Keep formal evidence, guest measurements and physical
+qualification distinct.

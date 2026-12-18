@@ -1,0 +1,34 @@
+# Ownership and lifetime map
+
+Baseline ab02b67. Execution owner, protection domain, resource payer and
+authority are separate facts. A scheduling transfer changes only the
+facts explicitly carried by that protocol. Use the [lock graph](LOCKING.md)
+and [invariants](INVARIANTS.md) when editing this map.
+
+| State and source | Current owner and publication | Lifetime boundary |
+| --- | --- | --- |
+| [Program slot](../../kernel/src/tasks/bsp.rs) | BSP selects private RefCell or shared RuntimeSlot before launch. Shared mutation uses RUNTIME. | Keep routing fixed until tasks, observer and loans drain. |
+| [Task records](../../kernel/src/tasks/slots.rs) | Scheduler owns fixed and paged records and queue membership. Execution claims are exclusive. | Detach only after removing the queued context. Do not retain a borrowed record across unmap. |
+| [BSP pair](../../kernel/src/tasks/rotation.rs) | Pair owns both spaces and the waiting frame. BSP owns the running trap frame. ACTIVE is a hint. | Restore latest owner and one waiter under PAIR. Snapshot readers count the two spaces once. |
+| [AP loans](../../kernel/src/ap/loans.rs) | Scheduler offers work, AP claims execution and publishes departure. Local [ready state](../../kernel/src/ap/loans/ready.rs) can retain work. | Recall or settle exactly once. Do not reuse the source slot on notification alone. |
+| [Address spaces](../../kernel/src/paging.rs) | Execution claim selects the CPU. Residency protects active translations. Kernel object readers refresh mappings after synchronization. | Keep pins through the root switch. Prove remote quiescence before reclaim. A bootstrap operation may retain a claim without a user root. |
+| [Clock and account rows](../../kernel/src/scheduler_storage.rs) | Permanent arrays published by BSP. CPUs charge atomically. Runtime owners change escrow and policy. | A stable address survives occupant changes. Drain prior work, reconcile leases and initialize the new identity before publication. |
+| [Capabilities and domains](../../kernel/src/tasks/domains.rs) | A holder presents rights for a live domain. Runtime owns creation, binding and teardown. | Mark removed, cancel victims, drop mailbox and record charges, free the records last. |
+| [Buffers](../../kernel/src/tasks/buffers.rs) and [grants](../../kernel/src/tasks/grants.rs) | Object owns grants and overflow leaves. Mutation requires runtime ownership and mailbox grants also require TABLE. | Revoke mappings and finish users before returning frames or reusing identities. |
+| [Mailboxes](../../kernel/src/tasks/mailboxes.rs) | TABLE protects grants, words and waiters. Scheduler owns runnable state. Committed supervisor reply bridges the two. | Consume a reply once. Close and revoke before reuse. Fixed [service connections](../../kernel/src/ipc.rs) have separate generations. |
+| [VFS](../../kernel/src/tasks/vfs.rs) | Gate temporarily owns the caller's handle row. A tenant view restricts namespace access. | Restore the row even on error. Revoke invalid data handles after generation rollback. |
+| [Disk](../../kernel/src/storage.rs) | Shared controller, DMA, sector cache and allowance. [Disk admission](../../kernel/src/tasks/diskio.rs) associates work with a domain. | Keep current serialization until request-specific ownership and settlement replace the shared allowance. |
+| [Network streams](../../kernel/src/tasks/children.rs) | Kernel stream state follows the calling task and access checks. | Include outstanding work and stream closure in tenant teardown. Verify restart separately from task cleanup. |
+
+## Required handoff design
+
+Describe the old and new owner, identity validation, one commit event,
+cancellation before and after commit, and final release acknowledgement.
+When extending lifetimes beyond a guard, specify generation checks or
+an equivalent proof against reuse. An index, CPU number or permanent
+mapping alone cannot carry that proof.
+
+For future pooled services and guests record the authenticated payer,
+resource, bounded amount, expiry, revocation state, durable owner and
+service fallback. Delegation cannot expand data permissions. No live
+shared PostgreSQL, Nginx or VM integration is implied by this contract.

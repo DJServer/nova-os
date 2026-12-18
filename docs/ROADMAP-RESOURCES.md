@@ -1,6 +1,6 @@
 # One tenant budget across hosting models
 
-December 16, 2026. Proposed sequence. Only the [0.2.0 gates](ROADMAP-TENANT-ISOLATION.md)
+Sequence revised after the architecture review of ab02b67. Only the [0.2.0 gates](ROADMAP-TENANT-ISOLATION.md)
 are active. Numbers identify planned work, and closure requires the evidence
 below. Hardware and independent review remain required even when local
 development proceeds. Each change to ownership needs an ADR, migration
@@ -34,32 +34,55 @@ lower competing-load p99 against tuned Linux. Report every missed period.
 These hypotheses cannot replace per-period acceptance, exact ledger
 reconciliation or isolation. No comparative results exist yet.
 
+## Architecture review before M177
+
+**M177 paused at ab02b67.** The [source audit](audit/ARCHITECTURE-AUDIT.md)
+and initial engineering contracts are recorded. Implementation of the
+following checks is still open. Preserve the current candidate as the
+reference. Do not resume scheduler changes until AR1–AR3 have evidence.
+
+| Step | Deliverable | Exit condition |
+| --- | --- | --- |
+| AR1 Ownership review | Trace local, fallback, error, policy and teardown paths against the [owner map](architecture/OWNERSHIP.md) and [wait graph](architecture/LOCKING.md). | Record a reviewed handoff design with generation, commit, rollback, lifetime and bounded progress for D01–D05. Identify each existing exception and independent escape path. |
+| AR2 Concurrency validation | Implement deterministic small models for [I1–I6](architecture/INVARIANTS.md). Prioritize recall with a reserved ticket, simultaneous last-slice claims and close during wait. | Replay both event orders, show each oracle catches a deliberately invalid transition, archive minimized traces and map transitions to kernel probes. |
+| AR3 Baseline and automation | Add bounded automated checks for the [scale matrix](audit/SCALABILITY-AUDIT.md), with phase markers, attempted and missed decisions, waits by cause and reproducible inputs. | Publish a 1/2/4/8 baseline where applicable, label AP-only cases, preserve failures and verify CI rejects a missing sample or invalid conservation result. No unlabelled aggregation across images. |
+
+AR3 establishes a baseline even when existing performance gates fail.
+It does not authorize loosening any threshold. Record the resumption
+decision and outstanding findings in the milestone log. Keep the
+[register](audit/TECHNICAL-DEBT.md) current through M184.
+
 ## Runtime lock removal for 0.2.0
 
 M177–M184 supersede the provisional numbering of the post-isolation
-work below, now M185–M192 in the original order. All eight gates are open.
+work below, now M185–M201 in the original order. All eight gates are open.
 Keep the M176 release criteria. Limit local runs to at most eight vCPUs.
 
 | Stage | Required evidence before advancing |
 | --- | --- |
-| M177 CPU-local dispatch | BSP and AP queues own runnable contexts. Switch competing tasks on timer and yield with zero runtime attempts. Check single execution ownership and root pins. |
-| M178 CPU accounting | Charge hierarchical leases and renew periods independently of task selection. Race exhaustion, rollover and cancellation and reconcile every ancestor. |
-| M179 Remote wake and migration | Transfer a generation-tagged execution claim exactly once. Race idle entry, steal, affinity changes and recall. Check lost wakes and duplicate starts. |
-| M180 IPC | Synchronize endpoints independently. Race send, receive, close and revocation under pressure. Preserve capability checks and payer identity. |
-| M181 Lifecycle | Separate task and domain registries. Race exit, join, fault, restart and slot reuse. Reject stale references and drain execution pins. |
-| M182 Reclamation | Bound deferred cleanup of frames, buffers and I/O. Retain charges until release. Test backlog saturation and failed teardown while a victim progresses. |
-| M183 Remove Runtime Lock | Remove the global guard and accessors including administrative paths. Review lock ordering, interrupt safety and absence of equivalent global serialization. |
-| M184 Regression | Repeat 1/2/4/8 CPU isolation, wake, IPC, churn and disk pressure on one candidate. Compare M176 distributions with instrumentation off and on. Publish failures, accounting checks and outstanding hardware gates. |
+| M177 CPU-local dispatch (D01) | BSP and AP queues own runnable contexts. Switch competing tasks on timer and yield with zero runtime attempts. Check single execution ownership and root pins. |
+| M178 CPU accounting (D03, D09) | Charge hierarchical leases and renew periods independently of task selection. Race exhaustion, rollover and cancellation and reconcile every ancestor. |
+| M179 Remote wake and migration (D02, D04) | Transfer a generation-tagged execution claim exactly once. Race idle entry, steal, affinity changes and recall. Check lost wakes and duplicate starts. |
+| M180 IPC (D07) | Synchronize endpoints independently. Race send, receive, close and revocation under pressure. Preserve capability checks and payer identity. |
+| M181 Lifecycle (D02, D05, D06, D08) | Separate task and domain registries. Grow object and grant storage beyond the old layout limits with failure rollback. Race exit, join, fault, restart and slot reuse. Reject stale references and drain execution pins. |
+| M182 Reclamation (D05, D06, D09) | Bound deferred cleanup of frames, buffers and I/O. Retain charges until release. Test backlog saturation and failed teardown while a victim progresses. |
+| M183 Remove Runtime Lock (D01–D09) | Remove the global guard and accessors including administrative paths. Review lock ordering, interrupt safety and absence of equivalent global serialization. |
+| M184 Regression (D10, D13–D15) | Repeat 1/2/4/8 CPU isolation, wake, IPC, churn and disk pressure on one candidate. Compare matched AR3 distributions with instrumentation off and on. Retain M176 comparisons only for identical workloads. Publish failures, accounting checks and outstanding hardware gates. |
 
 ## Proposed releases after tenant isolation
+
+This revision removes duplicate future identifiers by shifting the
+0.6–1.0 proposals from M185–M193 to M193–M201. M185–M192 retain the
+0.3–0.5 scope. D11 spans those integrations. D12 requires a compatibility
+and rollback matrix before any stable ABI commitment.
 
 | Release | Milestones and acceptance |
 | --- | --- |
 | 0.3 Shared hosting services | M185 authenticates bindings and atomically enforces database, connection and site quotas under concurrent creation. M186 carries charges through pools, parallel workers, queued disk and network work and delayed frees. M187 reconciles private, shared and maintenance costs across two tenants and a service restart. Complete [hosting requirements H145–H150](ROADMAP-HOSTING-SERVICES.md) including network, installation and recovery. |
 | 0.4 Native environments | M188 isolates namespaces, storage, IPC and package lifecycle. M189 compares per-tenant instances with pooled services under a common parent cap. Test actual PostgreSQL and Nginx adapters when runtimes exist. Record native compatibility separately from protocol tests. |
 | 0.5 Virtual machines | M190 defines HAL and capability boundaries for Intel VT-x/EPT and AMD-V/NPT. M191 tests vCPU scheduling, guest memory isolation, interrupts, VM exits and teardown. M192 boots a named UEFI guest with virtual console, VirtIO storage and network beside a native victim. Qualify each vendor separately. |
-| 0.6 MicroVMs | M185 reduces the device set and boot path. M186 compares startup, resident memory, density and crash recovery with full VMs. Require verified IOMMU isolation before direct device assignment. |
-| 0.7 Cloud management | M187 supplies scoped operator APIs, audit and tenant metrics. M188 resizes mixed shared, native and guest workloads under one cap with rollback on failure. |
-| 0.8 Storage | M189 coordinates service and guest snapshots. M190 verifies backup restoration, interrupted writes and quota reconciliation across recovery. |
-| 0.9 Reliability | M191 runs prolonged contention and fault recovery on supported hardware. M192 requires independent review and retests findings. |
-| 1.0 Production | M193 publishes the supported matrix, upgrade and rollback procedures, evidence and known limitations for the exact release image. Require explicit release approval. |
+| 0.6 MicroVMs | M193 reduces the device set and boot path. M194 compares startup, resident memory, density and crash recovery with full VMs. Require verified IOMMU isolation before direct device assignment. |
+| 0.7 Cloud management | M195 supplies scoped operator APIs, audit and tenant metrics. M196 resizes mixed shared, native and guest workloads under one cap with rollback on failure. |
+| 0.8 Storage | M197 coordinates service and guest snapshots. M198 verifies backup restoration, interrupted writes and quota reconciliation across recovery. |
+| 0.9 Reliability | M199 runs prolonged contention and fault recovery on supported hardware. M200 requires independent review and retests findings. |
+| 1.0 Production | M201 publishes the supported matrix, upgrade and rollback procedures, evidence and known limitations for the exact release image. Require explicit release approval. |

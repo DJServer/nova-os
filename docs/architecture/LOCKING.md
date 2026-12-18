@@ -1,0 +1,49 @@
+# Scheduling and resource synchronization
+
+Baseline ab02b67. This is a partial order for the reviewed paths, not a
+global ranking of every lock in the kernel. An edge means the left side
+can remain held while entering or waiting on the right. Edges on separate
+rows do not authorize arbitrary nesting. Update this graph before adding
+a dependency.
+
+| Held | Acquired or awaited | Scope and exit |
+| --- | --- | --- |
+| RUNTIME | PAIR | [synchronized](../../kernel/src/tasks.rs) restores detached spaces before ordinary shared access. [inspect](../../kernel/src/tasks/rotation.rs) takes a short snapshot after the queue scan. |
+| RUNTIME and PAIR | Run queue operations | Restore places the waiting task before clearing ACTIVE. Do not call back into runtime selection from a queue operation. |
+| PAIR on BSP | BSP_TRAP, execution accounting in separate steps | Switch with interrupts masked. Publish trap identity after CR3, release the outgoing claim after unpinning. Never wait for RUNTIME from the pair. |
+| RUNTIME | TABLE | [Mailbox control](../../kernel/src/tasks/mailboxes.rs) performs graph changes, registration and fallback. Drop TABLE before scheduling or draining a reply. |
+| RUNTIME | PeriodGate close | [roll_period](../../kernel/src/cputime.rs) waits for charges and resets counters. No gate callback may enter RUNTIME or reenter the gate. |
+| RUNTIME, possibly TABLE | Remote departure | [Loan recall](../../kernel/src/ap/loans.rs) depends on the remote CPU publishing a return. An AP must be able to leave without acquiring the caller's locks. |
+| RUNTIME or BSP private borrow | Bootstrap window | [with_bootstrap](../../kernel/src/tasks.rs) changes the active root, executes the operation and restores the caller before releasing ownership. No user return while borrowed. |
+
+## Escape paths to preserve
+
+- [KernelTicket](../../abi/src/smp.rs) reservation creates an obligation
+  even before entry. On recall, call_guard stores a pending ticket in the
+  CPU cell. Settlement consumes it once. A second reservation would leave
+  a gap in the ticket sequence.
+- Fast mailbox operations can use TABLE alone. AP acquisition retries
+  with a recall check. Release TABLE before runtime fallback and revalidate
+  the object under the new guards. Never queue for RUNTIME under TABLE.
+- [PeriodGate](../../abi/src/time.rs) allows one active charge per CPU
+  and one externally serialized closer. A charge rechecks closing after
+  entry. A future closer must preserve that handshake or prove a replacement.
+- A BSP private borrow relies on exclusive BSP access and masked
+  interrupts. A relaxed routing flag cannot publish a new owner. A
+  diagnostic read still takes a ticket to stabilize membership.
+
+## Change review
+
+List lock and non-lock waits, including remote acknowledgement, device
+completion, IRQ delivery and deferred cleanup. Identify who can satisfy
+each wait while the requester holds its guards. Reject cycles without a
+tested escape path. Record maximum work and what bounds it. No new
+unbounded polling, device waits or allocation retries under scheduler
+ownership. Existing recall and period dependencies remain [D02 and
+D03](../audit/TECHNICAL-DEBT.md). A timeout may trigger diagnostics or
+quarantine. It never authorizes freeing a live mapping.
+
+Before splitting a lock, identify the state that used to change atomically,
+its new commit point, failure rollback and progress under delayed peers.
+Measure the complete path including retries and queues. Independent lock
+names alone do not establish independent progress.

@@ -1,5 +1,9 @@
 # Roadmap
 
+**M177 paused.** Start with the [architecture audit](audit/ARCHITECTURE-AUDIT.md)
+and the [review gate](ROADMAP-RESOURCES.md#architecture-review-before-m177).
+The 0.2.0 acceptance criteria remain in force.
+
 See [M165 onward and the shared tenant budget through virtualization](ROADMAP-RESOURCES.md).
 
 [Local M140–144 implementation and open gates](milestones/140-144-local.md) covers the 0.2.0 follow-up on 14 December. The server candidate remains a preview.

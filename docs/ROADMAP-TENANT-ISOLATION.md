@@ -1,5 +1,9 @@
 # NovaOS 0.2.0 — Tenant Isolation Preview roadmap
 
+**M177 paused.** Start with the [architecture audit](audit/ARCHITECTURE-AUDIT.md)
+and the [review gate](ROADMAP-RESOURCES.md#architecture-review-before-m177).
+The 0.2.0 acceptance criteria remain in force.
+
 See [M165 onward and the shared tenant budget through virtualization](ROADMAP-RESOURCES.md).
 
 See [M165 CPU contract](specifications/CPU.md) and [local evidence](milestones/165-cpu-contract.md). The 16-vCPU minimum and disk period overruns remain open.
