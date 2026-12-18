@@ -183,7 +183,8 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
         assert_ne!(root, old.root());
         assert_eq!(old.execution_cpu(), Some(cpu));
         assert!(old.resident_cpus().contains(cpu));
-        assert!(new.claim_execution(cpu));
+        let boundary = crate::cputime::now();
+        assert!(new.claim_at(cpu, boundary));
         assert!(new.pin_on(cpu));
         // SAFETY: The trap checked the outgoing root. The pair owns both
         // spaces, the incoming pin is live, IF is clear, and both roots
@@ -192,7 +193,7 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
         BSP_TRAP.with(|entry| *entry = Some((incoming.slot, root, pair.program, incoming.role)));
         // SAFETY: MOV CR3 flushed the outgoing translations on this BSP.
         assert!(unsafe { old.unpin_after_switch(cpu) });
-        assert!(old.release_execution(cpu));
+        assert!(old.release_at(cpu, boundary));
         if !timer {
             context.set_value(incoming.id);
         }

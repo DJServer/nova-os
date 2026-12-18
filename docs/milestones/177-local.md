@@ -136,3 +136,12 @@ the accounting boundary from execution pin transfer (D16), then trace
 two-CPU demand with and without a spare AP (D17–D18). Require the same
 period and conservation gates before lengthening local ownership.
 The original stall, unmatched wakes and physical gates remain open.
+
+## D16 charge repair
+
+With the [shared boundary](../adr/0177-charge-boundary.md), all twelve
+[AR3 scale, benchmark and profile runs](../measurements/177-d16.txt)
+reconciled and stayed within elapsed bounds. Check and test passed
+including 121 QEMU exits. The host parser also rejects a balanced
+overcharge. This closes the reproduced overlap locally. Repeat the
+bounds during demand testing and hardware qualification.

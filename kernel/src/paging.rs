@@ -275,12 +275,14 @@ impl TaskAddressSpace {
     /// Claim the task's execution for CPU `cpu`, the caller, and start
     /// timing it (ADR 0121).
     pub(crate) fn claim_execution(&self, cpu: usize) -> bool {
+        self.claim_at(cpu, crate::cputime::now())
+    }
+
+    /// A BSP replacement uses this same boundary for the outgoing charge.
+    pub(crate) fn claim_at(&self, cpu: usize, boundary: u64) -> bool {
         let claimed = self.residency.claim_execution(cpu);
         if claimed {
-            self.clock
-                .get()
-                .claimed
-                .store(crate::cputime::now(), Ordering::Relaxed);
+            self.clock.get().claimed.store(boundary, Ordering::Relaxed);
         }
         claimed
     }
@@ -288,10 +290,15 @@ impl TaskAddressSpace {
     /// Release CPU `cpu`'s execution of the task and charge the task and
     /// the CPU the cycles since the claim.
     pub(crate) fn release_execution(&self, cpu: usize) -> bool {
+        self.release_at(cpu, crate::cputime::now())
+    }
+
+    /// Delay publication until after unpin, but stop billing at the handoff.
+    pub(crate) fn release_at(&self, cpu: usize, boundary: u64) -> bool {
         if self.residency.execution_cpu() == Some(cpu) {
             let claimed = self.clock.get().claimed.swap(0, Ordering::Relaxed);
             if claimed != 0 {
-                let cycles = crate::cputime::now().saturating_sub(claimed);
+                let cycles = boundary.saturating_sub(claimed);
                 self.clock.get().cycles.fetch_add(cycles, Ordering::Relaxed);
                 crate::cputime::charge(cpu, cycles);
                 crate::cputime::charge_domain(

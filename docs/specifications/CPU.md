@@ -235,3 +235,10 @@ membership stable under the runtime guard, it validates both detached
 records and the actual running owner under the pair lock. It adds two
 live tasks and one waiting task to the shared queue totals without
 requeueing either member. See ADR 0177.
+
+### D16 execution handoff
+
+BSP replacement uses adjacent half-open billing intervals sharing one
+TSC boundary. Claim and residency lifetimes may overlap during CR3
+transfer. Billing intervals on the same CPU may not overlap. See the
+[handoff decision](../adr/0177-charge-boundary.md).

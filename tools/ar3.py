@@ -26,8 +26,7 @@ def ledger(text):
     bsp, aps, _, busiest, elapsed, retired, domains, _, _ = map(int, re.findall(r"\d+", row))
     require(retired == domains and abs(bsp + aps - retired) <= 1 and retired > 0,
             "CPU conservation failure")
-    if bsp > elapsed or busiest > elapsed:
-        print(f"WARNING: charged CPU exceeds elapsed time: {row}", file=sys.stderr)
+    require(bsp <= elapsed and busiest <= elapsed, f"charged CPU exceeds elapsed time: {row}")
     return bsp, aps, busiest, elapsed, retired
 
 

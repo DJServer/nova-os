@@ -1,6 +1,6 @@
 # Technical debt and release obligations
 
-Baseline ab02b67 with AR3 observations D16–D19. Every item below is open. P0 blocks the corresponding
+Baseline ab02b67 with AR3 observations D16–D19. Items are open unless marked locally verified. P0 blocks the corresponding
 isolation or release claim. P1 requires evidence before enabling the
 affected scope. Owners are responsible subsystems. A source observation
 establishes the dependency, not its cost. A risk is an unproven failure
@@ -24,7 +24,7 @@ and remaining limits before closing a row.
 | D13 | P0 evidence gap | Test tooling. Phase totals, observer effects and different probe images limit comparisons. CI lacks a dedicated profile-lock invocation. | Review gate and M184. Phase-specific measurements, bounded automated regression, reproducible candidate and published failures. |
 | D14 | P1 hypothesis | Platform. Packed clock and account rows may cause cache-line contention. Inventory cannot qualify NUMA locality. | M175/M184 matched native local/remote runs and counters before changing alignment or claiming topology benefit. |
 | D15 | P0 evidence gap | Release. No complete reference-server acceptance, independent review and 24-hour soak on one candidate in reviewed evidence. | M176/M184 preserve exact image provenance, physical matrix, independent findings and soak logs. |
-| D16 | P0 observed | Execution clocks. On 1 and 2 vCPUs the BSP can be charged more time than elapsed despite balanced retired and domain totals. | M177/M178 establish one charge boundary per switch, trace overlapping intervals, enforce per-CPU elapsed bounds and replay AR3. |
+| D16 | [Locally verified](../measurements/177-d16.txt) | Execution clocks. On 1 and 2 vCPUs the BSP can be charged more time than elapsed despite balanced retired and domain totals. | M177/M178 establish one charge boundary per switch, trace overlapping intervals, enforce per-CPU elapsed bounds and replay AR3. |
 | D17 | P0 observed | Probe capacity. A two-vCPU observer occupied the sole AP while the supervisor requested 140 ms per 100 ms. | M178 reconcile advertised capacity with actual available execution CPUs under observation. Keep the unobserved control and require rejection of infeasible admission. |
 | D18 | P0 observed | Sustained CPU demand. Freeing the only AP did not restore 140 ms of service per 100 ms. Minimum 93,665–95,519 us across three boots. | M177/M178 trace BSP supervisor polling, task placement, budget and migration. Require service in every eligible period under the unchanged AR3 workload. |
 | D19 | P1 measured signal | Storage competition. Median IPC p99 exceeded 16 ms on both 4 and 8 CPUs. Cause unassigned. | M180/M182 correlate device polling, AP restarts, BSP queue delay and endpoint contention using equal work. |

@@ -480,7 +480,7 @@ Keep individual exit statuses and failed serial traces. The report reads
 the most recent artifacts under target/genesis. Do not mix old and new
 files after a partial run. The workflow retains a failing status if any
 command fails. The extractor checks sample completeness and CPU ledger
-conservation. Charged time exceeding elapsed time is reported separately
+conservation. Charged time exceeding elapsed time fails extraction
 as D16 and blocks release. No old period threshold was relaxed.
 
 Benchmark windows each cover 1,024 IPC round trips after 32 warmups.

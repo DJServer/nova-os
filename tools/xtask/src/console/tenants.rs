@@ -295,7 +295,6 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
             yields,
             timers,
         )?;
-        super::verify_cpu_time(&trace)?;
         if overlap > yields + timers
             || yields + timers > admissions * 2
             || (!observed && (yields == 0 || timers == 0 || overlap == 0))
@@ -357,6 +356,7 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         )?;
         println!("Lock profile: {cpus} CPUs observer={observed}");
     }
+    super::verify_cpu_time(&trace)?;
     if trace.matches("Domain spawn: task=").count() != 1280 + TENANTS + 16
         || !trace.contains("Buffers: 1024 live across 16 owners, overflow refused, all reclaimed.")
         || !trace
@@ -545,5 +545,7 @@ fn decision_conservation() {
 fn profile_rejects_unbalanced_payer() {
     let line = "CPU time: tasks were charged 40 us on the BSP and 60 us on 2 APs, at most 35 us on one, of 80 us elapsed; retired tasks held 100 us and their domains 100 us; a 10 ms PIT window measured 10000 us.";
     assert!(super::verify_cpu_time(line).is_ok());
+    // D16: a balanced ledger can still contain overlapping claims.
+    assert!(super::verify_cpu_time(&line.replace("of 80 us", "of 39 us")).is_err());
     assert!(super::verify_cpu_time(&line.replace("domains 100", "domains 99")).is_err());
 }

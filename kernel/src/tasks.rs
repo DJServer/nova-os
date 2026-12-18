@@ -385,12 +385,16 @@ impl Runtime {
     }
 
     fn release_current(&mut self, cpu: usize) {
+        self.release_current_at(cpu, crate::cputime::now());
+    }
+
+    fn release_current_at(&mut self, cpu: usize, boundary: u64) {
         if let Some(index) = self.current[cpu].take().map(usize::from) {
             assert_eq!(cpu, BOOTSTRAP_CPU_SLOT);
             BSP_TRAP.with(|entry| assert_ne!(entry.map(|identity| identity.0), Some(index)));
             let task = self.task(index);
             assert!(!task.resident_cpus().contains(cpu));
-            assert!(task.release_execution(cpu));
+            assert!(task.release_at(cpu, boundary));
         }
     }
 }
@@ -1576,12 +1580,13 @@ fn activate_selected(runtime: &mut Runtime, index: usize, root: u64) {
         load_tracked_root(runtime, cpu, Some((index, incoming)));
         return;
     }
+    let boundary = crate::cputime::now();
     assert!(
-        incoming.claim_execution(cpu),
+        incoming.claim_at(cpu, boundary),
         "task execution already owned"
     );
     load_tracked_root(runtime, cpu, Some((index, incoming)));
-    runtime.release_current(cpu);
+    runtime.release_current_at(cpu, boundary);
     runtime.current[cpu] = Some(u16::try_from(index).expect("task slot out of range"));
 }
 

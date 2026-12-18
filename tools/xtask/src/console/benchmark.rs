@@ -38,6 +38,7 @@ pub fn benchmark(disk: &Path) -> Result<()> {
         }
         guest.send(b"halt\r")?;
         guest.exit(59)?;
+        super::verify_cpu_time(&trace)?;
         let mut stats = std::collections::BTreeMap::new();
         let mut metrics = Vec::new();
         let mut rows = std::collections::BTreeSet::new();
