@@ -409,3 +409,25 @@ The call histogram now covers a smaller and different subset of AP
 calls. In the unobserved 8 CPU case the count fell from 1516 to 451.
 The remaining attempts still experience long delays. Unconfirmed
 halts were 42, 15, 31 and 38.
+
+### Retirement and serial contention, December 18
+
+[Hold investigation](../adr/0176-runtime-diagnostics.md) and
+[intermediate samples](../measurements/176-contention.txt). Same host,
+QEMU and local limit. The first run with a reserved transmit successor
+and the repeat below used the same source. Check, test (425 passed on
+host, one ignored, 120 QEMU exits), five wake, nine demand and two
+storage progress guests passed. All four repeat profiles exited 59.
+
+|vCPU|observer|local AP starts / slices|non-observer tickets|AP call attempts|AP wait p99 ms first / repeat|64 replies ms repeat|
+|---:|:---|:---|---:|---:|:---|---:|
+|4|off|661312 / 664680|41081|246|11.533 / 6.291|159.0|
+|4|on|752173 / 755523|41032|231|5.759 / 4.717|244.6|
+|8|off|813065 / 819679|43669|438|23.071 / 11.532|157.4|
+|8|on|909764 / 919375|46540|456|7.339 / 12.584|203.5|
+
+Unconfirmed halts were 28, 17, 43 and 32 on repeat. The longest
+sampled hold with an AP caller waiting at release was 5.932 ms on
+the unobserved 8 CPU repeat. HOLD includes sections without any
+AP caller waiting. Its maximum was 272.999 ms on that guest.
+No hard limit or elimination of contention has been established.

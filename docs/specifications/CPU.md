@@ -164,3 +164,7 @@ Ordinary AP admission can fill an empty per-task queue directly.
 Initial placement still selects a task in the shared scheduler.
 An AP notified of a local admission checks its queue before sleeping,
 even when there is no primary loan in its bank.
+
+[Retirement diagnostics](../adr/0176-runtime-diagnostics.md) defer BSP
+buffer report output until after release of RUNTIME. Buffer mappings
+and resource charges still change under the retirement guard.

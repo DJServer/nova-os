@@ -2,30 +2,55 @@
 //! acquisition cannot construct the guard or run the callback.
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub struct Transmitter(AtomicBool);
+pub struct Transmitter {
+    // A writer may reserve the next turn while a line is being sent.
+    // The current writer cannot reacquire ahead of a reserved successor.
+    next: AtomicBool,
+    active: AtomicBool,
+}
 
 impl Transmitter {
     pub const fn new() -> Self {
-        Self(AtomicBool::new(false))
+        Self {
+            next: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+        }
     }
 
     pub fn try_with<R>(&self, polls: u32, write: impl FnOnce() -> R) -> Option<R> {
+        let mut reservation = None;
         for _ in 0..polls {
-            if self
-                .0
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
+            if reservation.is_none() {
+                reservation = Owner::claim(&self.next);
+            }
+            if reservation.is_some()
+                && let Some(_owner) = Owner::claim(&self.active)
             {
-                let _owner = Owner(&self.0);
+                drop(reservation);
                 return Some(write());
             }
             core::hint::spin_loop();
         }
+        // Dropping a timed-out reservation only releases the next turn.
         None
     }
 }
 
 struct Owner<'a>(&'a AtomicBool);
+impl<'a> Owner<'a> {
+    fn claim(flag: &'a AtomicBool) -> Option<Self> {
+        if !flag.load(Ordering::Relaxed)
+            && flag
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            Some(Self(flag))
+        } else {
+            None
+        }
+    }
+}
+
 impl Drop for Owner<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
@@ -50,4 +75,17 @@ pub fn diagnostic(
         }
     }
     core::fmt::write(&mut Limited(out, 512), args)
+}
+
+#[cfg(test)]
+#[test]
+fn reserved_successor_prevents_immediate_reacquisition() {
+    let tx = Transmitter::new();
+    let owner = Owner::claim(&tx.active).unwrap();
+    let successor = Owner::claim(&tx.next).unwrap();
+    drop(owner);
+    assert_eq!(tx.try_with(1, || 1), None);
+    assert!(!tx.active.load(Ordering::Relaxed));
+    drop(successor);
+    assert_eq!(tx.try_with(1, || 2), Some(2));
 }

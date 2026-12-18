@@ -1,0 +1,202 @@
+Apple M3 Pro, macOS arm64, QEMU 11.1.4 TCG x86_64, 256 MiB, NOVA_LOCAL_SMP=1 cargo xtask profile-lock
+Source cf14402 with diagnostic instrumentation. Intermediate lines refer to the corresponding temporary builds.
+owner: tasks.rs:1881 reclaim. children.rs:1678 orphan.
+phase: tasks.rs:1881 reclaim. tasks.rs:1964 nested buffer retirement phase. Do not add nested samples.
+loghold: tasks.rs:1883 reclaim. tasks.rs:918 serve_lent_call. Deferred buffer output.
+turn: same sites as loghold, reserved transmit successor.
+owner
+Lock profile: 4 CPUs observer=false
+Contended hold: 43162018 ns at tasks.rs:1881
+Contended hold: 40297548 ns at tasks.rs:1881
+Contended hold: 37909990 ns at tasks.rs:1881
+Contended hold: 6487800 ns at tasks.rs:1881
+Contended hold: 3417368 ns at tasks.rs:1881
+Contended hold: 3127421 ns at tasks.rs:1881
+Contended hold: 3126421 ns at tasks.rs:1881
+Contended hold: 2907462 ns at tasks.rs:1881
+METRIC hold 41653 16379 982857 2358858 282300799
+METRIC ap_wait 256 425904 2620954 43562944 43562944
+QEMU exit status: 59
+Lock profile: 4 CPUs observer=true
+Contended hold: 41998034 ns at tasks.rs:1881
+Contended hold: 38378065 ns at tasks.rs:1881
+Contended hold: 3344047 ns at tasks.rs:447
+Contended hold: 3335049 ns at mailboxes.rs:328
+Contended hold: 2900173 ns at mailboxes.rs:328
+Contended hold: 2355328 ns at tasks.rs:1881
+Contended hold: 2253357 ns at tasks.rs:1881
+Contended hold: 2240361 ns at tasks.rs:1881
+METRIC hold 41104 16378 1572415 2620692 348017846
+METRIC ap_wait 252 917241 2882761 41931092 42409917
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=false
+Contended hold: 64331537 ns at tasks.rs:1881
+Contended hold: 58572026 ns at tasks.rs:1881
+Contended hold: 57725098 ns at tasks.rs:1881
+Contended hold: 30177437 ns at tasks.rs:1881
+Contended hold: 8945240 ns at children.rs:1678
+Contended hold: 7242385 ns at children.rs:1678
+Contended hold: 7108396 ns at children.rs:1678
+Contended hold: 6924412 ns at children.rs:1678
+METRIC hold 44313 26620 2621216 5242433 332612756
+METRIC ap_wait 494 1834851 7339407 66063390 66063390
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=true
+Contended hold: 62117513 ns at tasks.rs:1881
+Contended hold: 59132065 ns at tasks.rs:1881
+Contended hold: 55061818 ns at tasks.rs:1881
+Contended hold: 46058483 ns at tasks.rs:1881
+Contended hold: 11003965 ns at children.rs:1678
+Contended hold: 10339088 ns at children.rs:1678
+Contended hold: 9415259 ns at children.rs:1678
+Contended hold: 9026330 ns at children.rs:1678
+METRIC hold 47110 26618 3145145 6290291 353754586
+METRIC ap_wait 510 2096763 11532202 62902927 63385279
+QEMU exit status: 59
+phase
+Lock profile: 4 CPUs observer=false
+Contended hold: 38614998 ns at tasks.rs:1881
+Contended hold: 36298658 ns at tasks.rs:1881
+Contended hold: 36198686 ns at tasks.rs:1881
+Contended hold: 36126707 ns at tasks.rs:1881
+Contended hold: 34732104 ns at tasks.rs:1964
+Contended hold: 34552155 ns at tasks.rs:1964
+Contended hold: 34425191 ns at tasks.rs:1964
+Contended hold: 34373206 ns at tasks.rs:1964
+METRIC hold 41140 12283 720689 1965519 272433381
+METRIC ap_wait 241 327585 2096553 38971896 38971896
+QEMU exit status: 59
+Lock profile: 4 CPUs observer=true
+Contended hold: 39050779 ns at tasks.rs:1881
+Contended hold: 36226301 ns at tasks.rs:1881
+Contended hold: 35972348 ns at tasks.rs:1881
+Contended hold: 35288474 ns at tasks.rs:1964
+Contended hold: 34386641 ns at tasks.rs:1964
+Contended hold: 34138687 ns at tasks.rs:1964
+Contended hold: 2429550 ns at tasks.rs:1881
+Contended hold: 2123607 ns at tasks.rs:1881
+METRIC hold 41170 13308 720761 1965715 376862314
+METRIC ap_wait 237 655237 2358858 37741756 39516692
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=false
+Contended hold: 50110777 ns at tasks.rs:1881
+Contended hold: 47119134 ns at tasks.rs:1881
+Contended hold: 44805636 ns at tasks.rs:1964
+Contended hold: 44408551 ns at tasks.rs:1964
+Contended hold: 41956024 ns at tasks.rs:1881
+Contended hold: 39739547 ns at tasks.rs:1964
+Contended hold: 36602872 ns at tasks.rs:1881
+Contended hold: 34795483 ns at tasks.rs:1964
+METRIC hold 43777 18434 852150 3408604 272797674
+METRIC ap_wait 420 1442101 37756855 50941956 50941956
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=true
+Contended hold: 49634895 ns at tasks.rs:1881
+Contended hold: 45389529 ns at tasks.rs:1881
+Contended hold: 45300563 ns at tasks.rs:1964
+Contended hold: 44661809 ns at tasks.rs:1881
+Contended hold: 42913482 ns at tasks.rs:1964
+Contended hold: 41982840 ns at tasks.rs:1964
+Contended hold: 4286350 ns at tasks.rs:1881
+Contended hold: 4214377 ns at tasks.rs:1881
+METRIC hold 46415 20471 851639 3144516 332130160
+METRIC ap_wait 443 1703279 3930646 49908789 49908789
+QEMU exit status: 59
+loghold
+Lock profile: 4 CPUs observer=false
+Contended hold: 31471180 ns at tasks.rs:918
+Contended hold: 8888356 ns at tasks.rs:918
+Contended hold: 7005704 ns at tasks.rs:918
+Contended hold: 5121053 ns at tasks.rs:1883
+Contended hold: 3651324 ns at tasks.rs:1883
+Contended hold: 2920459 ns at tasks.rs:1883
+Contended hold: 2652509 ns at tasks.rs:1883
+Contended hold: 2511535 ns at tasks.rs:1883
+METRIC hold 41350 13308 720761 1965715 270268024
+METRIC ap_wait 242 458666 2358858 20967641 34127689
+QEMU exit status: 59
+Lock profile: 4 CPUs observer=true
+Contended hold: 32083650 ns at tasks.rs:918
+Contended hold: 31992685 ns at tasks.rs:918
+Contended hold: 31960698 ns at tasks.rs:918
+Contended hold: 30865119 ns at tasks.rs:918
+Contended hold: 5121028 ns at tasks.rs:1883
+Contended hold: 3270741 ns at tasks.rs:1883
+Contended hold: 3106804 ns at tasks.rs:1883
+Contended hold: 3080814 ns at tasks.rs:1883
+METRIC hold 41133 13305 720617 1965322 329675105
+METRIC ap_wait 229 720617 2620430 37212676 37212676
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=false
+Contended hold: 38451214 ns at tasks.rs:918
+Contended hold: 37458885 ns at tasks.rs:918
+Contended hold: 6763604 ns at tasks.rs:1883
+Contended hold: 5464792 ns at tasks.rs:1883
+Contended hold: 3794606 ns at tasks.rs:1883
+Contended hold: 3597937 ns at tasks.rs:1883
+Contended hold: 3567988 ns at tasks.rs:1883
+Contended hold: 3518072 ns at tasks.rs:1883
+METRIC hold 43979 20444 850533 3402138 283746918
+METRIC ap_wait 438 1570217 3402138 44694694 44694694
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=true
+Contended hold: 37533566 ns at tasks.rs:918
+Contended hold: 36702553 ns at tasks.rs:918
+Contended hold: 36263547 ns at tasks.rs:918
+Contended hold: 7145107 ns at tasks.rs:1883
+Contended hold: 6012090 ns at tasks.rs:1883
+Contended hold: 3775056 ns at tasks.rs:1883
+Contended hold: 3674055 ns at tasks.rs:1883
+Contended hold: 3502052 ns at tasks.rs:1883
+METRIC hold 46117 20479 851979 3145774 330279982
+METRIC ap_wait 390 1703960 3670070 46138039 46218697
+QEMU exit status: 59
+turn
+Lock profile: 4 CPUs observer=false
+Contended hold: 20619249 ns at tasks.rs:918
+Contended hold: 5427539 ns at tasks.rs:1883
+Contended hold: 4127649 ns at tasks.rs:1883
+Contended hold: 3229725 ns at tasks.rs:1883
+Contended hold: 2598779 ns at tasks.rs:1883
+Contended hold: 2140818 ns at tasks.rs:1883
+Contended hold: 2068824 ns at tasks.rs:1883
+Contended hold: 2055825 ns at tasks.rs:1883
+METRIC hold 41213 12285 720833 1965912 280295199
+METRIC ap_wait 228 360416 2359094 11533355 31109358
+QEMU exit status: 59
+Lock profile: 4 CPUs observer=true
+Contended hold: 5053496 ns at tasks.rs:1883
+Contended hold: 3302096 ns at tasks.rs:1883
+Contended hold: 3212230 ns at tasks.rs:1883
+Contended hold: 2105873 ns at tasks.rs:1883
+Contended hold: 2072921 ns at tasks.rs:1883
+Contended hold: 2068927 ns at tasks.rs:1883
+Contended hold: 2028987 ns at tasks.rs:1883
+Contended hold: 1970074 ns at tasks.rs:1883
+METRIC hold 41055 12268 719826 1963163 329975023
+METRIC ap_wait 235 654387 2355796 5758616 22249961
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=false
+Contended hold: 9681114 ns at tasks.rs:1883
+Contended hold: 5360616 ns at tasks.rs:918
+Contended hold: 4654535 ns at tasks.rs:1883
+Contended hold: 4049466 ns at tasks.rs:1883
+Contended hold: 3905449 ns at tasks.rs:1883
+Contended hold: 3655420 ns at tasks.rs:1883
+Contended hold: 3594413 ns at tasks.rs:1883
+Contended hold: 3580412 ns at tasks.rs:1883
+METRIC hold 43816 20481 786521 3408263 280719306
+METRIC ap_wait 457 1704131 3408263 23071326 25318913
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=true
+Contended hold: 7483616 ns at tasks.rs:1883
+Contended hold: 5333013 ns at tasks.rs:1883
+Contended hold: 4038253 ns at tasks.rs:1883
+Contended hold: 3979264 ns at tasks.rs:1883
+Contended hold: 3618330 ns at tasks.rs:1883
+Contended hold: 3352380 ns at tasks.rs:1883
+Contended hold: 3315386 ns at tasks.rs:1883
+Contended hold: 3305388 ns at tasks.rs:1883
+METRIC hold 46335 20475 851809 3145145 329763023
+METRIC ap_wait 422 1572572 3669336 7338673 9224294
+QEMU exit status: 59

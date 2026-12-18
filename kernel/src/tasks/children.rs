@@ -1676,6 +1676,11 @@ fn cancel_child(serial: &mut Serial, caller: usize, caller_root: u64, id: u64) -
 pub(super) fn orphan(serial: &mut Serial, parent: usize) {
     loop {
         let Some((slot, live)) = with_runtime(|runtime| {
+            // Only a child-management role can have started a nested
+            // program. Its authority is fixed until retirement.
+            if !runtime.authority(parent).contains(Authority::CHILDREN) {
+                return None;
+            }
             children_of(runtime, parent).next().map(|slot| {
                 let live = matches!(
                     runtime.tasks.task(slot).child,

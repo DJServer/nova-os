@@ -213,6 +213,10 @@ pub(super) fn control(
 
 /// What a successful operation reports on the serial console.
 enum Report {
+    Release {
+        id: u64,
+        address: u64,
+    },
     Create {
         address: u64,
         pages: usize,
@@ -254,6 +258,9 @@ impl Report {
                 "Buffer grant: id={id} address=0x{address:x} rights={}",
                 if writable { "rw" } else { "r" }
             ),
+            Self::Release { id, address } => {
+                writeln!(serial, "Buffer release: id={id} address=0x{address:x}")
+            }
             Self::Revoke { id, address } => {
                 writeln!(serial, "Buffer revoke: id={id} address=0x{address:x}")
             }
@@ -583,9 +590,45 @@ pub(super) fn query(slot: usize, index: u64) -> Result<(u64, u64), u64> {
     })
 }
 
+/// Each owned buffer and each incoming grant occupies at least one
+/// page of the same user window. Record only values, never references
+/// into freed records. The BSP drains this stack buffer after unlocking.
+pub(super) struct Retirement {
+    reports: [Option<Report>; buffers::WINDOW_PAGES],
+    len: usize,
+}
+
+impl Retirement {
+    pub(super) fn new() -> Self {
+        Self {
+            reports: [const { None }; buffers::WINDOW_PAGES],
+            len: 0,
+        }
+    }
+
+    pub(super) fn write(self, serial: &mut Serial) {
+        for report in self.reports.into_iter().take(self.len).flatten() {
+            report.write(serial);
+        }
+    }
+}
+
 /// Drop the buffers and grants of a task that just retired. Its own page
 /// tables are already scrubbed, so only other tasks' mappings are removed.
-pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
+pub(super) fn retire(
+    runtime: &mut Runtime,
+    serial: &mut Serial,
+    slot: usize,
+    mut reports: Option<&mut Retirement>,
+) {
+    let mut emit = |report: Report| {
+        if let Some(batch) = &mut reports {
+            batch.reports[batch.len] = Some(report);
+            batch.len += 1;
+        } else {
+            report.write(serial);
+        }
+    };
     for group in runtime.buffers.filled.groups() {
         for entry in runtime.buffers.filled.group(group) {
             let Some(buffer) = runtime.buffers.get_mut(entry) else {
@@ -594,24 +637,21 @@ pub(super) fn retire(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
             if buffer.owner == slot {
                 let address = buffer.address;
                 let (frames, revoked) = free(runtime, entry, false);
-                Report::Destroy {
+                emit(Report::Destroy {
                     address,
                     frames,
                     revoked,
-                }
-                .write(serial);
+                });
             } else if let Some(grant) =
                 buffer
                     .grants
                     .remove(slot, &mut runtime.programs, &mut runtime.domains)
             {
                 runtime.domains.uncharge(Resource::Grants, grant.domain, 1);
-                writeln!(
-                    serial,
-                    "Buffer release: id={} address=0x{:x}",
-                    grant.id, grant.address
-                )
-                .unwrap();
+                emit(Report::Release {
+                    id: grant.id,
+                    address: grant.address,
+                });
             }
         }
     }

@@ -416,3 +416,9 @@ from direct switches, which require an actual execution claim.
 Every lock profile requires positive `BSP mailbox replies`. This counts
 committed AP replies consumed by the BSP. The existing wait, reply-value,
 AP call conservation, wake coverage and teardown checks remain active.
+
+The lock profile prints up to eight `Contended hold` samples.
+Interpret source locations against the exact build. These are whole
+hold times sampled when at least one AP was attempting a runtime
+call near release. Compare with the AP_WAIT and HOLD distributions
+and [diagnostic notes](adr/0176-runtime-diagnostics.md).

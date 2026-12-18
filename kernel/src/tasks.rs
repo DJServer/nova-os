@@ -372,6 +372,8 @@ impl Runtime {
     }
 }
 
+#[cfg(feature = "lock-profile")]
+mod contention;
 mod scheduling;
 
 impl Runtime {
@@ -672,6 +674,7 @@ pub unsafe fn start(
     #[cfg(feature = "lock-profile")]
     {
         LOCAL_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+        contention::reset();
         WINDOW_CALLS.store(0, core::sync::atomic::Ordering::Relaxed);
     }
     crate::cputime::begin_program();
@@ -692,10 +695,15 @@ pub unsafe fn start(
 
 /// Read the runtime under the kernel lock. `access` must not reach the
 /// runtime again: the lock panics on a nested acquisition.
+#[cfg_attr(feature = "lock-profile", track_caller)]
 fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::WAIT);
+    #[cfg(feature = "lock-profile")]
+    let site = core::panic::Location::caller();
     RUNTIME.with(this_cpu(), |slot| {
+        #[cfg(feature = "lock-profile")]
+        let _site = contention::Hold::begin(site);
         #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
         drop(wait);
         #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
@@ -706,10 +714,15 @@ fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
 }
 
 /// Change the runtime under the kernel lock, under the same rule.
+#[cfg_attr(feature = "lock-profile", track_caller)]
 fn with_runtime_mut<T>(access: impl FnOnce(&mut Runtime) -> T) -> T {
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::WAIT);
+    #[cfg(feature = "lock-profile")]
+    let site = core::panic::Location::caller();
     RUNTIME.with(this_cpu(), |slot| {
+        #[cfg(feature = "lock-profile")]
+        let _site = contention::Hold::begin(site);
         #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
         drop(wait);
         #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
@@ -783,6 +796,8 @@ pub(crate) fn check_runtime(
     drop(wait);
     #[cfg(feature = "benchmark")]
     let _hold = metrics::Timer::new(metrics::HOLD);
+    #[cfg(feature = "lock-profile")]
+    let _site = contention::Hold::begin(core::panic::Location::caller());
     counts.acquisitions += 1;
     counts.waits += u64::from(waited);
     enter();
@@ -805,6 +820,8 @@ fn call_guard(
     if wanted() {
         return None;
     }
+    #[cfg(feature = "lock-profile")]
+    let _waiting = contention::Waiting::begin();
     let (ticket, _) = RUNTIME.reserve(cpu);
     while !ticket.ready() {
         // The current owner can be waiting for us to leave the user root.
@@ -841,6 +858,8 @@ pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
     drop(wait);
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let _hold = metrics::Timer::new(metrics::HOLD);
+    #[cfg(feature = "lock-profile")]
+    let _site = contention::Hold::begin(core::panic::Location::caller());
     enter();
     // The runtime recalls every lent task before its program ends.
     if let Some(runtime) = slot.0.as_mut() {
@@ -895,6 +914,8 @@ pub(crate) fn serve_lent_call(
     drop(wait);
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let _hold = metrics::Timer::new(metrics::HOLD);
+    #[cfg(feature = "lock-profile")]
+    let _site = contention::Hold::begin(core::panic::Location::caller());
     enter();
     let runtime = guard.0.as_mut()?;
     // A lent task stays lent until the lock holder takes it back, and this
@@ -962,6 +983,8 @@ pub(crate) fn serve_lent_exit(
     drop(wait);
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let _hold = metrics::Timer::new(metrics::HOLD);
+    #[cfg(feature = "lock-profile")]
+    let _site = contention::Hold::begin(core::panic::Location::caller());
     enter();
     let Some(runtime) = guard.0.as_mut() else {
         return false;
@@ -1023,7 +1046,7 @@ fn retire_on_ap(runtime: &mut Runtime, serial: &mut Serial, slot: usize) {
     let kernel_root = runtime.programs.kernel_root;
     // No CPU slot of an AP holds a current task; `retire` checks that no
     // CPU runs it.
-    retire(runtime, serial, BOOTSTRAP_CPU_SLOT, slot, kernel_root);
+    retire(runtime, serial, BOOTSTRAP_CPU_SLOT, slot, kernel_root, None);
 }
 
 /// Serve a heap growth or shrink of task `slot`, lent to AP `cpu`, which
@@ -1535,6 +1558,7 @@ fn restore_root(runtime: &Runtime, root: u64) {
 /// One BSP transaction for an operation requiring the frame window.
 /// The caller retains its execution claim. Both success and error
 /// results pass through root restoration before releasing the guard.
+#[cfg_attr(feature = "lock-profile", track_caller)]
 fn with_bootstrap<T>(root: u64, operation: impl FnOnce(&mut Runtime) -> T) -> T {
     with_runtime_mut(|runtime| {
         load_tracked_root(runtime, this_cpu(), None);
@@ -1854,14 +1878,33 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
 
 fn reclaim(serial: &mut Serial, index: usize) {
     let cpu = this_cpu();
+    #[cfg(feature = "serial-console")]
+    let mut reports = buffers::Retirement::new();
     with_runtime_mut(|runtime| {
         load_tracked_root(runtime, cpu, None);
-        retire(runtime, serial, cpu, index, runtime.programs.kernel_root);
+        retire(
+            runtime,
+            serial,
+            cpu,
+            index,
+            runtime.programs.kernel_root,
+            #[cfg(feature = "serial-console")]
+            Some(&mut reports),
+        );
     });
+    #[cfg(feature = "serial-console")]
+    reports.write(serial);
 }
 
 /// Retire task `index` and return its frames, under the kernel lock.
-fn retire(runtime: &mut Runtime, serial: &mut Serial, cpu: usize, index: usize, active: u64) {
+fn retire(
+    runtime: &mut Runtime,
+    serial: &mut Serial,
+    cpu: usize,
+    index: usize,
+    active: u64,
+    #[cfg(feature = "serial-console")] reports: Option<&mut buffers::Retirement>,
+) {
     // Only the CPU running a task retires it; no other CPU runs it.
     if runtime.current(cpu) == Some(index) {
         runtime.release_current(cpu);
@@ -1927,7 +1970,7 @@ fn retire(runtime: &mut Runtime, serial: &mut Serial, cpu: usize, index: usize, 
     // Buffer frames return after the task's own frames, which keeps the
     // order verify_recycled expects.
     #[cfg(feature = "serial-console")]
-    buffers::retire(runtime, serial, index);
+    buffers::retire(runtime, serial, index, reports);
     #[cfg(feature = "serial-console")]
     mailboxes::retire(runtime, serial, index);
     #[cfg(feature = "serial-console")]
@@ -2161,6 +2204,8 @@ static WINDOW_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU
 /// Report the slices that APs ran of the program's lent tasks.
 #[cfg(feature = "serial-console")]
 fn report_loans(serial: &mut Serial) {
+    #[cfg(feature = "lock-profile")]
+    contention::report(serial);
     #[cfg(feature = "lock-profile")]
     writeln!(serial, "BSP mailbox replies: {}", mailboxes::replies()).unwrap();
     #[cfg(feature = "lock-profile")]
