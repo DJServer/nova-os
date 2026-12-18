@@ -421,6 +421,11 @@ pub(crate) fn placed_work() -> bool {
     slots::Tasks::placed_work()
 }
 
+/// Work placed on this AP or an eligible steal victim.
+pub(crate) fn placed_for(cpu: usize) -> bool {
+    slots::Tasks::placed_for(cpu)
+}
+
 /// What the BSP does when its current task cannot go on. Two variants
 /// carry a context, which moves once per switch, as an Option of it did
 /// before.
@@ -1663,18 +1668,22 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     #[cfg(feature = "lock-profile")]
     contention::mark(BOOTSTRAP_CPU_SLOT);
     assert!(context.is_user());
-    let (current, root) = current_task((context as *mut x86::UserContext).addr() as u64);
+    let (current, root, _program, _) =
+        current_task_program((context as *mut x86::UserContext).addr() as u64);
     // SAFETY: This ring-zero interrupt gate masks interrupts and handles IRQ0.
     unsafe { x86::acknowledge_timer() };
 
-    // Fixed tasks cannot migrate. Keep shared placement available if
-    // an idle AP could take work from another AP's local queue.
-    if current < TASK_COUNT
+    // Desktop children are pinned at spawn. Other dynamic tasks must
+    // retain the handoff opportunity whenever any AP exists.
+    let local = current < TASK_COUNT || !crate::cpusets::has_ap();
+    #[cfg(feature = "serial-console")]
+    let local = local || _program == Program::Desktop;
+    if local
         && slots::Tasks::bsp_queue_is_empty()
         && !slots::deferred_writes()
         && (crate::ap::loans::idle_cpus().is_empty()
             || (!placed_work() && !crate::ap::loans::local_work()))
-        && crate::paging::renew_fixed(current)
+        && crate::paging::renew_bsp(current)
     {
         #[cfg(feature = "lock-profile")]
         {
@@ -2298,6 +2307,13 @@ fn report_loans(serial: &mut Serial) {
         BSP_OBJECT_FLUSHES.swap(0, core::sync::atomic::Ordering::Relaxed)
     )
     .unwrap();
+    writeln!(
+        serial,
+        "AP local publications: {}",
+        loans.local_publications
+    )
+    .unwrap();
+    writeln!(serial, "AP local steals: {}", loans.local_stolen).unwrap();
     writeln!(
         serial,
         "Task placement: {} times an ordinary task was queued on an AP; APs took {} slices from their own queues and stole {}; the BSP handed {} running tasks to APs and took {} from APs' queues.",

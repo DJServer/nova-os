@@ -99,7 +99,12 @@ pub(crate) fn stopped(cpu: usize) -> Option<usize> {
 
 // The runtime admits an unlinked OFFERED record. Its AP requeues a
 // RUNNING record only after switching roots. Never access it after push.
-pub(crate) fn enqueue(cpu: usize, slot: usize) {
+pub(crate) fn publish_local(cpu: usize, slot: usize) {
+    super::LOCAL_PUBLICATIONS.fetch_add(1, Ordering::Relaxed);
+    enqueue(cpu, slot);
+}
+
+fn enqueue(cpu: usize, slot: usize) {
     record_for(slot).state.store(QUEUED, Ordering::Release);
     READY.push(cpu, slot);
 }
@@ -127,6 +132,7 @@ pub(crate) fn steal_local(cpu: usize) -> Option<usize> {
             && let Some(slot) = READY.pop(victim)
         {
             unlinked(slot, RETURNED);
+            super::LOCAL_STOLEN.fetch_add(1, Ordering::Relaxed);
             return Some(RECORDS + slot);
         }
     }
@@ -172,7 +178,7 @@ pub(super) unsafe fn depart(cpu: usize, id: usize, root: u64, timer: bool) {
         return;
     }
     enqueue(cpu, id - RECORDS);
-    if !crate::tasks::placed_work()
+    if !crate::tasks::placed_for(cpu)
         && let Some(next) = claim(cpu)
     {
         // SAFETY: The queue transferred ownership to this AP, still

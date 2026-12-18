@@ -1222,7 +1222,7 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     // independently of the kernel's reported allocation (ADR 0154).
     let layout = nova_abi::objects::Layout::for_frames(frames);
     let scheduler_pages =
-        ((12 * layout.tasks() + 48 * layout.domains()) as u64).div_ceil(FRAME_SIZE);
+        ((36 * layout.tasks() + 48 * layout.domains()) as u64).div_ceil(FRAME_SIZE);
     if serial_value(after_switch, "Scheduler storage: ")? != format!("{scheduler_pages} frames") {
         return Err("inconsistent scheduler storage report".into());
     }

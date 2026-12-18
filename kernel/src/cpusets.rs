@@ -49,6 +49,11 @@ pub(crate) fn record_cpu(cpu: usize, apic: u32) {
     APIC[cpu].store(apic, Ordering::Relaxed);
 }
 
+/// AP slots are assigned consecutively from one before user execution.
+pub(crate) fn has_ap() -> bool {
+    APIC[1].load(Ordering::Relaxed) != ABSENT
+}
+
 /// Record the BSP's APIC ID and the SMT shift, which CPUID reports alike on
 /// every CPU of a homogeneous machine.
 pub(crate) fn record_bsp() {

@@ -525,6 +525,17 @@ impl Tasks {
         !cpus.is_empty()
     }
 
+    /// Mirror pop_placed's victim set. Always honor our own queue,
+    /// including while the dedicated mask and owner are being updated.
+    /// This is only an advisory check. Placement and execution validate
+    /// ownership separately and policy changes recall affected loans.
+    pub(super) fn placed_for(cpu: usize) -> bool {
+        let mut candidates = queued_cpus();
+        candidates.remove(super::BOOTSTRAP_CPU_SLOT);
+        candidates.contains(cpu)
+            || (!candidates.is_empty() && !cpusets::peers(cpu, candidates).is_empty())
+    }
+
     /// The APs that serve loans now: idle ones and those that run a lent
     /// task.
     fn serving(&self) -> CpuMask {
@@ -816,7 +827,6 @@ impl Tasks {
                 }
                 let id = loans::steal_local(cpu)?;
                 let (slot, context) = self.recall_from(id);
-                loans::note_stolen();
                 Some((slot, context.expect("queued local task cannot park")))
             })
         else {
@@ -891,7 +901,7 @@ impl Tasks {
         } else {
             assert_eq!(cpu, loans::RECORDS + slot);
             self.local[owner] += 1;
-            loans::enqueue(owner, slot);
+            loans::publish_local(owner, slot);
         }
     }
 

@@ -170,26 +170,21 @@ pub struct DisplayMapping {
     pub description: u64,
 }
 
-// Fixed slots are never lent. Their clocks stay reachable from the
-// BSP interrupt gate without borrowing any part of the shared Runtime.
-static FIXED: [ExecutionClock; crate::tasks::TASK_COUNT] =
-    [const { ExecutionClock::new() }; crate::tasks::TASK_COUNT];
-
 enum Clock {
     Private(ExecutionClock),
-    Fixed(&'static ExecutionClock),
+    Published(&'static ExecutionClock),
 }
 
 impl Clock {
     fn get(&self) -> &ExecutionClock {
         match self {
             Self::Private(clock) => clock,
-            Self::Fixed(clock) => clock,
+            Self::Published(clock) => clock,
         }
     }
 }
 
-struct ExecutionClock {
+pub(crate) struct ExecutionClock {
     /// The TSC when the execution owner claimed the task, zero if the claim
     /// was not timed. Only the owner writes it, between its claim and its
     /// release (ADR 0121).
@@ -204,7 +199,7 @@ struct ExecutionClock {
 }
 
 impl ExecutionClock {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             claimed: AtomicU64::new(0),
             cycles: AtomicU64::new(0),
@@ -229,10 +224,8 @@ impl ExecutionClock {
 /// Called only for the active BSP user trap with IF masked. Its claim
 /// keeps the domain live. A period closing concurrently is serialized
 /// with the charge by the same ledger used for AP execution.
-pub(crate) fn renew_fixed(slot: usize) -> bool {
-    let Some(clock) = FIXED.get(slot) else {
-        return false;
-    };
+pub(crate) fn renew_bsp(slot: usize) -> bool {
+    let clock = crate::scheduler_storage::clock(slot);
     let domain = clock.domain.load(Ordering::Relaxed);
     if !crate::cputime::can_renew(domain, true) {
         return false;
@@ -265,15 +258,13 @@ pub struct TaskAddressSpace {
 impl TaskAddressSpace {
     /// Attach before publication, after any previous occupant retired.
     pub(crate) fn in_slot(mut self, slot: usize) -> Self {
-        let Some(clock) = FIXED.get(slot) else {
-            return self;
-        };
+        let clock = crate::scheduler_storage::clock(slot);
         assert_eq!(clock.claimed.load(Ordering::Relaxed), 0);
         clock.cycles.store(0, Ordering::Relaxed);
         clock
             .domain
             .store(crate::cputime::NO_DOMAIN, Ordering::Relaxed);
-        self.clock = Clock::Fixed(clock);
+        self.clock = Clock::Published(clock);
         self
     }
 

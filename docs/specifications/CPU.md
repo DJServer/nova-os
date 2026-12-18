@@ -173,3 +173,18 @@ The [local runtime watch](../adr/0176-local-runtime-watch.md) rejects
 a runtime reservation or try-lock on a measured local return. The
 coverage excludes slow transitions, including contested selection,
 initial admission, policy change, blocking waits and retirement.
+
+## M177 local dispatch in progress
+
+[ADR 0177](../adr/0177-local-dispatch.md) extends permanent execution
+clocks to the boot-selected slot capacity. An uncontested BSP renewal
+also covers pinned desktop children and single-CPU dynamic tasks.
+An AP checks its own and stealable placement queues before abandoning
+ordinary local rotation. Guaranteed work still vetoes direct rotation.
+Contested BSP selection and shared placement still acquire RUNTIME.
+
+The placement report counts removals from shared AP queues. A transfer
+from a persistent local queue consumes a local publication instead.
+Requeue by the executing CPU continues that publication. Each successful
+steal ends it. Compare steals with publications independently, and
+include both sources in the aggregate steal count for locality checks.

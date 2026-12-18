@@ -1,7 +1,7 @@
 //! Permanent scheduler storage (ADR 0154). Domain accounting can be
 //! updated outside the runtime lock. Keep these atomic rows mapped even
 //! between two uses of a slot. Queues use the same lifetime for links.
-use crate::cputime::NO_DOMAIN;
+use crate::{cputime::NO_DOMAIN, paging::ExecutionClock};
 use core::{
     ptr, slice,
     sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
@@ -49,19 +49,36 @@ const _: () =
 const _: () = assert!(
     size_of::<Account>() == if cfg!(feature = "benchmark") { 96 } else { 48 }
         && size_of::<Link>() == 6
+        && size_of::<ExecutionClock>() == 24
+        && align_of::<Account>() >= align_of::<ExecutionClock>()
+        && align_of::<ExecutionClock>() >= align_of::<Link>()
 );
 
 pub(crate) fn pages(layout: Layout) -> usize {
-    (layout.domains() * size_of::<Account>() + 2 * layout.tasks() * size_of::<Link>())
-        .div_ceil(4096)
+    (layout.domains() * size_of::<Account>()
+        + layout.tasks() * (size_of::<ExecutionClock>() + 2 * size_of::<Link>()))
+    .div_ceil(4096)
 }
 
 fn accounts_ptr() -> *mut Account {
     ptr::with_exposed_provenance_mut(BASE as usize)
 }
 
-fn links_ptr(layout: Layout) -> *mut Link {
+fn clocks_ptr(layout: Layout) -> *mut ExecutionClock {
     accounts_ptr().wrapping_add(layout.domains()).cast()
+}
+
+fn links_ptr(layout: Layout) -> *mut Link {
+    clocks_ptr(layout).wrapping_add(layout.tasks()).cast()
+}
+
+pub(crate) fn clock(slot: usize) -> &'static ExecutionClock {
+    assert!(READY.load(Ordering::Acquire));
+    let layout = crate::paging::object_layout();
+    assert!(slot < layout.tasks());
+    // SAFETY: The permanent array is initialized before publication. The
+    // execution claim serializes charges and retirement precedes slot reuse.
+    unsafe { &*clocks_ptr(layout).add(slot) }
 }
 
 /// # Safety
@@ -74,8 +91,12 @@ pub(crate) unsafe fn initialize() {
         // SAFETY: The account prefix is aligned and exclusively owned by the BSP.
         unsafe { accounts_ptr().add(i).write(Account::new()) };
     }
+    for i in 0..layout.tasks() {
+        // SAFETY: The BSP exclusively owns the aligned rows between accounts and links.
+        unsafe { clocks_ptr(layout).add(i).write(ExecutionClock::new()) };
+    }
     for i in 0..2 * layout.tasks() {
-        // SAFETY: The aligned suffix fits both bands and follows all accounts.
+        // SAFETY: The aligned suffix fits both bands and follows all clocks.
         unsafe { links_ptr(layout).add(i).write(Link::new()) };
     }
     READY.store(true, Ordering::Release);

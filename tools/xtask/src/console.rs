@@ -752,14 +752,28 @@ pub(crate) fn verify_placement(trace: &str) -> Result<Placement> {
     let expected = format!(
         "{placed} times an ordinary task was queued on an AP; APs took {own} slices from their own queues and stole {stolen}; the BSP handed {handed} running tasks to APs and took {bsp_stolen} from APs' queues."
     );
-    if summary != expected || own + stolen + bsp_stolen > placed || handed > placed {
+    let published = serial_value(trace, "AP local publications: ")?.parse::<u64>()?;
+    let local = serial_value(trace, "AP local steals: ")?.parse::<u64>()?;
+    if local > published
+        || summary != expected
+        || own + stolen + bsp_stolen > placed
+        || handed > placed
+    {
         return Err(format!("unexpected task placement summary: {summary:?}").into());
     }
     Ok(Placement {
         placed,
         own,
-        stolen,
+        stolen: stolen + local,
     })
+}
+
+#[test]
+fn placement_accounts_for_each_queue_source_independently() {
+    let trace = "Task placement: 135 times an ordinary task was queued on an AP; APs took 124 slices from their own queues and stole 10; the BSP handed 0 running tasks to APs and took 1 from APs' queues.\nAP local publications: 2\nAP local steals: 1";
+    assert_eq!(verify_placement(trace).unwrap().stolen, 11);
+    assert!(verify_placement(&trace.replace("stole 10", "stole 11")).is_err());
+    assert!(verify_placement(&trace.replace("steals: 1", "steals: 3")).is_err());
 }
 
 /// An AP checked the runtime under the kernel lock while the program ran,

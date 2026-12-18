@@ -147,7 +147,7 @@ pub(crate) use ready::local_work;
 pub(crate) use ready::pages;
 #[cfg(feature = "serial-console")]
 pub(crate) use ready::recall_for_policy;
-pub(crate) use ready::{can_admit, enqueue, has_local, runs_before, steal_local, stopped};
+pub(crate) use ready::{can_admit, has_local, publish_local, runs_before, steal_local, stopped};
 
 fn record(id: usize) -> &'static Loan {
     if id >= RECORDS {
@@ -223,6 +223,10 @@ static HEAPS: AtomicU64 = AtomicU64::new(0);
 static PLACED: AtomicU64 = AtomicU64::new(0);
 static OWN: AtomicU64 = AtomicU64::new(0);
 static STOLEN: AtomicU64 = AtomicU64::new(0);
+// A local publication may rotate in place many times. A steal ends
+// that publication, so it cannot count against shared queue placement.
+static LOCAL_PUBLICATIONS: AtomicU64 = AtomicU64::new(0);
+static LOCAL_STOLEN: AtomicU64 = AtomicU64::new(0);
 static BSP_STOLEN: AtomicU64 = AtomicU64::new(0);
 static HANDED: AtomicU64 = AtomicU64::new(0);
 /// Object calls served on APs and the object pages they unmapped (ADR 0119).
@@ -279,6 +283,8 @@ pub(crate) fn reset() {
         &PLACED,
         &OWN,
         &STOLEN,
+        &LOCAL_PUBLICATIONS,
+        &LOCAL_STOLEN,
         &BSP_STOLEN,
         &HANDED,
         &OBJECTS,
@@ -1057,7 +1063,7 @@ pub(super) unsafe fn depart(cpu: usize, kernel_root: u64) -> bool {
         unsafe { ready::depart(cpu, current, kernel_root, timer) };
         return true;
     }
-    let rotate = !crate::tasks::placed_work() && !BSP_IDLE.load(Ordering::SeqCst);
+    let rotate = !crate::tasks::placed_for(cpu) && !BSP_IDLE.load(Ordering::SeqCst);
     let direct = (loan.yielded.load(Ordering::Relaxed) || (timer && rotate))
         && !loan.wanted.load(Ordering::Acquire)
         && loan.grant.load(Ordering::Relaxed) == 0
@@ -1080,7 +1086,7 @@ pub(super) unsafe fn depart(cpu: usize, kernel_root: u64) -> bool {
             if reuse
                 && (!rotate
                     || next.payer.load(Ordering::Relaxed) != payer
-                    || crate::tasks::placed_work()
+                    || crate::tasks::placed_for(cpu)
                     || BSP_IDLE.load(Ordering::SeqCst))
             {
                 break;
@@ -1147,6 +1153,8 @@ pub(crate) struct Counts {
     pub placed: u64,
     pub own: u64,
     pub stolen: u64,
+    pub local_publications: u64,
+    pub local_stolen: u64,
     pub bsp_stolen: u64,
     pub handed: u64,
     pub objects: u64,
@@ -1189,6 +1197,8 @@ pub(crate) fn counts() -> Option<Counts> {
         placed: PLACED.load(Ordering::Relaxed),
         own: OWN.load(Ordering::Relaxed),
         stolen: STOLEN.load(Ordering::Relaxed),
+        local_publications: LOCAL_PUBLICATIONS.load(Ordering::Relaxed),
+        local_stolen: LOCAL_STOLEN.load(Ordering::Relaxed),
         bsp_stolen: BSP_STOLEN.load(Ordering::Relaxed),
         handed: HANDED.load(Ordering::Relaxed),
         objects: OBJECTS.load(Ordering::Relaxed),

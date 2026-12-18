@@ -591,7 +591,7 @@ unsafe fn serve(slot: *mut Slot) -> ! {
         seen = wakes;
         // Take a task placed on this AP, or steal one placed on another, at
         // the next pass (ADR 0118).
-        if !loans::offered(launch.cpu_slot) && crate::tasks::placed_work() {
+        if !loans::offered(launch.cpu_slot) && crate::tasks::placed_for(launch.cpu_slot) {
             // SAFETY: This AP is on the bootstrap root with interrupts
             // masked.
             unsafe { settle_loan(launch.cpu_slot, true, launch.root) };
