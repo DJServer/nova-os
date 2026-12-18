@@ -62,8 +62,9 @@ impl Runtime {
     /// lowest slot is answered with empty and runs (ADR 0114).
     pub(super) fn take_or_idle(&mut self) -> Next {
         self.roll_cpu_period();
-        if let Some(next) = self.take_next() {
-            return Next::Run(next);
+        if let Some((slot, root, next)) = self.take_next() {
+            activate_selected(self, slot, root);
+            return Next::Run(next, CpuMask::EMPTY);
         }
         #[cfg(feature = "serial-console")]
         {
@@ -71,17 +72,24 @@ impl Runtime {
             // is left rather than idle beside queued work (ADR 0120).
             let offered = self.tasks.lend();
             if let Some((index, context)) = self.tasks.steal_for_bsp() {
-                return Next::Steal((index, self.task(index).root(), context), offered);
+                activate_selected(self, index, self.task(index).root());
+                return Next::Run(context, offered);
             }
             // Throttled tasks run again next period, which a PIT tick of
             // the idle BSP starts (ADR 0122). Until then no wait is broken.
             let lent = self.tasks.any_lent();
             if lent || self.tasks.any_throttled() {
+                if self.current(BOOTSTRAP_CPU_SLOT).is_some() {
+                    load_tracked_root(self, BOOTSTRAP_CPU_SLOT, None);
+                    self.release_current(BOOTSTRAP_CPU_SLOT);
+                }
                 return Next::Idle(offered, lent);
             }
             // The answered waiter is the only queued task.
             if mailboxes::break_wait(self) {
-                return Next::Run(self.take_next().expect("an answered waiter is queued"));
+                let (slot, root, next) = self.take_next().expect("an answered waiter is queued");
+                activate_selected(self, slot, root);
+                return Next::Run(next, offered);
             }
         }
         Next::Done

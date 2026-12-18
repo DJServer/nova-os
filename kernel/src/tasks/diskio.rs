@@ -18,7 +18,7 @@ use nova_abi::domains::{IoAdmission, ROOT};
 use nova_abi::user;
 use nova_hal::{Serial, x86};
 
-use super::{authority::Authority, next_for_bsp, switch_user_frame, with_runtime_mut};
+use super::{authority::Authority, next_for_bsp, with_runtime_mut};
 
 /// The length of `INT imm8`, the instruction of every task call.
 const INT_IMM8_LENGTH: u64 = 2;
@@ -76,7 +76,7 @@ pub(super) fn admit(context: &mut x86::UserContext, index: usize) -> Result<Opti
     let Some(domain) = governed(index) else {
         return Ok(None);
     };
-    let admitted = with_runtime_mut(|runtime| {
+    let decision = with_runtime_mut(|runtime| {
         #[cfg(feature = "benchmark")]
         let _admit = nova_hal::metrics::Timer::new(nova_hal::metrics::ADMIT);
         let admission = runtime.domains.admit_io(domain);
@@ -87,7 +87,7 @@ pub(super) fn admit(context: &mut x86::UserContext, index: usize) -> Result<Opti
         match admission {
             IoAdmission::Entitled | IoAdmission::Shared if !deferred => {
                 crate::storage::sector_budget(runtime.domains.sector_budget(domain));
-                true
+                None
             }
             _ => {
                 // The call executes again when the task runs next.
@@ -97,16 +97,16 @@ pub(super) fn admit(context: &mut x86::UserContext, index: usize) -> Result<Opti
                     THROTTLED.fetch_add(1, Ordering::Relaxed);
                 }
                 runtime.tasks.throttle_io(index, waiting, deferred);
-                false
+                #[cfg(feature = "benchmark")]
+                drop(_admit);
+                Some(runtime.take_or_idle())
             }
         }
     });
-    if admitted {
+    let Some(decision) = decision else {
         return Ok(Some(domain));
-    }
-    // The BSP runs another task or idles until a retry is due.
-    let (slot, root, next) = next_for_bsp().expect("a throttled task keeps the program alive");
-    switch_user_frame(context, slot, root, next);
+    };
+    *context = next_for_bsp(decision).expect("a throttled task keeps the program alive");
     Err(())
 }
 

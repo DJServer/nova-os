@@ -34,3 +34,21 @@ passed, one ignored, 121 QEMU exit records. Five wake, nine CPU demand
 and four profile guests completed with exit 59. The unobserved eight
 CPU tenant profile still recorded 8,926 waits in 44,173 runtime tickets.
 There is no claim of an improvement for that shared configuration.
+
+## Blocking handoff and late interrupt observation
+
+[Profile extracts](../measurements/177-bsp.txt) cover BSP-only ownership
+(bsp2), activation in the blocking transaction (commit177) and bounded
+IRQ recovery (irq177). The second revision failed the aggregate wake
+check on domains-smp, 147 halts against 146 gates. A subsequent HAL
+experiment with PAUSE before CLI failed domains-wake-1 at 134 against
+132 and was removed. The final profile had 214 initially unconfirmed
+returns across four boots, with a gate observed during polling in 206.
+Eight remain unexplained. Do not infer exact causation from timing.
+The mixed AP/PIT wake ratio missed in all five wake runs. The required
+ratio excluding quota-only waits passed. The BSP can still spend time
+polling and still reacquires shared scheduling state after waking.
+
+Final local check and test passed (427 host tests passed, one ignored,
+121 QEMU exits, final replies 42 and 118). The five wake, two domains,
+four profile, two storage progress and nine CPU demand boots exited 59.

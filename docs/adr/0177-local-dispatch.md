@@ -64,3 +64,25 @@ counts through selection and activation. Host checks validate alternating
 roots, user instruction pointers and AP startup on both 1 and 4 vCPUs.
 Serial console probes also check local yield transitions. Mixed tenant
 programs with AP execution still need an independently owned BSP queue.
+
+## Commit before waking
+
+A blocking call now hands off to an already activated frame or an
+idle BSP on the kernel root. Keep the selection guard until CR3, pins
+and execution claims agree. Do not return a detached slot number to
+a caller that must reacquire the guard to activate it. For mailbox
+waits, release the table guard before selection can drain a reply or
+break a wait. The scheduling guard still protects the parked context.
+A reply committed between these steps remains in the table until the
+scheduler drains it. Send IPIs and halt after releasing the guard.
+
+A four-CPU regression recorded 147 HLT returns and 146 interrupts.
+Adding a PAUSE before CLI still gave 134 returns and 132 interrupts.
+Keep the original HAL sequence and raw counts. When no gate ran,
+poll for at most 65,536 interrupt windows. After the initial 64 windows
+also stop on runnable work or one PIT interval since recovery began.
+Without a calibrated TSC, stop after the initial windows. Report a
+late IRQ only when a real gate counter advances. Late IRQs are already
+included in the gate totals. Never add them again. This recovery may
+spend CPU while idle. It cannot establish the cause of a virtual HLT
+return or guarantee that every return has a matching IRQ.

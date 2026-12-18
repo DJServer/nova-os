@@ -196,3 +196,9 @@ fixed slots or pinned desktop clients when observation is disabled.
 No task can be lent out of that slot. The live observer and programs
 with movable tasks on SMP retain shared selection. The BSP slot is
 never consulted by APs for settlement.
+
+Blocking selection commits the replacement or releases the old BSP
+claim before leaving the scheduler. IPI delivery and HLT remain outside
+the scheduling guard. The BSP counts late interrupts during bounded
+recovery as a subset of initially unconfirmed halts. The host still
+checks raw waits against actual gate totals.

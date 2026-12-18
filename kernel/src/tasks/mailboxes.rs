@@ -36,8 +36,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Programs, Runtime, authority::Authority, children, domains, next_for_bsp, switch_user_frame,
-    with_bootstrap, with_runtime, with_runtime_mut,
+    Programs, Runtime, authority::Authority, children, domains, next_for_bsp, with_bootstrap,
+    with_runtime, with_runtime_mut,
 };
 use crate::paging;
 
@@ -304,23 +304,25 @@ pub(super) fn control(
                 with_runtime(|_| reported(receive(&mut locked(), index, first, false)))
             }
             TASK_MAILBOX_WAIT => {
-                let waited =
-                    with_runtime_mut(|runtime| match wait(&mut locked(), runtime, index, first) {
+                let waited = with_runtime_mut(|runtime| {
+                    // Drop TABLE before selection can drain a committed reply
+                    // or break a wait. Both operations acquire TABLE again.
+                    let result = wait(&mut locked(), runtime, index, first);
+                    match result {
                         Ok(Some(taken)) => Err(reported(Ok(taken))),
                         Err(status) => Err((status, 0)),
                         Ok(None) => {
                             runtime.tasks.park(index, *context);
-                            Ok(runtime.tasks.lend())
+                            let offered = runtime.tasks.lend();
+                            Ok((offered, runtime.take_or_idle()))
                         }
-                    });
+                    }
+                });
                 match waited {
                     Err(reply) => reply,
-                    Ok(offered) => {
+                    Ok((offered, decision)) => {
                         crate::ap::loans::wake(offered);
-                        // The waiter itself can be answered, so some task
-                        // always runs next.
-                        let (slot, root, next) = next_for_bsp().expect("no task can run");
-                        switch_user_frame(context, slot, root, next);
+                        *context = next_for_bsp(decision).expect("no task can run");
                         return true;
                     }
                 }

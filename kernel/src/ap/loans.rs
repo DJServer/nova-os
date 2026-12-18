@@ -216,6 +216,8 @@ static TRANSFERS: AtomicU64 = AtomicU64::new(0);
 static YIELDED: AtomicU64 = AtomicU64::new(0);
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static EXITED: AtomicU64 = AtomicU64::new(0);
+// Subset of unconfirmed waits with a real gate observed during polling.
+static LATE_IRQS: AtomicU64 = AtomicU64::new(0);
 static UNCONFIRMED: AtomicU64 = AtomicU64::new(0);
 static IDLED: AtomicU64 = AtomicU64::new(0);
 static HEAPS: AtomicU64 = AtomicU64::new(0);
@@ -274,6 +276,7 @@ pub(crate) fn reset() {
         &EXITED,
         &IDLED,
         &UNCONFIRMED,
+        &LATE_IRQS,
         &PIC_SPURIOUS,
         &APIC_SPURIOUS,
         &QUOTA_TICKS,
@@ -403,6 +406,10 @@ pub(crate) unsafe fn offer(
     loan.wanted.store(false, Ordering::Relaxed);
     // Sequentially consistent, like the AP's idle announcement and check.
     loan.state.store(OFFERED, Ordering::SeqCst);
+}
+
+pub(crate) fn note_late_irq() {
+    LATE_IRQS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Count one completed scheduler halt beside lent tasks (ADR 0156).
@@ -1143,6 +1150,7 @@ pub(crate) struct Counts {
     pub exited: u64,
     pub idled: u64,
     pub unconfirmed: u64,
+    pub late_irqs: u64,
     pub quota_ticks: u64,
     pub quota_wakes: u64,
     pub idle_ticks: u64,
@@ -1186,6 +1194,7 @@ pub(crate) fn counts() -> Option<Counts> {
         waited: WAITED.load(Ordering::Relaxed),
         exited: EXITED.load(Ordering::Relaxed),
         unconfirmed: UNCONFIRMED.load(Ordering::Relaxed),
+        late_irqs: LATE_IRQS.load(Ordering::Relaxed),
         idled: IDLED.load(Ordering::Relaxed),
         quota_ticks: QUOTA_TICKS.load(Ordering::Relaxed),
         quota_wakes: QUOTA_WAKES.load(Ordering::Relaxed),

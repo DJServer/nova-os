@@ -32,8 +32,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, authority::Authority, reclaim, report_snapshot, switch_tracked_root,
-    switch_user_frame, with_bootstrap, with_runtime, with_runtime_mut,
+    Program, authority::Authority, reclaim, report_snapshot, switch_tracked_root, with_bootstrap,
+    with_runtime, with_runtime_mut,
 };
 
 mod channel;
@@ -648,14 +648,9 @@ pub(super) fn control(
                 completion.reply(context, context.operation() == TASK_WAIT_DETAIL);
                 return;
             }
-            Ok(Wait::Switch(slot, root, next)) => {
-                switch_user_frame(context, slot, root, next);
-                return;
-            }
-            Ok(Wait::Other) => {
-                let (slot, root, next) =
-                    super::next_for_bsp().expect("a live child runs or its wait is answered");
-                switch_user_frame(context, slot, root, next);
+            Ok(Wait::Blocked(decision)) => {
+                *context = super::next_for_bsp(decision)
+                    .expect("a live child runs or its wait is answered");
                 return;
             }
             Err(status) => Err(status),
@@ -1996,9 +1991,7 @@ fn report_revocation(serial: &mut Serial, grant: Option<Grant>) {
 )]
 enum Wait {
     Ready(Completion),
-    Switch(usize, u64, x86::UserContext),
-    /// The child waits on a mailbox, so the BSP takes whichever task can run.
-    Other,
+    Blocked(super::Next),
 }
 
 fn wait(
@@ -2050,17 +2043,20 @@ fn wait(
                 });
                 // The child runs next, unless it waits on a mailbox; then
                 // any task that can run does (ADR 0114, ADR 0115).
-                Ok(match runtime.take_runnable(slot) {
-                    Some((root, next)) => Wait::Switch(slot, root, next),
-                    None => Wait::Other,
-                })
+                Ok(Wait::Blocked(match runtime.take_runnable(slot) {
+                    Some((root, next)) => {
+                        super::activate_selected(runtime, slot, root);
+                        super::Next::Run(next, super::CpuMask::EMPTY)
+                    }
+                    None => runtime.take_or_idle(),
+                }))
             }
             State::Pending { .. } => Err(TASK_BUSY),
             State::Empty => unreachable!(),
         };
         Ok((wait?, slot))
     })?;
-    if matches!(result, Wait::Switch(..) | Wait::Other) {
+    if matches!(result, Wait::Blocked(_)) {
         writeln!(serial, "Task wait: id={id} blocked").unwrap();
     } else {
         collect_slot(slot);

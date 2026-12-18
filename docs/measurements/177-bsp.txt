@@ -1,0 +1,188 @@
+Apple M3 Pro macOS arm64 QEMU 11.1.4 TCG x86_64 256 MiB. NOVA_LOCAL_SMP=1 cargo xtask profile-lock
+bsp2
+Lock profile: 4 CPUs observer=false
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 221153417 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP mailbox replies: 995
+BSP local ticks: 778
+BSP unconfirmed halts: 42
+AP task queue switches: 709403
+AP loans: 713229 slices of ordinary tasks ran on 3 APs; the APs served 1439578 system calls, 0 of them heap changes and 0 object calls, 712892 slices ended at a served yield, 193 at a served mailbox wait and 2 at a served exit; 48 system calls and 0 faults restart on the BSP, 11 of the calls given back for a recall; 94 slices were preempted; the BSP recalled 1349 running and cancelled 0 offered, and idled 2493 times beside lent tasks, woken 1074 times by APs and 1487 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+Unobserved tickets: 4882 waits in 41808.
+METRIC wait 41573 1022 106411 1047752 8158596
+METRIC hold 41806 16370 785814 2095506 18544444
+METRIC select 4252 24555 65483 90040 1074156
+METRIC ap_wait 244 425648 2619383 9429781 14333749
+QEMU exit status: 59
+Lock profile: 4 CPUs observer=true
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 269196707 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP mailbox replies: 909
+BSP local ticks: 1113
+BSP unconfirmed halts: 26
+AP task queue switches: 750838
+AP loans: 754442 slices of ordinary tasks ran on 2 APs; the APs served 1512332 system calls, 0 of them heap changes and 0 object calls, 754150 slices ended at a served yield, 205 at a served mailbox wait and 4 at a served exit; 46 system calls and 0 faults restart on the BSP, 9 of the calls given back for a recall; 37 slices were preempted; the BSP recalled 1313 running and cancelled 0 offered, and idled 2850 times beside lent tasks, woken 904 times by APs and 1979 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+Runtime tickets: observer 17482 waits in 61153, other 19006 waits in 41330.
+METRIC wait 41098 3068 720329 1440660 9924210
+METRIC hold 41328 18416 785814 2357444 28160896
+METRIC select 3751 28648 65483 90040 940261
+METRIC ap_wait 239 720329 2619383 8382027 28259818
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=false
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 166574542 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP mailbox replies: 816
+BSP local ticks: 935
+BSP unconfirmed halts: 68
+AP task queue switches: 850060
+AP loans: 857026 slices of ordinary tasks ran on 7 APs; the APs served 1768641 system calls, 0 of them heap changes and 0 object calls, 856288 slices ended at a served yield, 231 at a served mailbox wait and 6 at a served exit; 70 system calls and 0 faults restart on the BSP, 24 of the calls given back for a recall; 431 slices were preempted; the BSP recalled 1308 running and cancelled 0 offered, and idled 1892 times beside lent tasks, woken 867 times by APs and 1100 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+Unobserved tickets: 8926 waits in 44173.
+METRIC wait 43798 1022 720689 1441380 9166388
+METRIC hold 44171 24568 917241 3668969 20578137
+METRIC select 7817 26615 73706 114654 1192660
+METRIC ap_wait 397 1572415 3406900 27255209 32085858
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=true
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 215640180 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP mailbox replies: 816
+BSP local ticks: 1219
+BSP unconfirmed halts: 46
+AP task queue switches: 916621
+AP loans: 926263 slices of ordinary tasks ran on 6 APs; the APs served 1899376 system calls, 0 of them heap changes and 0 object calls, 925603 slices ended at a served yield, 227 at a served mailbox wait and 4 at a served exit; 73 system calls and 0 faults restart on the BSP, 27 of the calls given back for a recall; 356 slices were preempted; the BSP recalled 1291 running and cancelled 0 offered, and idled 1827 times beside lent tasks, woken 800 times by APs and 1082 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+Runtime tickets: observer 12934 waits in 32128, other 21873 waits in 46289.
+METRIC wait 45927 4091 1440516 1964340 42097747
+METRIC hold 46287 22507 851213 3666770 40813883
+METRIC select 10000 20460 65477 106400 2864465
+METRIC ap_wait 387 1571472 6285892 29334169 31083494
+QEMU exit status: 59
+commit177
+Lock profile: 4 CPUs observer=false
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 163474772 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP mailbox replies: 964
+BSP local ticks: 854
+BSP unconfirmed halts: 47
+AP task queue switches: 754935
+AP loans: 758793 slices of ordinary tasks ran on 3 APs; the APs served 1525718 system calls, 0 of them heap changes and 0 object calls, 758276 slices ended at a served yield, 206 at a served mailbox wait and 2 at a served exit; 43 system calls and 0 faults restart on the BSP, 12 of the calls given back for a recall; 266 slices were preempted; the BSP recalled 1335 running and cancelled 0 offered, and idled 2577 times beside lent tasks, woken 1103 times by APs and 1557 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+Unobserved tickets: 4564 waits in 38449.
+METRIC wait 38207 1022 196570 1179428 133718274
+METRIC hold 38447 22522 851809 2883049 245530598
+METRIC select 4142 26618 73713 180189 5686948
+METRIC ap_wait 252 655237 7338673 37741756 39841632
+QEMU exit status: 59
+Lock profile: 4 CPUs observer=true
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 234730049 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP mailbox replies: 930
+BSP local ticks: 1183
+BSP unconfirmed halts: 38
+AP task queue switches: 711999
+AP loans: 715569 slices of ordinary tasks ran on 2 APs; the APs served 1435516 system calls, 0 of them heap changes and 0 object calls, 715216 slices ended at a served yield, 218 at a served mailbox wait and 2 at a served exit; 46 system calls and 0 faults restart on the BSP, 10 of the calls given back for a recall; 87 slices were preempted; the BSP recalled 1301 running and cancelled 0 offered, and idled 2890 times beside lent tasks, woken 960 times by APs and 1989 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+Runtime tickets: observer 17043 waits in 66176, other 17419 waits in 38295.
+METRIC wait 38049 3076 722205 1444412 11317542
+METRIC hold 38293 22567 919171 2363585 49155219
+METRIC select 3685 30774 73861 123102 2469482
+METRIC ap_wait 254 722205 2626205 5777653 10128383
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=false
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 209237076 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP mailbox replies: 833
+BSP local ticks: 1013
+BSP unconfirmed halts: 69
+AP task queue switches: 864667
+AP loans: 871317 slices of ordinary tasks ran on 7 APs; the APs served 1789811 system calls, 0 of them heap changes and 0 object calls, 870354 slices ended at a served yield, 237 at a served mailbox wait and 6 at a served exit; 72 system calls and 0 faults restart on the BSP, 26 of the calls given back for a recall; 648 slices were preempted; the BSP recalled 1294 running and cancelled 0 offered, and idled 2017 times beside lent tasks, woken 931 times by APs and 1171 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+Unobserved tickets: 8101 waits in 40938.
+METRIC wait 40513 1021 850958 1701918 23165551
+METRIC hold 40936 24545 1178250 3665671 49506340
+METRIC select 7148 26591 81822 114551 2616899
+METRIC ap_wait 449 1832835 4713006 12568019 18624931
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=true
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 401800882 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP mailbox replies: 825
+BSP local ticks: 1250
+BSP unconfirmed halts: 54
+AP task queue switches: 973404
+AP loans: 983339 slices of ordinary tasks ran on 6 APs; the APs served 2025064 system calls, 0 of them heap changes and 0 object calls, 982392 slices ended at a served yield, 240 at a served mailbox wait and 11 at a served exit; 64 system calls and 0 faults restart on the BSP, 15 of the calls given back for a recall; 632 slices were preempted; the BSP recalled 1289 running and cancelled 0 offered, and idled 2113 times beside lent tasks, woken 940 times by APs and 1238 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+Runtime tickets: observer 12776 waits in 35764, other 21698 waits in 44173.
+METRIC wait 43726 5118 1441668 2883338 82885961
+METRIC hold 44171 26620 982955 3931825 36611891
+METRIC select 10269 22525 81912 122868 4598609
+METRIC ap_wait 460 2621216 7339407 12581842 13358865
+QEMU exit status: 59
+irq177
+Lock profile: 4 CPUs observer=false
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 551791541 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP mailbox replies: 996
+BSP local ticks: 862
+BSP unconfirmed halts: 39
+BSP late interrupts: 39
+AP task queue switches: 709156
+AP loans: 713037 slices of ordinary tasks ran on 3 APs; the APs served 1433933 system calls, 0 of them heap changes and 0 object calls, 712611 slices ended at a served yield, 200 at a served mailbox wait and 2 at a served exit; 43 system calls and 0 faults restart on the BSP, 13 of the calls given back for a recall; 181 slices were preempted; the BSP recalled 1338 running and cancelled 0 offered, and idled 2542 times beside lent tasks, woken 1139 times by APs and 1493 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+Unobserved tickets: 4657 waits in 38521.
+METRIC wait 38284 1021 229149 1309429 31491983
+METRIC hold 38519 22504 851128 2880745 81642590
+METRIC select 4171 26596 81838 196413 2091939
+METRIC ap_wait 248 654714 6809036 14665618 24594776
+QEMU exit status: 59
+Lock profile: 4 CPUs observer=true
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 409915175 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP mailbox replies: 944
+BSP local ticks: 1233
+BSP unconfirmed halts: 43
+BSP late interrupts: 41
+AP task queue switches: 743078
+AP loans: 746844 slices of ordinary tasks ran on 2 APs; the APs served 1499027 system calls, 0 of them heap changes and 0 object calls, 746435 slices ended at a served yield, 205 at a served mailbox wait and 2 at a served exit; 44 system calls and 0 faults restart on the BSP, 11 of the calls given back for a recall; 158 slices were preempted; the BSP recalled 1329 running and cancelled 0 offered, and idled 3050 times beside lent tasks, woken 978 times by APs and 2140 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+Runtime tickets: observer 17293 waits in 69509, other 18001 waits in 38634.
+METRIC wait 38408 4095 852065 1835218 43577015
+METRIC hold 38632 24577 983152 3408263 68818919
+METRIC select 3860 36867 106507 213015 2654305
+METRIC ap_wait 235 720977 3670437 6292179 20572367
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=false
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 177759131 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP mailbox replies: 818
+BSP local ticks: 929
+BSP unconfirmed halts: 56
+BSP late interrupts: 53
+AP task queue switches: 794996
+AP loans: 801750 slices of ordinary tasks ran on 7 APs; the APs served 1663054 system calls, 0 of them heap changes and 0 object calls, 800946 slices ended at a served yield, 253 at a served mailbox wait and 7 at a served exit; 67 system calls and 0 faults restart on the BSP, 23 of the calls given back for a recall; 477 slices were preempted; the BSP recalled 1274 running and cancelled 0 offered, and idled 1839 times beside lent tasks, woken 912 times by APs and 998 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+Unobserved tickets: 8357 waits in 40964.
+METRIC wait 40517 2046 786285 1572572 23849589
+METRIC hold 40962 26618 917333 3931432 17918686
+METRIC select 7325 26618 73713 114665 970820
+METRIC ap_wait 468 1834667 3669336 13628966 16856882
+QEMU exit status: 59
+Lock profile: 8 CPUs observer=true
+Scale: 1281 tasks including supervisor, 3904 grants.
+Scale: 64 peak replies in 271142180 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP mailbox replies: 788
+BSP local ticks: 1270
+BSP unconfirmed halts: 76
+BSP late interrupts: 73
+AP task queue switches: 1004586
+AP loans: 1014386 slices of ordinary tasks ran on 6 APs; the APs served 2087959 system calls, 0 of them heap changes and 0 object calls, 1013547 slices ended at a served yield, 237 at a served mailbox wait and 4 at a served exit; 77 system calls and 0 faults restart on the BSP, 18 of the calls given back for a recall; 521 slices were preempted; the BSP recalled 1284 running and cancelled 0 offered, and idled 2131 times beside lent tasks, woken 926 times by APs and 1287 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+Runtime tickets: observer 13119 waits in 36786, other 21504 waits in 43974.
+METRIC wait 43591 5114 1440660 2619383 33522687
+METRIC hold 43972 26602 982268 3929075 54710057
+METRIC select 10076 22509 81854 130968 1803584
+METRIC ap_wait 399 1964537 5238767 23050578 23757352
+QEMU exit status: 59

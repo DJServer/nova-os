@@ -402,11 +402,10 @@ impl Runtime {
     }
 }
 
-/// Finish a tick or yield that queued the running task. Callers wake APs
-/// and leave the old root only after the scheduling guard is gone.
+/// Finish a tick or yield after publishing offers and waking APs.
 fn resume_after_requeue(context: &mut x86::UserContext) {
-    let (slot, root, next) = next_for_bsp().expect("the requeued task is live");
-    switch_user_frame(context, slot, root, next);
+    *context =
+        next_for_bsp(with_runtime_mut(Runtime::take_or_idle)).expect("the requeued task is live");
 }
 
 /// An advisory read of the published queue mask, without taking the runtime.
@@ -431,16 +430,14 @@ pub(crate) fn placed_for(cpu: usize) -> bool {
     slots::Tasks::placed_for(cpu)
 }
 
-/// What the BSP does when its current task cannot go on. Two variants
-/// carry a context, which moves once per switch, as an Option of it did
-/// before.
+/// Selection commits execution and root ownership before returning.
+/// Only the saved frame and wake set leave the scheduler.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The trap frame is returned inline without allocation"
+)]
 enum Next {
-    /// Run this task: its slot, root and context.
-    Run((usize, u64, x86::UserContext)),
-    /// Wake these APs, offered tasks, and run this task, which was queued on
-    /// an AP (ADR 0120).
-    #[cfg_attr(not(feature = "serial-console"), expect(dead_code))]
-    Steal((usize, u64, x86::UserContext), CpuMask),
+    Run(x86::UserContext, CpuMask),
     /// Wake these APs, offered tasks, and wait for a lent task to come
     /// back or to answer a waiter.
     #[cfg_attr(not(feature = "serial-console"), expect(dead_code))]
@@ -456,22 +453,16 @@ enum Next {
 /// lent task back (ADR 0115). An AP that returns a task or serves a call
 /// wakes it, and so does each PIT tick (ADR 0116). Return `None` when no
 /// other task is live.
-fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
-    let mut left_current = false;
+fn next_for_bsp(mut decision: Next) -> Option<x86::UserContext> {
     loop {
-        match with_runtime_mut(Runtime::take_or_idle) {
-            Next::Run(next) => return Some(next),
-            Next::Steal(next, offered) => {
+        match decision {
+            Next::Run(next, offered) => {
                 crate::ap::loans::wake(offered);
                 return Some(next);
             }
             Next::Done => return None,
             Next::Idle(offered, lent) => {
                 crate::ap::loans::wake(offered);
-                if !left_current {
-                    left_current = true;
-                    leave_current();
-                }
                 // Mark the BSP idle before the last look at its queue, so
                 // that an AP that queues a task afterwards wakes it. Every
                 // wake leads to a check under the lock, which also notices
@@ -490,32 +481,33 @@ fn next_for_bsp() -> Option<(usize, u64, x86::UserContext)> {
                         // A virtual CPU may leave HLT before the guest
                         // observes delivery. Give pending IRQs a bounded
                         // window without another halt or runtime ticket.
-                        for _ in 0..64 {
+                        // Limit recovery to one PIT interval. Do not delay
+                        // runnable work or retry forever on a stopped clock.
+                        let start = crate::cputime::now();
+                        let limit = crate::cputime::hz() / u64::from(x86::TIMER_HZ);
+                        for poll in 0..65536 {
+                            if poll >= 64
+                                && (crate::cputime::now().wrapping_sub(start) >= limit
+                                    || !slots::Tasks::bsp_queue_is_empty()
+                                    || placed_work())
+                            {
+                                break;
+                            }
                             // SAFETY: Same idle stack and enabled gates
                             // as above. No scheduler lock is held.
                             unsafe { x86::poll_interrupts() };
                             if crate::ap::loans::idle_interrupts() != before {
+                                crate::ap::loans::note_late_irq();
                                 break;
                             }
                         }
                     }
                 }
                 crate::ap::loans::set_bsp_idle(false, false);
+                decision = with_runtime_mut(Runtime::take_or_idle);
             }
         }
     }
-}
-
-/// Leave the BSP's current task, if any: switch to the bootstrap root and
-/// release the task's execution.
-fn leave_current() {
-    let cpu = this_cpu();
-    with_runtime_mut(|runtime| {
-        if runtime.current(cpu).is_some() {
-            load_tracked_root(runtime, cpu, None);
-            runtime.release_current(cpu);
-        }
-    });
 }
 
 /// # Safety
@@ -1255,13 +1247,14 @@ const INT_IMM8_LENGTH: u64 = 2;
 fn retry_later(context: &mut x86::UserContext, index: usize) {
     context.set_instruction_pointer(context.instruction_pointer() - INT_IMM8_LENGTH);
     let next = with_runtime_mut(|runtime| {
-        let next = runtime.take_next()?;
+        let (slot, root, next) = runtime.take_next()?;
         runtime.tasks.set_runnable(index, *context);
+        activate_selected(runtime, slot, root);
         Some(next)
     });
     // With no other task ready, the write runs again at once.
-    if let Some((next_slot, root, next)) = next {
-        switch_user_frame(context, next_slot, root, next);
+    if let Some(next) = next {
+        *context = next;
     }
 }
 
@@ -1513,16 +1506,6 @@ fn launch(serial: &mut Serial, index: usize) -> ! {
     resume_task(index, root, &context)
 }
 
-fn switch_user_frame(
-    context: &mut x86::UserContext,
-    index: usize,
-    root: u64,
-    next: x86::UserContext,
-) {
-    *context = next;
-    schedule_root(index, root);
-}
-
 fn resume_task(index: usize, root: u64, context: &x86::UserContext) -> ! {
     schedule_root(index, root);
     // SAFETY: The context belongs to this live task. The tracked switch
@@ -1629,19 +1612,20 @@ pub fn block_for_ipc(
     serial: &mut Serial,
 ) -> bool {
     let next_slot = peer(task);
-    let Some((root, next)) = with_runtime_mut(|runtime| {
-        let peer = runtime.take_runnable(next_slot)?;
+    let Some(next) = with_runtime_mut(|runtime| {
+        let (root, next) = runtime.take_runnable(next_slot)?;
         assert!(runtime.waiting_ipc[task].is_none() && !runtime.tasks.is_runnable(task));
         runtime.waiting_ipc[task] = Some(IpcWait {
             mailbox,
             context: *context,
         });
-        Some(peer)
+        activate_selected(runtime, next_slot, root);
+        Some(next)
     }) else {
         return false;
     };
     writeln!(serial, "IPC wait: task={} mailbox={mailbox}", task + 1).unwrap();
-    switch_user_frame(context, next_slot, root, next);
+    *context = next;
     true
 }
 
@@ -2152,18 +2136,20 @@ pub fn terminal_trap(
             children::cancel_all(serial);
         }
     }
-    let clients_clean = with_runtime_mut(|runtime| {
+    let (clients_clean, decision) = with_runtime_mut(|runtime| {
         if !managed_child {
             runtime.clients_clean &= clean;
         }
-        runtime.clients_clean
+        (runtime.clients_clean, runtime.take_or_idle())
     });
     // With nothing queued, the BSP waits for lent tasks, or answers a waiter
     // that no task can answer any more.
-    let next = next_for_bsp();
+    let next = next_for_bsp(decision);
     assert!(next.is_some() || with_runtime(|runtime| runtime.tasks.live().next().is_none()));
-    if let Some((next_slot, root, next)) = next {
-        resume_task(next_slot, root, &next);
+    if let Some(next) = next {
+        // SAFETY: Selection claimed and pinned this live frame under the
+        // scheduling guard. No further root switch occurred and IF is clear.
+        unsafe { x86::resume_user(&next) }
     }
     #[cfg(feature = "serial-console")]
     {
@@ -2274,6 +2260,7 @@ fn report_loans(serial: &mut Serial) {
     )
     .unwrap();
     writeln!(serial, "BSP unconfirmed halts: {}", loans.unconfirmed).unwrap();
+    writeln!(serial, "BSP late interrupts: {}", loans.late_irqs).unwrap();
     writeln!(serial, "AP policy recalls: {}", loans.policy_recalls).unwrap();
     writeln!(serial, "AP task queue switches: {}", loans.local_queue).unwrap();
     writeln!(serial, "AP resident switches: {}", loans.reused).unwrap();
