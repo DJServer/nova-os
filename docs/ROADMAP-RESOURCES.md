@@ -34,13 +34,30 @@ lower competing-load p99 against tuned Linux. Report every missed period.
 These hypotheses cannot replace per-period acceptance, exact ledger
 reconciliation or isolation. No comparative results exist yet.
 
+## Runtime lock removal for 0.2.0
+
+M177–M184 supersede the provisional numbering of the post-isolation
+work below, now M185–M192 in the original order. All eight gates are open.
+Keep the M176 release criteria. Limit local runs to at most eight vCPUs.
+
+| Stage | Required evidence before advancing |
+| --- | --- |
+| M177 CPU-local dispatch | BSP and AP queues own runnable contexts. Switch competing tasks on timer and yield with zero runtime attempts. Check single execution ownership and root pins. |
+| M178 CPU accounting | Charge hierarchical leases and renew periods independently of task selection. Race exhaustion, rollover and cancellation and reconcile every ancestor. |
+| M179 Remote wake and migration | Transfer a generation-tagged execution claim exactly once. Race idle entry, steal, affinity changes and recall. Check lost wakes and duplicate starts. |
+| M180 IPC | Synchronize endpoints independently. Race send, receive, close and revocation under pressure. Preserve capability checks and payer identity. |
+| M181 Lifecycle | Separate task and domain registries. Race exit, join, fault, restart and slot reuse. Reject stale references and drain execution pins. |
+| M182 Reclamation | Bound deferred cleanup of frames, buffers and I/O. Retain charges until release. Test backlog saturation and failed teardown while a victim progresses. |
+| M183 Remove Runtime Lock | Remove the global guard and accessors including administrative paths. Review lock ordering, interrupt safety and absence of equivalent global serialization. |
+| M184 Regression | Repeat 1/2/4/8 CPU isolation, wake, IPC, churn and disk pressure on one candidate. Compare M176 distributions with instrumentation off and on. Publish failures, accounting checks and outstanding hardware gates. |
+
 ## Proposed releases after tenant isolation
 
 | Release | Milestones and acceptance |
 | --- | --- |
-| 0.3 Shared hosting services | M177 authenticates bindings and atomically enforces database, connection and site quotas under concurrent creation. M178 carries charges through pools, parallel workers, queued disk and network work and delayed frees. M179 reconciles private, shared and maintenance costs across two tenants and a service restart. Complete [hosting requirements H145–H150](ROADMAP-HOSTING-SERVICES.md) including network, installation and recovery. |
-| 0.4 Native environments | M180 isolates namespaces, storage, IPC and package lifecycle. M181 compares per-tenant instances with pooled services under a common parent cap. Test actual PostgreSQL and Nginx adapters when runtimes exist. Record native compatibility separately from protocol tests. |
-| 0.5 Virtual machines | M182 defines HAL and capability boundaries for Intel VT-x/EPT and AMD-V/NPT. M183 tests vCPU scheduling, guest memory isolation, interrupts, VM exits and teardown. M184 boots a named UEFI guest with virtual console, VirtIO storage and network beside a native victim. Qualify each vendor separately. |
+| 0.3 Shared hosting services | M185 authenticates bindings and atomically enforces database, connection and site quotas under concurrent creation. M186 carries charges through pools, parallel workers, queued disk and network work and delayed frees. M187 reconciles private, shared and maintenance costs across two tenants and a service restart. Complete [hosting requirements H145–H150](ROADMAP-HOSTING-SERVICES.md) including network, installation and recovery. |
+| 0.4 Native environments | M188 isolates namespaces, storage, IPC and package lifecycle. M189 compares per-tenant instances with pooled services under a common parent cap. Test actual PostgreSQL and Nginx adapters when runtimes exist. Record native compatibility separately from protocol tests. |
+| 0.5 Virtual machines | M190 defines HAL and capability boundaries for Intel VT-x/EPT and AMD-V/NPT. M191 tests vCPU scheduling, guest memory isolation, interrupts, VM exits and teardown. M192 boots a named UEFI guest with virtual console, VirtIO storage and network beside a native victim. Qualify each vendor separately. |
 | 0.6 MicroVMs | M185 reduces the device set and boot path. M186 compares startup, resident memory, density and crash recovery with full VMs. Require verified IOMMU isolation before direct device assignment. |
 | 0.7 Cloud management | M187 supplies scoped operator APIs, audit and tenant metrics. M188 resizes mixed shared, native and guest workloads under one cap with rollback on failure. |
 | 0.8 Storage | M189 coordinates service and guest snapshots. M190 verifies backup restoration, interrupted writes and quota reconciliation across recovery. |

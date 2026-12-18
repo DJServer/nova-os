@@ -20,6 +20,8 @@ See [M145–151 verification and open gates](milestones/145-151-local.md) and [M
 
 Planning baseline as of 2026-12-07: `main` at Milestone 092, revised at Milestone 098 by [ADR 0098](adr/0098-target-server-profile.md). This roadmap replaces the [Desktop Preview roadmap](ROADMAP-DESKTOP-PREVIEW.md) for 0.2.0. That document remains the record of Milestones 067 to 092. The [milestone record](ROADMAP.md) tracks all completed work.
 
+See the [M177–M184 runtime lock removal sequence](ROADMAP-RESOURCES.md#runtime-lock-removal-for-020).
+
 ## Purpose
 
 NovaOS is a server operating system for hosting. Each hosting client, a tenant, runs in its own resource domain. The provider controls the tenant's CPU time, memory, disk space and disk I/O with guarantees, limits or both, and tenants are isolated from each other as far as the hardware allows. [ADR 0093](adr/0093-tenant-resource-model.md) defines the model. 0.2.0 delivers that model on QEMU and on one reference server. [ADR 0098](adr/0098-target-server-profile.md) sets the server class: structures are designed for 256 logical CPUs, 4 TiB of memory, 64 TiB volumes and 1024 domains, and 0.2.0 must show 64 tenants on a reference server with 16 to 64 CPUs and 64 to 256 GiB.
