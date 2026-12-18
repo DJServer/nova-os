@@ -451,6 +451,11 @@ Read the four BSP mixed switch counters as voluntary switches, PIT
 switches, switches with AP local yield progress since admission or the
 previous switch, and admissions. The unobserved runs require both switch
 kinds and AP progress. Each local return checks the BSP runtime attempt
-counter against trap entry. An observer can withdraw the pair even
+counter against trap entry. Another scheduler writer can withdraw the pair even
 before the first turn. Compare whole-profile ticket distributions only
 against the same workload and observer mode.
+
+The diagnostic observer now inspects the pair in place. The lock
+profile requires nonzero BSP pair inspections with the observer on
+and zero with it off. The counter is per program and counts validated
+snapshots, including repeated observations of the same pair.

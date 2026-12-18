@@ -111,3 +111,15 @@ readers, ordinary queue refill, caps and policy transitions still take
 tickets. The two-turn bound is a migration safeguard. The next change
 must distinguish readers of unrelated slots from actual recall and
 prove accounting and cancellation during longer ownership intervals.
+
+## Observer snapshots
+
+The observer now validates the detached pair without withdrawing it.
+The four- and eight-CPU observed guests validated 2,603 and 4,266
+snapshots respectively. Unobserved guests recorded zero. Five initially
+unconfirmed halts had no matching late interrupt across the matrix.
+See docs/measurements/177-mixed.txt. These are coverage results only.
+On the preceding candidate all five wake runs missed the diagnostic
+mixed ratio despite passing the required non-quota gate. No wake
+threshold changed. Mutating entrants still withdraw the pair and
+observers still take a ticket to stabilize shared records.

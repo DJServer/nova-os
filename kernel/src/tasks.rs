@@ -715,7 +715,7 @@ pub unsafe fn start(
         WINDOW_CALLS.store(0, core::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(all(feature = "dispatch-check", feature = "serial-console"))]
-    for count in &rotation::SWITCHES {
+    for count in rotation::SWITCHES.iter().chain([&rotation::INSPECTIONS]) {
         count.store(0, core::sync::atomic::Ordering::Relaxed);
     }
     crate::cputime::begin_program();
@@ -831,7 +831,7 @@ pub(crate) fn check_runtime(
 ) -> Option<Result<RuntimeView, &'static str>> {
     #[cfg(feature = "benchmark")]
     let wait = metrics::Timer::new(metrics::WAIT);
-    let (mut slot, waited) = RUNTIME.lock_with_wait(cpu);
+    let (slot, waited) = RUNTIME.lock_with_wait(cpu);
     #[cfg(feature = "benchmark")]
     drop(wait);
     #[cfg(feature = "benchmark")]
@@ -841,7 +841,7 @@ pub(crate) fn check_runtime(
     counts.acquisitions += 1;
     counts.waits += u64::from(waited);
     enter();
-    slot.synchronized().map(|runtime| runtime.check())
+    slot.0.as_ref().map(Runtime::check)
 }
 
 // Each AP alone writes and drains its own cell with IRQs masked. The
@@ -1165,7 +1165,14 @@ pub(crate) fn lock_counts() -> nova_abi::smp::LockCounts {
 impl Runtime {
     fn check(&self) -> Result<RuntimeView, &'static str> {
         let (live, runnable) = self.tasks.check_queue()?;
+        #[cfg(feature = "serial-console")]
+        let paired = rotation::inspect(self)?;
+        #[cfg(not(feature = "serial-console"))]
+        let paired = false;
         for cpu in 0..MAX_CPUS {
+            if paired && cpu == BOOTSTRAP_CPU_SLOT {
+                continue;
+            }
             if let Some(index) = self.current(cpu) {
                 let task = self.tasks.space(index).ok_or("a CPU runs a retired task")?;
                 if task.execution_cpu() != Some(cpu) {
@@ -1178,7 +1185,11 @@ impl Runtime {
         {
             return Err("a task waiting for IPC is runnable");
         }
-        Ok(RuntimeView { live, runnable })
+        // Detached slots contributed neither spaces nor queued contexts.
+        Ok(RuntimeView {
+            live: live + 2 * usize::from(paired),
+            runnable: runnable + usize::from(paired),
+        })
     }
 }
 
@@ -2311,6 +2322,13 @@ fn report_loans(serial: &mut Serial) {
         rotation::SWITCHES[1].load(core::sync::atomic::Ordering::Relaxed),
         rotation::SWITCHES[2].load(core::sync::atomic::Ordering::Relaxed),
         rotation::SWITCHES[3].load(core::sync::atomic::Ordering::Relaxed)
+    )
+    .unwrap();
+    #[cfg(feature = "dispatch-check")]
+    writeln!(
+        serial,
+        "BSP pair inspections: {}",
+        rotation::INSPECTIONS.load(core::sync::atomic::Ordering::Relaxed)
     )
     .unwrap();
     let Some(loans) = crate::ap::loans::counts() else {

@@ -161,3 +161,14 @@ worker. This deliberately limits migration delay while ownership of
 runnable contexts is still split. Period rollover and policy writers
 first withdraw the pair. Dedicated CPU sets and benchmark accounting
 remain on the existing path.
+
+## Preserve BSP ownership across diagnostic reads
+
+Supersede withdrawal on the AP observer path. Its runtime guard keeps
+membership fixed. The full queue scan checks the detached records as
+absent from shared queues. Then a short pair lock validates both roots,
+exclusive execution, the identity of the original selection, turn parity
+and the waiting user context. Include two live tasks and one runnable
+task in the view. Local switches need not stop during the scan because
+they cannot change these counts. The observer still takes a runtime
+ticket. All mutating entrants still withdraw before accessing the table.

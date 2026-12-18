@@ -278,6 +278,10 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         super::verify_runtime_lock(&trace, 1)?;
     }
     if profile {
+        let inspections = crate::serial_value(&trace, "BSP pair inspections: ")?.parse::<u64>()?;
+        if observed != (inspections != 0) {
+            return Err(format!("BSP pair inspections {inspections}, observer {observed}").into());
+        }
         let mixed = crate::serial_value(&trace, "BSP mixed switches: ")?;
         let counts = mixed
             .split_whitespace()

@@ -29,3 +29,35 @@ BSP unconfirmed halts: 42
 BSP late interrupts: 40
 AP yields within slice: 44366
 QEMU exit status: 59
+
+In-place observer, same workload and matrix. Inspections count snapshots.
+Scale: 64 peak replies in 159882424 ns.
+BSP mixed switches: 133 6 126 1027
+BSP pair inspections: 0
+BSP unconfirmed halts: 35
+BSP late interrupts: 34
+AP yields within slice: 62944
+Unobserved tickets: 7749 waits in 74198.
+QEMU exit status: 59
+Scale: 64 peak replies in 240492726 ns.
+BSP mixed switches: 246 24 139 950
+BSP pair inspections: 2603
+BSP unconfirmed halts: 20
+BSP late interrupts: 19
+AP yields within slice: 56565
+QEMU exit status: 59
+Scale: 64 peak replies in 283780505 ns.
+BSP mixed switches: 150 13 147 1009
+BSP pair inspections: 0
+BSP unconfirmed halts: 49
+BSP late interrupts: 46
+AP yields within slice: 124058
+Unobserved tickets: 11505 waits in 74428.
+QEMU exit status: 59
+Scale: 64 peak replies in 293636067 ns.
+BSP mixed switches: 342 19 220 904
+BSP pair inspections: 4266
+BSP unconfirmed halts: 35
+BSP late interrupts: 35
+AP yields within slice: 126834
+QEMU exit status: 59

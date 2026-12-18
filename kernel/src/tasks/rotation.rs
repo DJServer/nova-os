@@ -99,7 +99,7 @@ pub(super) fn admit(runtime: &mut Runtime, previous: usize, worker: usize) {
     });
 }
 
-/// Every scheduler entrant, including observers, reunites the pair
+/// Every scheduler writer reunites the pair
 /// before accessing the shared task records. No local switch is possible
 /// between withdrawal and the next admission.
 #[inline(never)]
@@ -195,3 +195,42 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
         true
     })
 }
+
+/// The shared guard freezes membership, but not which member runs.
+/// Snapshot both pins under PAIR without holding it for the queue scan.
+pub(super) fn inspect(runtime: &Runtime) -> Result<bool, &'static str> {
+    if !active() {
+        return Ok(false);
+    }
+    PAIR.with(|cell| {
+        let pair = cell.as_ref().ok_or("missing BSP pair")?;
+        let cpu = BOOTSTRAP_CPU_SLOT;
+        if runtime.current(cpu) != Some(pair.members[0].slot)
+            || pair.members[0].slot < TASK_COUNT
+            || pair.members[1].slot != children::PARENT_SLOT
+            || !pair.waiting.is_user()
+            || pair.turns > 2
+            || pair.running != usize::from(pair.turns % 2)
+        {
+            return Err("invalid BSP rotation");
+        }
+        for (index, member) in pair.members.iter().enumerate() {
+            let record = runtime.tasks.get(member.slot).ok_or("retired BSP member")?;
+            if record.space.is_some() || runtime.tasks.is_runnable(member.slot) {
+                return Err("duplicate BSP ownership");
+            }
+            let space = member.space.as_ref().ok_or("missing BSP space")?;
+            let owner = (index == pair.running).then_some(cpu);
+            if space.execution_cpu() != owner || space.resident_cpus().iter().ne(owner) {
+                return Err("BSP execution and root pins disagree");
+            }
+        }
+        #[cfg(feature = "dispatch-check")]
+        INSPECTIONS.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    })
+}
+
+#[cfg(feature = "dispatch-check")]
+pub(super) static INSPECTIONS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
