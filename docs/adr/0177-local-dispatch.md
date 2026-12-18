@@ -86,3 +86,19 @@ late IRQ only when a real gate counter advances. Late IRQs are already
 included in the gate totals. Never add them again. This recovery may
 spend CPU while idle. It cannot establish the cause of a virtual HLT
 return or guarantee that every return has a matching IRQ.
+
+## Reuse a quota-only idle decision
+
+The scheduler records the current CPU period start only if no task is
+lent and at least one task is throttled. The BSP can reuse this decision
+after a real PIT tick while all shared queues and the pending reply are
+empty, no deferred disk write needs attention, and the same calibrated
+period remains open. An elapsed or changed period, absent time source
+or possible work requires a fresh decision. The stamp detects a change
+and does not authorize reading ledger rows during rollover.
+
+Never repeat the old AP offers. Do not reuse a decision with outstanding
+loans. The final lent task may park without enqueueing anything, which
+can require breaking a wait. Check the BSP attempt counter on each
+reused decision in dispatch-check builds and compare the reported count
+with actual quota-only PIT ticks in the four-CPU domain test.

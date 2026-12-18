@@ -202,3 +202,8 @@ claim before leaving the scheduler. IPI delivery and HLT remain outside
 the scheduling guard. The BSP counts late interrupts during bounded
 recovery as a subset of initially unconfirmed halts. The host still
 checks raw waits against actual gate totals.
+
+A quota-only idle decision can survive intermediate PIT interrupts in
+the same calibrated period. Require no AP loans, no runnable queue,
+no reply and no deferred write. Keep rollover, retries and wakeups
+under scheduler ownership. A spurious return alone cannot renew idle.

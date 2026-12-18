@@ -52,3 +52,19 @@ polling and still reacquires shared scheduling state after waking.
 Final local check and test passed (427 host tests passed, one ignored,
 121 QEMU exits, final replies 42 and 118). The five wake, two domains,
 four profile, two storage progress and nine CPU demand boots exited 59.
+
+## Intermediate quota ticks
+
+Five four-CPU domain runs recorded 64/72, 63/71, 73/82, 78/87 and
+73/82 local decisions per quota-only PIT ticks. All 351 decisions
+checked the BSP runtime attempt count. The mixed wake ratio still missed.
+The separate 1,280-worker profiles exercised zero quota skips. Do not
+attribute changes in their ticket counts to this path.
+
+Check, full test (427 passed, one ignored, 121 QEMU exits), storage
+progress and profile-lock passed. The first CPU demand matrix failed
+demand-3-1 with 148,757 us against the 125,000 us period bound. It
+reported 81,180 us minimum versus 70,000 us required, no throttles and
+no AP dispatch wait. The nine-case rerun passed without code or threshold
+changes. The cause remains unresolved. Retain the failed sample with
+the [measurements](../measurements/177-bsp.txt).

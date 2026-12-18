@@ -303,13 +303,22 @@ pub fn entitled(domain: u16) -> bool {
     false
 }
 
+/// The BSP samples under scheduler ownership. A change invalidates
+/// its quota-only idle decision, even if the new period is still open.
+pub(crate) fn period_start() -> u64 {
+    PERIOD_START.load(Ordering::Acquire)
+}
+
+pub(crate) fn period_open(start: u64) -> bool {
+    hz() != 0 && now().wrapping_sub(start) < cycles_of(Some(CPU_PERIOD_US))
+}
+
 /// The running loan keeps its ancestor path alive. As for ordinary
 /// entitlement, concurrent charges can change this advisory decision.
 pub fn can_renew(domain: u16, uncontested: bool) -> bool {
     // An expired ledger needs a scheduler transaction. Never extend
     // execution on the strength of the previous period's guarantees.
-    let start = PERIOD_START.load(Ordering::Relaxed);
-    if now().wrapping_sub(start) >= cycles_of(Some(CPU_PERIOD_US)) {
+    if !period_open(period_start()) {
         return false;
     }
     let mut current = domain;
@@ -422,7 +431,7 @@ pub fn roll_period(#[cfg(feature = "period-probe")] sample: impl FnOnce(u64, u64
             );
         }
         // Skipped periods are not owed: the next one starts now.
-        PERIOD_START.store(now, Ordering::Relaxed);
+        PERIOD_START.store(now, Ordering::Release);
         for row in accounts() {
             #[cfg(feature = "benchmark")]
             crate::tasks::domain_metrics::close_period(row, start);

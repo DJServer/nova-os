@@ -90,6 +90,10 @@ fn smp_case(disk: &Path, case: &str) -> Result<u64> {
     let [ticks, wakes] = quota[..] else {
         return Err("malformed idle classification".into());
     };
+    let skips = numbers_after(&trace, "BSP local quota ticks: ")?;
+    if !matches!(skips[..], [n] if n > 0 && n <= ticks) {
+        return Err(format!("missing or impossible local quota ticks {skips:?} of {ticks}").into());
+    }
     if 2 * loans.wakes <= loans.idle_ticks {
         eprintln!(
             "{case}: mixed wake ratio missed, AP {} PIT {}, without loans AP {wakes} PIT {ticks}",

@@ -83,7 +83,9 @@ impl Runtime {
                     load_tracked_root(self, BOOTSTRAP_CPU_SLOT, None);
                     self.release_current(BOOTSTRAP_CPU_SLOT);
                 }
-                return Next::Idle(offered, lent);
+                // Only a quota-only wait with empty queues can be reused.
+                // Capture the period before another CPU can roll it.
+                return Next::Idle(offered, (!lent).then(crate::cputime::period_start));
             }
             // The answered waiter is the only queued task.
             if mailboxes::break_wait(self) {

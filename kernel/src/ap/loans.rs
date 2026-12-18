@@ -280,6 +280,7 @@ pub(crate) fn reset() {
         &PIC_SPURIOUS,
         &APIC_SPURIOUS,
         &QUOTA_TICKS,
+        &QUOTA_SKIPS,
         &QUOTA_WAKES,
         &IDLE_TICKS,
         &HEAPS,
@@ -441,10 +442,20 @@ static BSP_APIC: AtomicU32 = AtomicU32::new(0);
 // Only the BSP publishes its reason with interrupts masked. Its own
 // interrupt gates classify wakeups against that snapshot.
 static QUOTA_ONLY: AtomicBool = AtomicBool::new(false);
+// BSP-only count of real PIT returns that needed no shared selection.
+static QUOTA_SKIPS: AtomicU64 = AtomicU64::new(0);
 static QUOTA_TICKS: AtomicU64 = AtomicU64::new(0);
 static QUOTA_WAKES: AtomicU64 = AtomicU64::new(0);
 static IDLE_TICKS: AtomicU64 = AtomicU64::new(0);
 static BSP_WAKES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn quota_ticks() -> u64 {
+    QUOTA_TICKS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn note_quota_skip() {
+    QUOTA_SKIPS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Mark the BSP idle before its last look at the run queue, or busy again.
 /// An AP that changes the runtime after that look sees the mark.
@@ -1152,6 +1163,7 @@ pub(crate) struct Counts {
     pub unconfirmed: u64,
     pub late_irqs: u64,
     pub quota_ticks: u64,
+    pub quota_skips: u64,
     pub quota_wakes: u64,
     pub idle_ticks: u64,
     pub pic_spurious: u64,
@@ -1196,7 +1208,8 @@ pub(crate) fn counts() -> Option<Counts> {
         unconfirmed: UNCONFIRMED.load(Ordering::Relaxed),
         late_irqs: LATE_IRQS.load(Ordering::Relaxed),
         idled: IDLED.load(Ordering::Relaxed),
-        quota_ticks: QUOTA_TICKS.load(Ordering::Relaxed),
+        quota_ticks: quota_ticks(),
+        quota_skips: QUOTA_SKIPS.load(Ordering::Relaxed),
         quota_wakes: QUOTA_WAKES.load(Ordering::Relaxed),
         pic_spurious: PIC_SPURIOUS.load(Ordering::Relaxed),
         apic_spurious: APIC_SPURIOUS.load(Ordering::Relaxed),

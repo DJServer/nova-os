@@ -441,7 +441,7 @@ enum Next {
     /// Wake these APs, offered tasks, and wait for a lent task to come
     /// back or to answer a waiter.
     #[cfg_attr(not(feature = "serial-console"), expect(dead_code))]
-    Idle(CpuMask, bool),
+    Idle(CpuMask, Option<u64>),
     /// No other task is live.
     Done,
 }
@@ -461,14 +461,15 @@ fn next_for_bsp(mut decision: Next) -> Option<x86::UserContext> {
                 return Some(next);
             }
             Next::Done => return None,
-            Next::Idle(offered, lent) => {
+            Next::Idle(offered, quota_period) => {
+                #[cfg(feature = "dispatch-check")]
+                attempts::mark(BOOTSTRAP_CPU_SLOT);
                 crate::ap::loans::wake(offered);
-                // Mark the BSP idle before the last look at its queue, so
-                // that an AP that queues a task afterwards wakes it. Every
-                // wake leads to a check under the lock, which also notices
-                // that the last lent task parked instead of queuing. Tasks
-                // placed on APs wait for those APs.
-                crate::ap::loans::set_bsp_idle(true, lent);
+                // Publish before checking for arrivals. With any loan,
+                // always recheck under the guard after waking, even if
+                // the last AP parked without queuing a task.
+                let ticks = crate::ap::loans::quota_ticks();
+                crate::ap::loans::set_bsp_idle(true, quota_period.is_none());
                 if slots::Tasks::bsp_queue_is_empty() {
                     let before = crate::ap::loans::idle_interrupts();
                     // SAFETY: The BSP is in ring zero with interrupts masked.
@@ -504,6 +505,22 @@ fn next_for_bsp(mut decision: Next) -> Option<x86::UserContext> {
                     }
                 }
                 crate::ap::loans::set_bsp_idle(false, false);
+                // No loan, runnable work or pending disk retry can change
+                // eligibility before the same period expires. Never repeat
+                // a wake offer or renew based on an unconfirmed HLT alone.
+                if let Some(start) = quota_period
+                    && ticks != crate::ap::loans::quota_ticks()
+                    && !slots::deferred_writes()
+                    && queues_empty()
+                    && crate::cputime::period_start() == start
+                    && crate::cputime::period_open(start)
+                {
+                    #[cfg(feature = "dispatch-check")]
+                    attempts::verify(BOOTSTRAP_CPU_SLOT);
+                    crate::ap::loans::note_quota_skip();
+                    decision = Next::Idle(CpuMask::EMPTY, quota_period);
+                    continue;
+                }
                 decision = with_runtime_mut(Runtime::take_or_idle);
             }
         }
@@ -2261,6 +2278,7 @@ fn report_loans(serial: &mut Serial) {
     .unwrap();
     writeln!(serial, "BSP unconfirmed halts: {}", loans.unconfirmed).unwrap();
     writeln!(serial, "BSP late interrupts: {}", loans.late_irqs).unwrap();
+    writeln!(serial, "BSP local quota ticks: {}", loans.quota_skips).unwrap();
     writeln!(serial, "AP policy recalls: {}", loans.policy_recalls).unwrap();
     writeln!(serial, "AP task queue switches: {}", loans.local_queue).unwrap();
     writeln!(serial, "AP resident switches: {}", loans.reused).unwrap();
