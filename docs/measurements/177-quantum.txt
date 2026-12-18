@@ -1,0 +1,82 @@
+M177 on 6f4ed5b + open-period settlement and 4 ms admission bound.
+M3 Pro arm64 QEMU 11.1.4 x86_64 q35 TCG. profile-lock 256 MiB, demand 128 MiB.
+Unmodified D16 profile traces before D17/D18. Reference only, old turn-cap miss column.
+lock-profile.lock-16-false.serial
+lock-profile.lock-16-true.serial
+lock-profile.lock-4-false.serial
+BSP mixed switches: 218 10 207 1012
+BSP decisions: 35587 35220 31 108 0 0
+lock-profile.lock-4-true.serial
+BSP mixed switches: 234 14 160 985
+BSP decisions: 23173 22826 11 86 1 1
+lock-profile.lock-8-false.serial
+BSP mixed switches: 211 9 208 1021
+BSP decisions: 28823 28439 58 106 0 0
+lock-profile.lock-8-true.serial
+BSP mixed switches: 261 16 170 977
+BSP decisions: 22082 21700 18 87 0 0
+Local candidate. Attempts below count BSP rotation decisions including inactive probes, not lock acquisitions.
+lock-profile ae5f7f814d836f7abe34a28573ddc95532f532d358e91ec7028ba6350b449446
+cpu-demand 0a7af8c45fcea9468680cfe69ec471a416cf62978636aa7cbb1a91b9b60870f2
+profile vCPU observer attempts inactive withdrawn expired eligibility priority yields timers overlap admissions first second repeated settlements
+profile 4 false 19654 17792 0 441 2 12 1229 178 1392 476 468 453 486 431
+ns 4 false wait 35543 1022 261911 1178604 10350840
+ns 4 false ap_wait 239 294650 2357209 4714419 5303307
+ns 4 false hold 35769 36830 851213 2357209 16088763
+ns 4 false select 5659 28645 65477 81846 967144
+profile 4 true 13036 11175 0 440 2 10 1224 185 1392 471 461 451 497 447
+ns 4 true wait 35369 15359 851979 1572886 91264376
+ns 4 true ap_wait 217 786442 3145774 7864437 12783192
+ns 4 true hold 35573 36863 851979 2621478 89895356
+ns 4 true select 5179 28671 73728 106496 88796339
+profile 8 false 15161 13262 1 451 0 2 1248 197 1444 476 464 462 519 427
+ns 8 false wait 37747 2040 914407 1698186 9771923
+ns 8 false ap_wait 413 1828816 3918894 10450385 13153477
+ns 8 false hold 38137 36738 979722 3657634 16137377
+ns 8 false select 8718 26533 73478 106135 937825
+profile 8 true 13304 11419 0 444 0 0 1244 197 1434 465 462 459 520 439
+ns 8 true wait 40788 20485 1573358 3408945 60064925
+ns 8 true ap_wait 430 2360038 5244531 13635783 13930389
+ns 8 true hold 41195 36874 1180018 4195624 35155076
+ns 8 true select 11608 24582 73750 131112 5174630
+demand vCPU round periods longest_us min_service_us
+demand 1 1 13 110861 80334
+demand 1 2 13 110509 85655
+demand 1 3 13 110621 79730
+demand 2 1 14 104346 150209
+demand 2 2 13 104688 150732
+demand 2 3 14 104960 151220
+demand 4 1 14 103504 167929
+demand 4 2 14 103896 163311
+demand 4 3 14 105045 162042
+demand 8 1 14 102219 184630
+demand 8 2 14 115972 190467
+demand 8 3 14 102234 195262
+domains-wake-1: mixed wake ratio missed, AP 43 PIT 95, without loans AP 0 PIT 82
+domains-wake-2: mixed wake ratio missed, AP 39 PIT 95, without loans AP 1 PIT 82
+domains-wake-3: mixed wake ratio missed, AP 37 PIT 88, without loans AP 0 PIT 74
+domains-wake-4: mixed wake ratio missed, AP 46 PIT 97, without loans AP 0 PIT 83
+domains-wake-5: mixed wake ratio missed, AP 40 PIT 93, without loans AP 0 PIT 78
+Repeat after host enforcement of settlement coverage
+lock-profile ae5f7f814d836f7abe34a28573ddc95532f532d358e91ec7028ba6350b449446
+profile vCPU observer attempts inactive withdrawn expired eligibility priority yields timers overlap admissions first second repeated settlements
+profile 4 false 18682 16798 0 446 0 10 1240 188 1423 478 469 457 502 434
+ns 4 false wait 35437 1022 245615 1178957 8571986
+ns 4 false ap_wait 231 327487 2881897 5763795 6245347
+ns 4 false hold 35657 32747 851468 2357915 16691237
+ns 4 false select 5637 26607 61403 73683 831513
+profile 4 true 16666 14914 0 417 3 3 1160 169 1279 438 431 427 471 396
+ns 4 true wait 35275 18411 785578 1440228 9060170
+ns 4 true ap_wait 239 851043 3404177 6284636 8160147
+ns 4 true hold 35506 36823 851043 2356738 19119257
+ns 4 true select 5189 30685 73647 122745 3589106
+profile 8 false 15108 13216 0 448 0 7 1243 194 1427 477 466 457 514 433
+ns 8 false wait 37721 1021 850788 1570687 8457287
+ns 8 false ap_wait 385 1439797 3926720 10471257 11562986
+ns 8 false hold 38078 36812 916234 3664939 15660312
+ns 8 false select 8766 26586 65444 106347 1052542
+profile 8 true 13029 11148 0 444 0 0 1246 191 1423 464 462 461 514 435
+ns 8 true wait 40643 18771 1468390 2402821 16946991
+ns 8 true ap_wait 409 2135841 5339604 13882974 15254329
+ns 8 true hold 41027 37543 934430 3470742 17459271
+ns 8 true select 11411 22942 66744 116802 850404

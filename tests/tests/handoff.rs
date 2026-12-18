@@ -222,3 +222,36 @@ fn i6_wait_close_reuse_vs_send() {
         (terminal != 1 || word || waiting).then_some(t.len())
     });
 }
+
+#[test]
+fn i1_ap_restart_vs_detached_bsp_turns() {
+    // AP publishes a restart on the BSP queue. A local decision racing
+    // publication may finish, but the next decision must see the restart.
+    verify(b"CC", b"P", "PC", |trace, broken| {
+        let ready = nova_abi::smp::CpuQueues::<3>::new();
+        let mut published = false;
+        let mut served = false;
+        for (i, &event) in trace.iter().enumerate() {
+            if event == b'P' {
+                ready.push(0, 2);
+                published = true;
+                continue;
+            }
+            let pending = if broken {
+                ready.queued_cpus().iter().any(|cpu| cpu != 0)
+            } else {
+                ready.has_work()
+            };
+            if pending {
+                assert_eq!(ready.pop(0), Some(2));
+                assert!(!served);
+                served = true;
+            } else if published && !served {
+                return Some(i + 1);
+            }
+        }
+        assert_eq!(ready.pop(0), (!served).then_some(2));
+        assert!(!ready.has_work());
+        None
+    });
+}

@@ -47,3 +47,7 @@ Before splitting a lock, identify the state that used to change atomically,
 its new commit point, failure rollback and progress under delayed peers.
 Measure the complete path including retries and queues. Independent lock
 names alone do not establish independent progress.
+
+M177 open-period AP settlement keeps RUNTIME but skips PAIR. It must
+never resolve the current BSP identity from the frozen task record.
+An expired period follows the normal RUNTIME to PAIR withdrawal order.

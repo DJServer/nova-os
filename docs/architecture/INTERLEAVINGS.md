@@ -2,7 +2,7 @@
 
 Run `cargo test --locked -p nova-tests --test handoff -- --nocapture`.
 [Source](../../tests/tests/handoff.rs) enumerates every shuffle of two
-ordered streams, with no random seed. The six tests cover 50 schedules
+ordered streams, with no random seed. The seven tests cover 53 schedules
 each in reference and mutated mode. Every reference schedule passed.
 Each mutant must fail and reproduce its shortest witness, breaking ties
 by byte order. Terminal liveness checks evaluate only complete schedules.
@@ -10,6 +10,7 @@ by byte order. Terminal liveness checks evaluate only complete schedules.
 | Rule | Streams and shortest mutant witness | Kernel replay target |
 | --- | --- | --- |
 | I1 | Accept vs withdraw. AW duplicates execution when withdrawal ignores acceptance. | profile-lock, rotation::switch and claims in paging.rs |
+| I1 | Two BSP checks vs AP restart. PC misses a published restart if the ordinary mask excludes the BSP. Uses CpuQueues. | profile-lock, open-period settlement |
 | I2 | Flush then unpin vs retire. R recycles while pinned. | test-task-scale, loans::depart and object unmap |
 | I3 | Queue then ticket poll vs recall then holder wait. QRHT strands the holder if the AP insists on entry before departure. | profile-lock, call_guard and settle_loan |
 | I4 | Publish then halt vs enqueue. EPH sleeps through an early enqueue without the final check. | test-wakes, final BSP queue check and IRQ counters |

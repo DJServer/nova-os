@@ -17,7 +17,8 @@ struct Pair {
     program: Program,
     running: usize,
     waiting: x86::UserContext,
-    turns: u8,
+    turns: usize,
+    admitted: u64,
     #[cfg(feature = "dispatch-check")]
     ap_yields: u64,
 }
@@ -33,8 +34,8 @@ pub(super) fn active() -> bool {
 }
 
 #[cfg(feature = "dispatch-check")]
-pub(super) static SWITCHES: [core::sync::atomic::AtomicU64; 4] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+pub(super) static SWITCHES: [core::sync::atomic::AtomicU64; 8] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// Last action of a shared BSP selection. The supervisor is ready and
 /// the selected worker already holds the BSP execution claim.
@@ -90,6 +91,7 @@ pub(super) fn admit(runtime: &mut Runtime, previous: usize, worker: usize) {
             running: 0,
             waiting,
             turns: 0,
+            admitted: crate::cputime::now(),
             #[cfg(feature = "dispatch-check")]
             ap_yields: crate::ap::loans::local_yields(),
         });
@@ -99,8 +101,7 @@ pub(super) fn admit(runtime: &mut Runtime, previous: usize, worker: usize) {
     });
 }
 
-/// Every scheduler writer reunites the pair
-/// before accessing the shared task records. No local switch is possible
+/// Writers that can touch either member reunite the pair first. No local switch is possible
 /// between withdrawal and the next admission.
 #[inline(never)]
 pub(super) fn restore(runtime: &mut Runtime) {
@@ -158,13 +159,14 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
         let new = incoming.space.as_ref().expect("waiting space");
         let a = old.cpu_domain();
         let b = new.cpu_domain();
-        if pair.turns >= 2 {
+        // Reconsider placement after a quantum, even for cooperative tasks.
+        if !crate::cputime::quantum_open(pair.admitted) {
             return miss(3);
         }
-        if mailboxes::reply_ready()
+        // AP settlement may now enqueue a BSP restart while both
+        // members remain detached. Check both CPUs' shared bands.
+        if !queues_empty()
             || slots::deferred_writes()
-            || guaranteed_work()
-            || placed_work()
             || !crate::cputime::can_renew(a, true)
             || !crate::cputime::can_renew(b, true)
         {
@@ -203,6 +205,8 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
         #[cfg(feature = "dispatch-check")]
         {
             attempts::verify(cpu);
+            // Separate first, second and subsequent turns per admission.
+            SWITCHES[3 + pair.turns.min(3)].fetch_add(1, Ordering::Relaxed);
             let now = crate::ap::loans::local_yields();
             if now != pair.ap_yields {
                 SWITCHES[2].fetch_add(1, Ordering::Relaxed);
@@ -227,8 +231,7 @@ pub(super) fn inspect(runtime: &Runtime) -> Result<bool, &'static str> {
             || pair.members[0].slot < TASK_COUNT
             || pair.members[1].slot != children::PARENT_SLOT
             || !pair.waiting.is_user()
-            || pair.turns > 2
-            || pair.running != usize::from(pair.turns % 2)
+            || pair.running != pair.turns % 2
         {
             return Err("invalid BSP rotation");
         }

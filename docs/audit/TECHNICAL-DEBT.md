@@ -9,7 +9,7 @@ and remaining limits before closing a row.
 
 | ID | Priority and evidence | Owner and problem | Exit evidence and milestone |
 | --- | --- | --- | --- |
-| D01 | P0 source | Scheduler. Two-turn BSP pair and shared placement, withdrawal and refill still couple execution. | M177 trace all dispatch outcomes under continuous contention. Zero runtime attempts on ordinary competitive timer and yield decisions, with independent progress on BSP and AP. |
+| D01 | P0 source | Scheduler. Quantum-bounded BSP pair and shared placement, withdrawal and refill still couple execution. | M177 trace all dispatch outcomes under continuous contention. Zero runtime attempts on ordinary competitive timer and yield decisions, with independent progress on BSP and AP. |
 | D02 | P0 source and unresolved stall | AP loans. Recall depends on peer progress and reserved ticket settlement. Cancellation stall cause unknown. | M179/M181 replay delayed peer, pending ticket, exit and cancellation. Bound detection and retain pins safely on timeout. Check stacks and no stranded tickets. |
 | D03 | P0 source and historical misses | Accounting. Gate closure and account scan couple CPUs, with outstanding leases across periods. | M178 reconcile all ancestors on simultaneous exhaustion, migration and rollover. Preserve coverage edges and existing period ceilings. |
 | D04 | P0 observation | Wake path. Unconfirmed halts remain after recovery. Mixed wake ratio can miss while the required gate passes. | M179 trace idle epochs, enqueue and IRQ delivery, explain unmatched events and demonstrate bounded progress with and without loans. |

@@ -172,3 +172,30 @@ and the waiting user context. Include two live tasks and one runnable
 task in the view. Local switches need not stop during the scan because
 they cannot change these counts. The observer still takes a runtime
 ticket. All mutating entrants still withdraw before accessing the table.
+
+## Reconsider detached work by elapsed time
+
+Supersede the two-turn policy. A successful admission timestamps the
+pair once. On each yield or PIT tick reject a new local switch if
+elapsed time reaches the existing 4 ms AP quantum. Clock failure or a
+backwards sample forces reconsideration. This bounds the admission
+decision, not guest wall time between interrupts. A switch cannot
+extend its own deadline. The shorter remaining CPU period, entitlement,
+weight, deferred writes and mailbox tests still apply. Charge each
+space's original domain across the common D16 transfer boundary.
+The running and waiting continuations remain exclusive until withdrawal.
+No new right, reference, remote wait or lock edge is introduced.
+
+An AP settling a return may retain a published pair if the CPU period
+is still open under the scheduler guard. It touches loan records and
+queued contexts only. A detached slot has neither a loan nor queue
+membership. Collection, recall of staged offers and refill cannot select
+it. The guard prevents slot reuse, retirement, policy change and
+rollover during settlement. A period expiring after the sample is
+handled at the next scheduling check just as after a no-op roll.
+A returned syscall can publish a BSP restart. Check both shared bands
+on **all** CPUs before another local turn. A racing enqueue can miss
+one decision and remains visible at the next trap. Withdrawal still
+serializes with the whole switch under PAIR. If an AP stalls holding
+the guard, local turns can continue only to the next fallback. D01
+remains open until shared placement and refill are gone.

@@ -908,6 +908,20 @@ pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
     #[cfg(feature = "lock-profile")]
     let _site = contention::Hold::begin(core::panic::Location::caller());
     enter();
+    // Only loan records and queued contexts participate in settlement.
+    // Neither detached member can be lent or queued. The guard freezes
+    // membership and period rollover, while BSP rotation may continue.
+    // New arrivals publish through the queue masks checked on each turn.
+    #[cfg(feature = "serial-console")]
+    if rotation::active() && crate::cputime::period_open(crate::cputime::period_start()) {
+        let runtime = slot.0.as_mut().expect("pair without runtime");
+        #[cfg(feature = "period-probe")]
+        runtime.domains.note_dispatch(waited);
+        runtime.tasks.settle_loan(cpu, again);
+        #[cfg(feature = "dispatch-check")]
+        rotation::SWITCHES[7].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     // The runtime recalls every lent task before its program ends.
     if let Some(runtime) = slot.synchronized() {
         #[cfg(feature = "period-probe")]
@@ -2330,6 +2344,22 @@ fn report_loans(serial: &mut Serial) {
         rotation::SWITCHES[1].load(core::sync::atomic::Ordering::Relaxed),
         rotation::SWITCHES[2].load(core::sync::atomic::Ordering::Relaxed),
         rotation::SWITCHES[3].load(core::sync::atomic::Ordering::Relaxed)
+    )
+    .unwrap();
+    #[cfg(feature = "dispatch-check")]
+    writeln!(
+        serial,
+        "BSP turns: {} {} {}",
+        rotation::SWITCHES[4].load(core::sync::atomic::Ordering::Relaxed),
+        rotation::SWITCHES[5].load(core::sync::atomic::Ordering::Relaxed),
+        rotation::SWITCHES[6].load(core::sync::atomic::Ordering::Relaxed)
+    )
+    .unwrap();
+    #[cfg(feature = "dispatch-check")]
+    writeln!(
+        serial,
+        "BSP concurrent settlements: {}",
+        rotation::SWITCHES[7].load(core::sync::atomic::Ordering::Relaxed)
     )
     .unwrap();
     #[cfg(feature = "dispatch-check")]

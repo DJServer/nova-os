@@ -32,3 +32,10 @@ For future pooled services and guests record the authenticated payer,
 resource, bounded amount, expiry, revocation state, durable owner and
 service fallback. Delegation cannot expand data permissions. No live
 shared PostgreSQL, Nginx or VM integration is implied by this contract.
+
+### M177 settlement exception
+
+[Open-period settlement](../adr/0177-local-dispatch.md#reconsider-detached-work-by-elapsed-time)
+retains BSP ownership. The AP has no authority over detached slots.
+It queues restarts in the shared bands and must restore the pair before
+rolling a period. All other mutating runtime entrants still restore.

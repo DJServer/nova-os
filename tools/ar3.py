@@ -60,7 +60,7 @@ def report():
         require("1280 cancelled," in t and "1024 live across 16 owners" in t, "missing churn")
         print("scale", cpu, peak, *ledger(t))
 
-    print("profile vCPU observer attempts inactive withdrawn turns eligibility priority yields timers overlap admissions")
+    print("profile vCPU observer attempts inactive withdrawn expired eligibility priority yields timers overlap admissions first second repeated settlements")
     for cpu, mode in itertools.product((4, 8), ("false", "true")):
         t = (ROOT / f"lock-profile.lock-{cpu}-{mode}.serial").read_text(errors="replace")
         ledger(t)
@@ -68,7 +68,14 @@ def report():
         turns = list(map(int, sample(t, "BSP mixed switches: ").split()))
         require(len(decisions) == 6 and len(turns) == 4 and
                 decisions[0] == sum(decisions[1:]) + sum(turns[:2]), "decision imbalance")
-        print("profile", cpu, mode, *decisions, *turns)
+        first, second, repeated = map(int, sample(t, "BSP turns: ").split())
+        require(0 <= second <= first <= turns[3] and repeated >= 0
+                and (not repeated or second > 0) and first + second + repeated == sum(turns[:2]),
+                "BSP turn imbalance")
+        settlements = int(sample(t, "BSP concurrent settlements: "))
+        require(settlements >= 0 and (mode == "true" or (settlements and repeated)),
+                "missing detached settlement or repeat")
+        print("profile", cpu, mode, *decisions, *turns, first, second, repeated, settlements)
         for cause in ("wait", "ap_wait", "hold", "select"):
             print("ns", cpu, mode, cause, sample(t, f"METRIC {cause} "))
 

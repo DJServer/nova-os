@@ -309,6 +309,11 @@ pub(crate) fn period_start() -> u64 {
     PERIOD_START.load(Ordering::Acquire)
 }
 
+#[cfg(feature = "serial-console")]
+pub(crate) fn quantum_open(start: u64) -> bool {
+    start != 0 && now().wrapping_sub(start) < cycles_of(Some(nova_abi::time::AP_QUANTUM_US))
+}
+
 pub(crate) fn period_open(start: u64) -> bool {
     hz() != 0 && now().wrapping_sub(start) < cycles_of(Some(CPU_PERIOD_US))
 }

@@ -278,6 +278,11 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         super::verify_runtime_lock(&trace, 1)?;
     }
     if profile {
+        let settlements =
+            crate::serial_value(&trace, "BSP concurrent settlements: ")?.parse::<u64>()?;
+        if !observed && settlements == 0 {
+            return Err("no AP settlements during detached BSP ownership".into());
+        }
         let inspections = crate::serial_value(&trace, "BSP pair inspections: ")?.parse::<u64>()?;
         if observed != (inspections != 0) {
             return Err(format!("BSP pair inspections {inspections}, observer {observed}").into());
@@ -295,10 +300,14 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
             yields,
             timers,
         )?;
-        if overlap > yields + timers
-            || yields + timers > admissions * 2
-            || (!observed && (yields == 0 || timers == 0 || overlap == 0))
-        {
+        let total = yields.checked_add(timers).ok_or("BSP switch overflow")?;
+        verify_turns(
+            crate::serial_value(&trace, "BSP turns: ")?,
+            admissions,
+            total,
+            observed,
+        )?;
+        if overlap > total || (!observed && (yields == 0 || timers == 0 || overlap == 0)) {
             return Err(format!("mixed BSP coverage: {mixed}").into());
         }
         let attempts = check_profile(&trace, observed)?;
@@ -516,12 +525,14 @@ fn verify_decisions(line: &str, yields: u64, timers: u64) -> Result<()> {
         .split_whitespace()
         .map(str::parse::<u64>)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let [attempts, inactive, withdrawn, turns, policy, priority] = rows[..] else {
+    let [attempts, inactive, withdrawn, expired, policy, priority] = rows[..] else {
         return Err("incomplete decision sample".into());
     };
-    let sum = [inactive, withdrawn, turns, policy, priority, yields, timers]
-        .into_iter()
-        .try_fold(0_u64, u64::checked_add);
+    let sum = [
+        inactive, withdrawn, expired, policy, priority, yields, timers,
+    ]
+    .into_iter()
+    .try_fold(0_u64, u64::checked_add);
     if attempts == 0 || Some(attempts) != sum {
         return Err("dispatch decisions do not reconcile".into());
     }
@@ -548,4 +559,46 @@ fn profile_rejects_unbalanced_payer() {
     // D16: a balanced ledger can still contain overlapping claims.
     assert!(super::verify_cpu_time(&line.replace("of 80 us", "of 39 us")).is_err());
     assert!(super::verify_cpu_time(&line.replace("domains 100", "domains 99")).is_err());
+}
+
+fn verify_turns(line: &str, admissions: u64, total: u64, observed: bool) -> Result<()> {
+    let counts = line
+        .split_whitespace()
+        .map(str::parse::<u64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let [first, second, repeated] = counts[..] else {
+        return Err("incomplete BSP turn sample".into());
+    };
+    if first > admissions
+        || second > first
+        || (repeated > 0 && second == 0)
+        || (!observed && repeated == 0)
+        || first
+            .checked_add(second)
+            .and_then(|n| n.checked_add(repeated))
+            != Some(total)
+    {
+        return Err(format!(
+            "invalid BSP turns {line} across {admissions} admissions and {total} switches"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[test]
+fn local_turns_require_a_second_switch_before_continuation() {
+    assert!(verify_turns("2 1 8", 3, 11, false).is_ok());
+    assert!(verify_turns("2 1 0", 3, 3, true).is_ok());
+    for (line, total) in [
+        ("4 1 1", 6),
+        ("1 2 1", 4),
+        ("2 0 1", 3),
+        ("2 1 0", 3),
+        ("2 1 1", 5),
+        ("1 1", 2),
+        ("1 1 18446744073709551615", 1),
+    ] {
+        assert!(verify_turns(line, 3, total, false).is_err());
+    }
 }

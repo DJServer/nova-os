@@ -161,3 +161,27 @@ place. Preserve the global fallback until quiescence is demonstrated.
 On the D18 candidate, local xtask check and test exited 0, including
 121 QEMU exits. Final acceptance retired four tasks with replies 42
 and 118, CPL=0 HLT=1 IF=0.
+
+## Open-period settlement and bounded turns
+
+[Matched profile settings](../measurements/177-quantum.txt) on four
+and eight CPUs exercised AP settlement while the BSP pair remained
+detached. All four guests exited 59. Local turns require no runtime
+attempt from trap entry. At eight CPUs without the observer, 519 of
+1,445 switches occurred after turn two. Settlement retained the pair
+427 times. These are counts from a time-bounded phase, not throughput
+or a comparison of equal operation counts. The profile still records
+13,262 inactive decisions, one withdrawal, 451 expirations and two
+priority fallbacks. An inactive decision can also be a no-work return.
+Do not interpret the decision count as runtime tickets.
+
+All twelve demand boots passed. All five wake boots passed the required
+gate and missed the separate mixed AP/PIT target. The restart model
+exercises the BSP queue publication that was previously impossible
+during detached ownership. Shared admission, other runtime writers,
+competing queues and period renewal remain open under D01.
+
+Local xtask test exited 0 with 439 host tests passed, one ignored
+and 121 QEMU exits. Final acceptance retired four tasks, replies
+42 and 118, CPL=0 HLT=1 IF=0. Repeated check and profile-lock with
+the settlement coverage gate both exited 0.
