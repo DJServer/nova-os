@@ -40,9 +40,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, Programs, Runtime, TASK_COUNT, authority::Authority, buffers, children,
-    enter_bootstrap_root, mailboxes, slots::Tasks, switch_tracked_root, with_runtime,
-    with_runtime_mut,
+    Program, Programs, Runtime, TASK_COUNT, authority::Authority, buffers, children, mailboxes,
+    slots::Tasks, with_bootstrap, with_runtime, with_runtime_mut,
 };
 use crate::paging;
 use nova_abi::time::{CPU_PERIOD_US, SYSTEM_CPU_US};
@@ -914,7 +913,12 @@ pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index
 
 /// Serve a domain operation for task `index` of the running program. Return
 /// false for any other operation.
-pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root: u64) -> bool {
+pub(super) fn control(
+    context: &mut x86::UserContext,
+    index: usize,
+    caller_root: u64,
+    role: Authority,
+) -> bool {
     let operation = context.operation();
     if !matches!(
         operation,
@@ -945,7 +949,7 @@ pub(super) fn control(context: &mut x86::UserContext, index: usize, caller_root:
     let mut serial = unsafe { Serial::use_initialized() };
     let (slot, argument) = context.arguments();
     let length = context.value();
-    let result = if !with_runtime(|runtime| runtime.authority(index).contains(Authority::DOMAINS)) {
+    let result = if !role.contains(Authority::DOMAINS) {
         Err(TASK_DENIED)
     } else {
         match operation {
@@ -1005,8 +1009,7 @@ fn create(
     caller_root: u64,
 ) -> Result<(u64, u64), u64> {
     // The record page is zeroed through the frame window.
-    enter_bootstrap_root();
-    let result = with_runtime_mut(|runtime| {
+    let result = with_bootstrap(caller_root, |runtime| {
         let state = &mut runtime.domains;
         let parent = state
             .capabilities(index)
@@ -1060,7 +1063,6 @@ fn create(
             }
         }
     });
-    switch_tracked_root(caller_root);
     let (new_slot, id, parent) = result?;
     writeln!(
         serial,
@@ -1262,15 +1264,13 @@ fn destroy(
     }
     // Teardown returned every task's charges; the records go last, and
     // their pages are scrubbed through the frame window.
-    enter_bootstrap_root();
-    with_runtime_mut(|runtime| {
+    with_bootstrap(caller_root, |runtime| {
         // The removed domains' mailboxes go with them (ADR 0104).
         mailboxes::destroy_removed(runtime, serial);
         let state = &mut runtime.domains;
         state.drop_record_charges(&mut runtime.tasks);
         state.free_removed(&mut runtime.programs, id.index());
     });
-    switch_tracked_root(caller_root);
     writeln!(
         serial,
         "Domain destroy: id={} domains={removed} tasks={cancelled} frames={frames}",
@@ -1683,8 +1683,7 @@ fn manager_commit(
         data_volume::{self, DataVolume},
         v2,
     };
-    enter_bootstrap_root();
-    let result = with_runtime_mut(|runtime| {
+    with_bootstrap(caller_root, |runtime| {
         if !runtime
             .authority(index)
             .contains(Authority::MANAGER.union(Authority::LEADER))
@@ -1796,7 +1795,5 @@ fn manager_commit(
             runtime.tasks.set_runnable(child, context);
         }
         Ok((0, 0))
-    });
-    switch_tracked_root(caller_root);
-    result
+    })
 }

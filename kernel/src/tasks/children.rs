@@ -32,8 +32,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, authority::Authority, enter_bootstrap_root, reclaim, report_snapshot,
-    switch_tracked_root, switch_user_frame, with_runtime, with_runtime_mut,
+    Program, authority::Authority, reclaim, report_snapshot, switch_tracked_root,
+    switch_user_frame, with_bootstrap, with_runtime, with_runtime_mut,
 };
 
 mod channel;
@@ -531,7 +531,12 @@ impl Children {
 /// allows; a child that is itself a parent, the desktop's Terminal, only
 /// runs, reads, cancels and collects its own programs
 /// (docs/adr/kernel-session-parents.md).
-pub(super) fn control(context: &mut x86::UserContext, caller_root: u64, caller: usize) {
+pub(super) fn control(
+    context: &mut x86::UserContext,
+    caller_root: u64,
+    caller: usize,
+    role: Authority,
+) {
     // SAFETY: The sole CPU is in a user interrupt gate with interrupts masked.
     let mut serial = unsafe { Serial::use_initialized() };
     let (selection, argument) = context.arguments();
@@ -548,7 +553,7 @@ pub(super) fn control(context: &mut x86::UserContext, caller_root: u64, caller: 
             | TASK_CLOSE_INPUT
             | TASK_CANCEL
     );
-    if !nested_call && !with_runtime(|runtime| is_leader(runtime, caller)) {
+    if !nested_call && !role.contains(Authority::LEADER) {
         set_reply(context, TASK_DENIED, 0);
         return;
     }
@@ -1102,16 +1107,13 @@ pub(super) fn with_user_memory<T>(
     caller_root: u64,
     operation: impl FnOnce(&mut UserMemory<'_>) -> Result<T, u64>,
 ) -> Result<T, u64> {
-    enter_bootstrap_root();
-    let result = with_runtime_mut(|runtime| {
+    with_bootstrap(caller_root, |runtime| {
         let task = runtime
             .tasks
             .space_mut(index)
             .expect("system call caller must be live");
         operation(&mut UserMemory::new(task, &mut runtime.programs.window))
-    });
-    switch_tracked_root(caller_root);
-    result
+    })
 }
 
 fn package_control(
@@ -1133,8 +1135,7 @@ fn package_control(
     }
     let size = usize::try_from(size).map_err(|_| TASK_BAD_ARGUMENT)?;
     let range = UserRange::new(address, size).ok_or(TASK_BAD_ARGUMENT)?;
-    enter_bootstrap_root();
-    let result = with_runtime_mut(|runtime| {
+    with_bootstrap(caller_root, |runtime| {
         let window = &mut runtime.programs.window;
         let parent = runtime
             .tasks
@@ -1174,9 +1175,7 @@ fn package_control(
             }
             _ => Err(TASK_BAD_ARGUMENT),
         }
-    });
-    switch_tracked_root(caller_root);
-    result
+    })
 }
 
 fn file_name(caller: usize, index: u64, offset: u64) -> Result<u64, u64> {
@@ -1430,8 +1429,7 @@ fn spawn(
         };
         Ok((id, slot, mode, file, authority, output))
     })?;
-    enter_bootstrap_root();
-    let result = with_runtime_mut(|runtime| -> Result<_, u64> {
+    let result = with_bootstrap(caller_root, |runtime| -> Result<_, u64> {
         let programs = &mut runtime.programs;
         let recycled = programs.allocator.recycled_frames();
         let launch = (|| {
@@ -1594,7 +1592,6 @@ fn spawn(
         let old_grant = take_grant(&mut runtime.children, slot);
         Ok((reused, old_grant, snapshot))
     });
-    switch_tracked_root(caller_root);
     let (reused, old_grant, snapshot) = result?;
     report_revocation(serial, old_grant);
     if matches!(payload, SpawnPayload::Disk { .. }) {
@@ -1779,15 +1776,13 @@ fn collect(runtime: &mut super::Runtime, slot: usize) {
 /// scrubbed through the frame window, which needs the bootstrap root, so
 /// the runtime enters it and then returns to the root that was active.
 fn collect_slot(slot: usize) {
-    if !with_runtime(|runtime| runtime.tasks.is_paged(slot)) {
+    if slot < super::TASK_COUNT {
         with_runtime_mut(|runtime| collect(runtime, slot));
         return;
     }
     // SAFETY: The BSP runs these transitions in ring zero with IF masked.
     let root = unsafe { x86::active_root() };
-    enter_bootstrap_root();
-    with_runtime_mut(|runtime| collect(runtime, slot));
-    switch_tracked_root(root);
+    with_bootstrap(root, |runtime| collect(runtime, slot));
 }
 
 /// The task slot of a pending or running child.

@@ -204,7 +204,8 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     #[cfg(feature = "serial-console")]
     {
         let program = _program;
-        if domains::control(context, index, root) || mailboxes::control(context, index, root, _role)
+        if domains::control(context, index, root, _role)
+            || mailboxes::control(context, index, root, _role)
         {
             return;
         }
@@ -264,12 +265,8 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
         }
         // A program's first task and the desktop's Terminal hold this
         // authority (docs/adr/kernel-session-parents.md).
-        if with_runtime(|runtime| {
-            runtime
-                .authority(index)
-                .contains(authority::Authority::CHILDREN)
-        }) {
-            children::control(context, root, index);
+        if _role.contains(authority::Authority::CHILDREN) {
+            children::control(context, root, index, _role);
             return;
         }
     }

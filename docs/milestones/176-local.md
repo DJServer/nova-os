@@ -354,3 +354,23 @@ exits). The five wake, nine CPU demand and two storage progress
 guests passed. The main suite's 8 CPU isolation test observed 13 starts
 on the exclusive set and zero foreign starts. Shared work remains
 on the runtime as described in the decision.
+
+### Single BSP frame-window transaction, December 18
+
+[Decision](../adr/0176-frame-window.md). Same local setup, 1280 workers,
+all four exits 59 and 19 policy recalls per guest. Check, test (424
+passed on host, one ignored, 120 QEMU exits), five wake, nine demand
+and two storage progress guests passed.
+
+|vCPU|observer|window calls|local ticks|local AP starts / slices|non-observer tickets|AP call wait p99 ms|64 replies ms|
+|---:|:---|---:|---:|:---|---:|---:|---:|
+|4|off|12519|761|856187 / 860721|43771|2.097|181.1|
+|4|on|12518|1001|1020837 / 1025515|44106|2.883|224.9|
+|8|off|12519|900|841515 / 853311|51363|5.242|162.0|
+|8|on|12518|1186|1223374 / 1238105|54101|4.194|208.5|
+
+8 CPUs without observation saw 50.7% fewer tickets than the preceding
+replay. Counts include teardown and the number of polling retries
+varies. The AP call wait maximum was 47.955 ms in that guest.
+Unconfirmed HLT returns were 36, 11, 41 and 29. No latency bound
+or general throughput gain is established.

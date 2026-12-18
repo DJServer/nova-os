@@ -670,7 +670,10 @@ pub unsafe fn start(
     }
     slots::reset_deferred_writes();
     #[cfg(feature = "lock-profile")]
-    LOCAL_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+    {
+        LOCAL_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+        WINDOW_CALLS.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
     crate::cputime::begin_program();
     #[cfg(feature = "lock-profile")]
     if program == Program::Tenants {
@@ -1295,10 +1298,9 @@ fn poll_console(index: usize) -> Result<u64, u64> {
 mod dispatch;
 
 fn change_user_heap(index: usize, user_root: u64, operation: u64, pages: u64) -> Result<u64, u64> {
-    enter_bootstrap_root();
-    let result = with_runtime_mut(|runtime| resize_heap(runtime, index, operation, pages, None));
-    switch_tracked_root(user_root);
-    result
+    with_bootstrap(user_root, |runtime| {
+        resize_heap(runtime, index, operation, pages, None)
+    })
 }
 
 /// The address space of task `index` for a heap change: on the BSP, after
@@ -1516,16 +1518,34 @@ fn activate_selected(runtime: &mut Runtime, index: usize, root: u64) {
 }
 
 fn switch_tracked_root(root: u64) {
+    with_runtime(|runtime| restore_root(runtime, root));
+}
+
+fn restore_root(runtime: &Runtime, root: u64) {
     let cpu = this_cpu();
-    with_runtime(|runtime| {
-        let incoming = (root != runtime.programs.kernel_root).then(|| {
-            let index = runtime.current(cpu).expect("no current task");
-            let task = runtime.task(index);
-            assert_eq!(task.root(), root);
-            (index, task)
-        });
-        load_tracked_root(runtime, cpu, incoming);
+    let incoming = (root != runtime.programs.kernel_root).then(|| {
+        let index = runtime.current(cpu).expect("no current task");
+        let task = runtime.task(index);
+        assert_eq!(task.root(), root);
+        (index, task)
     });
+    load_tracked_root(runtime, cpu, incoming);
+}
+
+/// One BSP transaction for an operation requiring the frame window.
+/// The caller retains its execution claim. Both success and error
+/// results pass through root restoration before releasing the guard.
+fn with_bootstrap<T>(root: u64, operation: impl FnOnce(&mut Runtime) -> T) -> T {
+    with_runtime_mut(|runtime| {
+        load_tracked_root(runtime, this_cpu(), None);
+        // SAFETY: This BSP gate runs at CPL0 with PCID disabled.
+        assert_eq!(unsafe { x86::active_root() }, runtime.programs.kernel_root);
+        let result = operation(runtime);
+        restore_root(runtime, root);
+        #[cfg(feature = "lock-profile")]
+        WINDOW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        result
+    })
 }
 
 /// Switch CPU `cpu`, the caller, to `incoming`'s root or the kernel root,
@@ -1771,8 +1791,10 @@ fn resume_client(serial: &mut Serial, service: usize, clean: bool) -> ! {
 }
 
 fn enter_bootstrap_root() -> u64 {
-    let kernel_root = with_runtime(|runtime| runtime.programs.kernel_root);
-    switch_tracked_root(kernel_root);
+    let kernel_root = with_runtime(|runtime| {
+        load_tracked_root(runtime, this_cpu(), None);
+        runtime.programs.kernel_root
+    });
     // SAFETY: The BSP remains at ring zero with PCID disabled after the switch.
     let active = unsafe { x86::active_root() };
     assert_eq!(active, kernel_root);
@@ -1831,9 +1853,11 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
 }
 
 fn reclaim(serial: &mut Serial, index: usize) {
-    let active = enter_bootstrap_root();
     let cpu = this_cpu();
-    with_runtime_mut(|runtime| retire(runtime, serial, cpu, index, active));
+    with_runtime_mut(|runtime| {
+        load_tracked_root(runtime, cpu, None);
+        retire(runtime, serial, cpu, index, runtime.programs.kernel_root);
+    });
 }
 
 /// Retire task `index` and return its frames, under the kernel lock.
@@ -2130,9 +2154,20 @@ pub fn terminal_trap(
 #[cfg(feature = "lock-profile")]
 static LOCAL_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+// The BSP updates this diagnostic only in completed window transactions.
+#[cfg(feature = "lock-profile")]
+static WINDOW_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Report the slices that APs ran of the program's lent tasks.
 #[cfg(feature = "serial-console")]
 fn report_loans(serial: &mut Serial) {
+    #[cfg(feature = "lock-profile")]
+    writeln!(
+        serial,
+        "BSP window calls: {}",
+        WINDOW_CALLS.load(core::sync::atomic::Ordering::Relaxed)
+    )
+    .unwrap();
     #[cfg(feature = "lock-profile")]
     writeln!(
         serial,

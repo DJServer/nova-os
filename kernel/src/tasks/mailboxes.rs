@@ -30,8 +30,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Programs, Runtime, authority::Authority, children, domains, enter_bootstrap_root, next_for_bsp,
-    switch_tracked_root, switch_user_frame, with_runtime, with_runtime_mut,
+    Programs, Runtime, authority::Authority, children, domains, next_for_bsp, switch_user_frame,
+    with_bootstrap, with_runtime, with_runtime_mut,
 };
 use crate::paging;
 
@@ -277,8 +277,7 @@ pub(super) fn control(
             _ => {
                 // Record pages are zeroed and scrubbed through the frame
                 // window, which only the bootstrap root maps.
-                enter_bootstrap_root();
-                let result = with_runtime_mut(|runtime| {
+                with_bootstrap(caller_root, |runtime| {
                     reported(if operation == TASK_MAILBOX_CREATE {
                         create(&mut locked(), runtime, index, first)
                     } else if operation == TASK_MAILBOX_GRANT {
@@ -286,9 +285,7 @@ pub(super) fn control(
                     } else {
                         destroy(&mut locked(), runtime, index, first)
                     })
-                });
-                switch_tracked_root(caller_root);
-                result
+                })
             }
         }
     };

@@ -19,10 +19,7 @@ use nova_abi::{
 };
 use nova_hal::{Serial, x86};
 
-use super::{
-    Programs, Runtime, children, domains, enter_bootstrap_root, slots::Tasks, switch_tracked_root,
-    with_runtime_mut,
-};
+use super::{Programs, Runtime, children, domains, slots::Tasks, with_bootstrap, with_runtime_mut};
 use crate::paging;
 
 /// The buffers of the running program. An entry is filled from
@@ -191,23 +188,24 @@ pub(super) fn control(
     operation: u64,
     context: &x86::UserContext,
 ) -> Result<u64, u64> {
-    if !super::with_runtime(|runtime| {
-        runtime
+    let (first, second) = context.arguments();
+    let result = with_bootstrap(caller_root, |runtime| {
+        if !runtime
             .authority(caller)
             .contains(super::authority::Authority::BUFFERS)
-    }) {
-        return Err(TASK_DENIED);
-    }
-    let (first, second) = context.arguments();
-    enter_bootstrap_root();
-    let result = with_runtime_mut(|runtime| match operation {
-        nova_abi::user::TASK_BUFFER_CREATE => create(runtime, caller, first),
-        nova_abi::user::TASK_BUFFER_GRANT => grant(runtime, caller, first, second, context.value()),
-        nova_abi::user::TASK_BUFFER_REVOKE => revoke(runtime, caller, first, second),
-        nova_abi::user::TASK_BUFFER_DESTROY => destroy(runtime, caller, first),
-        _ => unreachable!(),
+        {
+            return Err(TASK_DENIED);
+        }
+        match operation {
+            nova_abi::user::TASK_BUFFER_CREATE => create(runtime, caller, first),
+            nova_abi::user::TASK_BUFFER_GRANT => {
+                grant(runtime, caller, first, second, context.value())
+            }
+            nova_abi::user::TASK_BUFFER_REVOKE => revoke(runtime, caller, first, second),
+            nova_abi::user::TASK_BUFFER_DESTROY => destroy(runtime, caller, first),
+            _ => unreachable!(),
+        }
     });
-    switch_tracked_root(caller_root);
     let (value, report) = result?;
     report.write(serial);
     Ok(value)

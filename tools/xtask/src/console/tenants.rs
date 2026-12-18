@@ -286,6 +286,12 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         let reused = crate::serial_value(&trace, "AP resident switches: ")?.parse::<u64>()?;
         let timers = crate::serial_value(&trace, "AP timer switches: ")?.parse::<u64>()?;
         let ticks = crate::serial_value(&trace, "BSP local ticks: ")?.parse::<u64>()?;
+        let windows = crate::serial_value(&trace, "BSP window calls: ")?.parse::<u64>()?;
+        if windows < 1280 {
+            return Err(
+                format!("only {windows} BSP frame window transactions for 1280 spawns").into(),
+            );
+        }
         if ticks == 0 {
             return Err("no BSP timer renewal outside the runtime".into());
         }

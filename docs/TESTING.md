@@ -403,3 +403,8 @@ The lock profile requires positive `BSP local ticks` in every guest.
 These are completed PIT renewals of fixed tasks with no runtime ticket.
 Run the demand, storage progress and wake suites to cover the shared
 fallback. Check AP exit and task retirement totals in the serial logs.
+
+Each lock profile must observe at least 1280 completed BSP frame-window
+transactions, one required per successful worker spawn. The count
+includes other calls and error returns. The independent spawn, teardown,
+reply and accounting checks still establish workload completion.

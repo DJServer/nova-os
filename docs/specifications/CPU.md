@@ -154,3 +154,8 @@ clock without RUNTIME on an uncontested tick in a current, uncapped
 period when no shared placement or deferred write needs service.
 The timer and yield paths activate a selected replacement under the
 selection guard. AP retirement refills under the exit guard.
+
+The BSP uses the role in its current trap snapshot for domain and
+child dispatch. [Frame-window operations](../adr/0176-frame-window.md)
+can keep one guard across both CR3 switches. These operations still
+serialize access to the allocator and task metadata.
