@@ -640,9 +640,15 @@ impl<S: Store> Domains<S> {
     /// guarantee and limit, and guarantee the system domain `system` of
     /// them (ADR 0122). Call before any domain is created.
     pub fn set_cpu_capacity(&mut self, capacity: u64, system: u64) {
-        assert!(system <= capacity && self.live == 2);
+        self.set_cpu_supply(capacity, capacity, system);
+    }
+
+    /// Keep the hardware ceiling visible for topology-dependent clients.
+    /// Only task-serving CPUs may back admission, including SYSTEM.
+    pub fn set_cpu_supply(&mut self, capacity: u64, available: u64, system: u64) {
+        assert!(system <= available && available <= capacity && self.live == 2);
         self.record_mut(ROOT).cpu = CpuQuota {
-            guarantee: capacity,
+            guarantee: available,
             limit: capacity,
             carved: system,
             ..CpuQuota::default()

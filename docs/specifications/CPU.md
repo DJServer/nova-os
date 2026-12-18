@@ -242,3 +242,9 @@ BSP replacement uses adjacent half-open billing intervals sharing one
 TSC boundary. Claim and residency lifetimes may overlap during CR3
 transfer. Billing intervals on the same CPU may not overlap. See the
 [handoff decision](../adr/0177-charge-boundary.md).
+
+### D17 observer capacity
+
+The root limit describes installed capacity. Its guarantee excludes the
+AP reserved by a diagnostic observer. Child guarantees including SYSTEM
+must fit the latter. See [D17](../adr/0177-observer-supply.md).

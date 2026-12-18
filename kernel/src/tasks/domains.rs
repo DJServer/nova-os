@@ -362,7 +362,14 @@ impl State {
         // Every CPU that runs tasks gives one period per period; the system
         // domain keeps a tenth of one CPU (ADR 0122).
         let cpus = 1 + crate::ap::loans::idle_cpus().count() as u64;
-        tree.set_cpu_capacity(cpus * CPU_PERIOD_US, SYSTEM_CPU_US);
+        // The observer reserves an AP after publication. Do not advertise
+        // its period for admission, even before it claims the request.
+        let reserved = u64::from(crate::ap::observer::enabled() && cpus > 1);
+        tree.set_cpu_supply(
+            cpus * CPU_PERIOD_US,
+            (cpus - reserved) * CPU_PERIOD_US,
+            SYSTEM_CPU_US,
+        );
         let mut state = Self {
             #[cfg(feature = "period-probe")]
             samples: [None; 2],

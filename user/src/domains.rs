@@ -695,11 +695,25 @@ fn work() -> Result<(), &'static str> {
 /// CPU, while the supervisor waits for them, and check that the victim got
 /// its guarantee in each period (ADR 0123).
 fn cpu() -> Result<(), &'static str> {
-    let capacity = expect(domain::cpu_quotas(ROOT), "read the CPU capacity")?.limit;
+    let supply = expect(domain::cpu_quotas(ROOT), "read the CPU capacity")?;
+    let capacity = supply.limit;
     let cpus = capacity / CPU_PERIOD_US;
     let workers = cpus.min(2);
     let guarantee = VICTIM_US * workers;
     let (victim, _) = expect(domain::create(ROOT), "create the CPU victim")?;
+    if supply.guarantee < capacity {
+        refused(
+            domain::configure_cpu(victim, supply.guarantee, capacity),
+            TASK_OVERCOMMIT,
+            "observer backed a CPU guarantee",
+        )?;
+    }
+    writeln!(
+        Console,
+        "CPU supply: {} of {capacity} us.",
+        supply.guarantee
+    )
+    .map_err(|_| "report supply")?;
     expect(
         domain::configure_cpu(victim, guarantee, capacity),
         "guarantee the victim CPU time",

@@ -1388,3 +1388,21 @@ fn exclusive_capacity_is_exact_and_rejected_updates_preserve_ancestors() {
 
 #[path = "domains/delegation.rs"]
 mod delegation;
+
+#[test]
+fn observer_cannot_back_cpu_admission() {
+    let mut d = tree();
+    d.set_cpu_supply(200_000, 100_000, 10_000);
+    let a = create(&mut d, ROOT).index();
+    let b = create(&mut d, ROOT).index();
+    assert_eq!(d.cpu_quota(ROOT).limit, 200_000);
+    assert_eq!(d.cpu_quota(ROOT).guarantee, 100_000);
+    assert_eq!(
+        d.configure_cpu(a, 140_000, 200_000),
+        Err(QuotaError::Overcommit)
+    );
+    d.configure_cpu(a, 90_000, 200_000).unwrap();
+    assert_eq!(d.configure_cpu(b, 1, 1), Err(QuotaError::Overcommit));
+    d.configure_cpu(a, 89_999, 200_000).unwrap();
+    d.configure_cpu(b, 1, 1).unwrap();
+}

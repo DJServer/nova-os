@@ -101,6 +101,12 @@ fn measure(disk: &Path, periods: bool, cpus: u64, case: &str, matched: bool) -> 
     {
         return Err("invalid two-CPU demand control".into());
     }
+    let available = cpus - u64::from(cpus > 1 && !control);
+    if crate::serial_value(&trace, "CPU supply: ")?
+        != format!("{} of {} us.", available * PERIOD, cpus * PERIOD)
+    {
+        return Err("advertised CPU supply includes a reserved observer or omits a worker".into());
+    }
     if matched {
         if cpus > 1 && crate::serial_value(&trace, "AP renewals: ")?.parse::<u64>()? == 0 {
             return Err("no AP renewed a guaranteed task".into());
