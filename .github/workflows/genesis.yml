@@ -1,5 +1,8 @@
 name: Genesis
 on: [push, pull_request]
+# Bounded development matrix. Hardware release qualification remains separate.
+env:
+  NOVA_LOCAL_SMP: "1"
 permissions:
   contents: read
 jobs:

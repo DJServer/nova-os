@@ -43,7 +43,7 @@ reference. Do not resume scheduler changes until AR1–AR3 have evidence.
 
 | Step | Deliverable | Exit condition |
 | --- | --- | --- |
-| AR1 Ownership review | Trace local, fallback, error, policy and teardown paths against the [owner map](architecture/OWNERSHIP.md) and [wait graph](architecture/LOCKING.md). | Record a reviewed handoff design with generation, commit, rollback, lifetime and bounded progress for D01–D05. Identify each existing exception and independent escape path. |
+| [AR1 Ownership review](architecture/HANDOFF.md) — design recorded | Trace local, fallback, error, policy and teardown paths against the [owner map](architecture/OWNERSHIP.md) and [wait graph](architecture/LOCKING.md). | Record a reviewed handoff design with generation, commit, rollback, lifetime and bounded progress for D01–D05. Identify each existing exception and independent escape path. |
 | AR2 Concurrency validation | Implement deterministic small models for [I1–I6](architecture/INVARIANTS.md). Prioritize recall with a reserved ticket, simultaneous last-slice claims and close during wait. | Replay both event orders, show each oracle catches a deliberately invalid transition, archive minimized traces and map transitions to kernel probes. |
 | AR3 Baseline and automation | Add bounded automated checks for the [scale matrix](audit/SCALABILITY-AUDIT.md), with phase markers, attempted and missed decisions, waits by cause and reproducible inputs. | Publish a 1/2/4/8 baseline where applicable, label AP-only cases, preserve failures and verify CI rejects a missing sample or invalid conservation result. No unlabelled aggregation across images. |
 
