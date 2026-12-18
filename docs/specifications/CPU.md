@@ -149,4 +149,8 @@ work and guaranteed or capped scheduling still use RUNTIME.
 
 The BSP checks handoff in the selection transaction on a tick or
 a contended yield. Wakeups and any subsequent idle wait occur after
-release. The BSP timer still needs RUNTIME for accounting and retries.
+release. A [fixed BSP slot](../adr/0176-bsp-clock.md) charges its permanent
+clock without RUNTIME on an uncontested tick in a current, uncapped
+period when no shared placement or deferred write needs service.
+The timer and yield paths activate a selected replacement under the
+selection guard. AP retirement refills under the exit guard.

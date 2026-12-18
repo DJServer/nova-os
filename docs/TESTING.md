@@ -398,3 +398,8 @@ reads it back, restores it, and checks mailbox progress and reclamation.
 The lock profile additionally requires nonzero AP task queue switches
 within resident reuses and nonzero policy recalls. Counts cover the
 whole epoch. Compare them with [the local data](measurements/176-task-queues.txt).
+
+The lock profile requires positive `BSP local ticks` in every guest.
+These are completed PIT renewals of fixed tasks with no runtime ticket.
+Run the demand, storage progress and wake suites to cover the shared
+fallback. Check AP exit and task retirement totals in the serial logs.

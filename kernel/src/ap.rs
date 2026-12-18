@@ -778,7 +778,6 @@ extern "C" fn serve_exit(_root: u64, slot: *mut ()) -> ! {
         // xAPIC aperture, with interrupts masked.
         unsafe {
             this_apic().stop_timer();
-            settle_loan(launch.cpu_slot, true, launch.root);
             serve(slot)
         }
     }

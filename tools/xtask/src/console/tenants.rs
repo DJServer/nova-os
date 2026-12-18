@@ -285,6 +285,10 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         let direct = crate::serial_value(&trace, "AP direct switches: ")?.parse::<u64>()?;
         let reused = crate::serial_value(&trace, "AP resident switches: ")?.parse::<u64>()?;
         let timers = crate::serial_value(&trace, "AP timer switches: ")?.parse::<u64>()?;
+        let ticks = crate::serial_value(&trace, "BSP local ticks: ")?.parse::<u64>()?;
+        if ticks == 0 {
+            return Err("no BSP timer renewal outside the runtime".into());
+        }
         if queued == 0 || queued > reused || recalled == 0 {
             return Err(format!(
                 "task queue coverage: {queued} switches, {reused} reuses, {recalled} recalls"

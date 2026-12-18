@@ -143,6 +143,7 @@ pub(super) unsafe fn initialize(cpu: usize, base: u64) {
 
 mod ready;
 pub(super) use ready::initialize as initialize_pool;
+pub(crate) use ready::local_work;
 pub(crate) use ready::pages;
 #[cfg(feature = "serial-console")]
 pub(crate) use ready::recall_for_policy;
@@ -965,8 +966,9 @@ unsafe fn serve_exit(cpu: usize, context: &UserContext) -> Call {
     }
     SERVED.fetch_add(1, Ordering::Relaxed);
     EXITED.fetch_add(1, Ordering::Relaxed);
-    // The AP's next settle, which takes its next task, wakes the idle BSP
-    // for a parent that waited for this child.
+    // The exit transaction already refilled the AP. The parent can
+    // inspect the completion once the guard is gone.
+    wake_bsp();
     Call::Exited
 }
 

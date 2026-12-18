@@ -170,9 +170,26 @@ pub struct DisplayMapping {
     pub description: u64,
 }
 
-pub struct TaskAddressSpace {
-    frames: TaskFrames,
-    residency: Residency,
+// Fixed slots are never lent. Their clocks stay reachable from the
+// BSP interrupt gate without borrowing any part of the shared Runtime.
+static FIXED: [ExecutionClock; crate::tasks::TASK_COUNT] =
+    [const { ExecutionClock::new() }; crate::tasks::TASK_COUNT];
+
+enum Clock {
+    Private(ExecutionClock),
+    Fixed(&'static ExecutionClock),
+}
+
+impl Clock {
+    fn get(&self) -> &ExecutionClock {
+        match self {
+            Self::Private(clock) => clock,
+            Self::Fixed(clock) => clock,
+        }
+    }
+}
+
+struct ExecutionClock {
     /// The TSC when the execution owner claimed the task, zero if the claim
     /// was not timed. Only the owner writes it, between its claim and its
     /// release (ADR 0121).
@@ -184,6 +201,52 @@ pub struct TaskAddressSpace {
     /// `cputime::NO_DOMAIN`. Set under the kernel lock when the task is
     /// queued, read at releases (ADR 0122).
     domain: AtomicU16,
+}
+
+impl ExecutionClock {
+    const fn new() -> Self {
+        Self {
+            claimed: AtomicU64::new(0),
+            cycles: AtomicU64::new(0),
+            domain: AtomicU16::new(crate::cputime::NO_DOMAIN),
+        }
+    }
+
+    fn charge(&self, cpu: usize) {
+        let claimed = self.claimed.load(Ordering::Relaxed);
+        if claimed == 0 {
+            return;
+        }
+        let now = crate::cputime::now();
+        let cycles = now.saturating_sub(claimed);
+        self.claimed.store(now, Ordering::Relaxed);
+        self.cycles.fetch_add(cycles, Ordering::Relaxed);
+        crate::cputime::charge(cpu, cycles);
+        crate::cputime::charge_domain(cpu, self.domain.load(Ordering::Relaxed), cycles);
+    }
+}
+
+/// Called only for the active BSP user trap with IF masked. Its claim
+/// keeps the domain live. A period closing concurrently is serialized
+/// with the charge by the same ledger used for AP execution.
+pub(crate) fn renew_fixed(slot: usize) -> bool {
+    let Some(clock) = FIXED.get(slot) else {
+        return false;
+    };
+    let domain = clock.domain.load(Ordering::Relaxed);
+    if !crate::cputime::can_renew(domain, true) {
+        return false;
+    }
+    assert_ne!(clock.claimed.load(Ordering::Relaxed), 0);
+    clock.charge(crate::tasks::BOOTSTRAP_CPU_SLOT);
+    // Recheck the deadline after charging, including across ledger waits.
+    crate::cputime::can_renew(domain, true) && !crate::cputime::over_limit(domain, 0)
+}
+
+pub struct TaskAddressSpace {
+    frames: TaskFrames,
+    residency: Residency,
+    clock: Clock,
     stack: usize,
     data: Option<usize>,
     heap: Heap,
@@ -200,6 +263,20 @@ pub struct TaskAddressSpace {
 }
 
 impl TaskAddressSpace {
+    /// Attach before publication, after any previous occupant retired.
+    pub(crate) fn in_slot(mut self, slot: usize) -> Self {
+        let Some(clock) = FIXED.get(slot) else {
+            return self;
+        };
+        assert_eq!(clock.claimed.load(Ordering::Relaxed), 0);
+        clock.cycles.store(0, Ordering::Relaxed);
+        clock
+            .domain
+            .store(crate::cputime::NO_DOMAIN, Ordering::Relaxed);
+        self.clock = Clock::Fixed(clock);
+        self
+    }
+
     pub fn root(&self) -> u64 {
         frame_address(&self.frames, 0)
     }
@@ -209,7 +286,10 @@ impl TaskAddressSpace {
     pub(crate) fn claim_execution(&self, cpu: usize) -> bool {
         let claimed = self.residency.claim_execution(cpu);
         if claimed {
-            self.claimed.store(crate::cputime::now(), Ordering::Relaxed);
+            self.clock
+                .get()
+                .claimed
+                .store(crate::cputime::now(), Ordering::Relaxed);
         }
         claimed
     }
@@ -218,12 +298,16 @@ impl TaskAddressSpace {
     /// the CPU the cycles since the claim.
     pub(crate) fn release_execution(&self, cpu: usize) -> bool {
         if self.residency.execution_cpu() == Some(cpu) {
-            let claimed = self.claimed.swap(0, Ordering::Relaxed);
+            let claimed = self.clock.get().claimed.swap(0, Ordering::Relaxed);
             if claimed != 0 {
                 let cycles = crate::cputime::now().saturating_sub(claimed);
-                self.cycles.fetch_add(cycles, Ordering::Relaxed);
+                self.clock.get().cycles.fetch_add(cycles, Ordering::Relaxed);
                 crate::cputime::charge(cpu, cycles);
-                crate::cputime::charge_domain(cpu, self.domain.load(Ordering::Relaxed), cycles);
+                crate::cputime::charge_domain(
+                    cpu,
+                    self.clock.get().domain.load(Ordering::Relaxed),
+                    cycles,
+                );
             }
         }
         self.residency.release_execution(cpu)
@@ -236,16 +320,7 @@ impl TaskAddressSpace {
         if self.residency.execution_cpu() != Some(cpu) {
             return;
         }
-        let claimed = self.claimed.load(Ordering::Relaxed);
-        if claimed == 0 {
-            return;
-        }
-        let now = crate::cputime::now();
-        let cycles = now.saturating_sub(claimed);
-        self.claimed.store(now, Ordering::Relaxed);
-        self.cycles.fetch_add(cycles, Ordering::Relaxed);
-        crate::cputime::charge(cpu, cycles);
-        crate::cputime::charge_domain(cpu, self.domain.load(Ordering::Relaxed), cycles);
+        self.clock.get().charge(cpu);
     }
 
     /// Exclude only time halted in a synchronous console gate. Execution
@@ -254,46 +329,48 @@ impl TaskAddressSpace {
     #[cfg(feature = "serial-console")]
     pub(crate) fn exclude_halt(&self, cpu: usize, cycles: u64) {
         assert_eq!(self.residency.execution_cpu(), Some(cpu));
-        let start = self.claimed.load(Ordering::Relaxed);
+        let start = self.clock.get().claimed.load(Ordering::Relaxed);
         if start != 0 {
-            self.claimed
+            self.clock
+                .get()
+                .claimed
                 .store(start.saturating_add(cycles), Ordering::Relaxed);
         }
     }
 
     /// The TSC cycles the task was charged up to its last release.
     pub(crate) fn cycles(&self) -> u64 {
-        self.cycles.load(Ordering::Relaxed)
+        self.clock.get().cycles.load(Ordering::Relaxed)
     }
 
     #[cfg(feature = "serial-console")]
     /// Record the task's domain slot for the period counters.
     pub(crate) fn set_domain(&self, domain: u16) {
-        self.domain.store(domain, Ordering::Relaxed);
+        self.clock.get().domain.store(domain, Ordering::Relaxed);
     }
 
     /// Whether the task's domain or one above it reached its CPU limit,
     /// counting the cycles since a claim that was not released yet.
     pub(crate) fn over_cpu_limit(&self) -> bool {
-        let claimed = self.claimed.load(Ordering::Relaxed);
+        let claimed = self.clock.get().claimed.load(Ordering::Relaxed);
         let running = if claimed == 0 {
             0
         } else {
             crate::cputime::now().saturating_sub(claimed)
         };
-        crate::cputime::over_limit(self.domain.load(Ordering::Relaxed), running)
+        crate::cputime::over_limit(self.clock.get().domain.load(Ordering::Relaxed), running)
     }
 
     /// The task's domain slot for the period counters, or
     /// `cputime::NO_DOMAIN` before it was first queued.
     pub(crate) fn cpu_domain(&self) -> u16 {
-        self.domain.load(Ordering::Relaxed)
+        self.clock.get().domain.load(Ordering::Relaxed)
     }
 
     /// Whether the task's domain or one above it has guaranteed CPU time
     /// left this period (ADR 0123).
     pub(crate) fn cpu_entitled(&self) -> bool {
-        crate::cputime::entitled(self.domain.load(Ordering::Relaxed))
+        crate::cputime::entitled(self.clock.get().domain.load(Ordering::Relaxed))
     }
 
     pub(crate) fn execution_cpu(&self) -> Option<usize> {
@@ -1133,9 +1210,7 @@ impl<'a> TaskTemplate<'a> {
         Ok(TaskAddressSpace {
             frames,
             residency: Residency::new(),
-            claimed: AtomicU64::new(0),
-            cycles: AtomicU64::new(0),
-            domain: AtomicU16::new(crate::cputime::NO_DOMAIN),
+            clock: Clock::Private(ExecutionClock::new()),
             stack,
             data: (self.writable_pages != 0).then_some(data_start),
             heap: Heap {

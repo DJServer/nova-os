@@ -76,6 +76,10 @@ pub(super) fn switches() -> u64 {
 pub(super) fn note_switch() {
     SWITCHES.fetch_add(1, Ordering::Relaxed);
 }
+pub(crate) fn local_work() -> bool {
+    READY.has_work()
+}
+
 pub(crate) fn has_local(cpu: usize) -> bool {
     READY.queued_cpus().contains(cpu)
 }

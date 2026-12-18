@@ -1569,7 +1569,7 @@ fn spawn(
         // Snapshot by value before publication. A short-lived child can
         // finish on an AP before the BSP prints the spawn diagnostic.
         let snapshot = super::task_snapshot(&task);
-        record.space = Some(task);
+        record.space = Some(task.in_slot(slot));
         // Loans to APs serve only the domain supervisor's tasks (ADR 0112),
         // so desktop clients stay on the BSP.
         record.pinned = runtime.program == Program::Desktop;
@@ -2116,7 +2116,11 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
     set_reply(context, TASK_OK, 0);
     // No replacement at this snapshot. An enqueue racing the check
     // remains visible to the next yield or PIT tick.
-    if super::queues_empty() {
+    // A fixed task cannot be handed off. AP-only arrivals cannot
+    // satisfy take_next(), which looks exclusively at the BSP bands.
+    if (current < super::TASK_COUNT && super::slots::Tasks::bsp_queue_is_empty())
+        || super::queues_empty()
+    {
         return;
     }
     let (next, offered) = with_runtime_mut(|runtime| {
@@ -2146,22 +2150,20 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
                 | Program::Io
                 | Program::Manager
         );
+        super::activate_selected(runtime, slot, root);
         // A yield also offers runnable tasks to idle APs (ADR 0112).
-        (
-            Some((slot, task_id, root, next, quiet)),
-            Some(runtime.tasks.lend()),
-        )
+        (Some((task_id, next, quiet)), Some(runtime.tasks.lend()))
     });
     let Some(offered) = offered else { return };
     crate::ap::loans::wake(offered);
-    if let Some((slot, task_id, root, next, quiet)) = next {
+    if let Some((task_id, next, quiet)) = next {
         // The desktop server yields whenever it is idle; do not log those.
         if current == PARENT_SLOT && !quiet {
             // SAFETY: The sole CPU owns the initialized UART with interrupts masked.
             let mut serial = unsafe { Serial::use_initialized() };
             writeln!(serial, "Task yield: init scheduled id={task_id}").unwrap();
         }
-        switch_user_frame(context, slot, root, next);
+        *context = next;
     } else {
         // A yield hands an ordinary task the BSP ran to an AP (ADR 0118).
         super::resume_after_requeue(context);

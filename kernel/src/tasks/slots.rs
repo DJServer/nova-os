@@ -257,12 +257,23 @@ fn queued_cpus() -> CpuMask {
 
 const _: () = assert!(super::TASK_COUNT <= MAX_SLOTS);
 
+// Runtime writers publish pending retries to the BSP timer. Cancellation
+// can conservatively leave this set until the next wake scan.
+use core::sync::atomic::{AtomicBool, Ordering};
+static DEFERRED_WRITES: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn deferred_writes() -> bool {
+    DEFERRED_WRITES.load(Ordering::Acquire)
+}
+
+pub(super) fn reset_deferred_writes() {
+    DEFERRED_WRITES.store(false, Ordering::Release);
+}
+
 /// The records of the running program.
 pub(super) struct Tasks {
     allows_yield: bool,
     fixed: [Task; TASK_COUNT],
-    // Advisory. Cancellation may leave it set until the next wake scan.
-    deferred_writes: bool,
     #[cfg(feature = "period-probe")]
     pub(super) write_deferrals: u64,
     #[cfg(feature = "period-probe")]
@@ -280,7 +291,6 @@ impl Tasks {
         Self {
             allows_yield,
             fixed: [const { Task::new() }; TASK_COUNT],
-            deferred_writes: false,
             #[cfg(feature = "period-probe")]
             write_deferrals: 0,
             #[cfg(feature = "period-probe")]
@@ -943,7 +953,9 @@ impl Tasks {
     /// period for a hard admission refusal.
     #[cfg(feature = "serial-console")]
     pub(super) fn throttle_io(&mut self, slot: usize, context: x86::UserContext, deferred: bool) {
-        self.deferred_writes |= deferred;
+        if deferred {
+            DEFERRED_WRITES.store(true, Ordering::Release);
+        }
         #[cfg(feature = "period-probe")]
         if deferred {
             self.write_deferrals += 1;
@@ -960,7 +972,7 @@ impl Tasks {
     pub(super) fn retry_shared_writes(&mut self, domains: &super::domains::State) {
         // Do not release the pending batch on request count alone. A
         // partially served branch may still have guaranteed sectors left.
-        if self.deferred_writes && !crate::cputime::early_io_window(domains.has_io_reservations()) {
+        if deferred_writes() && !crate::cputime::early_io_window(domains.has_io_reservations()) {
             self.wake_throttled(true);
         }
     }
@@ -972,7 +984,7 @@ impl Tasks {
     }
 
     fn wake_throttled(&mut self, deferred_only: bool) {
-        self.deferred_writes = false;
+        reset_deferred_writes();
         // Each slot is visited once, so a task throttled again stays.
         for slot in 0..TASK_COUNT {
             self.unthrottle(slot, deferred_only);

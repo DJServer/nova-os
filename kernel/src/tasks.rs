@@ -592,7 +592,8 @@ pub unsafe fn start(
                     &mut programs.window,
                     stack.as_ref(),
                 )
-                .expect("cannot create task"),
+                .expect("cannot create task")
+                .in_slot(slot),
         );
     }
     #[cfg(feature = "serial-console")]
@@ -667,6 +668,9 @@ pub unsafe fn start(
         crate::cputime::calibrate(serial);
         x86::start_timer();
     }
+    slots::reset_deferred_writes();
+    #[cfg(feature = "lock-profile")]
+    LOCAL_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
     crate::cputime::begin_program();
     #[cfg(feature = "lock-profile")]
     if program == Program::Tenants {
@@ -995,7 +999,17 @@ pub(crate) fn serve_lent_exit(
         detail: status,
     };
     children::finish_on_ap(runtime, &mut serial, slot, clean, completion);
-    crate::ap::loans::note_object_unmaps(crate::paging::object_unmaps() - unmaps);
+    let removed = crate::paging::object_unmaps() - unmaps;
+    crate::ap::loans::note_object_unmaps(removed);
+    if removed != 0 {
+        // SAFETY: Retirement left this AP on the bootstrap root, IF clear.
+        // Flush retired object translations before inspecting other slots.
+        unsafe { x86::switch_root(runtime.programs.kernel_root) };
+    }
+    // The consumed loan is free and no deferred ticket exists on a
+    // successful exit. Refill here instead of queuing a second ticket.
+    runtime.roll_cpu_period();
+    runtime.tasks.settle_loan(cpu, true);
     true
 }
 
@@ -1477,24 +1491,28 @@ fn resume_task(index: usize, root: u64, context: &x86::UserContext) -> ! {
 }
 
 fn schedule_root(index: usize, root: u64) {
+    with_runtime_mut(|runtime| activate_selected(runtime, index, root));
+}
+
+/// Complete a BSP selection before publishing the outgoing task to APs.
+/// Both address spaces stay live under the caller's scheduling guard.
+fn activate_selected(runtime: &mut Runtime, index: usize, root: u64) {
     let cpu = this_cpu();
-    with_runtime_mut(|runtime| {
-        // The selected task is off the queues. Revalidate its identity
-        // under the runtime lock before claiming execution or touching CR3.
-        let incoming = runtime.task(index);
-        assert_eq!(incoming.root(), root, "selected slot changed address space");
-        if runtime.current(cpu) == Some(index) {
-            load_tracked_root(runtime, cpu, Some((index, incoming)));
-            return;
-        }
-        assert!(
-            incoming.claim_execution(cpu),
-            "task execution already owned"
-        );
+    // The selected task is off the queues. Revalidate its identity
+    // under the runtime lock before claiming execution or touching CR3.
+    let incoming = runtime.task(index);
+    assert_eq!(incoming.root(), root, "selected slot changed address space");
+    if runtime.current(cpu) == Some(index) {
         load_tracked_root(runtime, cpu, Some((index, incoming)));
-        runtime.release_current(cpu);
-        runtime.current[cpu] = Some(u16::try_from(index).expect("task slot out of range"));
-    });
+        return;
+    }
+    assert!(
+        incoming.claim_execution(cpu),
+        "task execution already owned"
+    );
+    load_tracked_root(runtime, cpu, Some((index, incoming)));
+    runtime.release_current(cpu);
+    runtime.current[cpu] = Some(u16::try_from(index).expect("task slot out of range"));
 }
 
 fn switch_tracked_root(root: u64) {
@@ -1598,6 +1616,20 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     // SAFETY: This ring-zero interrupt gate masks interrupts and handles IRQ0.
     unsafe { x86::acknowledge_timer() };
 
+    // Fixed tasks cannot migrate. Keep shared placement available if
+    // an idle AP could take work from another AP's local queue.
+    if current < TASK_COUNT
+        && slots::Tasks::bsp_queue_is_empty()
+        && !slots::deferred_writes()
+        && (crate::ap::loans::idle_cpus().is_empty()
+            || (!placed_work() && !crate::ap::loans::local_work()))
+        && crate::paging::renew_fixed(current)
+    {
+        #[cfg(feature = "lock-profile")]
+        LOCAL_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+
     let (next, offered, requeued) = with_runtime_mut(|runtime| {
         // The tick charges the running task first, so that the limits see
         // its time before the next task is chosen (ADR 0122).
@@ -1624,6 +1656,9 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         {
             return (None, offered, true);
         }
+        if let Some((index, root, _)) = &next {
+            activate_selected(runtime, *index, *root);
+        }
         (next, runtime.tasks.lend(), throttled)
     });
     crate::ap::loans::wake(offered);
@@ -1646,7 +1681,7 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         )
         .unwrap();
     }
-    switch_user_frame(context, next_task, next_root, next);
+    *context = next;
 }
 
 #[unsafe(no_mangle)]
@@ -1782,7 +1817,7 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
             nova_abi::domains::SYSTEM,
             task.allocated_frames() as u64,
         );
-        runtime.tasks.task_mut(service).space = Some(task);
+        runtime.tasks.task_mut(service).space = Some(task.in_slot(service));
         addresses
     });
     let generation = ipc::restart(service);
@@ -2091,9 +2126,20 @@ pub fn terminal_trap(
     finish_terminal(clean, address.is_some(), clients_clean)
 }
 
+// Written by the BSP timer, reset and sampled at program boundaries.
+#[cfg(feature = "lock-profile")]
+static LOCAL_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Report the slices that APs ran of the program's lent tasks.
 #[cfg(feature = "serial-console")]
 fn report_loans(serial: &mut Serial) {
+    #[cfg(feature = "lock-profile")]
+    writeln!(
+        serial,
+        "BSP local ticks: {}",
+        LOCAL_TICKS.load(core::sync::atomic::Ordering::Relaxed)
+    )
+    .unwrap();
     let Some(loans) = crate::ap::loans::counts() else {
         return;
     };

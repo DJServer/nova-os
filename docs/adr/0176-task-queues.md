@@ -88,13 +88,14 @@ kernel reports an unknown operation. Host checks retain the full lines.
 A BSP PIT tick and a nonempty-queue yield decide whether to hand
 the outgoing task to an AP in the same runtime transaction that
 attempts selection. A tick offers work once, after placement. A
-task throttled by the tick cannot take the handoff branch. Wakeups
-and switching roots stay outside the guard. An empty offer mask
+task throttled by the tick cannot take the handoff branch. Wakeups stay outside the guard.
+The [BSP clock follow-up](0176-bsp-clock.md) moves activation into
+the selection transaction for a tick or yield. An empty offer mask
 after requeue still requires a new BSP selection, including when
 all eligible APs are busy. A failed handoff leaves the BSP task
 running. An empty-queue yield still returns without a ticket.
 
-The BSP timer cannot yet bypass the guard on an empty ready mask.
+The BSP timer cannot bypass the guard based on an empty mask alone.
 It charges execution, advances the shared period, retries shared
 writes and can unthrottle or promote tasks. Moving only the queue
 check ahead of those steps could starve deferred work.

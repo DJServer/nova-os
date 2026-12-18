@@ -328,3 +328,29 @@ runs before drawing conclusions about latency. The removal of a
 second acquisition for BSP handoff is a code path property.
 The number of acquisitions in a full run also depends on how often
 tasks poll and how many calls need shared state. M176 remains open.
+
+### BSP clock and AP exit refill, December 18
+
+[Decision](../adr/0176-bsp-clock.md) and [serial data](../measurements/176-task-queues.txt).
+Apple M3 Pro, macOS arm64, QEMU 11.1.4 x86_64 TCG, 256 MiB,
+1280 workers. NOVA_LOCAL_SMP=1. All four guests exited 59 and
+reported 19 policy recalls.
+
+|vCPU|observer|BSP local ticks|AP slices|local AP starts|non-observer tickets|AP call wait p99 ms|64 replies ms|
+|---:|:---|---:|---:|---:|---:|---:|---:|
+|4|off|775|860056|855063|96409|2.097|210.4|
+|4|on|1244|1040800|1035517|96327|2.097|224.6|
+|8|off|912|850535|838162|104151|5.766|197.8|
+|8|on|1286|1356410|1339727|108020|3.931|208.8|
+
+Unconfirmed halts were 47, 20, 41 and 34. The maximum AP ticket
+wait reached 52.307 ms. The 8 CPU unobserved p99 rose from 3.666 ms
+in the preceding run. The observer case improved in this sample.
+This does not establish a repeatable latency gain. The BSP count
+excludes shared ticks. No denominator for all PIT ticks was collected.
+
+Check and test passed (424 host tests, one ignored and 120 QEMU
+exits). The five wake, nine CPU demand and two storage progress
+guests passed. The main suite's 8 CPU isolation test observed 13 starts
+on the exclusive set and zero foreign starts. Shared work remains
+on the runtime as described in the decision.
