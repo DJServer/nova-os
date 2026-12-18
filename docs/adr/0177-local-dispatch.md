@@ -102,3 +102,36 @@ loans. The final lent task may park without enqueueing anything, which
 can require breaking a wait. Check the BSP attempt counter on each
 reused decision in dispatch-check builds and compare the reported count
 with actual quota-only PIT ticks in the four-CPU domain test.
+
+## Revoking a dispatch on cancellation
+
+Do not leave a live AP loan between publishing a cancelled child and
+reclaiming the task. The AP exit path expects a running child and can
+otherwise race completion against cancellation. Revalidate the state
+after draining descendants. If the AP already completed, keep that
+result. Otherwise hold scheduler ownership through recall, release
+and collection. Close the detached stream after unlocking. The BSP
+restores its caller's root as before.
+
+After the only spawning parent exits, snapshot populated child slot
+indices rather than reserving a ticket per possible slot. No AP can
+create a replacement. Revalidate each index on use. Keep one guard
+per child to let unrelated APs make progress between retirements.
+The snapshot is a bounded bitmap of indices without object pointers.
+This still serializes resource release and some diagnostic output.
+
+## Publish idle before releasing ownership
+
+The domains run later reported 137 halts with 136 interrupts. One
+initially unconfirmed halt remained unresolved. Publishing idle after
+releasing scheduler ownership also left a window where the final AP
+could park without queuing a task and fail to see an idle BSP. This is
+a separate ordering issue. Publish idle after dropping the outgoing
+execution claim and before releasing scheduler ownership. Retain the
+mark through intermediate quota ticks. Notify APs only after unlocking.
+
+Supersede the recovery bound above with two PIT intervals including
+delivery slack, still capped at 65,536 polls and stopping after the
+initial windows on BSP work. AP-only placement does not imply that
+the BSP received an interrupt. Neither change proves the cause of
+the unexplained returns. The aggregate gate remains unchanged.

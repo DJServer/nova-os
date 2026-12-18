@@ -68,3 +68,22 @@ reported 81,180 us minimum versus 70,000 us required, no throttles and
 no AP dispatch wait. The nine-case rerun passed without code or threshold
 changes. The cause remains unresolved. Retain the failed sample with
 the [measurements](../measurements/177-bsp.txt).
+
+## Cancellation and the idle publication boundary
+
+The first cancellation build (cancel177) passed domain, tenant and
+profile tests. A host migration test failed to acquire the v1.img lock
+and passed in isolation and on repeat without changes. The repeat
+stopped on domains-smp, 137 halts against 136 gates. Keep both failures
+on record. The host file lock cause is unknown.
+
+The subsequent build (armed177) published idle before releasing the
+guard. Check, test, wakes, domains, profile-lock, CPU demand and storage
+progress passed. Five wake guests recorded 365 local quota ticks in 410.
+The four profile guests reported 211 initially unconfirmed halts, 199
+with a gate during recovery. The remaining 12 are unresolved. The
+unobserved eight-CPU profile had 7,846 waits in 35,441 tickets.
+The cancellation stress test exercises recall and teardown but does
+not deterministically force every ordering of AP exit and cancellation.
+Shared task scheduling, frame windows and resource teardown remain
+serialized. M177 stays open.

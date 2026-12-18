@@ -83,6 +83,10 @@ impl Runtime {
                     load_tracked_root(self, BOOTSTRAP_CPU_SLOT, None);
                     self.release_current(BOOTSTRAP_CPU_SLOT);
                 }
+                // Publish while still owning the scheduling state. An AP
+                // settling its last loan can park without queueing work
+                // and must see the idle mark before sending its wake.
+                crate::ap::loans::set_bsp_idle(true, lent);
                 // Only a quota-only wait with empty queues can be reused.
                 // Capture the period before another CPU can roll it.
                 return Next::Idle(offered, (!lent).then(crate::cputime::period_start));

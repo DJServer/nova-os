@@ -32,8 +32,8 @@ use nova_abi::{
 use nova_hal::{Serial, x86};
 
 use super::{
-    Program, authority::Authority, reclaim, report_snapshot, switch_tracked_root, with_bootstrap,
-    with_runtime, with_runtime_mut,
+    Program, authority::Authority, reclaim_locked, report_snapshot, switch_tracked_root,
+    with_bootstrap, with_runtime, with_runtime_mut,
 };
 
 mod channel;
@@ -1661,9 +1661,9 @@ fn cancel_child(serial: &mut Serial, caller: usize, caller_root: u64, id: u64) -
             _ => Err(TASK_NOT_FOUND),
         }
     })?;
-    cancel(serial, slot);
+    let cancelled = cancel(serial, slot);
     switch_tracked_root(caller_root);
-    Ok(0)
+    cancelled.then_some(0).ok_or(TASK_NOT_FOUND)
 }
 
 /// Cancel the live children of task `parent`, which retires, and drop the
@@ -1700,17 +1700,20 @@ pub(super) fn orphan(serial: &mut Serial, parent: usize) {
 
 /// Cancel the child in task slot `slot` with its domain. A waiting parent
 /// collects it as cancelled. The caller restores its own root afterwards.
-pub(super) fn cancel(serial: &mut Serial, slot: usize) {
+/// An AP can finish before the BSP reaches this slot. Preserve that
+/// completion and report whether cancellation won.
+pub(super) fn cancel(serial: &mut Serial, slot: usize) -> bool {
     assert_ne!(
         slot, PARENT_SLOT,
         "the program's first task is never cancelled"
     );
     // The programs a cancelled Terminal runs go first.
     orphan(serial, slot);
-    let (id, grant, stream) = with_runtime_mut(|runtime| {
-        let id = match runtime.tasks.task(slot).child {
+    let mut reports = super::buffers::Retirement::new();
+    let Some((id, stream)) = with_runtime_mut(|runtime| {
+        let id = match runtime.tasks.get(slot)?.child {
             State::Pending { id, .. } | State::Running { id, .. } => id,
-            _ => panic!("cancelled child must be live"),
+            State::Finished { .. } | State::Empty => return None,
         };
         let completion = Completion {
             outcome: TASK_CANCELLED,
@@ -1736,15 +1739,21 @@ pub(super) fn cancel(serial: &mut Serial, slot: usize) {
             .children
             .stream
             .take_if(|stream| stream.slot == slot);
-        (id, take_grant(&mut runtime.children, slot), stream)
-    });
+        report_revocation(serial, take_grant(&mut runtime.children, slot));
+        // No AP can enter finish_on_ap between replacing Running and
+        // recalling its context. Drop the guard before closing the stream.
+        reclaim_locked(runtime, serial, slot, &mut reports);
+        collect(runtime, slot);
+        Some((id, stream))
+    }) else {
+        return false;
+    };
     if let Some(stream) = stream {
         let _ = stream.data.close();
     }
-    report_revocation(serial, grant);
-    reclaim(serial, slot);
-    collect_slot(slot);
+    reports.write(serial);
     writeln!(serial, "Task cancel: id={id}").unwrap();
+    true
 }
 
 /// The channel grant of fixed child slot `slot`, taken.
@@ -2087,24 +2096,32 @@ pub(super) fn cancel_all(serial: &mut Serial) {
     if let Some(stream) = stream {
         let _ = stream.data.close();
     }
-    let program = with_runtime(|runtime| runtime.program);
-    for slot in (FIRST_CHILD_SLOT..crate::paging::object_layout().tasks())
-        .filter(|&slot| is_child_slot(program, slot))
-    {
-        let Some((state, grant)) = with_runtime_mut(|runtime| {
+    // The retired parent can no longer spawn. APs can complete tasks
+    // but cannot create replacements. Snapshot indices, never references
+    // into object pages, and revalidate under each retirement guard.
+    let slots = with_runtime(|runtime| super::domains::collect_slots(child_slots(runtime)));
+    for slot in slots.iter() {
+        let mut reports = super::buffers::Retirement::new();
+        let cancelled = with_runtime_mut(|runtime| {
             assert!(runtime.children.waiter.is_none());
             let record = runtime.tasks.get_mut(slot)?;
             let state = mem::replace(&mut record.child, State::Empty);
-            Some((state, take_grant(&mut runtime.children, slot)))
-        }) else {
-            continue;
-        };
-        report_revocation(serial, grant);
-        if let State::Pending { id, .. } | State::Running { id, .. } = state {
-            reclaim(serial, slot);
+            report_revocation(serial, take_grant(&mut runtime.children, slot));
+            let id = match state {
+                State::Pending { id, .. } | State::Running { id, .. } => {
+                    reclaim_locked(runtime, serial, slot, &mut reports);
+                    Some(id)
+                }
+                State::Finished { .. } | State::Empty => None,
+            };
+            // Parent retirement already installed the bootstrap root.
+            collect(runtime, slot);
+            id
+        });
+        reports.write(serial);
+        if let Some(id) = cancelled {
             writeln!(serial, "Task cancel: id={id}").unwrap();
         }
-        collect_slot(slot);
     }
 }
 

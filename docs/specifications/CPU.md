@@ -207,3 +207,12 @@ A quota-only idle decision can survive intermediate PIT interrupts in
 the same calibrated period. Require no AP loans, no runnable queue,
 no reply and no deferred write. Keep rollover, retries and wakeups
 under scheduler ownership. A spurious return alone cannot renew idle.
+
+Cancellation holds scheduler ownership through recall of a live loan.
+Completion that already won remains observable. Domain destroy counts
+only cancellations it performed. Parent shutdown snapshots populated
+slots and rechecks them before collecting each child.
+
+The BSP publishes idle during selection, before the guard is released,
+and retains the mark across reusable quota ticks. Late IRQ polling
+allows up to two PIT intervals with an independent iteration limit.

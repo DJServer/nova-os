@@ -805,7 +805,7 @@ impl State {
 }
 
 /// The set of `slots`.
-fn collect_slots(slots: impl Iterator<Item = usize>) -> Filled<{ MAX_TASKS / 64 }> {
+pub(super) fn collect_slots(slots: impl Iterator<Item = usize>) -> Filled<{ MAX_TASKS / 64 }> {
     let mut set = Filled::new();
     for slot in slots {
         assert!(set.fill(slot));
@@ -1259,8 +1259,9 @@ fn destroy(
     })?;
     let mut cancelled = 0;
     for task in victims.iter() {
-        children::cancel(serial, task);
-        cancelled += 1;
+        if children::cancel(serial, task) {
+            cancelled += 1;
+        }
     }
     // Teardown returned every task's charges; the records go last, and
     // their pages are scrubbed through the frame window.

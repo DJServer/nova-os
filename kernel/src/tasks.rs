@@ -465,11 +465,9 @@ fn next_for_bsp(mut decision: Next) -> Option<x86::UserContext> {
                 #[cfg(feature = "dispatch-check")]
                 attempts::mark(BOOTSTRAP_CPU_SLOT);
                 crate::ap::loans::wake(offered);
-                // Publish before checking for arrivals. With any loan,
-                // always recheck under the guard after waking, even if
-                // the last AP parked without queuing a task.
+                // The scheduling decision already published the idle
+                // mark before releasing the guard and waking any AP.
                 let ticks = crate::ap::loans::quota_ticks();
-                crate::ap::loans::set_bsp_idle(true, quota_period.is_none());
                 if slots::Tasks::bsp_queue_is_empty() {
                     let before = crate::ap::loans::idle_interrupts();
                     // SAFETY: The BSP is in ring zero with interrupts masked.
@@ -482,15 +480,16 @@ fn next_for_bsp(mut decision: Next) -> Option<x86::UserContext> {
                         // A virtual CPU may leave HLT before the guest
                         // observes delivery. Give pending IRQs a bounded
                         // window without another halt or runtime ticket.
-                        // Limit recovery to one PIT interval. Do not delay
-                        // runnable work or retry forever on a stopped clock.
+                        // Include one interval of timer delivery slack.
+                        // AP-only placement cannot wake the BSP by itself.
+                        // Keep servicing pending IPIs until the BSP has
+                        // work, a gate runs, or the recovery budget expires.
                         let start = crate::cputime::now();
-                        let limit = crate::cputime::hz() / u64::from(x86::TIMER_HZ);
+                        let limit = (crate::cputime::hz() / u64::from(x86::TIMER_HZ)) * 2;
                         for poll in 0..65536 {
                             if poll >= 64
                                 && (crate::cputime::now().wrapping_sub(start) >= limit
-                                    || !slots::Tasks::bsp_queue_is_empty()
-                                    || placed_work())
+                                    || !slots::Tasks::bsp_queue_is_empty())
                             {
                                 break;
                             }
@@ -504,7 +503,6 @@ fn next_for_bsp(mut decision: Next) -> Option<x86::UserContext> {
                         }
                     }
                 }
-                crate::ap::loans::set_bsp_idle(false, false);
                 // No loan, runnable work or pending disk retry can change
                 // eligibility before the same period expires. Never repeat
                 // a wake offer or renew based on an unconfirmed HLT alone.
@@ -521,6 +519,7 @@ fn next_for_bsp(mut decision: Next) -> Option<x86::UserContext> {
                     decision = Next::Idle(CpuMask::EMPTY, quota_period);
                     continue;
                 }
+                crate::ap::loans::set_bsp_idle(false, false);
                 decision = with_runtime_mut(Runtime::take_or_idle);
             }
         }
@@ -1909,23 +1908,40 @@ fn restart_service(serial: &mut Serial, client_root: u64, service: usize) -> u64
 }
 
 fn reclaim(serial: &mut Serial, index: usize) {
-    let cpu = this_cpu();
     #[cfg(feature = "serial-console")]
     let mut reports = buffers::Retirement::new();
     with_runtime_mut(|runtime| {
-        load_tracked_root(runtime, cpu, None);
-        retire(
+        reclaim_locked(
             runtime,
             serial,
-            cpu,
             index,
-            runtime.programs.kernel_root,
             #[cfg(feature = "serial-console")]
-            Some(&mut reports),
+            &mut reports,
         );
     });
     #[cfg(feature = "serial-console")]
     reports.write(serial);
+}
+
+/// BSP only. The caller holds the scheduling guard from its decision
+/// through recall and retirement. Leave the bootstrap root active.
+fn reclaim_locked(
+    runtime: &mut Runtime,
+    serial: &mut Serial,
+    index: usize,
+    #[cfg(feature = "serial-console")] reports: &mut buffers::Retirement,
+) {
+    let cpu = this_cpu();
+    load_tracked_root(runtime, cpu, None);
+    retire(
+        runtime,
+        serial,
+        cpu,
+        index,
+        runtime.programs.kernel_root,
+        #[cfg(feature = "serial-console")]
+        Some(reports),
+    );
 }
 
 /// Retire task `index` and return its frames, under the kernel lock.
