@@ -1,0 +1,224 @@
+//! Bounded interleavings of two ordered event streams. See AR2.
+fn schedules(a: &[u8], b: &[u8]) -> Vec<Vec<u8>> {
+    if a.is_empty() || b.is_empty() {
+        return vec![[a, b].concat()];
+    }
+    let mut all = Vec::new();
+    for (first, second) in [(a, b), (b, a)] {
+        for mut trace in schedules(&first[1..], second) {
+            trace.insert(0, first[0]);
+            all.push(trace);
+        }
+    }
+    all
+}
+
+// First failing prefix, with a stable tie break. Every mutation must
+// produce the archived witness and every legal trace must pass.
+fn verify(a: &[u8], b: &[u8], witness: &str, run: impl Fn(&[u8], bool) -> Option<usize>) {
+    let traces = schedules(a, b);
+    let mut failures = vec![];
+    for t in &traces {
+        assert_eq!(run(t, false), None, "{:?}", String::from_utf8_lossy(t));
+        if let Some(n) = run(t, true) {
+            failures.push(&t[..n]);
+        }
+    }
+    failures.sort_by_key(|t| (t.len(), *t));
+    assert_eq!(failures.first().copied(), Some(witness.as_bytes()));
+    println!("{} interleavings, shortest witness {witness}", traces.len());
+}
+
+#[test]
+fn i1_accept_vs_withdraw() {
+    verify(b"A", b"W", "AW", |t, broken| {
+        let (mut offered, mut owners) = (true, 0_u8);
+        for (i, &e) in t.iter().enumerate() {
+            if offered || (broken && e == b'W') {
+                owners |= if e == b'A' { 1 } else { 2 };
+                offered = false;
+            }
+            if owners.count_ones() != 1 {
+                return Some(i + 1);
+            }
+        }
+        None
+    });
+}
+
+#[test]
+fn i2_flush_unpin_vs_retire() {
+    verify(b"FU", b"R", "R", |t, broken| {
+        let (mut mapped, mut pinned, mut dying) = (true, true, false);
+        for (i, &e) in t.iter().enumerate() {
+            match e {
+                b'F' => mapped = false,
+                b'U' => pinned = false,
+                _ => dying = true,
+            }
+            let recycled = dying && (broken || !pinned);
+            if recycled && (mapped || pinned) {
+                return Some(i + 1);
+            }
+        }
+        None
+    });
+}
+
+#[test]
+fn i3_reserved_ticket_vs_recall() {
+    // Holder cannot unlock until departure if it requested recall.
+    verify(b"QT", b"RH", "QRHT", |t, broken| {
+        let (mut reserved, mut recalled, mut polling, mut holder_waiting) =
+            (false, false, false, false);
+        let (mut departed, mut unlocked, mut settled) = (false, false, 0);
+        for &e in t {
+            match e {
+                b'Q' => reserved = !recalled,
+                b'T' => polling = true,
+                b'R' => recalled = true,
+                _ => holder_waiting = true,
+            }
+            // The AP continues polling even when the holder requests
+            // recall after its first check. A pending ticket survives departure.
+            if polling && recalled && !(broken && reserved) {
+                departed = true;
+            }
+            if holder_waiting && departed {
+                unlocked = true;
+            }
+            if unlocked && reserved && settled == 0 {
+                settled += 1;
+            }
+        }
+        (!unlocked || settled != usize::from(reserved)).then_some(t.len())
+    });
+}
+
+#[test]
+fn i4_publish_recheck_vs_enqueue() {
+    verify(b"PH", b"E", "EPH", |t, broken| {
+        let (mut idle, mut queued, mut asleep, mut irq) = (false, false, false, false);
+        for (i, &e) in t.iter().enumerate() {
+            match e {
+                b'P' => idle = true,
+                b'E' => {
+                    queued = true;
+                    irq = idle
+                }
+                _ => asleep = broken || !queued,
+            }
+            if queued && asleep && !irq {
+                return Some(i + 1);
+            }
+        }
+        None
+    });
+}
+
+#[test]
+fn i5_sibling_last_slice_and_rollover() {
+    // Parent has one unit. Both children have two. A spends, B cancels.
+    for roll in 0..=4 {
+        verify(b"AS", b"BC", "AB", |t, broken| {
+            let (mut used, mut held, mut granted, mut spent, mut refunded) = (0, 0, 0, 0, 0);
+            let mut lease = [0_u64; 2];
+            for (i, &e) in t.iter().enumerate() {
+                if i == roll {
+                    used = 0;
+                }
+                let id = usize::from(matches!(e, b'B' | b'C'));
+                if matches!(e, b'A' | b'B') {
+                    let path = [(1, used, if broken { 0 } else { held }), (2, 0, 0)];
+                    let n = nova_abi::time::slice_budget(path.into_iter(), 1).unwrap();
+                    lease[id] = n;
+                    held += n;
+                    granted += n;
+                } else {
+                    let n = std::mem::take(&mut lease[id]);
+                    held -= n;
+                    if id == 0 {
+                        spent += n;
+                        used += n;
+                    } else {
+                        refunded += n;
+                    }
+                }
+                if used + held > 1
+                    || held != lease.iter().sum::<u64>()
+                    || granted != spent + refunded + held
+                {
+                    return Some(i + 1);
+                }
+            }
+            None
+        });
+    }
+}
+
+#[test]
+fn i6_wait_close_reuse_vs_send() {
+    verify(b"W", b"CN", "CNW", |t, broken| {
+        let (mut live, mut generation, mut waiter, mut replies) = (true, 1, false, 0);
+        for (i, &e) in t.iter().enumerate() {
+            match e {
+                b'W' => {
+                    if live && (broken || generation == 1) {
+                        waiter = true
+                    } else {
+                        replies += 1
+                    }
+                }
+                b'C' => {
+                    live = false;
+                    if waiter {
+                        waiter = false;
+                        replies += 1
+                    }
+                }
+                _ => {
+                    generation += 1;
+                    live = true
+                }
+            }
+            if waiter && generation != 1 || replies > 1 {
+                return Some(i + 1);
+            }
+        }
+        (replies != 1).then_some(t.len())
+    });
+    verify(b"WC", b"S", "WSC", |t, broken| {
+        let (mut waiting, mut word, mut terminal, mut closed) = (false, false, 0, false);
+        for (i, &e) in t.iter().enumerate() {
+            match e {
+                b'W' => {
+                    if word {
+                        word = false;
+                        terminal += 1
+                    } else {
+                        waiting = true
+                    }
+                }
+                b'S' => {
+                    if waiting {
+                        terminal += 1;
+                        waiting = broken
+                    } else if !closed {
+                        word = true
+                    }
+                }
+                _ => {
+                    closed = true;
+                    if waiting {
+                        waiting = false;
+                        terminal += 1
+                    }
+                }
+            }
+            if terminal > 1 {
+                return Some(i + 1);
+            }
+        }
+        (terminal != 1 || word || waiting).then_some(t.len())
+    });
+}
