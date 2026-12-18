@@ -188,3 +188,11 @@ from a persistent local queue consumes a local publication instead.
 Requeue by the executing CPU continues that publication. Each successful
 steal ends it. Compare steals with publications independently, and
 include both sources in the aggregate steal count for locality checks.
+
+For a program owned exclusively by the BSP, timer and yield switches
+between different runnable tasks borrow the BSP slot through the root
+switch. This mode covers a uniprocessor and programs restricted to
+fixed slots or pinned desktop clients when observation is disabled.
+No task can be lent out of that slot. The live observer and programs
+with movable tasks on SMP retain shared selection. The BSP slot is
+never consulted by APs for settlement.

@@ -31,3 +31,36 @@ together. Moving a queue head alone would let the observer see a running
 task still queued, or allow retirement during a root switch. Require
 zero measured attempts through a switch between distinct runnable
 tasks before closing local dispatch.
+
+## BSP-owned programs
+
+Choose the storage owner at program start, while no old task survives.
+A single CPU can own the program if no observer is enabled and either
+there are no APs or the program uses fixed slots or pinned desktop
+children only. Keep a separate BSP cell for the entire program and
+disable lending there, including future arrivals. AP settlement and
+observation have no route to that cell. Its extra static RuntimeSlot
+costs kernel memory even when the shared slot is active. The two
+slots never contain live programs at the same time.
+
+The BSP masks interrupts, takes an exclusive checked borrow, selects,
+requeues, claims execution and changes roots before dropping the borrow.
+No guard spans user execution. The same accounting, service, mailbox
+table and retirement code still runs. A mailbox lifecycle operation
+identifies the BSP directly in private mode. Shared mode still takes
+the CPU identity from the runtime owner. Release the borrow before
+waking another CPU or idling. Keep startup's shared absence check to
+catch accidental overlap with a previous shared program.
+
+Checking a queue-empty bit or counting outstanding loans would be
+insufficient to change ownership mid-program. Another CPU can already
+be entering settlement. Sharing a reference to a slot across that
+boundary would also invalidate the private borrowing rule. New program
+kinds with APs default to shared access. Hotplug, enabling observation
+mid-program or changing pins requires a new transfer protocol.
+
+The scheduler probe checks different tasks and unchanged BSP attempt
+counts through selection and activation. Host checks validate alternating
+roots, user instruction pointers and AP startup on both 1 and 4 vCPUs.
+Serial console probes also check local yield transitions. Mixed tenant
+programs with AP execution still need an independently owned BSP queue.

@@ -1120,9 +1120,19 @@ fn verify_ipc(log: &str, expected: &[&str]) -> Result<()> {
 }
 
 fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
-    let log = img.with_extension(format!("{ram}.serial"));
+    probe_guest(img, ram, mode, 1)
+}
+
+fn probe_guest(img: &Path, ram: u32, mode: Probe, cpus: u32) -> Result<u64> {
+    let (log, mut command) = if cpus == 1 {
+        (img.with_extension(format!("{ram}.serial")), qemu(img, ram)?)
+    } else {
+        (
+            img.with_extension(format!("{ram}.{cpus}.serial")),
+            qemu_with_cpus(img, ram, "none", cpus)?,
+        )
+    };
     fs::File::create(&log)?;
-    let mut command = qemu(img, ram)?;
     if matches!(
         mode,
         Probe::Scheduler
@@ -1176,6 +1186,11 @@ fn probe(img: &Path, ram: u32, mode: Probe) -> Result<u64> {
     }
     let banner = format!("NovaOS {} x86_64", env!("CARGO_PKG_VERSION"));
     let (_, kernel_log) = serial.split_once(&banner).ok_or("missing kernel banner")?;
+    if mode == Probe::Scheduler
+        && serial_value(kernel_log, "AP startup: ")? != format!("{0}/{0} parked.", cpus - 1)
+    {
+        return Err("scheduler probe did not start the requested CPUs".into());
+    }
     let line = serial_value(kernel_log, "Memory map: ")?;
     let (entries, bytes) = line
         .split_once(" entries, ")
@@ -1341,7 +1356,11 @@ fn test_fpu_context() -> Result<()> {
         ("ipc-wait-fault-probe", Probe::IpcWaitFault),
         ("ipc-wait-cancel-probe", Probe::IpcWaitCancel),
     ] {
-        probe(&image(Some(feature))?, 128, mode)?;
+        let disk = image(Some(feature))?;
+        probe(&disk, 128, mode)?;
+        if mode == Probe::Scheduler {
+            probe_guest(&disk, 128, mode, 4)?;
+        }
     }
     Ok(())
 }

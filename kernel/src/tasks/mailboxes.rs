@@ -83,6 +83,9 @@ pub(super) fn drain_reply(runtime: &mut Runtime) {
 }
 
 fn locked() -> nova_abi::smp::KernelGuard<'static, Mailboxes> {
+    if super::bsp::local() {
+        return TABLE.lock(super::BOOTSTRAP_CPU_SLOT);
+    }
     TABLE.lock(
         super::RUNTIME
             .holder()

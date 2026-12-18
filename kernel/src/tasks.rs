@@ -309,13 +309,18 @@ struct Runtime {
 #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
 use nova_hal::metrics;
 
-/// The ordinary task runtime, from program startup until the last task
+mod bsp;
+
+#[cfg(feature = "dispatch-check")]
+pub(crate) mod attempts;
+
+/// The shared task runtime, from program startup until the last task
 /// retires. Every CPU that reads or changes it holds the kernel lock, with
 /// interrupts masked, for one short access at a time. See ADR 0111.
 static RUNTIME: KernelLock<RuntimeSlot> = {
     let lock = KernelLock::new(RuntimeSlot(None));
-    #[cfg(feature = "lock-profile")]
-    let lock = lock.tracking(&contention::ATTEMPTS);
+    #[cfg(feature = "dispatch-check")]
+    let lock = lock.tracking(&attempts::ATTEMPTS);
     lock
 };
 
@@ -526,6 +531,7 @@ pub unsafe fn start(
         RUNTIME.with(this_cpu(), |slot| slot.0.is_none()),
         "a program is already running"
     );
+    bsp::select(program);
     let mut tasks = slots::Tasks::new(program.allows_yield());
     #[cfg(feature = "serial-console")]
     let recycled = programs.allocator.recycled_frames();
@@ -642,35 +648,35 @@ pub unsafe fn start(
     // copies of it.
     RUNTIME.reset_counts();
     crate::ap::loans::reset();
-    let mut slot = RUNTIME.lock(this_cpu());
-    assert!(slot.0.is_none());
-    #[cfg(feature = "serial-console")]
-    mailboxes::reset();
-    slot.0 = Some(Runtime {
-        programs,
-        program,
+    bsp::with_slot(|slot| {
+        assert!(slot.0.is_none());
         #[cfg(feature = "serial-console")]
-        expected_returned_frames: recycled.max(owned) + table_frames,
-        #[cfg(feature = "serial-console")]
-        children: children::Children::new(),
-        #[cfg(feature = "serial-console")]
-        buffers: buffers::Buffers::new(),
-        #[cfg(feature = "serial-console")]
-        display_owner: None,
-        #[cfg(feature = "serial-console")]
-        storage: crate::storage::Storage::new(),
-        #[cfg(feature = "serial-console")]
-        vfs: nova_abi::vfs::Handles::new(),
-        #[cfg(feature = "serial-console")]
-        domains,
-        tasks,
-        current: [None; MAX_CPUS],
-        waiting_ipc: [const { None }; TASK_COUNT],
-        services: [const { ServiceState::Ready }; SERVICE_COUNT],
-        retired_services: [None; SERVICE_COUNT],
-        clients_clean: true,
+        mailboxes::reset();
+        slot.0 = Some(Runtime {
+            programs,
+            program,
+            #[cfg(feature = "serial-console")]
+            expected_returned_frames: recycled.max(owned) + table_frames,
+            #[cfg(feature = "serial-console")]
+            children: children::Children::new(),
+            #[cfg(feature = "serial-console")]
+            buffers: buffers::Buffers::new(),
+            #[cfg(feature = "serial-console")]
+            display_owner: None,
+            #[cfg(feature = "serial-console")]
+            storage: crate::storage::Storage::new(),
+            #[cfg(feature = "serial-console")]
+            vfs: nova_abi::vfs::Handles::new(),
+            #[cfg(feature = "serial-console")]
+            domains,
+            tasks,
+            current: [None; MAX_CPUS],
+            waiting_ipc: [const { None }; TASK_COUNT],
+            services: [const { ServiceState::Ready }; SERVICE_COUNT],
+            retired_services: [None; SERVICE_COUNT],
+            clients_clean: true,
+        });
     });
-    drop(slot);
     crate::ap::observer::start();
     // SAFETY: The IRQ gates are installed and the BSP keeps IF clear in ring zero.
     // All returning user entries preserve the legacy FP state.
@@ -703,40 +709,39 @@ pub unsafe fn start(
     launch(serial, 0)
 }
 
-/// Read the runtime under the kernel lock. `access` must not reach the
-/// runtime again: the lock panics on a nested acquisition.
+/// BSP only. The private borrow and the shared guard both reject reentry.
 #[cfg_attr(feature = "lock-profile", track_caller)]
 fn with_runtime<T>(access: impl FnOnce(&Runtime) -> T) -> T {
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
-    let wait = metrics::Timer::new(metrics::WAIT);
+    let wait = (!bsp::local()).then(|| metrics::Timer::new(metrics::WAIT));
     #[cfg(feature = "lock-profile")]
     let site = core::panic::Location::caller();
-    RUNTIME.with(this_cpu(), |slot| {
+    bsp::with_slot(|slot| {
         #[cfg(feature = "lock-profile")]
-        let _site = contention::Hold::begin(site);
+        let _site = (!bsp::local()).then(|| contention::Hold::begin(site));
         #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
         drop(wait);
         #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
-        let _hold = metrics::Timer::new(metrics::HOLD);
+        let _hold = (!bsp::local()).then(|| metrics::Timer::new(metrics::HOLD));
         let _objects = ObjectView::enter();
         access(slot.0.as_ref().expect("missing task runtime"))
     })
 }
 
-/// Change the runtime under the kernel lock, under the same rule.
+/// Change the runtime under the same ownership rule.
 #[cfg_attr(feature = "lock-profile", track_caller)]
 fn with_runtime_mut<T>(access: impl FnOnce(&mut Runtime) -> T) -> T {
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
-    let wait = metrics::Timer::new(metrics::WAIT);
+    let wait = (!bsp::local()).then(|| metrics::Timer::new(metrics::WAIT));
     #[cfg(feature = "lock-profile")]
     let site = core::panic::Location::caller();
-    RUNTIME.with(this_cpu(), |slot| {
+    bsp::with_slot(|slot| {
         #[cfg(feature = "lock-profile")]
-        let _site = contention::Hold::begin(site);
+        let _site = (!bsp::local()).then(|| contention::Hold::begin(site));
         #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
         drop(wait);
         #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
-        let _hold = metrics::Timer::new(metrics::HOLD);
+        let _hold = (!bsp::local()).then(|| metrics::Timer::new(metrics::HOLD));
         let _objects = ObjectView::enter();
         access(slot.0.as_mut().expect("missing task runtime"))
     })
@@ -1665,8 +1670,8 @@ extern "C" fn nova_idle_timer_handler() {
 
 #[unsafe(no_mangle)]
 extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
-    #[cfg(feature = "lock-profile")]
-    contention::mark(BOOTSTRAP_CPU_SLOT);
+    #[cfg(feature = "dispatch-check")]
+    attempts::mark(BOOTSTRAP_CPU_SLOT);
     assert!(context.is_user());
     let (current, root, _program, _) =
         current_task_program((context as *mut x86::UserContext).addr() as u64);
@@ -1687,7 +1692,7 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     {
         #[cfg(feature = "lock-profile")]
         {
-            contention::verify(BOOTSTRAP_CPU_SLOT);
+            attempts::verify(BOOTSTRAP_CPU_SLOT);
             LOCAL_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         return;
@@ -1732,8 +1737,15 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     let Some((next_task, next_root, next)) = next else {
         return;
     };
+    #[cfg(feature = "dispatch-check")]
+    if bsp::local() {
+        assert_ne!(current, next_task);
+        attempts::verify(BOOTSTRAP_CPU_SLOT);
+    }
+    #[cfg(feature = "scheduler-probe")]
+    assert!(bsp::local());
     if cfg!(feature = "scheduler-probe") {
-        // SAFETY: The timer gate is executing on the sole CPU with interrupts masked.
+        // SAFETY: The BSP owns the probe console with interrupts masked.
         let mut serial = unsafe { Serial::init() };
         writeln!(
             serial,
@@ -2156,9 +2168,7 @@ pub fn terminal_trap(
     #[cfg(feature = "serial-console")]
     {
         // Final retirement cleared every task and IRQs remain masked.
-        let mut runtime = RUNTIME
-            .with(this_cpu(), |slot| slot.0.take())
-            .expect("missing retired program");
+        let mut runtime = bsp::with_slot(|slot| slot.0.take()).expect("missing retired program");
         // The domains it left go, with their record pages, before the frame
         // count is checked.
         runtime.domains.finish(&mut runtime.programs);

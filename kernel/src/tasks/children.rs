@@ -2121,8 +2121,8 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
     if (current < super::TASK_COUNT && super::slots::Tasks::bsp_queue_is_empty())
         || super::queues_empty()
     {
-        #[cfg(feature = "lock-profile")]
-        super::contention::verify(super::BOOTSTRAP_CPU_SLOT);
+        #[cfg(feature = "dispatch-check")]
+        super::attempts::verify(super::BOOTSTRAP_CPU_SLOT);
         return;
     }
     let (next, offered) = with_runtime_mut(|runtime| {
@@ -2159,6 +2159,10 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
     let Some(offered) = offered else { return };
     crate::ap::loans::wake(offered);
     if let Some((task_id, next, quiet)) = next {
+        #[cfg(feature = "dispatch-check")]
+        if super::bsp::local() {
+            super::attempts::verify(super::BOOTSTRAP_CPU_SLOT);
+        }
         // The desktop server yields whenever it is idle; do not log those.
         if current == PARENT_SLOT && !quiet {
             // SAFETY: The sole CPU owns the initialized UART with interrupts masked.

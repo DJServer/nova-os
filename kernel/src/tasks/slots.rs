@@ -810,7 +810,7 @@ impl Tasks {
     /// Whether the program has paged slots, whose tasks may be lent.
     fn lendable(&self) -> bool {
         #[cfg(feature = "serial-console")]
-        return !self.paged.is_empty();
+        return !super::bsp::local() && !self.paged.is_empty();
         #[cfg(not(feature = "serial-console"))]
         false
     }

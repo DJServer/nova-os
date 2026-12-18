@@ -429,3 +429,13 @@ A failed try-lock counts as an attempt. The host test
 `runtime_watch_distinguishes_callers_and_counts_deferred_and_failed_attempts`
 checks the counter independently. Positive local path counts and a
 successful guest exit are both necessary.
+
+### BSP ownership
+
+With NOVA_LOCAL_SMP=1, run cargo xtask test-fpu-context. The scheduler
+guest runs twice with 1 and 4 vCPUs and expects exit 51 both times.
+Check scheduler-probe.128.serial and scheduler-probe.128.4.serial under
+target/genesis. A missing AP, invalid root alternation or runtime
+attempt during local switching fails the probe. Console probes built
+with dispatch-check also verify the BSP attempt count across local
+yield. These checks do not certify shared SMP selection.

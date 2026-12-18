@@ -82,6 +82,10 @@ pub(crate) fn cpu() -> Option<usize> {
     STATE.load(Ordering::Acquire).checked_sub(RUNNING)
 }
 
+pub(crate) fn enabled() -> bool {
+    AVAILABLE.load(Ordering::Relaxed)
+}
+
 /// Ask an idle AP to observe the program that the BSP just published.
 pub(crate) fn start() {
     if !AVAILABLE.load(Ordering::Relaxed) {

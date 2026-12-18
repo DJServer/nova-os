@@ -711,7 +711,7 @@ unsafe fn run_claimed(
     ));
     #[cfg(feature = "lock-profile")]
     if handoff.is_some() {
-        crate::tasks::contention::verify(cpu);
+        crate::tasks::attempts::verify(cpu);
     }
     // SAFETY: The pinned root keeps every AP supervisor mapping. This AP's
     // GDT holds the user segments and every AP gate switches to this AP's
@@ -825,7 +825,7 @@ pub(super) enum Call {
 /// the task's root still active and interrupts masked.
 pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u64) -> Call {
     #[cfg(feature = "lock-profile")]
-    crate::tasks::contention::mark(cpu);
+    crate::tasks::attempts::mark(cpu);
     let loan = active(cpu);
     if loan.state.load(Ordering::Relaxed) != RUNNING || !context.is_user() {
         return Call::Restart;
@@ -861,7 +861,7 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
                 // acknowledged its one-shot timer and still masks IRQs.
                 unsafe { super::this_apic() }.arm_one_shot(SLICE_TICKS);
                 #[cfg(feature = "lock-profile")]
-                crate::tasks::contention::verify(cpu);
+                crate::tasks::attempts::verify(cpu);
                 return Call::Resume;
             }
         }
@@ -902,7 +902,7 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
             {
                 LOCAL_YIELDS.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "lock-profile")]
-                crate::tasks::contention::verify(cpu);
+                crate::tasks::attempts::verify(cpu);
                 return Call::Resume;
             }
         }
@@ -931,7 +931,7 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
         TRANSFERS.fetch_add(1, Ordering::Relaxed);
         SERVED.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "lock-profile")]
-        crate::tasks::contention::verify(cpu);
+        crate::tasks::attempts::verify(cpu);
         return Call::Resume;
     }
     let served = crate::tasks::serve_lent_call(
