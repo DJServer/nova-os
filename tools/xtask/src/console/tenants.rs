@@ -250,15 +250,25 @@ pub fn test_task_scale(disk: &Path) -> Result<()> {
 }
 
 pub fn profile_lock(disk: &Path) -> Result<()> {
+    let mut covered = [false; 3];
     for cpus in [4, crate::matrix_high()] {
         for observed in [false, true] {
-            run_scale(disk, cpus, observed, true)?;
+            let counts = run_scale(disk, cpus, observed, true)?;
+            for (seen, count) in covered.iter_mut().zip(counts) {
+                *seen |= count != 0;
+            }
         }
+    }
+    if !covered.into_iter().all(|seen| seen) {
+        return Err(
+            format!("missing mixed payer switches (yield, timer, priority): {covered:?}").into(),
+        );
     }
     Ok(())
 }
 
-fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()> {
+fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<[u64; 3]> {
+    let mut payers = [0; 3];
     let command = crate::qemu_with_cpus(disk, 256, "none", cpus)?;
     let case = if profile {
         format!("lock-{cpus}-{observed}")
@@ -314,6 +324,12 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
             retained,
         )?;
         verify_shared(crate::serial_value(&trace, "BSP shared outcomes: ")?, paths)?;
+        payers = verify_payers(
+            crate::serial_value(&trace, "BSP mixed payers: ")?,
+            crate::serial_value(&trace, "Scale: sibling progress ")?,
+            yields,
+            timers,
+        )?;
         let total = yields.checked_add(timers).ok_or("BSP switch overflow")?;
         verify_bsp_queue(crate::serial_value(&trace, "BSP queue: ")?, total, timers)?;
         let renewals = crate::serial_value(&trace, "BSP service renewals: ")?.parse::<u64>()?;
@@ -419,7 +435,7 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
     }
     guest.send(b"halt\r")?;
     guest.exit(59)?;
-    Ok(())
+    Ok(payers)
 }
 
 // Every first pass has one primary and at most seven fresh successors.
@@ -847,5 +863,38 @@ fn service_renewals_require_distinct_completed_rounds() {
     assert!(verify_renewals(3, 2, 10).is_ok());
     for (all, fifo, total) in [(3, 2, 9), (3, 0, 10), (2, 3, 10), (u64::MAX, 1, u64::MAX)] {
         assert!(verify_renewals(all, fifo, total).is_err());
+    }
+}
+
+fn verify_payers(line: &str, progress: &str, yields: u64, timers: u64) -> Result<[u64; 3]> {
+    fn triple(s: &str) -> Result<[u64; 3]> {
+        s.split_whitespace()
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .try_into()
+            .map_err(|_| "expected three payer counters".into())
+    }
+    let [y, t, priority] = triple(line)?;
+    let [elapsed, first, second] = triple(progress)?;
+    if y > yields
+        || t > timers
+        || priority > y.checked_add(t).ok_or("mixed switch overflow")?
+        || !(1..=10_000_000_000).contains(&elapsed)
+        || first == 0
+        || second == 0
+    {
+        return Err(format!("invalid payer counts {line}, progress {progress}").into());
+    }
+    Ok([y, t, priority])
+}
+
+#[test]
+fn both_payers_must_progress_and_switch_counts_are_subsets() {
+    assert!(verify_payers("3 1 4", "100 55 43", 3, 2).is_ok());
+    for line in ["3 1 5", "4 0 0", "0 3 0", "1 1"] {
+        assert!(verify_payers(line, "100 55 43", 3, 2).is_err());
+    }
+    for progress in ["0 1 1", "10000000001 1 1", "10 1 0", "10 0 1"] {
+        assert!(verify_payers("1 1 0", progress, 3, 2).is_err());
     }
 }

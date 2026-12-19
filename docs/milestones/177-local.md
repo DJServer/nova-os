@@ -395,3 +395,34 @@ Local check and test exited 0. 451 host tests passed, one ignored.
 with replies 42 and 118 at CPL=0 HLT=1 IF=0. Both linked stack screens
 passed. The twelve demand and five wake guests exited 59 before the
 profile-only workload extension. The mixed ratio missed in all five.
+
+## Competing sibling domains
+
+[Sibling profiles](../measurements/177-siblings.txt) compare df73fb5
+with the added workload, a mixed queue without service renewal, and
+two runs with per-worker service evidence. Each sibling must answer
+after 128 timed bursts and increase its own CPU total. The first
+candidate build failed borrow checking when ranking a queue while a
+reference into it survived. Resolve the incoming member after ranking.
+The first per-worker run had no mixed residency on four CPUs without
+observation. Counts vary across runs. Test each domain's progress in
+every arm and require mixed yield, timer and priority coverage over
+the full matrix.
+
+The validated run recorded 859 yield and 11 timer switches with
+different payers present and 133 worker head promotions. Each local
+switch verified zero runtime attempts. This does not count only direct
+worker-to-worker switches. On eight CPUs without observation, shared
+yield decisions went from 146 to 127, shared timer decisions from 154
+to 148. The sibling phase regressed from 261 to 429 ms there and from
+236 to 520 ms on four CPUs without observation. Four CPUs with
+observation improved from 740 to 327 ms. The probes establish progress,
+not a latency win. D01 remains open for shared competitive selection.
+
+Local xtask check, test, test-cpu-demand, test-wakes and profile-lock
+exited 0. 454 host tests passed, one ignored. 121 QEMU exits including
+panic 35. Final acceptance retired four tasks, replies 42 and 118 at
+CPL=0 HLT=1 IF=0. Twelve demand, five wake and four profile guests
+exited 59. Mixed wake ratio missed throughout. The linked stack screen
+passed on both images. The AR3 reader reconciled the new profile and
+demand traces. Benchmark and task-scale were not refreshed as a matrix.

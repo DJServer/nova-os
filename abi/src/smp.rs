@@ -1565,3 +1565,49 @@ fn local_fifo_wraparound_and_failed_admission_preserve_ownership() {
     assert_eq!(q.pop(), Some(103));
     assert_eq!(q.pop(), None);
 }
+
+impl<T, const N: usize> LocalFifo<T, N> {
+    pub fn front_mut(&mut self) -> Option<&mut T> {
+        self.cells[self.head].as_mut()
+    }
+
+    /// Promote the first best waiter, preserving the order of all others.
+    /// The caller may exchange the selected record with an older head.
+    pub fn prefer(&mut self, before: impl Fn(&T, &T) -> bool) -> Option<&mut T> {
+        let mut items = self.items().enumerate();
+        let first = items.next()?;
+        let (best, _) = items.fold(
+            first,
+            |best, item| {
+                if before(item.1, best.1) { item } else { best }
+            },
+        );
+        for i in (1..=best).rev() {
+            self.cells
+                .swap((self.head + i) % N, (self.head + i - 1) % N);
+        }
+        self.cells[self.head].as_mut()
+    }
+}
+
+#[test]
+fn local_priority_keeps_equal_payers_in_order_across_wrap() {
+    let mut queue = LocalFifo::<(u8, u8), 4>::empty();
+    for head in 0..4 {
+        for i in 0..head {
+            assert!(queue.push_with(|| (0, i)));
+            assert_eq!(queue.pop(), Some((0, i)));
+        }
+        for item in [(3, 0), (2, 1), (1, 2), (1, 3)] {
+            assert!(queue.push_with(|| item));
+        }
+        let earlier = |a: &(u8, u8), b: &(u8, u8)| a.0 < b.0;
+        assert_eq!(queue.prefer(earlier).copied(), Some((1, 2)));
+        assert_eq!(queue.pop(), Some((1, 2)));
+        assert_eq!(queue.prefer(earlier).copied(), Some((1, 3)));
+        assert_eq!(queue.pop(), Some((1, 3)));
+        assert_eq!(queue.pop(), Some((3, 0)));
+        assert_eq!(queue.pop(), Some((2, 1)));
+        assert!(queue.prefer(earlier).is_none());
+    }
+}

@@ -20,6 +20,13 @@ pub(super) fn worker(reply: &str, park: &str, index: &str) -> Result<(), &'stati
             Err(TASK_BUSY | TASK_EMPTY) => domain::yield_now(),
             Ok(token) => {
                 #[cfg(feature = "mixed-dispatch")]
+                if matches!(token, 4300 | 4301) {
+                    for _ in 0..128 {
+                        busy_for(250_000)?;
+                        domain::yield_now();
+                    }
+                }
+                #[cfg(feature = "mixed-dispatch")]
                 if (4200..4208).contains(&token) {
                     // Clock requires BSP service even when the only worker
                     // was woken on an AP. Echo the request only after yield.
@@ -216,6 +223,8 @@ pub(super) fn run() -> Result<(), &'static str> {
     }
     let elapsed = expect(domain::clock(), "peak clock")? - start_time;
     let _ = writeln!(Console, "Scale: {TENANTS} peak replies in {elapsed} ns.");
+    #[cfg(feature = "mixed-dispatch")]
+    sibling_progress(&handles, &slots)?;
     let mut cancelled = 0;
     for (tenant, slot) in slots.into_iter().enumerate() {
         let result = expect(domain::destroy(slot), "destroy tenant")?;
@@ -503,4 +512,47 @@ fn exercise_tables() -> Result<(), &'static str> {
         "Tables: {tasks} task slots, {domains} domains, {boxes} mailboxes, {buffers} buffer slots."
     )
     .map_err(|_| "report table limits")
+}
+
+#[cfg(feature = "mixed-dispatch")]
+fn sibling_progress(handles: &[(u64, u64)], slots: &[u64]) -> Result<(), &'static str> {
+    let mut before = [0; 2];
+    for (i, baseline) in before.iter_mut().enumerate() {
+        *baseline = expect(domain::time(slots[i]), "initial sibling CPU")?.total;
+    }
+    let start = expect(domain::clock(), "start siblings")?;
+    for (i, &(park, _)) in handles[..2].iter().enumerate() {
+        expect(domain::send(park, 4300 + i as u64), "sibling request")?;
+    }
+    let mut done = [false; 2];
+    while done != [true; 2] {
+        domain::yield_now();
+        for (i, complete) in done.iter_mut().enumerate() {
+            if !*complete {
+                match domain::receive(handles[i].1) {
+                    Ok(value) if value == 4300 + i as u64 => *complete = true,
+                    Err(TASK_EMPTY | TASK_BUSY) => {}
+                    _ => return Err("wrong sibling reply"),
+                }
+            }
+        }
+        if expect(domain::clock(), "sibling progress")? - start > 10_000_000_000 {
+            return Err("sibling stalled");
+        }
+    }
+    let elapsed = expect(domain::clock(), "finish siblings")? - start;
+    let mut used = [0; 2];
+    for (i, charge) in used.iter_mut().enumerate() {
+        *charge = expect(domain::time(slots[i]), "final sibling CPU")?
+            .total
+            .checked_sub(before[i])
+            .filter(|&n| n > 0)
+            .ok_or("missing sibling charge")?;
+    }
+    writeln!(
+        Console,
+        "Scale: sibling progress {elapsed} {} {}",
+        used[0], used[1]
+    )
+    .map_err(|_| "sibling report")
 }

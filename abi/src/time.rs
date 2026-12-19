@@ -201,15 +201,22 @@ fn restart_history_is_bounded_and_consumed_once() {
 /// Placement evidence belongs to one BSP admission. At most one vote
 /// per completed worker turn, irrespective of syscall frequency.
 #[derive(Default)]
-pub struct ServiceTurns(usize);
+pub struct ServiceTurns {
+    once: u8,
+    twice: u8,
+}
 
 impl ServiceTurns {
-    pub fn complete(&mut self, used_bsp: bool) {
-        self.0 = if used_bsp {
-            self.0.saturating_add(1)
-        } else {
-            0
-        };
+    /// Ordinals remain attached to a worker across priority changes.
+    pub fn complete(&mut self, worker: usize, used_bsp: bool) {
+        assert!(worker < u8::BITS as usize);
+        if !used_bsp {
+            *self = Self::default();
+            return;
+        }
+        let bit = 1u8 << worker;
+        self.twice |= self.once & bit;
+        self.once |= bit;
     }
 
     /// Reconsider once at the placement boundary. The caller checks
@@ -221,11 +228,9 @@ impl ServiceTurns {
         elapsed: u64,
         window: u64,
     ) -> bool {
-        // Membership is stable since the last reset. Each completed
-        // worker turn advances FIFO order, including peer timer turns.
-        let consecutive = core::mem::take(&mut self.0);
-        let repeated = workers != 0 && consecutive / 2 >= workers;
-        repeated
+        let history = core::mem::take(self);
+        (1..=8).contains(&workers)
+            && u16::from(history.twice) == (1u16 << workers) - 1
             && (window_us == 2 * AP_QUANTUM_US || (workers > 1 && window_us == AP_QUANTUM_US))
             && window != 0
             && elapsed >= window
@@ -240,7 +245,7 @@ fn service_turns_expire_without_fresh_worker_progress() {
             for quanta in [1, 2] {
                 let mut turns = ServiceTurns::default();
                 for bit in 0..4 {
-                    turns.complete(mask & (1 << bit) != 0);
+                    turns.complete(0, mask & (1 << bit) != 0);
                 }
                 assert_eq!(
                     turns.reconsider(1, quanta * AP_QUANTUM_US, elapsed, 100),
@@ -258,7 +263,7 @@ fn fifo_renewal_needs_two_full_rounds_with_stable_membership() {
         for missed in 0..=2 * workers {
             let mut turns = ServiceTurns::default();
             for turn in 0..2 * workers {
-                turns.complete(turn != missed);
+                turns.complete(turn % workers, turn != missed);
             }
             assert_eq!(
                 turns.reconsider(workers, AP_QUANTUM_US, 100, 100),
@@ -266,5 +271,22 @@ fn fifo_renewal_needs_two_full_rounds_with_stable_membership() {
             );
             assert!(!turns.reconsider(workers, AP_QUANTUM_US, 100, 100));
         }
+    }
+}
+
+#[test]
+fn repeated_priority_wins_cannot_vote_for_another_worker() {
+    for workers in 2..=8 {
+        let mut service = ServiceTurns::default();
+        for i in 0..2 * workers {
+            service.complete(i % (workers - 1), true);
+        }
+        assert!(!service.reconsider(workers, AP_QUANTUM_US, 100, 100));
+        for worker in (0..workers).rev() {
+            service.complete(worker, true);
+            service.complete(worker, true);
+        }
+        assert!(service.reconsider(workers, AP_QUANTUM_US, 100, 100));
+        assert!(!service.reconsider(workers, AP_QUANTUM_US, 100, 100));
     }
 }

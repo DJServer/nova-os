@@ -410,3 +410,38 @@ detached member under PAIR before teardown, even with no outstanding
 loans. No peer needs to remain active to accept or withdraw the offer.
 There is no new acquisition edge, wait or charge. Only the profile
 build samples remaining loans for the subset counter.
+
+## Separate ordinary payers on the BSP
+
+Supersede the same-payer restriction and the consecutive-count proof.
+The AP checks the new payer's ancestry under RUNTIME before appending.
+Every worker must have default weights and no caps or guarantees on
+the entire charged path. The dedicated-set exclusion still applies.
+Any policy writer first withdraws the queue. Keep the same supervisor,
+capacity and restart rollback rules. No task borrows another's grants,
+execution claim, service credit or account. Root and role change with
+the selected continuation.
+
+Honor the initial primary offer first. Subsequently prefer the worker
+with lower weighted spare usage where the paths diverge, retaining FIFO
+on ties. Use the same comparison as ordinary shared selection. A
+supervisor turn may select a better-ranked waiter ahead of the current
+head. Exchange its saved frame and metadata together after the switch.
+On a worker tick, charge before ranking queued peers. Select a direct
+peer only when the supervisor lacks entitlement, the peer outranks
+the supervisor and the outgoing worker does not outrank the peer.
+A worker yield still selects the supervisor. Renewals cannot postpone
+a policy change, shared arrival or period boundary.
+
+Order can now repeat a worker. Record completed BSP service by a stable
+ordinal on each member. One byte records first turns and another records
+second turns. A failed service turn, append or expiry consumes all votes.
+Every live ordinal must have two votes to renew. Check the ordinal set
+with the execution claims during inspection. Reuse ordinals only on
+withdrawal. Retain all existing pin and claim checks.
+
+No new acquisition edge. PAIR may cover at most seven queued workers,
+six adjacent exchanges to promote the first best waiter and one head
+exchange. The same-payer case skips ordering. AP publication remains
+constant queue work plus ancestry validation. Existing D01 shared
+placement and D02 stopped-owner dependencies remain.

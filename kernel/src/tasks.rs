@@ -736,6 +736,7 @@ pub unsafe fn start(
             .chain(&rotation::SHARED)
             .chain(&rotation::OFFERS)
             .chain(&rotation::LAST_RETURN)
+            .chain(&rotation::MIXED_PAYERS)
             .chain(&rotation::BACKLOG)
         {
             count.store(0, core::sync::atomic::Ordering::Relaxed);
@@ -2444,6 +2445,16 @@ fn report_loans(serial: &mut Serial) {
         .unwrap();
         write!(serial, "BSP queue:").unwrap();
         for count in &rotation::BACKLOG {
+            write!(
+                serial,
+                " {}",
+                count.load(core::sync::atomic::Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        writeln!(serial).unwrap();
+        write!(serial, "BSP mixed payers:").unwrap();
+        for count in &rotation::MIXED_PAYERS {
             write!(
                 serial,
                 " {}",

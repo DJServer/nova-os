@@ -1,4 +1,4 @@
-//! Local BSP supervisor and FIFO of workers with one ordinary payer.
+//! Local BSP supervisor and bounded queue of ordinary workers.
 //! Own address spaces by value. No reference into a task
 //! page or the shared Runtime may survive admission.
 use super::*;
@@ -14,6 +14,7 @@ enum Restart {
 }
 
 struct Member {
+    ordinal: usize,
     restart: Restart,
     slot: usize,
     id: u64,
@@ -21,11 +22,18 @@ struct Member {
     space: Option<TaskAddressSpace>,
 }
 
+impl Member {
+    fn payer(&self) -> u16 {
+        self.space.as_ref().expect("live worker").cpu_domain()
+    }
+}
+
 struct Queued {
     member: Member,
     frame: x86::UserContext,
 }
 
+const _: () = assert!(crate::ap::loans::LANES <= u8::BITS as usize);
 type Backlog = LocalFifo<Queued, { crate::ap::loans::LANES - 1 }>;
 
 struct Pair {
@@ -36,6 +44,7 @@ struct Pair {
     waiting: x86::UserContext,
     turns: usize,
     peer_turns: usize,
+    mixed: bool,
     admitted: u64,
     window_us: u64,
     service: nova_abi::time::ServiceTurns,
@@ -60,6 +69,7 @@ static PAIR: SpinLock<Local> = SpinLock::new(Local {
     pair: None,
     head: [const {
         Member {
+            ordinal: 0,
             restart: Restart::None,
             slot: 0,
             id: 0,
@@ -118,6 +128,9 @@ pub(super) fn offer_restart(
     let space = tasks.space(worker).expect("returned task");
     assert!(space.execution_cpu().is_none() && space.resident_cpus().is_empty());
     let payer = space.cpu_domain();
+    if !crate::cputime::ordinary_path(payer) || !crate::cputime::can_renew(payer, true) {
+        return false;
+    }
     let id = tasks.task(worker).child.id().expect("live child");
     PAIR.with(
         |Local {
@@ -126,15 +139,15 @@ pub(super) fn offer_restart(
              queue,
          }| {
             let pair = cell.as_mut().expect("stable membership");
-            if pair.program != program
-                || head[0].space.as_ref().expect("head").cpu_domain() != payer
-            {
+            if pair.program != program {
                 return false;
             }
+            let ordinal = queue.items().len() + 1;
             let accepted = queue.push_with(|| {
                 let task = tasks.task_mut(worker);
                 Queued {
                     member: Member {
+                        ordinal,
                         slot: worker,
                         id,
                         role: task.authority,
@@ -145,6 +158,7 @@ pub(super) fn offer_restart(
                 }
             });
             if accepted {
+                pair.mixed |= head[0].payer() != payer;
                 pair.service = Default::default();
                 #[cfg(feature = "lock-profile")]
                 BACKLOG[0].fetch_add(1, Ordering::Relaxed);
@@ -208,6 +222,7 @@ fn publish(
             for (member, (slot, identity)) in head.iter_mut().zip([(worker, id), (previous, 1)]) {
                 let task = tasks.task_mut(slot);
                 assert!(member.space.is_none() && task.space.is_some());
+                member.ordinal = 0;
                 member.slot = slot;
                 member.id = identity;
                 member.role = task.authority;
@@ -226,6 +241,7 @@ fn publish(
                 waiting,
                 turns: 0,
                 peer_turns: 0,
+                mixed: false,
                 // Never compare an AP timestamp against the BSP clock.
                 admitted: if initial == 0 {
                     crate::cputime::now()
@@ -340,6 +356,9 @@ pub(super) static BACKLOG: [core::sync::atomic::AtomicU64; 5] =
 // Settlement publishes offers, BSP commits a first turn and scheduler
 // writers withdraw unused offers. Read and reset only between programs.
 #[cfg(feature = "lock-profile")]
+pub(super) static MIXED_PAYERS: [core::sync::atomic::AtomicU64; 3] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+#[cfg(feature = "lock-profile")]
 pub(super) static LAST_RETURN: [core::sync::atomic::AtomicU64; 3] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 3];
 #[cfg(feature = "lock-profile")]
@@ -378,8 +397,22 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
              queue,
          }| {
             let Some(pair) = cell else { return miss(2) };
+            // An initial offer owns the first worker turn. Thereafter
+            // compare sibling subtree usage before selecting a worker.
+            let parent = pair.running == 1;
+            let priority = if pair.mixed && parent && pair.turns != 0 {
+                queue
+                    .prefer(|x, y| crate::cputime::runs_before(x.member.payer(), y.member.payer()))
+                    .is_some_and(|q| crate::cputime::runs_before(q.member.payer(), head[0].payer()))
+            } else {
+                false
+            };
             let outgoing = &head[pair.running];
-            let incoming = &head[1 - pair.running];
+            let incoming = if priority {
+                &queue.items().next().expect("preferred worker").member
+            } else {
+                &head[1 - pair.running]
+            };
             assert_eq!(outgoing.slot, current);
             let cpu = BOOTSTRAP_CPU_SLOT;
             let old = outgoing.space.as_ref().expect("running space");
@@ -433,25 +466,37 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
                 if !crate::cputime::can_renew(b, true) {
                     return miss(4);
                 }
-                if crate::cputime::entitled(a)
-                    || (!crate::cputime::entitled(b) && crate::cputime::runs_before(a, b))
+                if !parent && pair.mixed {
+                    queue.prefer(|x, y| {
+                        crate::cputime::runs_before(x.member.payer(), y.member.payer())
+                    });
+                }
+                let entitled = crate::cputime::entitled(b);
+                // A worker may yield the timer directly to a lighter
+                // sibling. The supervisor wins ties with a waiting peer.
+                if !parent
+                    && !entitled
+                    && let Some(q) = queue.items().next()
                 {
-                    // The winning worker domain keeps service. A peer
-                    // queued for the same payer takes the next turn.
-                    if pair.running == 1 || queue.items().len() == 0 {
-                        #[cfg(feature = "dispatch-check")]
-                        attempts::verify(cpu);
-                        #[cfg(feature = "lock-profile")]
-                        DECISIONS[5].fetch_add(1, Ordering::Relaxed);
-                        return true;
-                    }
-                    peer = true;
+                    let contender = q.member.payer();
+                    peer = crate::cputime::runs_before(contender, b)
+                        && !crate::cputime::runs_before(a, contender);
+                }
+                if !peer
+                    && (crate::cputime::entitled(a)
+                        || (!entitled && crate::cputime::runs_before(a, b)))
+                {
+                    #[cfg(feature = "dispatch-check")]
+                    attempts::verify(cpu);
+                    #[cfg(feature = "lock-profile")]
+                    DECISIONS[5].fetch_add(1, Ordering::Relaxed);
+                    return true;
                 }
             }
-            let incoming = if peer {
+            let incoming = if peer || priority {
                 &queue.items().next().expect("waiting peer").member
             } else {
-                incoming
+                &head[1 - pair.running]
             };
             let new = incoming.space.as_ref().expect("incoming space");
             let root = new.root();
@@ -473,6 +518,15 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
             if !timer {
                 context.set_value(incoming.id);
             }
+            if priority {
+                // The parent was running. Both waiting records are now
+                // private to PAIR. Move the selected frame with its space.
+                let first = queue.front_mut().expect("preferred worker");
+                mem::swap(&mut first.member, &mut head[0]);
+                mem::swap(&mut first.frame, &mut pair.waiting);
+                #[cfg(feature = "lock-profile")]
+                BACKLOG[3].fetch_add(1, Ordering::Relaxed);
+            }
             if peer {
                 pair.peer_turns += 1;
                 #[cfg(feature = "lock-profile")]
@@ -481,6 +535,8 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
                 mem::swap(context, &mut pair.waiting);
             }
             if pair.running == 0 {
+                pair.service
+                    .complete(head[0].ordinal, USED_SERVICE.load(Ordering::Relaxed));
                 if let Some(mut next) = queue.pop() {
                     // Only rotate after unpinning. For a peer switch the
                     // supervisor stays parked and its saved frame is untouched.
@@ -491,7 +547,6 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
                     #[cfg(feature = "lock-profile")]
                     BACKLOG[3].fetch_add(1, Ordering::Relaxed);
                 }
-                pair.service.complete(USED_SERVICE.load(Ordering::Relaxed));
             }
             if !peer {
                 pair.running = 1 - pair.running;
@@ -511,6 +566,13 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
             #[cfg(feature = "dispatch-check")]
             {
                 attempts::verify(cpu);
+                #[cfg(feature = "lock-profile")]
+                if pair.mixed {
+                    MIXED_PAYERS[usize::from(timer)].fetch_add(1, Ordering::Relaxed);
+                    if priority {
+                        MIXED_PAYERS[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 #[cfg(feature = "lock-profile")]
                 if pair.initial == 1 && pair.turns == 1 {
                     OFFERS[1].fetch_add(1, Ordering::Relaxed);
@@ -560,7 +622,15 @@ pub(super) fn inspect(runtime: &Runtime) -> Result<usize, &'static str> {
             {
                 return Err("missing original member or queued continuation");
             }
+            let mut ordinals = 0u16;
             for (index, member) in members().enumerate() {
+                if index != 1 {
+                    if member.ordinal > queue.items().len() || ordinals & (1 << member.ordinal) != 0
+                    {
+                        return Err("duplicate or out-of-range worker ordinal");
+                    }
+                    ordinals |= 1 << member.ordinal;
+                }
                 if members().take(index).any(|m| m.slot == member.slot) {
                     return Err("duplicate BSP queue member");
                 }

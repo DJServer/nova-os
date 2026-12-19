@@ -226,7 +226,7 @@ allows up to two PIT intervals with an independent iteration limit.
 ### BSP rotation beside AP work
 
 A domain supervisor yielding to a default-weight, unlimited worker can
-retain a supervisor and up to eight same-payer workers during active loans (ADR 0177). The
+retain a supervisor and up to eight ordinary workers during active loans (ADR 0177). The
 PIT can also initiate it after shared selection. Expiration of the
 period or an unrenewed admission window, either shared queue band on any
 CPU, a pending supervisor reply or deferred writes require shared
@@ -238,15 +238,16 @@ local decision requires a Runtime ticket.
 Placement normally expires after 4 ms. Two consecutive collected AP
 returns requiring BSP restart permit one 8 ms admission. A subsequent
 non-restart clears this preference. Local renewal requires two
-full FIFO rounds with successful BSP service every worker turn, stable
-membership and less than one window late. A single worker also requires
+successful service turns by each worker, no intervening worker turn
+without service, stable membership and less than one window late. A single worker also requires
 an 8 ms admission. Multiple workers may renew either placement length. The CPU
 period and all per-turn checks still apply.
 
-Open-period AP settlement may append same-payer restarts under PAIR.
-After a worker turn, rotate the oldest waiting peer to the head.
-A timer selecting the worker payer again can switch directly to that
-peer. Detached members cannot migrate before withdrawal. Writers restore
+Open-period AP settlement may append eligible ordinary restarts under
+PAIR. The original offer retains its first turn. Thereafter compare
+workers using the hierarchical spare-time order. Ties favor the earlier
+waiter. Charge before deciding whether a worker timer may switch directly
+to another worker. Preserve the supervisor's entitlement. Detached members cannot migrate before withdrawal. Writers restore
 the actual execution owner and requeue every waiter before mutation.
 Snapshots validate N detached records under PAIR and count N live and
 N - 1 waiting without requeueing. See ADR 0177.

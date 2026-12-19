@@ -61,6 +61,7 @@ def report():
         print("scale", cpu, peak, *ledger(t))
 
     print("profile vCPU observer attempts inactive withdrawn expired eligibility retained yields timers overlap admissions first second repeated settlements extended")
+    payer_coverage = [False] * 3
     for cpu, mode in itertools.product((4, 8), ("false", "true")):
         t = (ROOT / f"lock-profile.lock-{cpu}-{mode}.serial").read_text(errors="replace")
         ledger(t)
@@ -68,6 +69,13 @@ def report():
         turns = list(map(int, sample(t, "BSP mixed switches: ").split()))
         require(len(decisions) == 6 and len(turns) == 4 and
                 decisions[0] == sum(decisions[1:]) + sum(turns[:2]), "decision imbalance")
+        mixed = list(map(int, sample(t, "BSP mixed payers: ").split()))
+        y, tick, priority = mixed
+        elapsed, a, b = map(int, sample(t, "Scale: sibling progress ").split())
+        require(0 <= y <= turns[0] and 0 <= tick <= turns[1] and 0 <= priority <= y + tick
+                and 0 < elapsed <= 10_000_000_000 and min(a, b) > 0, "invalid sibling progress")
+        payer_coverage = [seen or n > 0 for seen, n in zip(payer_coverage, mixed)]
+        print("siblings", cpu, mode, *mixed, elapsed, a, b)
         first, second, repeated = map(int, sample(t, "BSP turns: ").split())
         require(0 <= second <= first <= turns[3] and repeated >= 0
                 and (not repeated or second > 0) and first + second + repeated == sum(turns[:2]),
@@ -125,6 +133,7 @@ def report():
         for cause in ("wait", "ap_wait", "hold", "select"):
             print("ns", cpu, mode, cause, sample(t, f"METRIC {cause} "))
 
+    require(all(payer_coverage), "missing mixed payer coverage")
     print("demand vCPU round periods longest_us min_service_us")
     for cpu, trial in itertools.product(CPUS, range(1, 4)):
         t = (ROOT / f"cpu-demand.demand-{trial}-{cpu}.serial").read_text(errors="replace")

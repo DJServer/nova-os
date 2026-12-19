@@ -67,3 +67,8 @@ inside selection.
 
 For policy-sensitive handoff and throttle, Next::Requeue preserves the
 separate wake and subsequent scheduler acquisition in next_for_bsp.
+
+Under PAIR, mixed ordinary selection compares up to eight worker
+payers using the existing bounded ancestor walks. It may move up to
+seven waiting records. The AP checks ordinary ancestry before append
+under RUNTIME. A BSP turn never takes RUNTIME from PAIR.

@@ -565,3 +565,13 @@ The single-worker phase sends eight unique requests before spawning
 a companion, verifies ordered replies following clock and yield, and
 bounds elapsed time. Counters cover the whole run. No specific request
 is assumed to migrate to an AP.
+
+The mixed-payer probe sends distinct requests to two sibling domains
+at peak occupancy. Each executes 128 timed bursts with a clock call
+and yield. Require ordered matching by destination, positive CPU time
+growth in each domain and a ten-second timeout. Scale sibling progress
+reports elapsed ns and each CPU delta in ns. BSP mixed payers gives
+yield switches, timer switches and selections that promoted a waiter
+ahead of the worker head while different payers were resident. Each
+is a subset of local switches. Require all three across profile-lock.
+One arm may serialize the requests and report no simultaneous residency.
