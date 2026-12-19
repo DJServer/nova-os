@@ -255,3 +255,37 @@ fn i1_ap_restart_vs_detached_bsp_turns() {
         None
     });
 }
+
+#[test]
+fn i1_restart_offer_vs_withdraw_and_lend() {
+    // Start after a consumed AP loan was published under PAIR. The BSP
+    // can accept (A) before or after the shared writer withdraws (W).
+    // A later placement (L) cannot lend a pending restart to an AP.
+    verify(b"A", b"WL", "WL", |trace, broken| {
+        let mut offered = true;
+        let mut accepted = false;
+        let mut restart = true;
+        let ready = nova_abi::smp::CpuQueues::<2>::new();
+        for (i, &event) in trace.iter().enumerate() {
+            match event {
+                b'A' if offered => {
+                    accepted = true;
+                    offered = false;
+                }
+                b'W' => {
+                    offered = false;
+                    if accepted || broken {
+                        restart = false;
+                    }
+                    // The other member waits when the worker owns the BSP.
+                    ready.push(0, usize::from(accepted));
+                }
+                b'L' if !restart && ready.queue_of(0).is_some() => return Some(i + 1),
+                _ => {}
+            }
+        }
+        assert_eq!(ready.pop(0), Some(usize::from(accepted)));
+        assert!(!ready.has_work());
+        None
+    });
+}

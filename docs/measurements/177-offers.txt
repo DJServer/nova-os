@@ -1,0 +1,180 @@
+M177 direct restart offers. Apple M3 Pro arm64, QEMU 11.1.4
+x86_64 q35 TCG, EDK2, 256 MiB, NOVA_LOCAL_SMP=1, xtask profile-lock.
+Baseline 4faf593 (see 177-restarts.txt). Direct trial before host
+reconciliation. Final candidate with host reconciliation and pin checks. Each arm used 1280 workers, 64 peak replies and the
+same two-second mixed-dispatch phase. Counts cover the entire program
+and include retries. Operation totals in the timed loop vary.
+
+case cpu observer peak64_ns replies_per_second
+paths yield_local yield_shared yield_attempts tick_local tick_shared tick_attempts
+decisions total inactive withdrawn expiry policy retained
+mixed yield timer overlap admissions
+offers published accepted withdrawn
+metric name samples p50_ns p95_ns p99_ns max_ns
+
+baseline 4 false 176529746 362.55
+paths 10223 499 499 1029 103 203
+decisions 11854 9696 0 220 3 2
+mixed 1737 196 1919 244
+settlements 223
+metric wait 34653 1022 294738 1178957 14115743
+metric ap_wait 238 589478 2881897 7335740 8789858
+metric hold 34880 32747 916966 2357915 16571307
+metric select 5293 26607 65496 81871 1540099
+14835274 us on the BSP and 59513920 us on 3 APs, at most 20466037 us on one, of 28879145 us elapsed; retired tasks held 74349194 us and their domains 74349194 us; a 10 ms PIT window measured 9996 us.
+baseline 4 true 231763320 276.14
+paths 7805 492 492 1296 100 185
+decisions 9693 7549 0 220 1 2
+mixed 1726 195 1901 242
+settlements 227
+metric wait 34299 16381 786364 1441668 6312463
+metric ap_wait 232 851894 2621216 3669703 4569611
+metric hold 34516 32764 982955 2096972 16926562
+metric select 4630 28668 65529 81912 900923
+17891197 us on the BSP and 50210831 us on 2 APs, at most 26045577 us on one, of 37224876 us elapsed; retired tasks held 68102029 us and their domains 68102029 us; a 10 ms PIT window measured 10007 us.
+baseline 8 false 191734200 333.8
+paths 8082 499 499 1177 101 228
+decisions 9859 7702 0 221 0 2
+mixed 1737 197 1924 245
+settlements 218
+metric wait 36631 2046 917149 1703279 8226833
+metric ap_wait 399 1834300 4192689 11529897 11776467
+metric hold 37000 36848 1048171 3668602 16297726
+metric select 8131 26612 73698 98265 932641
+18161184 us on the BSP and 140735885 us on 7 APs, at most 21274268 us on one, of 27766524 us elapsed; retired tasks held 158897070 us and their domains 158897070 us; a 10 ms PIT window measured 10002 us.
+baseline 8 true 233352511 274.26
+paths 6885 488 488 1544 118 246
+decisions 9035 6881 0 219 0 1
+mixed 1737 197 1916 244
+settlements 224
+metric wait 39912 28654 1440948 2619906 10351945
+metric ap_wait 414 2357915 7335740 10479629 13515094
+metric hold 40307 36841 1047962 4191851 16254492
+metric select 11274 22513 73683 106432 1145330
+23167455 us on the BSP and 141703575 us on 6 APs, at most 24906472 us on one, of 34190732 us elapsed; retired tasks held 164871031 us and their domains 164871031 us; a 10 ms PIT window measured 10003 us.
+trial 4 false 152301309 420.22
+paths 17038 274 277 1001 107 221
+decisions 18420 16013 0 226 0 6
+mixed 1983 192 2171 260
+settlements 6
+offers 254 241 13
+metric wait 34066 1021 294532 1178133 9630625
+metric ap_wait 259 589066 2618075 4712535 13831228
+metric hold 34316 30679 981777 2356267 16389940
+metric select 4883 26588 65450 81813 954773
+14638133 us on the BSP and 60453554 us on 3 APs, at most 20673632 us on one, of 29262037 us elapsed; retired tasks held 75091688 us and their domains 75091688 us; a 10 ms PIT window measured 9985 us.
+trial 4 true 244937215 261.29
+paths 8919 262 262 1370 100 228
+decisions 10651 8251 0 227 0 1
+mixed 1975 197 2151 259
+settlements 9
+offers 250 238 12
+metric wait 33857 18425 917241 1572415 7775784
+metric ap_wait 218 917241 2882761 6289663 8988439
+metric hold 34071 30710 1048276 2358623 16591272
+metric select 4374 28662 65516 81895 878749
+18654864 us on the BSP and 51795076 us on 2 APs, at most 26890615 us on one, of 38570795 us elapsed; retired tasks held 70449940 us and their domains 70449940 us; a 10 ms PIT window measured 10019 us.
+trial 8 false 169465825 377.66
+paths 11664 276 276 1166 106 244
+decisions 13212 10820 1 229 0 4
+mixed 1960 198 2133 279
+settlements 12
+offers 262 238 24
+metric wait 36473 2046 982562 1703109 10695813
+metric ap_wait 463 1834117 6812439 11528744 12040161
+metric hold 36898 36845 1179075 3668236 16210139
+metric select 8080 26610 73691 106443 6400896
+18572453 us on the BSP and 147703105 us on 7 APs, at most 22031692 us on one, of 29344684 us elapsed; retired tasks held 166275558 us and their domains 166275558 us; a 10 ms PIT window measured 10010 us.
+trial 8 true 216273009 295.92
+paths 8221 254 254 1559 128 254
+decisions 10162 7755 0 225 0 1
+mixed 1994 187 2171 267
+settlements 4
+offers 259 241 18
+metric wait 39474 36856 1572572 2358858 18028666
+metric ap_wait 387 1965715 4717718 13628966 13775452
+metric hold 39839 32760 1179428 3669336 18265622
+metric select 11018 20475 65522 106475 1055804
+22891507 us on the BSP and 139928644 us on 6 APs, at most 24828024 us on one, of 34244142 us elapsed; retired tasks held 162820151 us and their domains 162820151 us; a 10 ms PIT window measured 10007 us.
+final 4 false 173072769 369.79
+paths 11441 271 271 1038 85 177
+decisions 12835 10417 0 229 1 0
+mixed 1989 199 2185 266
+settlements 8
+offers 258 240 18
+metric wait 33811 1022 261989 1178957 7463634
+metric ap_wait 230 327487 2619906 7335740 10518847
+metric hold 34031 32747 982464 2357915 16467368
+metric select 4780 28654 65496 81871 1451151
+14774935 us on the BSP and 59614747 us on 3 APs, at most 20209025 us on one, of 28685478 us elapsed; retired tasks held 74389682 us and their domains 74389682 us; a 10 ms PIT window measured 10007 us.
+final 4 true 258613597 247.47
+paths 12479 267 267 1371 110 219
+decisions 14227 11815 0 228 0 0
+mixed 1989 195 2171 262
+settlements 9
+offers 253 240 13
+metric wait 33724 18422 917058 1572100 6236975
+metric ap_wait 225 851554 2358151 4716304 5614277
+metric hold 33939 32751 1179075 2358151 16511993
+metric select 4331 30704 73691 81879 911557
+19090432 us on the BSP and 51103912 us on 2 APs, at most 26477581 us on one, of 37901921 us elapsed; retired tasks held 70194345 us and their domains 70194345 us; a 10 ms PIT window measured 10011 us.
+final 8 false 184280647 347.3
+paths 9934 267 267 1191 109 227
+decisions 11501 9107 0 227 0 2
+mixed 1970 195 2157 272
+settlements 7
+offers 261 240 21
+metric wait 36592 2044 916417 1701918 14303052
+metric ap_wait 415 1701918 3927505 14662689 15875189
+metric hold 36976 36819 1178250 3665671 16796098
+metric select 8267 28637 73639 106368 2069547
+18832806 us on the BSP and 146853668 us on 7 APs, at most 21873917 us on one, of 29061193 us elapsed; retired tasks held 165686474 us and their domains 165686474 us; a 10 ms PIT window measured 9994 us.
+final 8 true 217417090 294.37
+paths 9082 266 266 1557 130 278
+decisions 11035 8632 0 228 3 0
+mixed 1977 195 2147 271
+settlements 10
+offers 259 238 21
+metric wait 39256 36837 1440804 2357680 7744695
+metric ap_wait 422 1964733 3929467 9430723 11652019
+metric hold 39647 36837 1178839 3667503 16430746
+metric select 10850 20464 65490 106422 1803764
+22810762 us on the BSP and 140487300 us on 6 APs, at most 24146971 us on one, of 34181322 us elapsed; retired tasks held 163298063 us and their domains 163298063 us; a 10 ms PIT window measured 10002 us.
+
+Rejected shared queue prototype. Four successful exits at 59 in 4/off, 4/on, 8/off, 8/on order.
+BSP restart offers: 492 5 487
+BSP paths: 20024 924 924 978 114 235
+BSP decisions: 22040 20179 2 434 5 17
+BSP restart offers: 461 4 457
+BSP paths: 11426 902 902 1353 112 201
+BSP decisions: 13793 11942 0 431 1 3
+BSP restart offers: 506 2 504
+BSP paths: 13609 949 949 1133 117 255
+BSP decisions: 15808 13935 0 441 6 11
+BSP restart offers: 454 16 438
+BSP paths: 11574 870 870 1469 111 241
+BSP decisions: 14024 12150 0 418 3 2
+
+lock-profile d533097d6f0645380f2f3fc123757fc71c8129be64a4c0bc9efbc959d0a5bb74
+cpu-demand 55400d3d39f7bed2549f03654782f4100bf6c96294fe52fa11043f84d753b84c
+demand vCPU round periods longest_us min_service_us
+demand 1 1 13 111211 78461
+demand 1 2 14 111815 83003
+demand 1 3 13 111152 80180
+demand 2 1 13 105714 152435
+demand 2 2 14 104531 154618
+demand 2 3 13 103639 155222
+demand 4 1 14 105138 165027
+demand 4 2 14 104722 168002
+demand 4 3 14 103876 160626
+demand 8 1 13 105183 194047
+demand 8 2 14 103963 192389
+demand 8 3 13 106912 193965
+domains-wake-1: mixed wake ratio missed, AP 42 PIT 90, without loans AP 0 PIT 77
+domains-wake-2: mixed wake ratio missed, AP 44 PIT 92, without loans AP 0 PIT 79
+domains-wake-3: mixed wake ratio missed, AP 43 PIT 99, without loans AP 0 PIT 86
+domains-wake-4: mixed wake ratio missed, AP 42 PIT 88, without loans AP 0 PIT 76
+domains-wake-5: mixed wake ratio missed, AP 40 PIT 98, without loans AP 0 PIT 86
+
+Full suite launch failure before parser repair, original host trace
+Error: "guest repository package launch: \"pkg run echo guest repository\\r\\nTask spawn: id=8 executable=disk reused=13\\nTask 2: CR3=0x137000 frame=0x140000 data=0x13f000 entry=0x5ff000 stack=0x5b0000\\nguest repositoryTask wait: id=8 blocked\\n\\r\\nTask 2 exit: CPL=3 CR3=0x137000 status=0 rsp0=verified\\nTask 2 reclaim: retired=0x137000 active=0x0 frames=13\\nTask 2 reuse: 13 zeroed frames\\nTask child: id=8 exited\\nProgram exited.\\r\\n\""

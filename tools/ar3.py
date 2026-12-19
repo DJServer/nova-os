@@ -79,6 +79,10 @@ def report():
         require(0 <= extended <= turns[3] and (mode == "true" or extended > 0),
                 "invalid BSP restart windows")
         print("profile", cpu, mode, *decisions, *turns, first, second, repeated, settlements, extended)
+        offered, accepted, withdrawn = map(int, sample(t, "BSP restart offers: ").split())
+        require(0 < accepted <= first and withdrawn >= 0 and first + withdrawn <= turns[3]
+                and offered == accepted + withdrawn, "restart offer imbalance")
+        print("offers", cpu, mode, offered, accepted, withdrawn)
         paths = list(map(int, sample(t, "BSP paths: ").split()))
         ly, sy, ty, lt, st, tt = paths
         require(min(paths) >= 0 and ly + sy + lt + st == decisions[0]

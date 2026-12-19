@@ -261,3 +261,13 @@ must fit the latter. See [D17](../adr/0177-observer-supply.md).
 On voluntary supervisor yield, if no local replacement is selected,
 the BSP can serve a guarantee from a peer AP queue subject to affinity
 and normal throttle checks. See [D18](../adr/0177-guaranteed-assist.md).
+
+### Direct BSP restart admission
+
+An AP settling a returned BSP-only operation may transfer the worker
+directly to the local rotation before publishing a shared queue entry.
+The supervisor stays current until the BSP selects the worker. A first
+BSP decision timestamps the placement window on its own CPU.
+Withdrawal before acceptance requeues the pending restart on the BSP.
+The lock profile counts offers, accepted first turns and withdrawals
+before acceptance. The last two counts must sum to the first.

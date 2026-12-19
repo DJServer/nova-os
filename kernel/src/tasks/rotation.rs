@@ -16,6 +16,7 @@ struct Pair {
     members: [Member; 2],
     program: Program,
     running: usize,
+    initial: usize,
     waiting: x86::UserContext,
     turns: usize,
     admitted: u64,
@@ -41,43 +42,68 @@ pub(super) static SWITCHES: [core::sync::atomic::AtomicU64; 8] =
 /// Last action of a shared BSP selection. The supervisor is ready and
 /// the selected worker already holds the BSP execution claim.
 pub(super) fn admit(runtime: &mut Runtime, previous: usize, worker: usize) {
-    if previous != children::PARENT_SLOT
-        || worker < TASK_COUNT
-        || !runtime.program.supervises_domains()
-        || !runtime.tasks.any_lent()
-        || !runtime.tasks.sole_bsp_ready(previous)
+    if previous == children::PARENT_SLOT && runtime.tasks.sole_bsp_ready(previous) {
+        assert_eq!(runtime.current(BOOTSTRAP_CPU_SLOT), Some(worker));
+        publish(&mut runtime.tasks, runtime.program, worker, None);
+    }
+}
+
+/// Under the AP settlement guard, after consuming a restart and before
+/// queueing it. Only the BSP may accept the waiting continuation.
+pub(super) fn offer_restart(
+    tasks: &mut slots::Tasks,
+    program: Program,
+    worker: usize,
+    context: &x86::UserContext,
+) -> bool {
+    !active()
+        && queues_empty()
+        && tasks.running_on_bsp(children::PARENT_SLOT)
+        && publish(tasks, program, worker, Some(context))
+}
+
+#[inline(never)]
+fn publish(
+    tasks: &mut slots::Tasks,
+    program: Program,
+    worker: usize,
+    restart: Option<&x86::UserContext>,
+) -> bool {
+    let previous = children::PARENT_SLOT;
+    if worker < TASK_COUNT
+        || !program.supervises_domains()
+        || !tasks.any_lent()
         || slots::deferred_writes()
         || mailboxes::reply_ready()
         || !crate::cpusets::dedicated().is_empty()
         || cfg!(feature = "benchmark")
     {
-        return;
+        return false;
     }
     // The supervisor may yield its reservation voluntarily. A timer
     // must still prefer it while it has guaranteed time.
-    let parent = runtime.task(previous).cpu_domain();
-    let child = runtime.task(worker).cpu_domain();
+    let parent = tasks.space(previous).expect("live supervisor").cpu_domain();
+    let child = tasks.space(worker).expect("live worker").cpu_domain();
     if parent != nova_abi::domains::SYSTEM as u16
         || !crate::cputime::ordinary_path(child)
         || !crate::cputime::can_renew(parent, true)
         || !crate::cputime::can_renew(child, true)
     {
-        return;
+        return false;
     }
-    let id = runtime
-        .tasks
-        .task(worker)
-        .child
-        .id()
-        .expect("selected worker");
-    let waiting = runtime
-        .tasks
-        .take_runnable(previous)
-        .expect("ready supervisor");
-    assert_eq!(runtime.current(BOOTSTRAP_CPU_SLOT), Some(worker));
-    let window_us = runtime.tasks.task_mut(worker).restarts.take_window_us();
+    if restart.is_some() {
+        let space = tasks.space(worker).expect("returned worker");
+        assert!(space.execution_cpu().is_none() && space.resident_cpus().is_empty());
+    }
+    let id = tasks.task(worker).child.id().expect("selected worker");
+    let initial = usize::from(restart.is_some());
+    let waiting = match restart {
+        Some(context) => *context,
+        None => tasks.take_runnable(previous).expect("ready supervisor"),
+    };
+    let window_us = tasks.task_mut(worker).restarts.take_window_us();
     let mut detach = |slot, id| {
-        let task = runtime.tasks.task_mut(slot);
+        let task = tasks.task_mut(slot);
         Member {
             slot,
             id,
@@ -89,11 +115,17 @@ pub(super) fn admit(runtime: &mut Runtime, previous: usize, worker: usize) {
         assert!(cell.is_none());
         *cell = Some(Pair {
             members: [detach(worker, id), detach(previous, 1)],
-            program: runtime.program,
-            running: 0,
+            program,
+            running: initial,
+            initial,
             waiting,
             turns: 0,
-            admitted: crate::cputime::now(),
+            // Never compare an AP timestamp against the BSP clock.
+            admitted: if initial == 0 {
+                crate::cputime::now()
+            } else {
+                0
+            },
             window_us,
             #[cfg(feature = "dispatch-check")]
             ap_yields: crate::ap::loans::local_yields(),
@@ -104,8 +136,13 @@ pub(super) fn admit(runtime: &mut Runtime, previous: usize, worker: usize) {
         if window_us > nova_abi::time::AP_QUANTUM_US {
             EXTENDED.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "lock-profile")]
+        if initial == 1 {
+            OFFERS[0].fetch_add(1, Ordering::Relaxed);
+        }
         ACTIVE.store(true, Ordering::Release);
     });
+    true
 }
 
 /// Writers that can touch either member reunite the pair first. No local switch is possible
@@ -129,14 +166,25 @@ pub(super) fn restore(runtime: &mut Runtime) {
             mem::swap(&mut task.space, &mut member.space);
         }
         runtime.current[BOOTSTRAP_CPU_SLOT] = Some(current as u16);
+        if pair.initial == 1 && pair.turns != 0 {
+            // The first committed switch consumed the restart. Until then
+            // withdrawal must preserve BSP affinity on the shared queue.
+            runtime.tasks.finish_restart(pair.members[0].slot);
+        } else if pair.initial == 1 {
+            #[cfg(feature = "lock-profile")]
+            OFFERS[2].fetch_add(1, Ordering::Relaxed);
+        }
         runtime.tasks.set_runnable(waiting, pair.waiting);
         *cell = None;
         ACTIVE.store(false, Ordering::Release);
     });
 }
 
-// BSP alone counts trap decisions with IF masked. Per-program reset
-// and readout happen outside dispatch. No changes to policy or ordering.
+// Settlement publishes offers, BSP commits a first turn and scheduler
+// writers withdraw unused offers. Read and reset only between programs.
+#[cfg(feature = "lock-profile")]
+pub(super) static OFFERS: [core::sync::atomic::AtomicU64; 3] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 3];
 #[cfg(feature = "lock-profile")]
 pub(super) static EXTENDED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "lock-profile")]
@@ -168,6 +216,9 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
         let new = incoming.space.as_ref().expect("waiting space");
         let a = old.cpu_domain();
         let b = new.cpu_domain();
+        if pair.initial == 1 && pair.admitted == 0 {
+            pair.admitted = crate::cputime::now();
+        }
         // The placement deadline is fixed at admission, even across yields.
         if !crate::cputime::placement_open(pair.admitted, pair.window_us) {
             return miss(3);
@@ -222,6 +273,10 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
         #[cfg(feature = "dispatch-check")]
         {
             attempts::verify(cpu);
+            #[cfg(feature = "lock-profile")]
+            if pair.initial == 1 && pair.turns == 1 {
+                OFFERS[1].fetch_add(1, Ordering::Relaxed);
+            }
             // Separate first, second and subsequent turns per admission.
             SWITCHES[3 + pair.turns.min(3)].fetch_add(1, Ordering::Relaxed);
             let now = crate::ap::loans::local_yields();
@@ -244,11 +299,11 @@ pub(super) fn inspect(runtime: &Runtime) -> Result<bool, &'static str> {
     PAIR.with(|cell| {
         let pair = cell.as_ref().ok_or("missing BSP pair")?;
         let cpu = BOOTSTRAP_CPU_SLOT;
-        if runtime.current(cpu) != Some(pair.members[0].slot)
+        if runtime.current(cpu) != Some(pair.members[pair.initial].slot)
             || pair.members[0].slot < TASK_COUNT
             || pair.members[1].slot != children::PARENT_SLOT
             || !pair.waiting.is_user()
-            || pair.running != pair.turns % 2
+            || pair.running != (pair.initial ^ (pair.turns % 2))
         {
             return Err("invalid BSP rotation");
         }

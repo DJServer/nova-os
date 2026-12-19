@@ -314,11 +314,16 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
             retained,
         )?;
         let total = yields.checked_add(timers).ok_or("BSP switch overflow")?;
-        verify_turns(
+        let first = verify_turns(
             crate::serial_value(&trace, "BSP turns: ")?,
             admissions,
             total,
             observed,
+        )?;
+        verify_offers(
+            crate::serial_value(&trace, "BSP restart offers: ")?,
+            admissions,
+            first,
         )?;
         if overlap > total || (!observed && (yields == 0 || timers == 0 || overlap == 0)) {
             return Err(format!("mixed BSP coverage: {mixed}").into());
@@ -614,7 +619,7 @@ fn profile_rejects_unbalanced_payer() {
     assert!(super::verify_cpu_time(&line.replace("domains 100", "domains 99")).is_err());
 }
 
-fn verify_turns(line: &str, admissions: u64, total: u64, observed: bool) -> Result<()> {
+fn verify_turns(line: &str, admissions: u64, total: u64, observed: bool) -> Result<u64> {
     let counts = line
         .split_whitespace()
         .map(str::parse::<u64>)
@@ -636,7 +641,7 @@ fn verify_turns(line: &str, admissions: u64, total: u64, observed: bool) -> Resu
         )
         .into());
     }
-    Ok(())
+    Ok(first)
 }
 
 #[test]
@@ -653,5 +658,43 @@ fn local_turns_require_a_second_switch_before_continuation() {
         ("1 1 18446744073709551615", 1),
     ] {
         assert!(verify_turns(line, 3, total, false).is_err());
+    }
+}
+
+fn verify_offers(line: &str, admissions: u64, first: u64) -> Result<()> {
+    let counts = line
+        .split_whitespace()
+        .map(str::parse::<u64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let [offered, accepted, withdrawn] = counts[..] else {
+        return Err("incomplete restart offer sample".into());
+    };
+    if accepted.checked_add(withdrawn) != Some(offered)
+        || accepted == 0
+        || accepted > first
+        || first.checked_add(withdrawn).is_none_or(|n| n > admissions)
+    {
+        return Err(format!(
+            "restart offers {line} disagree with {first} first turns in {admissions} admissions"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[test]
+fn restart_offers_have_exactly_one_outcome() {
+    assert!(verify_offers("5 3 2", 7, 5).is_ok());
+    assert!(verify_offers("4 4 0", 7, 5).is_ok());
+    for row in [
+        "4 4",
+        "5 0 5",
+        "5 3 1",
+        "5 3 3",
+        "6 6 0",
+        "6 3 3",
+        "0 1 18446744073709551615",
+    ] {
+        assert!(verify_offers(row, 7, 5).is_err());
     }
 }

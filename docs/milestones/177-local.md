@@ -242,3 +242,38 @@ Local xtask check and the unchanged full retry exited 0. The retry
 passed 441 host tests with one ignored and 121 QEMU exits, including
 tenants-smp at 9,999 us and panic exit 35. Final acceptance retired
 four tasks with replies 42 and 118 at CPL=0 HLT=1 IF=0.
+
+## Direct restart delivery
+
+The [AP restart handoff](../adr/0177-local-dispatch.md#deliver-an-ap-restart-directly-to-the-running-supervisors-bsp-queue)
+bypasses the shared queue when an otherwise eligible BSP supervisor
+can take the worker directly. The first prototype exposed a transient
+ready bit. On eight CPUs without observation only 2 of 506 offers were
+accepted. The direct version accepted 238 of 262 in development and
+240 of 261 in the final profile. The other 21 final offers returned
+to the shared queue with BSP affinity. The host rejects imbalance,
+missing acceptance, excess first turns and arithmetic overflow.
+
+[Measurements](../measurements/177-offers.txt) include all settings
+and the rejected prototype. Compared to 4faf593 on eight CPUs without
+observation, yields taking RUNTIME fell from 499 to 267 and PIT decisions
+taking it rose from 101 to 109. There were 227 expiry decisions.
+The fixed 64-reply batch took 184 vs 192 ms, but four CPUs with the
+observer took 259 vs 232 ms. The timed loop has variable operation
+counts. No general latency or throughput improvement is established.
+All four profile arms, twelve demand guests and five wake guests
+exited 59. The mixed wake ratio missed in all five. The AP still needs
+a settlement ticket. Shared queue competition and placement expiry
+keep D01 open.
+
+Full suite attempt one stopped after 111 QEMU exits in the guest
+repository launch check. The echo task exited 0, but the parent's
+wait diagnostic interrupted its line before CRLF. The repository
+checker now uses the VFS parser's matching spawn ID to remove that
+diagnostic. It still requires exact application output and termination.
+Tests exercise all byte boundaries, a wrong ID, missing text and failure.
+
+The host parser fix passed both focused tests. Local xtask check
+and the full retry exited 0 with 444 host tests passed, one ignored
+and 121 QEMU exits. Panic exit 35. Final acceptance retired four tasks,
+replies 42 and 118 at CPL=0 HLT=1 IF=0.

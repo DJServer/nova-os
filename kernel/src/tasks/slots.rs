@@ -577,6 +577,26 @@ impl Tasks {
             && bands().iter().any(|band| band.queue_of(slot) == Some(cpu))
     }
 
+    /// The current BSP owner must still have a live, unblocked continuation.
+    #[cfg(feature = "serial-console")]
+    pub(super) fn running_on_bsp(&self, parent: usize) -> bool {
+        let cpu = super::BOOTSTRAP_CPU_SLOT;
+        let current = self.task(parent);
+        current.saved.is_none()
+            && current.waiting.is_none()
+            && current.lent.is_none()
+            && current.space.as_ref().is_some_and(|space| {
+                space.execution_cpu() == Some(cpu) && space.resident_cpus().contains(cpu)
+            })
+    }
+
+    #[cfg(feature = "serial-console")]
+    pub(super) fn finish_restart(&mut self, worker: usize) {
+        let task = self.task_mut(worker);
+        assert!(task.saved.is_none() && task.lent.is_none() && task.restart);
+        task.restart = false;
+    }
+
     /// Whether the BSP's run queue is empty. Tasks placed on APs wait for
     /// their APs, which wake the idle BSP when they change the runtime.
     pub(super) fn bsp_queue_is_empty() -> bool {
@@ -1068,7 +1088,7 @@ impl Tasks {
             if let Some(slot) = self.loans[cpu]
                 && self.task(usize::from(slot)).entitled()
             {
-                self.collect_return(cpu);
+                self.collect_return(cpu, None);
                 collected += usize::from(self.loans[cpu].is_none());
             }
         }
@@ -1336,7 +1356,12 @@ impl Tasks {
     /// With `again`, offer AP `cpu` the next lendable task at once, so that
     /// it need not wait for the BSP's next tick or yield (ADR 0113): its own
     /// queue's head first (ADR 0118).
-    pub(super) fn settle_loan(&mut self, cpu: usize, again: bool) {
+    pub(super) fn settle_loan(
+        &mut self,
+        cpu: usize,
+        again: bool,
+        supervisor: Option<super::Program>,
+    ) {
         // The lock profile uses SELECT for AP collection and refill only.
         #[cfg(feature = "lock-profile")]
         let _dispatch = super::metrics::Timer::new(super::metrics::SELECT);
@@ -1347,12 +1372,12 @@ impl Tasks {
                 .get(id - loans::RECORDS)
                 .is_some_and(|task| task.lent == Some(id as u16) && task.home == Some(cpu as u16))
             {
-                self.collect_return(id);
+                self.collect_return(id, supervisor);
             }
         }
-        let mut yielded = self.collect_return(cpu).unwrap_or(false);
+        let mut yielded = self.collect_return(cpu, supervisor).unwrap_or(false);
         for id in loans::records(cpu).skip(1) {
-            if let Some(done) = self.collect_return(id) {
+            if let Some(done) = self.collect_return(id, supervisor) {
                 yielded = done;
             } else if self.loans[id].is_some() {
                 let (slot, context) = self.recall_from(id);
@@ -1409,7 +1434,7 @@ impl Tasks {
         true
     }
 
-    fn collect_return(&mut self, cpu: usize) -> Option<bool> {
+    fn collect_return(&mut self, cpu: usize, _supervisor: Option<super::Program>) -> Option<bool> {
         // SAFETY: The caller holds the kernel lock.
         if let Some(returned) = unsafe { loans::take_returned(cpu) } {
             let slot = returned.slot;
@@ -1420,6 +1445,15 @@ impl Tasks {
             task.restart = returned.restart;
             let owner = usize::from(task.home.expect("returned task owner"));
             if let Some(context) = self.returned(slot, returned.context) {
+                // Do not expose a transient queue entry to the polling BSP.
+                // The loan is consumed. Exactly one destination gets the frame.
+                #[cfg(feature = "serial-console")]
+                if returned.restart
+                    && let Some(program) = _supervisor
+                    && super::rotation::offer_restart(self, program, slot, &context)
+                {
+                    return Some(false);
+                }
                 let domain = self.cpu_domain(slot);
                 if cpu < loans::RECORDS
                     && (returned.yielded || (returned.timer && !Self::placed_work()))

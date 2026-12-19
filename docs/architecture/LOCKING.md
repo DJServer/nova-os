@@ -51,3 +51,9 @@ names alone do not establish independent progress.
 M177 open-period AP settlement keeps RUNTIME but skips PAIR. It must
 never resolve the current BSP identity from the frozen task record.
 An expired period follows the normal RUNTIME to PAIR withdrawal order.
+
+AP restart admission uses RUNTIME to PAIR after consuming one loan.
+Check queue masks before PAIR. Only the BSP may switch or take
+BSP_TRAP while holding PAIR. No AP waits for acceptance. The offer
+moves two spaces and one continuation with no allocation or scan of
+task pages. A later writer withdraws under the existing order.

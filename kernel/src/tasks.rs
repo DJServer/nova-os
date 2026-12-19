@@ -716,7 +716,11 @@ pub unsafe fn start(
     {
         LOCAL_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
         rotation::EXTENDED.store(0, core::sync::atomic::Ordering::Relaxed);
-        for count in rotation::DECISIONS.iter().chain(&rotation::PATHS) {
+        for count in rotation::DECISIONS
+            .iter()
+            .chain(&rotation::PATHS)
+            .chain(&rotation::OFFERS)
+        {
             count.store(0, core::sync::atomic::Ordering::Relaxed);
         }
         contention::reset();
@@ -918,7 +922,7 @@ pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
         let runtime = slot.0.as_mut().expect("pair without runtime");
         #[cfg(feature = "period-probe")]
         runtime.domains.note_dispatch(waited);
-        runtime.tasks.settle_loan(cpu, again);
+        runtime.tasks.settle_loan(cpu, again, None);
         #[cfg(feature = "dispatch-check")]
         rotation::SWITCHES[7].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return;
@@ -928,7 +932,12 @@ pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
         #[cfg(feature = "period-probe")]
         runtime.domains.note_dispatch(waited);
         runtime.roll_cpu_period();
-        runtime.tasks.settle_loan(cpu, again);
+        #[cfg(feature = "serial-console")]
+        let supervisor = (runtime.current(BOOTSTRAP_CPU_SLOT) == Some(children::PARENT_SLOT))
+            .then_some(runtime.program);
+        #[cfg(not(feature = "serial-console"))]
+        let supervisor = None;
+        runtime.tasks.settle_loan(cpu, again, supervisor);
     }
 }
 
@@ -1097,7 +1106,7 @@ pub(crate) fn serve_lent_exit(
     // The consumed loan is free and no deferred ticket exists on a
     // successful exit. Refill here instead of queuing a second ticket.
     runtime.roll_cpu_period();
-    runtime.tasks.settle_loan(cpu, true);
+    runtime.tasks.settle_loan(cpu, true, None);
     true
 }
 
@@ -2380,6 +2389,16 @@ fn report_loans(serial: &mut Serial) {
             rotation::EXTENDED.load(core::sync::atomic::Ordering::Relaxed)
         )
         .unwrap();
+        write!(serial, "BSP restart offers:").unwrap();
+        for count in &rotation::OFFERS {
+            write!(
+                serial,
+                " {}",
+                count.load(core::sync::atomic::Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        writeln!(serial).unwrap();
         write!(serial, "BSP paths:").unwrap();
         for count in &rotation::PATHS {
             write!(

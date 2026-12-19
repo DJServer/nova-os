@@ -2413,7 +2413,7 @@ pub fn test_repository(echo: &Path) -> Result<()> {
     check(b"pkg install inbox.npkg\r", "Package installed.\r\n")?;
     let trace =
         guest.command_at_prompt(SHELL_PROMPT, b"pkg run echo guest repository\r", prompt)?;
-    if !trace.contains("\nguest repository\r\n") || !trace.ends_with("Program exited.\r\n") {
+    if !repository_launch_ok(&trace) {
         return Err(format!("guest repository package launch: {trace:?}").into());
     }
     guest.send(b"exit\r")?;
@@ -4106,7 +4106,12 @@ fn vfs_commands(guest: &mut Guest, cases: &[(&[u8], &str)]) -> Result<()> {
     Ok(())
 }
 
-fn vfs_response(trace: &str) -> String {
+fn repository_launch_ok(trace: &str) -> bool {
+    let output = without_spawn_wait(trace);
+    output.contains("\nguest repository\r\n") && output.ends_with("Program exited.\r\n")
+}
+
+fn without_spawn_wait(trace: &str) -> String {
     let caller = trace.lines().find_map(|line| {
         line.strip_prefix("Task spawn: id=")?
             .split_ascii_whitespace()
@@ -4120,9 +4125,13 @@ fn vfs_response(trace: &str) -> String {
         Some(id) => without_child_wait(trace, id),
         None => trace.to_owned(),
     }
-    .lines()
-    .collect::<Vec<_>>()
-    .join("\r\n")
+}
+
+fn vfs_response(trace: &str) -> String {
+    without_spawn_wait(trace)
+        .lines()
+        .collect::<Vec<_>>()
+        .join("\r\n")
 }
 
 pub fn test_storage_acceptance(disk: &Path) -> Result<()> {
@@ -4435,7 +4444,30 @@ impl Drop for Guest {
 
 #[cfg(test)]
 mod vfs_tests {
-    use super::vfs_response;
+    use super::{repository_launch_ok, vfs_response};
+
+    #[test]
+    fn repository_launch_ignores_only_the_spawned_child_wait() {
+        let prefix =
+            "pkg run echo guest repository\r\nTask spawn: id=8 executable=disk reused=13\n";
+        let suffix = "Task 2 exit: CPL=3 status=0\nProgram exited.\r\n";
+        let body = "guest repository\r\n";
+        let wait = "Task wait: id=8 blocked\n";
+        let clean = format!("{prefix}{body}{suffix}");
+        assert!(repository_launch_ok(&clean));
+        for i in 0..=body.len() {
+            let trace = format!("{prefix}{}{wait}{}{suffix}", &body[..i], &body[i..]);
+            assert!(repository_launch_ok(&trace));
+        }
+        let split = format!("{prefix}guest repository{wait}\r\n{suffix}");
+        assert!(!repository_launch_ok(
+            &split.replace("wait: id=8", "wait: id=9")
+        ));
+        assert!(!repository_launch_ok(&clean.replace(body, "wrong\r\n")));
+        assert!(!repository_launch_ok(
+            &clean.replace("Program exited.", "Program failed.")
+        ));
+    }
 
     #[test]
     fn removes_scheduler_output_between_application_bytes() {

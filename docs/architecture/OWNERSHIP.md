@@ -45,3 +45,9 @@ and collection replace the last sample, including cancelled offers.
 BSP admission consumes the hint before publishing a fixed placement
 window under PAIR. The detached copy holds no pointer into task storage.
 Withdrawal cannot restore a spent hint. Task creation resets both bits.
+
+For [direct restart offers](../adr/0177-local-dispatch.md#deliver-an-ap-restart-directly-to-the-running-supervisors-bsp-queue)
+the initial owner is the supervisor. The AP transfers one consumed
+continuation under the existing scheduler guard. It cannot run the
+returned worker. Until the first committed switch withdrawal preserves
+the restart bit. Only a completed first turn permits clearing it.

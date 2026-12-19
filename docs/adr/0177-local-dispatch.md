@@ -249,3 +249,48 @@ fresh history. This introduces no allocation, wait or new lock edge and
 does constant work with interrupts masked. A stalled runtime owner
 still prevents shared fallback. D01 remains open. Revisit this preference
 when M179 can transfer work directly between independent owners.
+
+## Deliver an AP restart directly to the running supervisor's BSP queue
+
+During shared settlement the AP has consumed an exclusive returned
+loan. Its root departure and claim release precede publication. The
+first prototype put a BSP-bound continuation on the shared queue and
+removed it again during the same transaction. A polling BSP could see
+the queue bit, request the runtime and withdraw the offer before the
+first turn. Only five of 492 offers reached the worker on four CPUs
+without the observer. Preserve those results for comparison.
+
+Choose one destination before publishing any work. With the existing
+scheduler guard and interrupts masked, require the live SYSTEM
+supervisor as current owner, its execution claim and BSP pin, an
+unblocked continuation, no existing pair and empty shared bands.
+Check the usual program, loan, pending write, reply, affinity, ordinary
+worker and period conditions. A rejected offer takes the original
+placement path without losing the continuation. A returned worker
+must have no pin or execution owner. A stopped AP or reserved ticket
+can still prevent settlement. No remote acknowledgement or new lock
+order is required to publish the pair.
+
+Under PAIR move both spaces and the worker frame into detached storage.
+Keep the supervisor running and leave its trap frame on its own CPU.
+ACTIVE publishes membership. The frozen runtime current field names
+the initial owner, which can now be either member. The AP does not
+load a new BSP root, write the BSP trap identity or sample the BSP
+placement start. Only the BSP starts the admission window on its first
+decision. The pending restart is already BSP-bound during this delay.
+Recheck both shared bands and policy on each turn. Continue settlement
+only on disjoint loans and queues, as with open-period settlement.
+
+A successful first switch transfers execution and pins under PAIR and
+commits the offer. The worker retains its own authority and CPU payer.
+A writer withdrawing before that switch restores the worker with its
+restart bit intact, so another AP cannot steal it. Withdrawal after
+commit clears the bit and restores the latest owner and one waiter.
+The shared guard freezes slot reuse throughout collection. Once detached,
+all retirement and policy changes must withdraw before they can touch
+either record. No task page pointer survives admission. A generation
+protocol for cross-guard migration remains M179 work.
+
+This removes the BSP's second selection transaction for accepted offers.
+The AP still settles under RUNTIME. Period expiry, migration and other
+runnable competitors still use shared arbitration. D01 stays open.
