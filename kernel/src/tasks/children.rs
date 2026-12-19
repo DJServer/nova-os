@@ -2143,7 +2143,7 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
         super::attempts::verify(super::BOOTSTRAP_CPU_SLOT);
         return;
     }
-    let (next, offered) = with_runtime_mut(|runtime| {
+    let (next, decision) = with_runtime_mut(|runtime| {
         let selected = runtime.take_next().or_else(|| {
             if !assist {
                 return None;
@@ -2152,10 +2152,10 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
             Some((slot, runtime.task(slot).root(), next))
         });
         let Some((slot, root, next)) = selected else {
-            let offered = runtime.hand_off(current, *context);
+            let decision = runtime.hand_off(current, *context);
             #[cfg(feature = "lock-profile")]
-            dispatch.no_selection(current, offered.is_some(), false);
-            return (None, offered);
+            dispatch.no_selection(current, decision.is_some(), false);
+            return (None, decision);
         };
         #[cfg(feature = "lock-profile")]
         dispatch.selected(current, slot);
@@ -2186,11 +2186,14 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
         // A yield also offers runnable tasks to idle APs (ADR 0112).
         let offered = runtime.tasks.lend();
         super::rotation::admit(runtime, current, slot);
-        (Some((task_id, next, quiet)), Some(offered))
+        (
+            Some((task_id, quiet)),
+            Some(super::Next::Run(next, offered)),
+        )
     });
-    let Some(offered) = offered else { return };
-    crate::ap::loans::wake(offered);
-    if let Some((task_id, next, quiet)) = next {
+    let Some(decision) = decision else { return };
+    *context = super::next_for_bsp(decision).expect("the yielding task is live");
+    if let Some((task_id, quiet)) = next {
         #[cfg(feature = "dispatch-check")]
         if super::bsp::local() {
             super::attempts::verify(super::BOOTSTRAP_CPU_SLOT);
@@ -2201,9 +2204,5 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
             let mut serial = unsafe { Serial::use_initialized() };
             writeln!(serial, "Task yield: init scheduled id={task_id}").unwrap();
         }
-        *context = next;
-    } else {
-        // A yield hands an ordinary task the BSP ran to an AP (ADR 0118).
-        super::resume_after_requeue(context);
     }
 }

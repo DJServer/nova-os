@@ -349,3 +349,30 @@ chunks in the host parser. Using fixed-size arrays passed the focused
 parser test and repeated check. Full test exited 0 (450 host tests
 passed, one ignored, 121 QEMU exits, replies 42 and 118, CPL=0 HLT=1
 IF=0). The host-only iterator correction was tested separately.
+
+## Ordinary BSP requeue
+
+[Trial and gated profiles](../measurements/177-requeue.txt) use the
+[same work as 37f9eda](../measurements/177-shared.txt). The trial that
+combined all requeues failed demand-1-2, demand-2-2 and demand-3-2.
+All three guests exited 59 without an AP renewal line. The host rejected
+the matrix. Restricting combined requeue to ordinary ancestry restored
+70, 70 and 65 renewals on two CPUs. All 12 demand guests, four profile
+guests and five wake guests exited 59. All five missed the mixed ratio.
+The AR3 reader accepted the profiles.
+
+At eight CPUs without observation the control used 217 attempts for
+85 timer handoffs. Unrestricted used 94 for 67 and ordinary-only used
+93 for 68. Total timer attempts were 306, 164 and 175. The gated result
+still required 162 shared yields and 150 shared timer decisions. Hold
+p99 was about 3.41 ms in both control and gated runs. Peak reply time
+regressed from 157 to 188 ms and on four CPUs with observation from
+223 to 310 ms. One TCG sample per arm cannot establish causality.
+The change removes a mandatory acquisition. It does not establish a
+latency improvement or close D01. Ordinary selection and placement
+still need shared state.
+
+Local xtask check and test exited 0, with 450 host tests passed,
+one ignored and 121 QEMU exits. Panic exited 35. Acceptance retired
+four tasks, replies 42 and 118 at CPL=0 HLT=1 IF=0. The linked
+dispatch stack screens passed for both probe and profile builds.

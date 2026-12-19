@@ -1,0 +1,163 @@
+M177 stable FIFO trials, Apple M3 Pro arm64, QEMU 11.1.4
+x86_64 q35 TCG, 256 MiB, EDK2, NOVA_LOCAL_SMP=1, xtask profile-lock.
+37f9eda with single-transaction requeue. Same program with 1280 workers,
+64 peak replies, two-second mixed phase, competing timer phase and
+512 clock yields. One observation per arm. Timed work varies.
+Counters and latency samples cover whole runs including retries.
+
+case cpu observer peak64_ns replies_per_second clock512_ns yields_per_second
+paths yield_local yield_shared yield_attempts tick_local tick_shared tick_attempts
+decisions total inactive withdrawn expiry policy retained
+queue appended started withdrawn rotations direct_peer_timer
+renewals all fifo
+metric name samples p50_ns p95_ns p99_ns max_ns
+transaction 4 off 234086715 273.4 30950277 16542.66
+paths 7948 175 175 997 138 160
+decisions 9258 5451 0 29 7 8
+queue 30 27 3 659 2
+renewals 253 21
+metric wait 33282 1022 245713 1179428 4151232
+metric ap_wait 256 524190 2620954 5766100 6018887
+metric hold 33524 26618 851809 1965715 15887062
+metric select 4342 24570 45046 81903 896834
+14423229 us on the BSP and 56125288 us on 3 APs, at most 19595015 us on one, of 28219397 us elapsed; retired tasks held 70548518 us and their domains 70548518 us; a 10 ms PIT window measured 10000 us.
+transaction 4 on 221810984 288.53 31539168 16233.78
+paths 7229 123 123 1233 141 152
+decisions 8726 4885 0 36 6 6
+queue 37 36 1 675 2
+renewals 249 18
+metric wait 33199 2046 786285 1441524 7129681
+metric ap_wait 224 720761 2358858 5241909 9534237
+metric hold 33415 26618 786285 2096763 15345162
+metric select 3951 26618 45046 73713 860840
+17707929 us on the BSP and 48224255 us on 2 APs, at most 25128080 us on one, of 36800853 us elapsed; retired tasks held 65932185 us and their domains 65932185 us; a 10 ms PIT window measured 10001 us.
+transaction 8 off 187866048 340.67 30569404 16748.77
+paths 5431 138 138 1086 137 164
+decisions 6792 2960 0 35 6 7
+queue 35 33 2 670 6
+renewals 250 22
+metric wait 35640 1022 1048485 1572729 6841419
+metric ap_wait 430 1703790 3669703 10484868 12425944
+metric hold 36041 32764 917425 3407581 16049637
+metric select 7583 24572 57338 98294 909922
+17595357 us on the BSP and 130296771 us on 7 APs, at most 19573293 us on one, of 26724740 us elapsed; retired tasks held 147892129 us and their domains 147892129 us; a 10 ms PIT window measured 10001 us.
+transaction 8 on 248377073 257.67 31791121 16105.13
+paths 4969 135 135 1373 136 160
+decisions 6613 2783 0 31 5 10
+queue 30 29 1 672 5
+renewals 250 22
+metric wait 38635 18427 1441524 1965715 8527423
+metric ap_wait 399 1834667 3669336 9435438 10181117
+metric hold 39010 30713 917333 3407240 15562122
+metric select 10434 18427 53237 106475 1058804
+20472154 us on the BSP and 125251001 us on 6 APs, at most 21691870 us on one, of 31567008 us elapsed; retired tasks held 145723156 us and their domains 145723156 us; a 10 ms PIT window measured 10012 us.
+
+Layout in docs/TESTING.md, Shared dispatch outcomes.
+shared 4 false yield 0 60 90 7 0 0 18 0 0 60 90 7 0 0 18 0
+shared 4 false tick 0 2 8 1 73 0 38 0 0 2 8 1 95 0 38 0
+shared 4 false roll 0 0 0 0 0 0 16 0 0 0 0 0 0 0 16 0
+shared 4 true yield 0 30 71 3 0 0 19 0 0 30 71 3 0 0 19 0
+shared 4 true tick 0 2 1 0 71 0 45 0 0 2 1 0 82 0 45 0
+shared 4 true roll 0 0 0 0 0 0 22 0 0 0 0 0 0 0 22 0
+shared 8 false yield 0 41 73 6 0 0 18 0 0 41 73 6 0 0 18 0
+shared 8 false tick 0 3 8 0 67 0 44 0 0 3 8 0 94 0 44 0
+shared 8 false roll 0 0 1 0 0 0 14 0 0 0 1 0 0 0 14 0
+shared 8 true yield 0 33 76 7 0 0 19 0 0 33 76 7 0 0 19 0
+shared 8 true tick 0 3 5 0 66 0 44 0 0 3 5 0 90 0 44 0
+shared 8 true roll 0 0 0 0 0 0 18 0 0 0 0 0 0 0 18 0
+M177 stable FIFO trials, Apple M3 Pro arm64, QEMU 11.1.4
+x86_64 q35 TCG, 256 MiB, EDK2, NOVA_LOCAL_SMP=1, xtask profile-lock.
+37f9eda with ordinary-only requeue. Same program with 1280 workers,
+64 peak replies, two-second mixed phase, competing timer phase and
+512 clock yields. One observation per arm. Timed work varies.
+Counters and latency samples cover whole runs including retries.
+
+case cpu observer peak64_ns replies_per_second clock512_ns yields_per_second
+paths yield_local yield_shared yield_attempts tick_local tick_shared tick_attempts
+decisions total inactive withdrawn expiry policy retained
+queue appended started withdrawn rotations direct_peer_timer
+renewals all fifo
+metric name samples p50_ns p95_ns p99_ns max_ns
+policy 4 off 179396009 356.75 31131904 16446.15
+paths 26017 133 133 995 161 183
+decisions 27306 23456 0 32 7 4
+queue 35 34 1 678 5
+renewals 256 22
+metric wait 33019 1022 131007 851554 7422400
+metric ap_wait 242 524032 2358151 5764371 10390961
+metric hold 33251 26610 786049 1965126 16251119
+metric select 4109 24563 45033 73691 912557
+14666211 us on the BSP and 56960861 us on 3 APs, at most 19445784 us on one, of 28398515 us elapsed; retired tasks held 71627072 us and their domains 71627072 us; a 10 ms PIT window measured 9997 us.
+policy 4 on 310291566 206.26 32124635 15937.92
+paths 4153 140 140 1281 122 133
+decisions 5696 1875 0 22 5 6
+queue 27 25 2 664 9
+renewals 257 22
+metric wait 33205 2046 786128 1441236 6693423
+metric ap_wait 224 786128 3144516 5764948 5821759
+metric hold 33423 26612 786128 2096344 15021218
+metric select 3982 24565 45037 81887 857669
+17838824 us on the BSP and 47785788 us on 2 APs, at most 24885093 us on one, of 36381742 us elapsed; retired tasks held 65624613 us and their domains 65624613 us; a 10 ms PIT window measured 9998 us.
+policy 8 off 187557341 341.23 31061680 16483.33
+paths 5748 162 162 1102 150 175
+decisions 7162 3376 0 28 6 10
+queue 31 29 2 654 6
+renewals 251 18
+metric wait 35922 1023 852150 1573201 7049516
+metric ap_wait 446 1704301 3670804 10488014 12175618
+metric hold 36347 32774 983250 3408604 15528339
+metric select 7713 24580 61452 106517 1174252
+17754501 us on the BSP and 139151516 us on 7 APs, at most 21387140 us on one, of 28394552 us elapsed; retired tasks held 156906017 us and their domains 156906017 us; a 10 ms PIT window measured 10004 us.
+policy 8 on 197696674 323.73 32772663 15622.78
+paths 5319 158 158 1397 154 180
+decisions 7028 3215 1 31 4 9
+queue 32 31 1 658 2
+renewals 248 16
+metric wait 38703 18425 1441380 2096553 7695807
+metric ap_wait 389 1965519 3931039 11531049 12074559
+metric hold 39067 30710 917241 3406900 18654685
+metric select 10402 18425 57326 106464 2874181
+21317565 us on the BSP and 129136483 us on 6 APs, at most 22654983 us on one, of 32476228 us elapsed; retired tasks held 150454049 us and their domains 150454049 us; a 10 ms PIT window measured 10003 us.
+shared 4 false yield 0 35 77 3 1 0 17 0 0 35 77 3 1 0 17 0
+shared 4 false tick 0 2 6 0 96 0 40 0 0 2 6 0 118 0 40 0
+shared 4 false roll 0 0 0 0 0 0 17 0 0 0 0 0 0 0 17 0
+shared 4 true yield 0 41 83 6 0 0 10 0 0 41 83 6 0 0 10 0
+shared 4 true tick 0 3 5 0 65 0 32 0 0 3 5 0 76 0 32 0
+shared 4 true roll 0 0 0 0 0 0 17 0 0 0 0 0 0 0 17 0
+shared 8 false yield 0 50 82 12 0 0 18 0 0 50 82 12 0 0 18 0
+shared 8 false tick 0 4 12 0 68 0 49 0 0 4 12 0 93 0 49 0
+shared 8 false roll 0 0 1 0 0 0 16 0 0 0 1 0 0 0 16 0
+shared 8 true yield 0 48 81 11 0 0 18 0 0 48 81 11 0 0 18 0
+shared 8 true tick 0 4 7 0 75 0 48 0 0 4 7 0 101 0 48 0
+shared 8 true roll 0 0 0 0 0 0 20 0 0 0 0 0 0 0 20 0
+
+Unrestricted candidate. All three 2-CPU probes exited 59. Host rejected all three.
+CPU: a victim guaranteed 140 ms per 100 ms used 1131739 us of CPU time with 2 tasks in 660621 us beside 16 spinning tasks on 2 CPUs, which used 168625 us meanwhile.
+CPU demand failed: demand-1-2: missing serial line beginning with "AP renewals: "
+CPU: a victim guaranteed 140 ms per 100 ms used 1135867 us of CPU time with 2 tasks in 666772 us beside 16 spinning tasks on 2 CPUs, which used 168532 us meanwhile.
+CPU demand failed: demand-2-2: missing serial line beginning with "AP renewals: "
+CPU: a victim guaranteed 140 ms per 100 ms used 1484815 us of CPU time with 2 tasks in 916819 us beside 16 spinning tasks on 2 CPUs, which used 295748 us meanwhile.
+CPU demand failed: demand-3-2: missing serial line beginning with "AP renewals: "
+
+Ordinary only. AP renewal counts in run order.
+CPU demand start: demand-1-1
+CPU demand start: demand-1-2
+AP renewals: 70
+CPU demand start: demand-1-4
+AP renewals: 152
+CPU demand start: demand-1-8
+AP renewals: 399
+CPU demand start: demand-2-1
+CPU demand start: demand-2-2
+AP renewals: 70
+CPU demand start: demand-2-4
+AP renewals: 183
+CPU demand start: demand-2-8
+AP renewals: 219
+CPU demand start: demand-3-1
+CPU demand start: demand-3-2
+AP renewals: 65
+CPU demand start: demand-3-4
+AP renewals: 148
+CPU demand start: demand-3-8
+AP renewals: 229

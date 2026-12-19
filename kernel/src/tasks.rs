@@ -406,23 +406,29 @@ mod scheduling;
 impl Runtime {
     /// Queue the BSP's current task `current`, which a tick or yield stops
     /// with `context`, on an AP when it is an ordinary task that an AP may
-    /// take, and offer idle APs their tasks. Return the APs to wake, or
+    /// take. Commit ordinary placement before waking an AP. Return
     /// `None` if the task stays on the BSP (ADR 0118).
     #[cfg(feature = "serial-console")]
-    fn hand_off(&mut self, current: usize, context: x86::UserContext) -> Option<CpuMask> {
+    fn hand_off(&mut self, current: usize, context: x86::UserContext) -> Option<Next> {
         if !self.tasks.placed_on_ap(current) {
             return None;
         }
+        if !crate::cputime::ordinary_path(self.task(current).cpu_domain()) {
+            // Preserve a scheduling opportunity for a competing guarantee
+            // between lending and BSP stealing (two-CPU demand probe).
+            self.tasks.set_runnable(current, context);
+            crate::ap::loans::note_handed();
+            return Some(Next::Requeue(self.tasks.lend()));
+        }
+        // Stop executing before an idle AP can claim the published
+        // continuation. The guard protects the frame until selection.
+        assert_eq!(self.current(BOOTSTRAP_CPU_SLOT), Some(current));
+        load_tracked_root(self, BOOTSTRAP_CPU_SLOT, None);
+        self.release_current(BOOTSTRAP_CPU_SLOT);
         self.tasks.set_runnable(current, context);
         crate::ap::loans::note_handed();
-        Some(self.tasks.lend())
+        Some(self.take_or_idle())
     }
-}
-
-/// Finish a tick or yield after publishing offers and waking APs.
-fn resume_after_requeue(context: &mut x86::UserContext) {
-    *context =
-        next_for_bsp(with_runtime_mut(Runtime::take_or_idle)).expect("the requeued task is live");
 }
 
 /// An advisory read of the published queue mask, without taking the runtime.
@@ -459,6 +465,8 @@ enum Next {
     /// back or to answer a waiter.
     #[cfg_attr(not(feature = "serial-console"), expect(dead_code))]
     Idle(CpuMask, Option<u64>),
+    /// Release the scheduler and wake eligible peers before selecting again.
+    Requeue(CpuMask),
     /// No other task is live.
     Done,
 }
@@ -478,6 +486,10 @@ fn next_for_bsp(mut decision: Next) -> Option<x86::UserContext> {
                 return Some(next);
             }
             Next::Done => return None,
+            Next::Requeue(offered) => {
+                crate::ap::loans::wake(offered);
+                decision = with_runtime_mut(Runtime::take_or_idle);
+            }
             Next::Idle(offered, quota_period) => {
                 #[cfg(feature = "dispatch-check")]
                 attempts::mark(BOOTSTRAP_CPU_SLOT);
@@ -1803,14 +1815,21 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         #[cfg(feature = "serial-console")]
         if next.is_none()
             && !throttled
-            && let Some(offered) = runtime.hand_off(current, *context)
+            && let Some(decision) = runtime.hand_off(current, *context)
         {
             #[cfg(feature = "lock-profile")]
             classify(&mut dispatch, true);
-            return (None, offered, true);
+            return (None, CpuMask::EMPTY, Some(decision));
         }
         #[cfg(feature = "lock-profile")]
         classify(&mut dispatch, false);
+        if throttled {
+            return (
+                None,
+                CpuMask::EMPTY,
+                Some(Next::Requeue(runtime.tasks.lend())),
+            );
+        }
         if let Some((index, root, _)) = &next {
             activate_selected(runtime, *index, *root);
         }
@@ -1819,13 +1838,13 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         if let Some((slot, ..)) = &next {
             rotation::admit(runtime, current, *slot);
         }
-        (next, offered, throttled)
+        (next, offered, None)
     });
-    crate::ap::loans::wake(offered);
-    if requeued {
-        resume_after_requeue(context);
+    if let Some(decision) = requeued {
+        *context = next_for_bsp(decision).expect("the requeued task is live");
         return;
     }
+    crate::ap::loans::wake(offered);
     let Some((next_task, next_root, next)) = next else {
         return;
     };

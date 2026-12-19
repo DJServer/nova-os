@@ -37,7 +37,7 @@ shared PostgreSQL, Nginx or VM integration is implied by this contract.
 
 [Open-period settlement](../adr/0177-local-dispatch.md#reconsider-detached-work-by-elapsed-time)
 retains BSP ownership. The AP has no authority over detached slots.
-It queues restarts in the shared bands and must restore the pair before
+It offers eligible restarts under PAIR, queues rejected ones in the shared bands and must restore the queue before
 rolling a period. All other mutating runtime entrants still restore.
 
 M177 restart history belongs to the task record under RUNTIME. Recall
@@ -51,3 +51,12 @@ the initial owner is the supervisor. The AP transfers one consumed
 continuation under the existing scheduler guard. It cannot run the
 returned worker. Until the first committed switch withdrawal preserves
 the restart bit. Only a completed first turn permits clearing it.
+
+On ordinary BSP handoff, the trap owns the saved frame under RUNTIME through
+the switch to the kernel root, unpin and release. Only then may queue
+placement publish that frame for another CPU. The initial replacement
+or idle decision commits before the guard is released.
+
+The existing policy-sensitive path retains its outgoing claim until
+selection or idle release. A competing AP that fails claim_execution
+returns its offer without entering the address space.

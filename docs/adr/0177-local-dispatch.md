@@ -360,3 +360,34 @@ Reset between programs and reconcile every counted attempt against
 the independent path totals. The counters never affect scheduling.
 See [layout](../TESTING.md#shared-dispatch-outcomes). Changes to code
 layout and counter overhead can affect profile timing.
+
+## One transaction for ordinary BSP requeue
+
+The [outcome profile](../measurements/177-shared.txt) found that the
+BSP published work, woke APs and then entered RUNTIME again to choose
+a replacement. Keep the first replacement or idle decision in the
+original transaction only for an ordinary path (no ancestor limit,
+non-default weight or guarantee). When eligible, first reload the
+kernel root, unpin the user root, clear trap identity and release the
+BSP execution claim. The final execution charge is visible before
+placement checks the limit. Only the saved frame is in transit, still
+under scheduler ownership. It retains its authority and payer.
+
+Use the existing take_or_idle selection, including rollover, runnable
+selection, lending, steal and idle publication. A rejected AP placement
+leaves the current owner untouched. An unaccepted queued task stays
+subject to the same queue, throttle and cancellation rules. The BSP
+may select it again. No allocation, remote wait or extra acquisition
+edge is introduced. The same guard now covers one additional selection
+pass and its existing period work, while removing the preliminary lend
+pass. A pending BSP task can win before lending. A genuine idle return
+can still need another ticket. Wake APs only after dropping the guard.
+D02 and D03 still cover peer stalls and period work.
+
+The unrestricted experiment missed guaranteed AP renewal on the only
+AP in three of three 2-CPU demand runs. The guest still exited 59 and
+met aggregate CPU service, which alone would hide the lost coverage.
+Preserve separate lend, wake and reselection for policy-sensitive work
+and throttling using Next::Requeue. This gives a peer an opportunity to
+settle before BSP stealing. Do not infer a particular race from counts
+alone. M178 owns policy-sensitive scheduling and M179 owns migration.

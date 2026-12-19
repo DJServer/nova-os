@@ -57,3 +57,13 @@ Check queue masks before PAIR. Only the BSP may switch or take
 BSP_TRAP while holding PAIR. No AP waits for acceptance. The offer
 moves at most two spaces and one continuation with no allocation or scan of
 task pages. A later writer withdraws under the existing order.
+
+Ordinary BSP requeue calls take_or_idle directly under the existing selection
+guard. It may perform another period check and one placement pass.
+Only a committed Next decision leaves this scope. Wake and idle use
+next_for_bsp outside RUNTIME. A subsequent idle interrupt may enter
+RUNTIME again. The requeue path must never call with_runtime_mut from
+inside selection.
+
+For policy-sensitive handoff and throttle, Next::Requeue preserves the
+separate wake and subsequent scheduler acquisition in next_for_bsp.

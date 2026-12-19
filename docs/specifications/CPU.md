@@ -148,7 +148,13 @@ recall local work before returning. Admission, stealing, new shared
 work and guaranteed or capped scheduling still use RUNTIME.
 
 The BSP checks handoff in the selection transaction on a tick or
-a contended yield. Wakeups and any subsequent idle wait occur after
+a contended yield. For uncapped, default-weight work without
+guarantees on its path, before requeue for AP placement it leaves the
+outgoing root and releases the execution claim. The first replacement
+or idle decision after this ordinary handoff uses the same guard.
+Policy-sensitive tasks and throttled tasks retain separate selection
+after peer wakeup.
+Wakeups and any subsequent idle wait occur after
 release. A [fixed BSP slot](../adr/0176-bsp-clock.md) charges its permanent
 clock without RUNTIME on an uncontested tick in a current, uncapped
 period when no shared placement or deferred write needs service.
