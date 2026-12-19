@@ -319,12 +319,17 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         let renewals = crate::serial_value(&trace, "BSP service renewals: ")?.parse::<u64>()?;
         let fifo = crate::serial_value(&trace, "BSP FIFO renewals: ")?.parse::<u64>()?;
         verify_renewals(renewals, fifo, total)?;
-        let elapsed = crate::serial_value(&trace, "Scale: 512 competing clock yields in ")?
-            .strip_suffix(" ns.")
-            .ok_or("missing competing yield duration")?
-            .parse::<u64>()?;
-        if !(1..=10_000_000_000).contains(&elapsed) {
-            return Err("invalid competing yield duration".into());
+        for prefix in [
+            "Scale: 8 single clock yields in ",
+            "Scale: 512 competing clock yields in ",
+        ] {
+            let elapsed = crate::serial_value(&trace, prefix)?
+                .strip_suffix(" ns.")
+                .ok_or("missing competing yield duration")?
+                .parse::<u64>()?;
+            if !(1..=10_000_000_000).contains(&elapsed) {
+                return Err(format!("invalid yield duration for {prefix}").into());
+            }
         }
         let first = verify_turns(
             crate::serial_value(&trace, "BSP turns: ")?,
@@ -332,11 +337,12 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
             total,
             observed,
         )?;
-        verify_offers(
+        let offers = verify_offers(
             crate::serial_value(&trace, "BSP restart offers: ")?,
             admissions,
             first,
         )?;
+        verify_last_returns(crate::serial_value(&trace, "BSP last returns: ")?, offers)?;
         if overlap > total || (!observed && (yields == 0 || timers == 0 || overlap == 0)) {
             return Err(format!("mixed BSP coverage: {mixed}").into());
         }
@@ -733,7 +739,7 @@ fn local_turns_require_a_second_switch_before_continuation() {
     }
 }
 
-fn verify_offers(line: &str, admissions: u64, first: u64) -> Result<()> {
+fn verify_offers(line: &str, admissions: u64, first: u64) -> Result<[u64; 3]> {
     let counts = line
         .split_whitespace()
         .map(str::parse::<u64>)
@@ -751,7 +757,24 @@ fn verify_offers(line: &str, admissions: u64, first: u64) -> Result<()> {
         )
         .into());
     }
+    Ok([offered, accepted, withdrawn])
+}
+
+fn verify_last_returns(line: &str, totals: [u64; 3]) -> Result<()> {
+    let last = verify_offers(line, totals[0], totals[1])?;
+    if last[2] > totals[2] {
+        return Err("last-return withdrawals exceeded all withdrawals".into());
+    }
     Ok(())
+}
+
+#[test]
+fn last_return_must_execute_and_reconcile_with_all_offers() {
+    let all = [10, 8, 2];
+    assert!(verify_last_returns("2 1 1", all).is_ok());
+    for bad in ["3 1 1", "1 0 1", "9 9 0", "4 1 3", "0 0 0"] {
+        assert!(verify_last_returns(bad, all).is_err());
+    }
 }
 
 #[test]

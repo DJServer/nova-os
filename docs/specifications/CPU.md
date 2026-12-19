@@ -277,3 +277,7 @@ BSP decision timestamps the placement window on its own CPU.
 Withdrawal before acceptance requeues the pending restart on the BSP.
 The lock profile counts offers, accepted first turns and withdrawals
 before acceptance. The last two counts must sum to the first.
+
+A direct restart offer may consume the final AP loan. The BSP does
+not need an unrelated worker to keep running on another CPU. Empty
+loan accounting does not imply empty BSP queues or quiescence.

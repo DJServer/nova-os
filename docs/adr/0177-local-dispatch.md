@@ -391,3 +391,22 @@ Preserve separate lend, wake and reselection for policy-sensitive work
 and throttling using Next::Requeue. This gives a peer an opportunity to
 settle before BSP stealing. Do not infer a particular race from counts
 alone. M178 owns policy-sensitive scheduling and M179 owns migration.
+
+## Last AP return
+
+Removing a returned loan happens before restart placement. Requiring
+another outstanding loan at publication made the fate of the last
+restart depend on unrelated AP work. Allow a consumed AP restart to
+publish even when loan accounting is now empty. Preserve the loan
+requirement for a fresh BSP selection, where placement still needs
+to distinguish shared work. No private BSP program can return a loan.
+
+The guard still protects the program and task generation. Execution
+claim, root pin and the idle mark are independent of the loan count.
+Require the same running supervisor, ordinary worker ancestry, live
+period and absence of pending work as for other direct offers. A
+failed admission uses shared placement. A writer restores every
+detached member under PAIR before teardown, even with no outstanding
+loans. No peer needs to remain active to accept or withdraw the offer.
+There is no new acquisition edge, wait or charge. Only the profile
+build samples remaining loans for the subset counter.

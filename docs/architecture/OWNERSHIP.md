@@ -60,3 +60,8 @@ or idle decision commits before the guard is released.
 The existing policy-sensitive path retains its outgoing claim until
 selection or idle release. A competing AP that fails claim_execution
 returns its offer without entering the address space.
+
+The last AP return may move into PAIR. The loan no longer owns its
+continuation after collection. The runtime owner must consult PAIR
+even when no other AP loans remain. A pending restart is requeued on
+withdrawal until its first switch commits.

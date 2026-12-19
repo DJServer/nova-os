@@ -41,6 +41,8 @@ struct Pair {
     service: nova_abi::time::ServiceTurns,
     #[cfg(feature = "dispatch-check")]
     ap_yields: u64,
+    #[cfg(feature = "lock-profile")]
+    last_return: bool,
 }
 
 // Scheduler owners publish or withdraw the pair after refreshing their
@@ -162,7 +164,9 @@ fn publish(
     let previous = children::PARENT_SLOT;
     if worker < TASK_COUNT
         || !program.supervises_domains()
-        || !tasks.any_lent()
+        // An AP restart already belongs on the BSP. Its eligibility
+        // cannot depend on an unrelated loan surviving collection.
+        || (restart.is_none() && !tasks.any_lent())
         || slots::deferred_writes()
         || mailboxes::reply_ready()
         || !crate::cpusets::dedicated().is_empty()
@@ -191,6 +195,8 @@ fn publish(
         Some(context) => *context,
         None => tasks.take_runnable(previous).expect("ready supervisor"),
     };
+    #[cfg(feature = "lock-profile")]
+    let last_return = restart.is_some() && !tasks.any_lent();
     let window_us = tasks.task_mut(worker).restarts.take_window_us();
     PAIR.with(
         |Local {
@@ -230,6 +236,8 @@ fn publish(
                 service: nova_abi::time::ServiceTurns::default(),
                 #[cfg(feature = "dispatch-check")]
                 ap_yields: crate::ap::loans::local_yields(),
+                #[cfg(feature = "lock-profile")]
+                last_return,
             });
             #[cfg(feature = "dispatch-check")]
             SWITCHES[3].fetch_add(1, Ordering::Relaxed);
@@ -240,6 +248,9 @@ fn publish(
             #[cfg(feature = "lock-profile")]
             if initial == 1 {
                 OFFERS[0].fetch_add(1, Ordering::Relaxed);
+                if last_return {
+                    LAST_RETURN[0].fetch_add(1, Ordering::Relaxed);
+                }
             }
             if initial == 0 {
                 USED_SERVICE.store(false, Ordering::Relaxed);
@@ -270,6 +281,10 @@ fn restore_active(runtime: &mut Runtime) {
              queue,
          }| {
             let pair = cell.as_mut().expect("published pair");
+            #[cfg(feature = "lock-profile")]
+            if pair.last_return && pair.turns == 0 {
+                LAST_RETURN[2].fetch_add(1, Ordering::Relaxed);
+            }
             let current = head[pair.running].slot;
             let waiting = head[1 - pair.running].slot;
             for member in head {
@@ -324,6 +339,9 @@ pub(super) static BACKLOG: [core::sync::atomic::AtomicU64; 5] =
 
 // Settlement publishes offers, BSP commits a first turn and scheduler
 // writers withdraw unused offers. Read and reset only between programs.
+#[cfg(feature = "lock-profile")]
+pub(super) static LAST_RETURN: [core::sync::atomic::AtomicU64; 3] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 3];
 #[cfg(feature = "lock-profile")]
 pub(super) static OFFERS: [core::sync::atomic::AtomicU64; 3] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 3];
@@ -496,6 +514,9 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
                 #[cfg(feature = "lock-profile")]
                 if pair.initial == 1 && pair.turns == 1 {
                     OFFERS[1].fetch_add(1, Ordering::Relaxed);
+                    if pair.last_return {
+                        LAST_RETURN[1].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 // Separate first, second and subsequent turns per admission.
                 SWITCHES[3 + pair.turns.min(3)].fetch_add(1, Ordering::Relaxed);

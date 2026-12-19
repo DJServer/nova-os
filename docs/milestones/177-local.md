@@ -376,3 +376,22 @@ Local xtask check and test exited 0, with 450 host tests passed,
 one ignored and 121 QEMU exits. Panic exited 35. Acceptance retired
 four tasks, replies 42 and 118 at CPL=0 HLT=1 IF=0. The linked
 dispatch stack screens passed for both probe and profile builds.
+
+## Last AP return
+
+[Matched trial and single-worker probe](../measurements/177-last-return.txt)
+record two accepted last returns in each original profile arm. At
+eight CPUs without observation shared yields rose from 162 to 178
+and timer attempts rose from 175 to 204. Hold p99 rose from 3.41 to
+3.91 ms. Peak 64-reply time fell from 188 to 180 ms. These are single
+TCG samples. Removing a dependency on unrelated loans does not establish
+faster dispatch. The separate single-worker probe added eight ordered
+clock requests before any companion. Whole-run last-return first turns
+were 11, 10, 10 and 9 on four off/on and eight off/on. The AR3 reader
+accepted all four traces. Shared fallback remains open under D01.
+
+Local check and test exited 0. 451 host tests passed, one ignored.
+121 QEMU exits including panic 35. Final acceptance retired four tasks
+with replies 42 and 118 at CPL=0 HLT=1 IF=0. Both linked stack screens
+passed. The twelve demand and five wake guests exited 59 before the
+profile-only workload extension. The mixed ratio missed in all five.

@@ -83,6 +83,12 @@ def report():
         require(0 < accepted <= first and withdrawn >= 0 and first + withdrawn <= turns[3]
                 and offered == accepted + withdrawn, "restart offer imbalance")
         print("offers", cpu, mode, offered, accepted, withdrawn)
+        last, started, cancelled = map(int, sample(t, "BSP last returns: ").split())
+        require(last == started + cancelled and 0 < started <= accepted
+                and 0 <= cancelled <= withdrawn, "last-return imbalance")
+        single = int(sample(t, "Scale: 8 single clock yields in ").split()[0])
+        require(0 < single <= 10_000_000_000, "invalid single-worker duration")
+        print("last", cpu, mode, last, started, cancelled, single)
         queue = list(map(int, sample(t, "BSP queue: ").split()))
         published, started, returned, rotations, peers = queue
         require(min(queue) >= 0 and published == started + returned

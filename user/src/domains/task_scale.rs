@@ -20,6 +20,13 @@ pub(super) fn worker(reply: &str, park: &str, index: &str) -> Result<(), &'stati
             Err(TASK_BUSY | TASK_EMPTY) => domain::yield_now(),
             Ok(token) => {
                 #[cfg(feature = "mixed-dispatch")]
+                if (4200..4208).contains(&token) {
+                    // Clock requires BSP service even when the only worker
+                    // was woken on an AP. Echo the request only after yield.
+                    expect(domain::clock(), "single worker clock")?;
+                    domain::yield_now();
+                }
+                #[cfg(feature = "mixed-dispatch")]
                 if token == 4178 {
                     expect(domain::send(reply, token), "companion ready")?;
                     // Stay runnable on an AP until normal teardown cancels us.
@@ -319,6 +326,29 @@ fn buffer_peak(limit: u64) -> Result<(), &'static str> {
             || charged(Resource::Buffers, pool, "owner buffers")? != ((index + 1) * WINDOW) as u64
         {
             return Err("buffer owner readiness");
+        }
+        #[cfg(feature = "mixed-dispatch")]
+        if index == 0 {
+            // No companion or sibling has been created yet. Keep the
+            // supervisor runnable so a returning AP can offer directly.
+            let start = expect(domain::clock(), "single worker start")?;
+            for token in 4200..4208 {
+                expect(domain::send(park, token), "single request")?;
+                loop {
+                    domain::yield_now();
+                    match domain::receive(reply) {
+                        Ok(value) if value == token => break,
+                        Err(TASK_EMPTY | TASK_BUSY) => {}
+                        _ => return Err("single worker reply out of order"),
+                    }
+                    if expect(domain::clock(), "single worker wait")? - start > 10_000_000_000 {
+                        return Err("single worker timeout");
+                    }
+                }
+            }
+            let elapsed = expect(domain::clock(), "single worker end")? - start;
+            writeln!(Console, "Scale: 8 single clock yields in {elapsed} ns.")
+                .map_err(|_| "single worker report")?;
         }
         #[cfg(feature = "mixed-dispatch")]
         if index == 1 {

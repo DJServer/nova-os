@@ -556,3 +556,12 @@ A period changed before acquiring RUNTIME does not count as a roll by
 this handler. Totals must match BSP paths independently for yield and
 timer, including all attempts. These counters measure outcomes, not
 the time spent in each or the reason a local attempt rejected a task.
+
+BSP last returns is a subset of BSP restart offers with the same
+published, started and withdrawn columns. The loan count is sampled
+after consuming the return at admission. Require a real first switch,
+exact conservation and no subset exceeding the corresponding total.
+The single-worker phase sends eight unique requests before spawning
+a companion, verifies ordered replies following clock and yield, and
+bounds elapsed time. Counters cover the whole run. No specific request
+is assumed to migrate to an AP.
