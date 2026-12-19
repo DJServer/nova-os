@@ -503,3 +503,24 @@ last field of BSP decisions now counts local retained ticks. It was
 a priority fallback in the earlier quantum measurements. Both the
 retained ticks and successful rotations must fit the corresponding
 zero-attempt counts. A zero-attempt decision can have no competition.
+
+### BSP FIFO and AP stack screen
+
+With NOVA_LOCAL_SMP=1, run cargo xtask profile-lock. Check the 512
+clock/yield phase, both worker completions and service renewal counts.
+BSP queue columns give appended, started, withdrawn, rotations and direct
+worker-to-worker timer switches. Started plus withdrawn must equal
+appended. Inspect the last column across runs for positive coverage.
+A timer need not arrive at exactly the same point under QEMU.
+
+After test-wakes and profile-lock, screen the linked images with LLVM:
+
+```sh
+python3 tools/check_dispatch_stack.py target/genesis/build/{serial-console-probe,lock-profile}/x86_64-unknown-none/release/nova-kernel
+```
+
+This flags fixed RSP reservations over one page in the first 25 lines
+of each matched publication or restoration prologue. The threshold
+leaves space for callers on the 8 KiB interrupt stack. It cannot prove
+a complete path fits. Review pushes, dynamic adjustments, inlining,
+nested calls and other optimized configurations separately.

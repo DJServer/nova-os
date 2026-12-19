@@ -1,26 +1,44 @@
-//! A BSP supervisor and the worker it selected, while other CPUs serve
-//! loans. Own both address spaces by value. No reference into a task
+//! Local BSP supervisor and FIFO of workers with one ordinary payer.
+//! Own address spaces by value. No reference into a task
 //! page or the shared Runtime may survive admission.
 use super::*;
 use core::sync::atomic::{AtomicBool, Ordering};
-use nova_abi::smp::SpinLock;
+use nova_abi::smp::{LocalFifo, SpinLock};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Restart {
+    None,
+    Primary,
+    Queued,
+    Consumed,
+}
 
 struct Member {
+    restart: Restart,
     slot: usize,
     id: u64,
     role: authority::Authority,
     space: Option<TaskAddressSpace>,
 }
 
+struct Queued {
+    member: Member,
+    frame: x86::UserContext,
+}
+
+type Backlog = LocalFifo<Queued, { crate::ap::loans::LANES - 1 }>;
+
 struct Pair {
-    members: [Member; 2],
+    frozen: usize,
     program: Program,
     running: usize,
     initial: usize,
     waiting: x86::UserContext,
     turns: usize,
+    peer_turns: usize,
     admitted: u64,
     window_us: u64,
+    service: nova_abi::time::ServiceTurns,
     #[cfg(feature = "dispatch-check")]
     ap_yields: u64,
 }
@@ -28,8 +46,38 @@ struct Pair {
 // Scheduler owners publish or withdraw the pair after refreshing their
 // object mappings. The BSP alone rotates it. Never take RUNTIME, TABLE
 // or an allocator lock from inside the local switch.
-static PAIR: SpinLock<Option<Pair>> = SpinLock::new(None);
+// Never materialize an aggregate of two address spaces on an AP stack.
+// Only the metadata is optional. Inactive slots contain no address space.
+struct Local {
+    pair: Option<Pair>,
+    head: [Member; 2],
+    queue: Backlog,
+}
+
+static PAIR: SpinLock<Local> = SpinLock::new(Local {
+    pair: None,
+    head: [const {
+        Member {
+            restart: Restart::None,
+            slot: 0,
+            id: 0,
+            role: authority::Authority::NONE,
+            space: None,
+        }
+    }; 2],
+    queue: Backlog::empty(),
+});
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+// BSP-only advisory bit. Clear at every worker entry, including
+// selection via shared admission. AP publication starts on the parent.
+static USED_SERVICE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn note_service(slot: usize) {
+    if slot >= TASK_COUNT && active() {
+        USED_SERVICE.store(true, Ordering::Relaxed);
+    }
+}
 
 pub(super) fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
@@ -56,10 +104,51 @@ pub(super) fn offer_restart(
     worker: usize,
     context: &x86::UserContext,
 ) -> bool {
-    !active()
-        && queues_empty()
-        && tasks.running_on_bsp(children::PARENT_SLOT)
-        && publish(tasks, program, worker, Some(context))
+    if !queues_empty() || slots::deferred_writes() || worker < TASK_COUNT {
+        return false;
+    }
+    if !active() {
+        return tasks.running_on_bsp(children::PARENT_SLOT)
+            && publish(tasks, program, worker, Some(context));
+    }
+    // The AP owns only the consumed return. PAIR serializes append
+    // against the BSP's head rotation. No shared queue is touched inside.
+    let space = tasks.space(worker).expect("returned task");
+    assert!(space.execution_cpu().is_none() && space.resident_cpus().is_empty());
+    let payer = space.cpu_domain();
+    let id = tasks.task(worker).child.id().expect("live child");
+    PAIR.with(
+        |Local {
+             pair: cell,
+             head,
+             queue,
+         }| {
+            let pair = cell.as_ref().expect("stable membership");
+            if pair.program != program
+                || head[0].space.as_ref().expect("head").cpu_domain() != payer
+            {
+                return false;
+            }
+            let accepted = queue.push_with(|| {
+                let task = tasks.task_mut(worker);
+                Queued {
+                    member: Member {
+                        slot: worker,
+                        id,
+                        role: task.authority,
+                        space: task.space.take(),
+                        restart: Restart::Queued,
+                    },
+                    frame: *context,
+                }
+            });
+            #[cfg(feature = "lock-profile")]
+            if accepted {
+                BACKLOG[0].fetch_add(1, Ordering::Relaxed);
+            }
+            accepted
+        },
+    )
 }
 
 #[inline(never)]
@@ -102,89 +191,143 @@ fn publish(
         None => tasks.take_runnable(previous).expect("ready supervisor"),
     };
     let window_us = tasks.task_mut(worker).restarts.take_window_us();
-    let mut detach = |slot, id| {
-        let task = tasks.task_mut(slot);
-        Member {
-            slot,
-            id,
-            role: task.authority,
-            space: task.space.take(),
-        }
-    };
-    PAIR.with(|cell| {
-        assert!(cell.is_none());
-        *cell = Some(Pair {
-            members: [detach(worker, id), detach(previous, 1)],
-            program,
-            running: initial,
-            initial,
-            waiting,
-            turns: 0,
-            // Never compare an AP timestamp against the BSP clock.
-            admitted: if initial == 0 {
-                crate::cputime::now()
-            } else {
-                0
-            },
-            window_us,
+    PAIR.with(
+        |Local {
+             pair: cell,
+             head,
+             queue,
+         }| {
+            assert!(cell.is_none() && queue.items().len() == 0);
+            for (member, (slot, identity)) in head.iter_mut().zip([(worker, id), (previous, 1)]) {
+                let task = tasks.task_mut(slot);
+                assert!(member.space.is_none() && task.space.is_some());
+                member.slot = slot;
+                member.id = identity;
+                member.role = task.authority;
+                member.restart = if initial == 1 && slot == worker {
+                    Restart::Primary
+                } else {
+                    Restart::None
+                };
+                mem::swap(&mut member.space, &mut task.space);
+            }
+            *cell = Some(Pair {
+                frozen: [worker, previous][initial],
+                program,
+                running: initial,
+                initial,
+                waiting,
+                turns: 0,
+                peer_turns: 0,
+                // Never compare an AP timestamp against the BSP clock.
+                admitted: if initial == 0 {
+                    crate::cputime::now()
+                } else {
+                    0
+                },
+                window_us,
+                service: nova_abi::time::ServiceTurns::default(),
+                #[cfg(feature = "dispatch-check")]
+                ap_yields: crate::ap::loans::local_yields(),
+            });
             #[cfg(feature = "dispatch-check")]
-            ap_yields: crate::ap::loans::local_yields(),
-        });
-        #[cfg(feature = "dispatch-check")]
-        SWITCHES[3].fetch_add(1, Ordering::Relaxed);
-        #[cfg(feature = "lock-profile")]
-        if window_us > nova_abi::time::AP_QUANTUM_US {
-            EXTENDED.fetch_add(1, Ordering::Relaxed);
-        }
-        #[cfg(feature = "lock-profile")]
-        if initial == 1 {
-            OFFERS[0].fetch_add(1, Ordering::Relaxed);
-        }
-        ACTIVE.store(true, Ordering::Release);
-    });
+            SWITCHES[3].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "lock-profile")]
+            if window_us > nova_abi::time::AP_QUANTUM_US {
+                EXTENDED.fetch_add(1, Ordering::Relaxed);
+            }
+            #[cfg(feature = "lock-profile")]
+            if initial == 1 {
+                OFFERS[0].fetch_add(1, Ordering::Relaxed);
+            }
+            if initial == 0 {
+                USED_SERVICE.store(false, Ordering::Relaxed);
+            }
+            ACTIVE.store(true, Ordering::Release);
+        },
+    );
     true
 }
 
 /// Writers that can touch either member reunite the pair first. No local switch is possible
 /// between withdrawal and the next admission.
-#[inline(never)]
+#[inline]
 pub(super) fn restore(runtime: &mut Runtime) {
-    if !active() {
-        return;
+    if active() {
+        restore_active(runtime);
     }
-    PAIR.with(|cell| {
-        let pair = cell.as_mut().expect("published pair");
-        let current = pair.members[pair.running].slot;
-        let waiting = pair.members[1 - pair.running].slot;
-        for member in &mut pair.members {
-            let space = member.space.as_ref().expect("live member");
-            let running = member.slot == current;
-            assert_eq!(space.execution_cpu(), running.then_some(BOOTSTRAP_CPU_SLOT));
-            assert_eq!(space.resident_cpus().contains(BOOTSTRAP_CPU_SLOT), running);
-            let task = runtime.tasks.task_mut(member.slot);
-            assert!(task.space.is_none());
-            mem::swap(&mut task.space, &mut member.space);
-        }
-        runtime.current[BOOTSTRAP_CPU_SLOT] = Some(current as u16);
-        if pair.initial == 1 && pair.turns != 0 {
-            // The first committed switch consumed the restart. Until then
-            // withdrawal must preserve BSP affinity on the shared queue.
-            runtime.tasks.finish_restart(pair.members[0].slot);
-        } else if pair.initial == 1 {
-            #[cfg(feature = "lock-profile")]
-            OFFERS[2].fetch_add(1, Ordering::Relaxed);
-        }
-        runtime.tasks.set_runnable(waiting, pair.waiting);
-        *cell = None;
-        ACTIVE.store(false, Ordering::Release);
-    });
 }
+
+// An AP may enter here on its interrupt stack. Keep both the inactive
+// branch and the active drain free of temporary Queued values.
+#[inline(never)]
+fn restore_active(runtime: &mut Runtime) {
+    PAIR.with(
+        |Local {
+             pair: cell,
+             head,
+             queue,
+         }| {
+            let pair = cell.as_mut().expect("published pair");
+            let current = head[pair.running].slot;
+            let waiting = head[1 - pair.running].slot;
+            for member in head {
+                restore_member(runtime, member, current);
+            }
+            runtime.current[BOOTSTRAP_CPU_SLOT] = Some(current as u16);
+            runtime.tasks.set_runnable(waiting, pair.waiting);
+            queue.drain_in_place(|extra| {
+                restore_member(runtime, &mut extra.member, current);
+                runtime.tasks.set_runnable(extra.member.slot, extra.frame);
+            });
+            *cell = None;
+            ACTIVE.store(false, Ordering::Release);
+        },
+    );
+}
+
+fn restore_member(runtime: &mut Runtime, member: &mut Member, current: usize) {
+    let space = member.space.as_ref().expect("live member");
+    let running = member.slot == current;
+    assert_eq!(space.execution_cpu(), running.then_some(BOOTSTRAP_CPU_SLOT));
+    assert!(
+        space
+            .resident_cpus()
+            .iter()
+            .eq(running.then_some(BOOTSTRAP_CPU_SLOT))
+    );
+    let task = runtime.tasks.task_mut(member.slot);
+    assert!(task.space.is_none());
+    mem::swap(&mut task.space, &mut member.space);
+    match member.restart {
+        Restart::Consumed => runtime.tasks.finish_restart(member.slot),
+        Restart::Queued | Restart::Primary => {
+            assert!(!running);
+            #[cfg(feature = "lock-profile")]
+            {
+                let counters = if member.restart == Restart::Primary {
+                    &OFFERS[..]
+                } else {
+                    &BACKLOG[..]
+                };
+                counters[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Restart::None => {}
+    }
+}
+
+#[cfg(feature = "lock-profile")]
+pub(super) static BACKLOG: [core::sync::atomic::AtomicU64; 5] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 5];
 
 // Settlement publishes offers, BSP commits a first turn and scheduler
 // writers withdraw unused offers. Read and reset only between programs.
 #[cfg(feature = "lock-profile")]
 pub(super) static OFFERS: [core::sync::atomic::AtomicU64; 3] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+#[cfg(feature = "lock-profile")]
+pub(super) static RENEWED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "lock-profile")]
 pub(super) static EXTENDED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "lock-profile")]
@@ -206,122 +349,207 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
     if !active() {
         return miss(1);
     }
-    PAIR.with(|cell| {
-        let Some(pair) = cell else { return miss(2) };
-        let outgoing = &pair.members[pair.running];
-        let incoming = &pair.members[1 - pair.running];
-        assert_eq!(outgoing.slot, current);
-        let cpu = BOOTSTRAP_CPU_SLOT;
-        let old = outgoing.space.as_ref().expect("running space");
-        let new = incoming.space.as_ref().expect("waiting space");
-        let a = old.cpu_domain();
-        let b = new.cpu_domain();
-        if pair.initial == 1 && pair.admitted == 0 {
-            pair.admitted = crate::cputime::now();
-        }
-        // The placement deadline is fixed at admission, even across yields.
-        if !crate::cputime::placement_open(pair.admitted, pair.window_us) {
-            return miss(3);
-        }
-        // AP settlement may now enqueue a BSP restart while both
-        // members remain detached. Check both CPUs' shared bands.
-        if !queues_empty()
-            || slots::deferred_writes()
-            || !crate::cputime::can_renew(a, true)
-            || !crate::cputime::can_renew(b, true)
-        {
-            return miss(4);
-        }
-        if timer {
-            old.charge_running(cpu);
-            if !crate::cputime::can_renew(b, true) {
+    PAIR.with(
+        |Local {
+             pair: cell,
+             head,
+             queue,
+         }| {
+            let Some(pair) = cell else { return miss(2) };
+            let outgoing = &head[pair.running];
+            let incoming = &head[1 - pair.running];
+            assert_eq!(outgoing.slot, current);
+            let cpu = BOOTSTRAP_CPU_SLOT;
+            let old = outgoing.space.as_ref().expect("running space");
+            let new = incoming.space.as_ref().expect("waiting space");
+            let a = old.cpu_domain();
+            let b = new.cpu_domain();
+            let now = crate::cputime::now();
+            if now == 0 {
+                return miss(3);
+            }
+            if pair.initial == 1 && pair.admitted == 0 {
+                pair.admitted = now;
+            }
+            let Some(elapsed) = now.checked_sub(pair.admitted) else {
+                return miss(3);
+            };
+            let window = crate::cputime::placement_cycles(pair.window_us);
+            let expired = elapsed >= window;
+            if expired
+                && (queue.items().len() != 0
+                    || !pair.service.reconsider(pair.window_us, elapsed, window))
+            {
+                return miss(3);
+            }
+            // AP settlement may now enqueue a BSP restart while both
+            // members remain detached. Check both CPUs' shared bands.
+            if !queues_empty()
+                || slots::deferred_writes()
+                || !crate::cputime::can_renew(a, true)
+                || !crate::cputime::can_renew(b, true)
+            {
                 return miss(4);
             }
-            if crate::cputime::entitled(a)
-                || (!crate::cputime::entitled(b) && crate::cputime::runs_before(a, b))
+            if expired {
+                pair.admitted = now;
+                #[cfg(feature = "lock-profile")]
+                RENEWED.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut peer = false;
+            if timer {
+                old.charge_running(cpu);
+                if !crate::cputime::can_renew(b, true) {
+                    return miss(4);
+                }
+                if crate::cputime::entitled(a)
+                    || (!crate::cputime::entitled(b) && crate::cputime::runs_before(a, b))
+                {
+                    // The winning worker domain keeps service. A peer
+                    // queued for the same payer takes the next turn.
+                    if pair.running == 1 || queue.items().len() == 0 {
+                        #[cfg(feature = "dispatch-check")]
+                        attempts::verify(cpu);
+                        #[cfg(feature = "lock-profile")]
+                        DECISIONS[5].fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
+                    peer = true;
+                }
+            }
+            let incoming = if peer {
+                &queue.items().next().expect("waiting peer").member
+            } else {
+                incoming
+            };
+            let new = incoming.space.as_ref().expect("incoming space");
+            let root = new.root();
+            assert_ne!(root, old.root());
+            assert_eq!(old.execution_cpu(), Some(cpu));
+            assert!(old.resident_cpus().contains(cpu));
+            let boundary = crate::cputime::now();
+            assert!(new.claim_at(cpu, boundary));
+            assert!(new.pin_on(cpu));
+            // SAFETY: The trap checked the outgoing root. The pair owns both
+            // spaces, the incoming pin is live, IF is clear, and both roots
+            // preserve the supervisor stack with PCID and global pages off.
+            unsafe { x86::switch_root(root) };
+            BSP_TRAP
+                .with(|entry| *entry = Some((incoming.slot, root, pair.program, incoming.role)));
+            // SAFETY: MOV CR3 flushed the outgoing translations on this BSP.
+            assert!(unsafe { old.unpin_after_switch(cpu) });
+            assert!(old.release_at(cpu, boundary));
+            if !timer {
+                context.set_value(incoming.id);
+            }
+            if peer {
+                pair.peer_turns += 1;
+                #[cfg(feature = "lock-profile")]
+                BACKLOG[4].fetch_add(1, Ordering::Relaxed);
+            } else {
+                mem::swap(context, &mut pair.waiting);
+            }
+            if pair.running == 0 {
+                if let Some(mut next) = queue.pop() {
+                    // Only rotate after unpinning. For a peer switch the
+                    // supervisor stays parked and its saved frame is untouched.
+                    mem::swap(&mut next.member, &mut head[0]);
+                    let outgoing_frame = if peer { context } else { &mut pair.waiting };
+                    mem::swap(&mut next.frame, outgoing_frame);
+                    assert!(queue.push_with(|| next));
+                    pair.service = Default::default();
+                    #[cfg(feature = "lock-profile")]
+                    BACKLOG[3].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    pair.service.complete(USED_SERVICE.load(Ordering::Relaxed));
+                }
+            }
+            if !peer {
+                pair.running = 1 - pair.running;
+            }
+            if pair.running == 0 {
+                USED_SERVICE.store(false, Ordering::Relaxed);
+                let restart = &mut head[0].restart;
+                if matches!(restart, Restart::Primary | Restart::Queued) {
+                    #[cfg(feature = "lock-profile")]
+                    if *restart == Restart::Queued {
+                        BACKLOG[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    *restart = Restart::Consumed;
+                }
+            }
+            pair.turns += 1;
+            #[cfg(feature = "dispatch-check")]
             {
-                // The current owner wins the same comparison as shared
-                // selection. Keep its frame, claim and deadline untouched.
-                #[cfg(feature = "dispatch-check")]
                 attempts::verify(cpu);
                 #[cfg(feature = "lock-profile")]
-                DECISIONS[5].fetch_add(1, Ordering::Relaxed);
-                return true;
+                if pair.initial == 1 && pair.turns == 1 {
+                    OFFERS[1].fetch_add(1, Ordering::Relaxed);
+                }
+                // Separate first, second and subsequent turns per admission.
+                SWITCHES[3 + pair.turns.min(3)].fetch_add(1, Ordering::Relaxed);
+                let now = crate::ap::loans::local_yields();
+                if now != pair.ap_yields {
+                    SWITCHES[2].fetch_add(1, Ordering::Relaxed);
+                    pair.ap_yields = now;
+                }
+                SWITCHES[usize::from(timer)].fetch_add(1, Ordering::Relaxed);
             }
-        }
-        let root = new.root();
-        assert_ne!(root, old.root());
-        assert_eq!(old.execution_cpu(), Some(cpu));
-        assert!(old.resident_cpus().contains(cpu));
-        let boundary = crate::cputime::now();
-        assert!(new.claim_at(cpu, boundary));
-        assert!(new.pin_on(cpu));
-        // SAFETY: The trap checked the outgoing root. The pair owns both
-        // spaces, the incoming pin is live, IF is clear, and both roots
-        // preserve the supervisor stack with PCID and global pages off.
-        unsafe { x86::switch_root(root) };
-        BSP_TRAP.with(|entry| *entry = Some((incoming.slot, root, pair.program, incoming.role)));
-        // SAFETY: MOV CR3 flushed the outgoing translations on this BSP.
-        assert!(unsafe { old.unpin_after_switch(cpu) });
-        assert!(old.release_at(cpu, boundary));
-        if !timer {
-            context.set_value(incoming.id);
-        }
-        mem::swap(context, &mut pair.waiting);
-        pair.running = 1 - pair.running;
-        pair.turns += 1;
-        #[cfg(feature = "dispatch-check")]
-        {
-            attempts::verify(cpu);
-            #[cfg(feature = "lock-profile")]
-            if pair.initial == 1 && pair.turns == 1 {
-                OFFERS[1].fetch_add(1, Ordering::Relaxed);
-            }
-            // Separate first, second and subsequent turns per admission.
-            SWITCHES[3 + pair.turns.min(3)].fetch_add(1, Ordering::Relaxed);
-            let now = crate::ap::loans::local_yields();
-            if now != pair.ap_yields {
-                SWITCHES[2].fetch_add(1, Ordering::Relaxed);
-                pair.ap_yields = now;
-            }
-            SWITCHES[usize::from(timer)].fetch_add(1, Ordering::Relaxed);
-        }
-        true
-    })
+            true
+        },
+    )
 }
 
 /// The shared guard freezes membership, but not which member runs.
-/// Snapshot both pins under PAIR without holding it for the queue scan.
-pub(super) fn inspect(runtime: &Runtime) -> Result<bool, &'static str> {
+/// Snapshot all pins under PAIR without holding it for the queue scan.
+pub(super) fn inspect(runtime: &Runtime) -> Result<usize, &'static str> {
     if !active() {
-        return Ok(false);
+        return Ok(0);
     }
-    PAIR.with(|cell| {
-        let pair = cell.as_ref().ok_or("missing BSP pair")?;
-        let cpu = BOOTSTRAP_CPU_SLOT;
-        if runtime.current(cpu) != Some(pair.members[pair.initial].slot)
-            || pair.members[0].slot < TASK_COUNT
-            || pair.members[1].slot != children::PARENT_SLOT
-            || !pair.waiting.is_user()
-            || pair.running != (pair.initial ^ (pair.turns % 2))
-        {
-            return Err("invalid BSP rotation");
-        }
-        for (index, member) in pair.members.iter().enumerate() {
-            let record = runtime.tasks.get(member.slot).ok_or("retired BSP member")?;
-            if record.space.is_some() || runtime.tasks.is_runnable(member.slot) {
-                return Err("duplicate BSP ownership");
+    PAIR.with(
+        |Local {
+             pair: cell,
+             head,
+             queue,
+         }| {
+            let pair = cell.as_ref().ok_or("missing BSP pair")?;
+            let cpu = BOOTSTRAP_CPU_SLOT;
+            if runtime.current(cpu) != Some(pair.frozen)
+                || head[0].slot < TASK_COUNT
+                || head[1].slot != children::PARENT_SLOT
+                || !pair.waiting.is_user()
+                || pair.running != (pair.initial ^ ((pair.turns - pair.peer_turns) % 2))
+            {
+                return Err("invalid BSP rotation");
             }
-            let space = member.space.as_ref().ok_or("missing BSP space")?;
-            let owner = (index == pair.running).then_some(cpu);
-            if space.execution_cpu() != owner || space.resident_cpus().iter().ne(owner) {
-                return Err("BSP execution and root pins disagree");
+            let members = || head.iter().chain(queue.items().map(|q| &q.member));
+            if !members().any(|m| m.slot == pair.frozen)
+                || !queue.items().all(|q| q.frame.is_user())
+            {
+                return Err("missing original member or queued continuation");
             }
-        }
-        #[cfg(feature = "dispatch-check")]
-        INSPECTIONS.fetch_add(1, Ordering::Relaxed);
-        Ok(true)
-    })
+            for (index, member) in members().enumerate() {
+                if members().take(index).any(|m| m.slot == member.slot) {
+                    return Err("duplicate BSP queue member");
+                }
+                let record = runtime.tasks.get(member.slot).ok_or("retired BSP member")?;
+                if member.slot >= TASK_COUNT && record.child.id() != Some(member.id) {
+                    return Err("BSP worker generation changed");
+                }
+                if record.space.is_some() || runtime.tasks.is_runnable(member.slot) {
+                    return Err("duplicate BSP ownership");
+                }
+                let space = member.space.as_ref().ok_or("missing BSP space")?;
+                let owner = (index == pair.running).then_some(cpu);
+                if space.execution_cpu() != owner || space.resident_cpus().iter().ne(owner) {
+                    return Err("BSP execution and root pins disagree");
+                }
+            }
+            #[cfg(feature = "dispatch-check")]
+            INSPECTIONS.fetch_add(1, Ordering::Relaxed);
+            Ok(2 + queue.items().len())
+        },
+    )
 }
 
 #[cfg(feature = "dispatch-check")]

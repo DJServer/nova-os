@@ -193,6 +193,15 @@ extern "C" fn nova_task_control_handler(context: &mut x86::UserContext) {
     if let Some(result) = result {
         match result {
             Ok(value) => {
+                #[cfg(feature = "serial-console")]
+                if matches!(
+                    operation,
+                    nova_abi::user::TASK_CLOCK
+                        | nova_abi::user::TASK_UNIX_TIME
+                        | nova_abi::user::TASK_SECURE_RANDOM
+                ) {
+                    rotation::note_service(index);
+                }
                 context.set_status(nova_abi::user::TASK_OK);
                 context.set_value(value);
             }

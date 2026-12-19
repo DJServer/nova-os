@@ -197,3 +197,44 @@ fn restart_history_is_bounded_and_consumed_once() {
     history.returned(false);
     assert_eq!(history.take_window_us(), AP_QUANTUM_US);
 }
+
+/// Placement evidence belongs to one BSP admission. At most one vote
+/// per completed worker turn, irrespective of syscall frequency.
+#[derive(Default)]
+pub struct ServiceTurns(u8);
+
+impl ServiceTurns {
+    pub fn complete(&mut self, used_bsp: bool) {
+        self.0 = if used_bsp { (self.0 + 1).min(2) } else { 0 };
+    }
+
+    /// Reconsider once at the placement boundary. The caller checks
+    /// competing work and the live accounting period on every turn.
+    pub fn reconsider(&mut self, window_us: u64, elapsed: u64, window: u64) -> bool {
+        let repeated = core::mem::take(&mut self.0) == 2;
+        repeated
+            && window_us == 2 * AP_QUANTUM_US
+            && window != 0
+            && elapsed >= window
+            && elapsed - window < window
+    }
+}
+
+#[test]
+fn service_turns_expire_without_fresh_worker_progress() {
+    for mask in 0..16 {
+        for elapsed in [0, 99, 100, 199, 200, u64::MAX] {
+            for quanta in [1, 2] {
+                let mut turns = ServiceTurns::default();
+                for bit in 0..4 {
+                    turns.complete(mask & (1 << bit) != 0);
+                }
+                assert_eq!(
+                    turns.reconsider(quanta * AP_QUANTUM_US, elapsed, 100),
+                    mask & 12 == 12 && quanta == 2 && (100..200).contains(&elapsed)
+                );
+                assert!(!turns.reconsider(2 * AP_QUANTUM_US, 100, 100));
+            }
+        }
+    }
+}

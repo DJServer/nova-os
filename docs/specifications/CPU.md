@@ -220,9 +220,9 @@ allows up to two PIT intervals with an independent iteration limit.
 ### BSP rotation beside AP work
 
 A domain supervisor yielding to a default-weight, unlimited worker can
-retain a two-context BSP rotation during active loans (ADR 0177). The
+retain a supervisor and up to eight same-payer workers during active loans (ADR 0177). The
 PIT can also initiate it after shared selection. Expiration of the
-period or the admission window, either shared queue band on any
+period or an unrenewed admission window, either shared queue band on any
 CPU, a pending supervisor reply or deferred writes require shared
 reconsideration. A timer charges before testing SYSTEM entitlement
 and relative weight. A winning current task keeps its frame and original
@@ -231,19 +231,18 @@ local decision requires a Runtime ticket.
 
 Placement normally expires after 4 ms. Two consecutive collected AP
 returns requiring BSP restart permit one 8 ms admission. A subsequent
-non-restart clears this preference. No window renews itself. The CPU
+non-restart clears this preference. Only an 8 ms admission with one
+worker can renew locally, with fresh successful BSP service on each
+of the last two completed worker turns and less than one window late. The CPU
 period and all per-turn checks still apply.
 
-The waiting context is unavailable for migration until withdrawal.
-Writers restore the latest execution owner and requeue the waiting
-context before accessing either member. Open-period AP settlement can
-operate on separate loan records and shared queues while both BSP
-contexts stay detached. The AP diagnostic snapshot also retains the
-pair. With
-membership stable under the runtime guard, it validates both detached
-records and the actual running owner under the pair lock. It adds two
-live tasks and one waiting task to the shared queue totals without
-requeueing either member. See ADR 0177.
+Open-period AP settlement may append same-payer restarts under PAIR.
+After a worker turn, rotate the oldest waiting peer to the head.
+A timer selecting the worker payer again can switch directly to that
+peer. Detached members cannot migrate before withdrawal. Writers restore
+the actual execution owner and requeue every waiter before mutation.
+Snapshots validate N detached records under PAIR and count N live and
+N - 1 waiting without requeueing. See ADR 0177.
 
 ### D16 execution handoff
 

@@ -277,3 +277,34 @@ The host parser fix passed both focused tests. Local xtask check
 and the full retry exited 0 with 444 host tests passed, one ignored
 and 121 QEMU exits. Panic exit 35. Final acceptance retired four tasks,
 replies 42 and 118 at CPL=0 HLT=1 IF=0.
+
+## BSP FIFO
+
+[Queue profiles](../measurements/177-bsp-queue.txt) compare the restart
+baseline with service renewal and then matched competing worker phases
+with and without a FIFO. At eight CPUs without observation the fixed
+512 operations took 53.64 ms before FIFO and 32.56 ms with FIFO. The
+four-CPU observed 64-reply batch regressed from 233 to 243 ms. Each is
+a single TCG sample. The separate in-place candidate includes an extra
+timer phase. Direct peer timers occurred 1/6/12/7 times on 4 off/on,
+8 off/on. Local turns assert zero runtime attempts. Whole-program
+paths still include shared decisions. D01 remains open.
+
+The aggregate-space trial hung in all five wake probes. A drain-only
+change still timed out in domains-smp after 46 QEMU exits. Disassembly
+of serial-console-probe showed 16440 bytes of fixed stack reservation
+in the publication closure and 4312 in restore. AP kernel/interrupt
+stacks are 16384/8192 bytes. In-place heads and drain reduced the
+reservations to 1384 and 680 (712 and 680 in lock-profile). The stack
+screen exits 1 on the failed ELF and 0 on both revised images.
+collect_return still reserved 4984 bytes. No guard fault was captured.
+Two diagnostic runs with QEMU interrupt logging failed to reproduce
+the hang, one reported domain errors. Do not infer a cause for every
+stall. Two subsequent five-run wake series exited 59 throughout,
+with the mixed wake ratio missed throughout.
+
+The supervisor no-work shortcut uses bsp_queue_is_empty, which
+already rejects active rotation. A trial duplicate check was removed.
+Local xtask check and test exited 0 (447 host tests passed, one ignored,
+121 QEMU exits including panic 35, final replies 42 and 118 with CPL=0
+HLT=1 IF=0). All twelve demand probes exited 59.

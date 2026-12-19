@@ -83,6 +83,17 @@ def report():
         require(0 < accepted <= first and withdrawn >= 0 and first + withdrawn <= turns[3]
                 and offered == accepted + withdrawn, "restart offer imbalance")
         print("offers", cpu, mode, offered, accepted, withdrawn)
+        queue = list(map(int, sample(t, "BSP queue: ").split()))
+        published, started, returned, rotations, peers = queue
+        require(min(queue) >= 0 and published == started + returned
+                and 0 < started <= rotations <= sum(turns[:2])
+                and peers <= min(rotations, turns[1]), "invalid BSP queue")
+        print("queue", cpu, mode, *queue)
+        renewals = int(sample(t, "BSP service renewals: "))
+        ns = int(sample(t, "Scale: 512 competing clock yields in ").split()[0])
+        require(0 < renewals <= sum(turns[:2]) // 2 and 0 < ns <= 10_000_000_000,
+                "invalid service renewal coverage")
+        print("service", cpu, mode, renewals, ns)
         paths = list(map(int, sample(t, "BSP paths: ").split()))
         ly, sy, ty, lt, st, tt = paths
         require(min(paths) >= 0 and ly + sy + lt + st == decisions[0]

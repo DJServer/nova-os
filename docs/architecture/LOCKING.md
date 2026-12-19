@@ -9,7 +9,7 @@ a dependency.
 | Held | Acquired or awaited | Scope and exit |
 | --- | --- | --- |
 | RUNTIME | PAIR | [synchronized](../../kernel/src/tasks.rs) restores detached spaces before ordinary shared access. [inspect](../../kernel/src/tasks/rotation.rs) takes a short snapshot after the queue scan. |
-| RUNTIME and PAIR | Run queue operations | Restore places the waiting task before clearing ACTIVE. Do not call back into runtime selection from a queue operation. |
+| RUNTIME and PAIR | Run queue operations | Restore requeues up to eight waiters in place before clearing ACTIVE. Settlement appends at most one restart under PAIR. Do not call back into runtime selection from a queue operation. |
 | PAIR on BSP | BSP_TRAP, execution accounting in separate steps | Switch with interrupts masked. Publish trap identity after CR3, release the outgoing claim after unpinning. Never wait for RUNTIME from the pair. |
 | RUNTIME | TABLE | [Mailbox control](../../kernel/src/tasks/mailboxes.rs) performs graph changes, registration and fallback. Drop TABLE before scheduling or draining a reply. |
 | RUNTIME | PeriodGate close | [roll_period](../../kernel/src/cputime.rs) waits for charges and resets counters. No gate callback may enter RUNTIME or reenter the gate. |
@@ -48,12 +48,12 @@ its new commit point, failure rollback and progress under delayed peers.
 Measure the complete path including retries and queues. Independent lock
 names alone do not establish independent progress.
 
-M177 open-period AP settlement keeps RUNTIME but skips PAIR. It must
+M177 open-period AP settlement keeps RUNTIME and skips PAIR except for restart admission. It must
 never resolve the current BSP identity from the frozen task record.
 An expired period follows the normal RUNTIME to PAIR withdrawal order.
 
 AP restart admission uses RUNTIME to PAIR after consuming one loan.
 Check queue masks before PAIR. Only the BSP may switch or take
 BSP_TRAP while holding PAIR. No AP waits for acceptance. The offer
-moves two spaces and one continuation with no allocation or scan of
+moves at most two spaces and one continuation with no allocation or scan of
 task pages. A later writer withdraws under the existing order.

@@ -294,3 +294,44 @@ protocol for cross-guard migration remains M179 work.
 This removes the BSP's second selection transaction for accepted offers.
 The AP still settles under RUNTIME. Period expiry, migration and other
 runnable competitors still use shared arbitration. D01 stays open.
+
+## Same-payer BSP queue and service placement
+
+This revises the two-member bound and the unconditional placement
+expiry above. Preserve the two head slots (worker and SYSTEM supervisor)
+and accept up to LANES - 1 more returned workers. Only AP settlement
+holding RUNTIME may append a consumed restart to an active admission.
+Require an empty shared queue, no deferred writes, the same program
+and the ordinary head worker's payer. Preserve the worker's authority,
+identity, space and frame. A full queue does not touch the task. Use
+the existing shared restart path on rejection. Capacity follows the
+AP batch size, independent of the number of enabled CPUs.
+
+PAIR protects the head, backlog and metadata. Publish the first head
+with ACTIVE release. Append commits inside PAIR. No remote acknowledgement
+is required. The BSP switches with IRQs masked, pins the destination,
+changes CR3 and releases the outgoing claim before moving its frame
+and space to the tail. A timer awarding another worker turn to the same
+payer takes the oldest peer directly, preserving the supervisor frame.
+A voluntary worker yield still selects the supervisor and advances the
+worker head. A peer switch increments the turn count without toggling
+the running index. No new lock edge, allocation or remote wait occurs.
+
+First execution consumes each restart independently. A writer under
+RUNTIME takes PAIR to restore the latest running slot and drain all
+waiters in place before cancellation, migration, reclamation or slot
+reuse. Preserve every unstarted restart. A snapshot checks the actual
+running pin, detached identities, saved frames and turn parity under
+PAIR. Publication and rotation are constant work. Drain and inspection
+visit at most nine members. A stopped PAIR owner can still block a
+writer. D02 remains open. Keep member slots permanent to avoid large
+temporary copies on AP stacks.
+
+For one worker, two consecutive completed worker turns using successful
+BSP services permit local reconsideration of an 8 ms placement. The BSP
+clears its advisory bit on worker entry. Calls within one turn provide
+only one vote. Consume evidence once and reject a skipped window, clock
+regression or queued peer. Recheck shared pressure, deferred work and
+both domains' accounting eligibility. Placement changes neither the
+accounting period nor the payer. Service-heavy workers may stay through
+multiple windows. Mixed payers and shared contention still need D01 work.

@@ -1477,3 +1477,91 @@ fn runtime_watch_distinguishes_callers_and_counts_deferred_and_failed_attempts()
     assert_eq!(WATCH[0].load(Ordering::Relaxed), 1);
     assert_eq!(WATCH[1].load(Ordering::Relaxed), 2);
 }
+
+/// Bounded FIFO for continuations owned by a single dispatch guard.
+/// No internal synchronization. A full queue leaves ownership with the caller.
+pub struct LocalFifo<T, const N: usize> {
+    cells: [Option<T>; N],
+    head: usize,
+    count: usize,
+}
+
+impl<T, const N: usize> LocalFifo<T, N> {
+    pub const fn empty() -> Self {
+        assert!(N != 0);
+        Self {
+            cells: [const { None }; N],
+            head: 0,
+            count: 0,
+        }
+    }
+
+    pub fn full(&self) -> bool {
+        self.count == N
+    }
+
+    pub fn items(&self) -> impl ExactSizeIterator<Item = &T> {
+        (0..self.count).map(|i| {
+            self.cells[(self.head + i) % N]
+                .as_ref()
+                .expect("missing continuation")
+        })
+    }
+
+    /// Construct in the caller's ownership scope only after checking capacity.
+    pub fn push_with(&mut self, value: impl FnOnce() -> T) -> bool {
+        if self.full() {
+            return false;
+        }
+        let cell = &mut self.cells[(self.head + self.count) % N];
+        assert!(cell.is_none());
+        *cell = Some(value());
+        self.count += 1;
+        true
+    }
+
+    /// Consume in place on small interrupt stacks. Never materialize a
+    /// temporary copy of T while walking the queue.
+    pub fn drain_in_place(&mut self, mut consume: impl FnMut(&mut T)) {
+        while self.count != 0 {
+            let cell = &mut self.cells[self.head];
+            consume(cell.as_mut().expect("missing continuation"));
+            *cell = None;
+            self.head = (self.head + 1) % N;
+            self.count -= 1;
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        if self.count == 0 {
+            return None;
+        }
+        let value = self.cells[self.head].take().expect("missing continuation");
+        self.head = (self.head + 1) % N;
+        self.count -= 1;
+        Some(value)
+    }
+}
+
+#[test]
+fn local_fifo_wraparound_and_failed_admission_preserve_ownership() {
+    let mut q = LocalFifo::<u64, 3>::empty();
+    for i in 0..3 {
+        assert!(q.push_with(|| i));
+    }
+    for i in 0..100 {
+        assert!(!q.push_with(|| panic!("detached a rejected task")));
+        assert!(q.items().copied().eq(i..i + 3));
+        assert_eq!(q.pop(), Some(i));
+        assert!(q.push_with(|| i + 3));
+    }
+    let mut expected = 100;
+    q.drain_in_place(|entry| {
+        assert_eq!(*entry, expected);
+        expected += 1;
+    });
+    assert_eq!(expected, 103);
+    assert!(q.push_with(|| 103));
+    assert_eq!(q.pop(), Some(103));
+    assert_eq!(q.pop(), None);
+}

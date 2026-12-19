@@ -314,6 +314,20 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
             retained,
         )?;
         let total = yields.checked_add(timers).ok_or("BSP switch overflow")?;
+        verify_bsp_queue(crate::serial_value(&trace, "BSP queue: ")?, total, timers)?;
+        let renewals = crate::serial_value(&trace, "BSP service renewals: ")?.parse::<u64>()?;
+        if renewals == 0 || renewals > total / 2 {
+            return Err(
+                format!("unexpected service renewals {renewals} for {total} switches").into(),
+            );
+        }
+        let elapsed = crate::serial_value(&trace, "Scale: 512 competing clock yields in ")?
+            .strip_suffix(" ns.")
+            .ok_or("missing competing yield duration")?
+            .parse::<u64>()?;
+        if !(1..=10_000_000_000).contains(&elapsed) {
+            return Err("invalid competing yield duration".into());
+        }
         let first = verify_turns(
             crate::serial_value(&trace, "BSP turns: ")?,
             admissions,
@@ -696,5 +710,41 @@ fn restart_offers_have_exactly_one_outcome() {
         "0 1 18446744073709551615",
     ] {
         assert!(verify_offers(row, 7, 5).is_err());
+    }
+}
+
+fn verify_bsp_queue(line: &str, total: u64, timers: u64) -> Result<()> {
+    let counts = line
+        .split_whitespace()
+        .map(str::parse::<u64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let [published, accepted, withdrawn, rotated, peer] = counts[..] else {
+        return Err("incomplete BSP queue counters".into());
+    };
+    if accepted.checked_add(withdrawn) != Some(published)
+        || accepted == 0
+        || accepted > rotated
+        || rotated > total
+        || peer > timers
+        || peer > rotated
+    {
+        return Err(format!("BSP queue imbalance {line}").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn bsp_queue_requires_conservation_and_real_turns() {
+    assert!(verify_bsp_queue("4 3 1 10 2", 20, 3).is_ok());
+    for row in [
+        "4 3 1 10",
+        "4 3 0 10 0",
+        "4 0 4 0 0",
+        "4 3 1 2 0",
+        "4 3 1 21 0",
+        "4 3 1 10 4",
+        "0 1 18446744073709551615 2 1",
+    ] {
+        assert!(verify_bsp_queue(row, 20, 3).is_err());
     }
 }

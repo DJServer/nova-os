@@ -28,6 +28,39 @@ pub(super) fn worker(reply: &str, park: &str, index: &str) -> Result<(), &'stati
                     }
                 }
                 #[cfg(feature = "mixed-dispatch")]
+                if token == 4180 {
+                    for _ in 0..96 {
+                        busy_for(1_000_000)?;
+                        domain::yield_now();
+                    }
+                    loop {
+                        match domain::send(reply, 5100 + index) {
+                            Ok(()) => break,
+                            Err(TASK_BUSY) => domain::yield_now(),
+                            Err(_) => return Err("timer reply"),
+                        }
+                    }
+                    continue;
+                }
+                #[cfg(feature = "mixed-dispatch")]
+                if token == 4179 {
+                    for _ in 0..256 {
+                        expect(domain::clock(), "contended clock")?;
+                        domain::yield_now();
+                    }
+                    loop {
+                        match domain::send(reply, 5000 + index) {
+                            Ok(()) => break,
+                            Err(TASK_BUSY) => domain::yield_now(),
+                            Err(_) => return Err("contended reply"),
+                        }
+                    }
+                    // A completed worker cannot consume the other request.
+                    loop {
+                        domain::yield_now();
+                    }
+                }
+                #[cfg(feature = "mixed-dispatch")]
                 if token == 4177 {
                     for _ in 0..64 {
                         expect(domain::clock(), "worker clock")?;
@@ -222,6 +255,43 @@ pub(super) fn fill(reply: &str, park: &str, index: &str) -> Result<(), &'static 
     worker(reply, park, index)
 }
 
+#[cfg(feature = "mixed-dispatch")]
+fn busy_for(ns: u64) -> Result<(), &'static str> {
+    let start = expect(domain::clock(), "peer start")?;
+    while expect(domain::clock(), "peer time")? - start < ns {
+        core::hint::spin_loop();
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mixed-dispatch")]
+fn peer_timers(park: u64, reply: u64) -> Result<(), &'static str> {
+    // Spend spare time on the supervisor before adding the AP companion.
+    // Two ordinary peers can then outrank it together at a timer tick.
+    let start = expect(domain::clock(), "timer phase start")?;
+    let (mut sent, mut seen) = (0, 0u8);
+    while seen != 3 {
+        if sent < 2 {
+            match domain::send(park, 4180) {
+                Ok(()) => sent += 1,
+                Err(TASK_BUSY) => {}
+                Err(_) => return Err("timer request"),
+            }
+        }
+        busy_for(2_000_000)?;
+        domain::yield_now();
+        match domain::receive(reply) {
+            Ok(id @ 5100..=5101) if seen & (1 << (id - 5100)) == 0 => seen |= 1 << (id - 5100),
+            Err(TASK_EMPTY | TASK_BUSY) => {}
+            _ => return Err("wrong timer worker"),
+        }
+        if expect(domain::clock(), "timer phase clock")? - start > 10_000_000_000 {
+            return Err("timer workers timeout");
+        }
+    }
+    Ok(())
+}
+
 fn buffer_peak(limit: u64) -> Result<(), &'static str> {
     if limit != (OWNERS * WINDOW) as u64 {
         return Err("unexpected buffer geometry");
@@ -252,6 +322,7 @@ fn buffer_peak(limit: u64) -> Result<(), &'static str> {
         }
         #[cfg(feature = "mixed-dispatch")]
         if index == 1 {
+            peer_timers(park, reply)?;
             expect(domain::send(park, 4178), "companion")?;
             if wait_value(reply)? != 4178 {
                 return Err("companion reply");
@@ -269,6 +340,39 @@ fn buffer_peak(limit: u64) -> Result<(), &'static str> {
                     _ => return Err("mixed reply"),
                 }
             }
+        }
+        #[cfg(feature = "mixed-dispatch")]
+        if index == 2 {
+            // The companion keeps yielding independently. The two remaining
+            // workers compete for the BSP with a fixed number of requests.
+            let start = expect(domain::clock(), "contention start")?;
+            let (mut sent, mut seen) = (0, 0u8);
+            while seen.count_ones() != 2 {
+                if sent < 2 {
+                    match domain::send(park, 4179) {
+                        Ok(()) => sent += 1,
+                        Err(TASK_BUSY) => {}
+                        Err(_) => return Err("contended request"),
+                    }
+                }
+                domain::yield_now();
+                match domain::receive(reply) {
+                    Ok(id @ 5000..=5002) if seen & (1 << (id - 5000)) == 0 => {
+                        seen |= 1 << (id - 5000);
+                    }
+                    Err(TASK_EMPTY | TASK_BUSY) => {}
+                    _ => return Err("missing or duplicate worker"),
+                }
+                if expect(domain::clock(), "contention clock")? - start > 10_000_000_000 {
+                    return Err("contended progress timeout");
+                }
+            }
+            let elapsed = expect(domain::clock(), "contention end")? - start;
+            writeln!(
+                Console,
+                "Scale: 512 competing clock yields in {elapsed} ns."
+            )
+            .map_err(|_| "contention report")?;
         }
     }
     // This caller still has its whole window free. Only global capacity can bind.
