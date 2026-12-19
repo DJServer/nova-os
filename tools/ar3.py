@@ -60,7 +60,7 @@ def report():
         require("1280 cancelled," in t and "1024 live across 16 owners" in t, "missing churn")
         print("scale", cpu, peak, *ledger(t))
 
-    print("profile vCPU observer attempts inactive withdrawn expired eligibility retained yields timers overlap admissions first second repeated settlements")
+    print("profile vCPU observer attempts inactive withdrawn expired eligibility retained yields timers overlap admissions first second repeated settlements extended")
     for cpu, mode in itertools.product((4, 8), ("false", "true")):
         t = (ROOT / f"lock-profile.lock-{cpu}-{mode}.serial").read_text(errors="replace")
         ledger(t)
@@ -75,7 +75,10 @@ def report():
         settlements = int(sample(t, "BSP concurrent settlements: "))
         require(settlements >= 0 and (mode == "true" or (settlements and repeated)),
                 "missing detached settlement or repeat")
-        print("profile", cpu, mode, *decisions, *turns, first, second, repeated, settlements)
+        extended = int(sample(t, "BSP restart windows: "))
+        require(0 <= extended <= turns[3] and (mode == "true" or extended > 0),
+                "invalid BSP restart windows")
+        print("profile", cpu, mode, *decisions, *turns, first, second, repeated, settlements, extended)
         paths = list(map(int, sample(t, "BSP paths: ").split()))
         ly, sy, ty, lt, st, tt = paths
         require(min(paths) >= 0 and ly + sy + lt + st == decisions[0]

@@ -76,6 +76,8 @@ pub(super) struct Task {
     /// The task came back from an AP with a system call or fault to execute
     /// on the BSP, and is not lent again until the BSP took it (ADR 0113).
     restart: bool,
+    /// Placement only. The runtime records each consumed AP return once.
+    pub(super) restarts: nova_abi::time::RestartHistory,
     /// The task runs only on the BSP although its slot is paged: a desktop
     /// client, as loans serve only the domain supervisor's tasks
     /// (docs/adr/kernel-task-pool.md).
@@ -126,6 +128,7 @@ impl Task {
             lent: None,
             home: None,
             restart: false,
+            restarts: nova_abi::time::RestartHistory::new(),
             pinned: false,
             authority: super::authority::Authority::NONE,
             parent: None,
@@ -1238,6 +1241,7 @@ impl Tasks {
     /// park the context if the task still waits.
     fn returned(&mut self, slot: usize, mut context: x86::UserContext) -> Option<x86::UserContext> {
         let task = self.task_mut(slot);
+        task.restarts.returned(task.restart);
         if let Some((status, value)) = task.answer.take() {
             context.set_status(status);
             context.set_value(value);

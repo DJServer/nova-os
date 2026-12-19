@@ -19,6 +19,7 @@ struct Pair {
     waiting: x86::UserContext,
     turns: usize,
     admitted: u64,
+    window_us: u64,
     #[cfg(feature = "dispatch-check")]
     ap_yields: u64,
 }
@@ -74,6 +75,7 @@ pub(super) fn admit(runtime: &mut Runtime, previous: usize, worker: usize) {
         .take_runnable(previous)
         .expect("ready supervisor");
     assert_eq!(runtime.current(BOOTSTRAP_CPU_SLOT), Some(worker));
+    let window_us = runtime.tasks.task_mut(worker).restarts.take_window_us();
     let mut detach = |slot, id| {
         let task = runtime.tasks.task_mut(slot);
         Member {
@@ -92,11 +94,16 @@ pub(super) fn admit(runtime: &mut Runtime, previous: usize, worker: usize) {
             waiting,
             turns: 0,
             admitted: crate::cputime::now(),
+            window_us,
             #[cfg(feature = "dispatch-check")]
             ap_yields: crate::ap::loans::local_yields(),
         });
         #[cfg(feature = "dispatch-check")]
         SWITCHES[3].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "lock-profile")]
+        if window_us > nova_abi::time::AP_QUANTUM_US {
+            EXTENDED.fetch_add(1, Ordering::Relaxed);
+        }
         ACTIVE.store(true, Ordering::Release);
     });
 }
@@ -131,6 +138,8 @@ pub(super) fn restore(runtime: &mut Runtime) {
 // BSP alone counts trap decisions with IF masked. Per-program reset
 // and readout happen outside dispatch. No changes to policy or ordering.
 #[cfg(feature = "lock-profile")]
+pub(super) static EXTENDED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "lock-profile")]
 pub(super) static DECISIONS: [core::sync::atomic::AtomicU64; 6] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 6];
 
@@ -159,8 +168,8 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
         let new = incoming.space.as_ref().expect("waiting space");
         let a = old.cpu_domain();
         let b = new.cpu_domain();
-        // Reconsider placement after a quantum, even for cooperative tasks.
-        if !crate::cputime::quantum_open(pair.admitted) {
+        // The placement deadline is fixed at admission, even across yields.
+        if !crate::cputime::placement_open(pair.admitted, pair.window_us) {
             return miss(3);
         }
         // AP settlement may now enqueue a BSP restart while both

@@ -715,6 +715,7 @@ pub unsafe fn start(
     #[cfg(feature = "lock-profile")]
     {
         LOCAL_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+        rotation::EXTENDED.store(0, core::sync::atomic::Ordering::Relaxed);
         for count in rotation::DECISIONS.iter().chain(&rotation::PATHS) {
             count.store(0, core::sync::atomic::Ordering::Relaxed);
         }
@@ -2373,6 +2374,12 @@ fn report_loans(serial: &mut Serial) {
     .unwrap();
     #[cfg(feature = "lock-profile")]
     {
+        writeln!(
+            serial,
+            "BSP restart windows: {}",
+            rotation::EXTENDED.load(core::sync::atomic::Ordering::Relaxed)
+        )
+        .unwrap();
         write!(serial, "BSP paths:").unwrap();
         for count in &rotation::PATHS {
             write!(

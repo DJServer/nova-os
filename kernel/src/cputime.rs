@@ -310,8 +310,8 @@ pub(crate) fn period_start() -> u64 {
 }
 
 #[cfg(feature = "serial-console")]
-pub(crate) fn quantum_open(start: u64) -> bool {
-    start != 0 && now().wrapping_sub(start) < cycles_of(Some(nova_abi::time::AP_QUANTUM_US))
+pub(crate) fn placement_open(start: u64, window_us: u64) -> bool {
+    start != 0 && now().wrapping_sub(start) < cycles_of(Some(window_us))
 }
 
 pub(crate) fn period_open(start: u64) -> bool {

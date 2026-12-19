@@ -148,3 +148,52 @@ pub fn timer_ticks(grant: u64, quantum: u64, ticks: u32) -> u32 {
     assert!(quantum > 0 && ticks > 0 && grant > 0);
     (u128::from(grant.min(quantum)) * u128::from(ticks)).div_ceil(u128::from(quantum)) as u32
 }
+
+/// Placement hint owned by one live task record. Each AP return may
+/// authorize at most one longer admission. Never changes a CPU grant.
+#[derive(Default)]
+pub struct RestartHistory {
+    previous: bool,
+    repeated: bool,
+}
+
+impl RestartHistory {
+    pub const fn new() -> Self {
+        Self {
+            previous: false,
+            repeated: false,
+        }
+    }
+
+    pub fn returned(&mut self, restart: bool) {
+        self.repeated = restart && self.previous;
+        self.previous = restart;
+    }
+
+    pub fn take_window_us(&mut self) -> u64 {
+        if core::mem::take(&mut self.repeated) {
+            2 * AP_QUANTUM_US
+        } else {
+            AP_QUANTUM_US
+        }
+    }
+}
+
+#[test]
+fn restart_history_is_bounded_and_consumed_once() {
+    for bits in 0..256_u16 {
+        let mut history = RestartHistory::new();
+        for i in 0..8 {
+            history.returned(bits & (1 << i) != 0);
+            let repeated = i > 0 && (bits >> (i - 1)) & 3 == 3;
+            let expected = if repeated { 2 } else { 1 };
+            assert_eq!(history.take_window_us(), expected * AP_QUANTUM_US);
+            assert_eq!(history.take_window_us(), AP_QUANTUM_US);
+        }
+    }
+    let mut history = RestartHistory::new();
+    history.returned(true);
+    history.returned(true);
+    history.returned(false);
+    assert_eq!(history.take_window_us(), AP_QUANTUM_US);
+}

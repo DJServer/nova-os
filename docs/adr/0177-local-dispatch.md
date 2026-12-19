@@ -218,3 +218,34 @@ baseline resets. Include failed probes and repeat acquisitions. Record
 zero-attempt decisions, positive-attempt decisions and total attempts
 separately by trap. No other CPU updates that BSP row. Reset before
 entering the program and read after it ends with interrupts masked.
+
+## Placement after consecutive AP restarts
+
+A worker that repeatedly needs BSP-only operations can return to the
+same pair almost immediately after migration. For example, TASK_CLOCK
+runs on the BSP in this revision. A return reports a restart, not the
+reason or the amount of useful work. Do not infer that every migration
+is wasted or special-case a probe operation.
+
+Keep two booleans per task under scheduler ownership. At collection
+or recall the validated loan's restart flag replaces the preceding
+sample and the conjunction of both samples replaces the pending hint.
+A non-restarting result, including an unused offer, clears both.
+After all fallible admission checks, consume the hint once. Publish
+the chosen interval with the pair, still under the shared guard.
+Only an otherwise eligible unlimited worker can get two AP quanta
+(8 ms) instead of one. No in-place deadline extension. This is a
+placement preference, not extra CPU credit. The worker can be delayed
+up to one extra quantum before it becomes available for parallel
+execution. A long interrupt gap can still delay the next check.
+
+Both shared bands, supervisor replies, period, deferred work, entitlement
+and weight are checked on every decision. A competing arrival or a
+policy writer retains its existing escape. Payer, authority, claim and
+root lifetime are unchanged. Before admission failure leaves the hint
+intact. After publication withdrawal discards the window. Cancellation
+uses the normal withdrawal and loan drain. Recreating the slot constructs
+fresh history. This introduces no allocation, wait or new lock edge and
+does constant work with interrupts masked. A stalled runtime owner
+still prevents shared fallback. D01 remains open. Revisit this preference
+when M179 can transfer work directly between independent owners.

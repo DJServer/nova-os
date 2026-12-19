@@ -295,6 +295,12 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         let &[yields, timers, overlap, admissions] = counts.as_slice() else {
             return Err("invalid BSP switch counters".into());
         };
+        let extended = crate::serial_value(&trace, "BSP restart windows: ")?.parse::<u64>()?;
+        if extended > admissions || (!observed && extended == 0) {
+            return Err(
+                format!("invalid restart windows {extended} of {admissions} admissions").into(),
+            );
+        }
         let (decisions, retained) = verify_decisions(
             crate::serial_value(&trace, "BSP decisions: ")?,
             yields,

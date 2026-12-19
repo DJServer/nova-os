@@ -39,3 +39,9 @@ shared PostgreSQL, Nginx or VM integration is implied by this contract.
 retains BSP ownership. The AP has no authority over detached slots.
 It queues restarts in the shared bands and must restore the pair before
 rolling a period. All other mutating runtime entrants still restore.
+
+M177 restart history belongs to the task record under RUNTIME. Recall
+and collection replace the last sample, including cancelled offers.
+BSP admission consumes the hint before publishing a fixed placement
+window under PAIR. The detached copy holds no pointer into task storage.
+Withdrawal cannot restore a spent hint. Task creation resets both bits.

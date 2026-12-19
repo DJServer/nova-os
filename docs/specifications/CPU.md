@@ -222,12 +222,17 @@ allows up to two PIT intervals with an independent iteration limit.
 A domain supervisor yielding to a default-weight, unlimited worker can
 retain a two-context BSP rotation during active loans (ADR 0177). The
 PIT can also initiate it after shared selection. Expiration of the
-period or the 4 ms admission window, either shared queue band on any
+period or the admission window, either shared queue band on any
 CPU, a pending supervisor reply or deferred writes require shared
 reconsideration. A timer charges before testing SYSTEM entitlement
 and relative weight. A winning current task keeps its frame and original
 deadline. A yield reports the identity of the selected task. Neither
 local decision requires a Runtime ticket.
+
+Placement normally expires after 4 ms. Two consecutive collected AP
+returns requiring BSP restart permit one 8 ms admission. A subsequent
+non-restart clears this preference. No window renews itself. The CPU
+period and all per-turn checks still apply.
 
 The waiting context is unavailable for migration until withdrawal.
 Writers restore the latest execution owner and requeue the waiting

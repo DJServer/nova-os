@@ -203,3 +203,42 @@ Four profile boots and twelve demand boots exited 59. The full suite
 had 440 host tests passed, one ignored and 121 QEMU exits, including
 panic exit 35 and final retirement of four tasks with replies 42 and
 118, CPL=0 HLT=1 IF=0.
+
+## Repeated AP restarts
+
+A worker reading TASK_CLOCK must currently restart that call on the
+BSP. Reoffering it after every admission can trigger a return to the
+same pair. The [bounded placement policy](../adr/0177-local-dispatch.md#placement-after-consecutive-ap-restarts)
+uses actual consecutive restart outcomes regardless of syscall.
+The host test enumerates 256 eight-return histories, checks one-shot
+consumption and discards an unused preference on a normal return.
+
+The [measurements](../measurements/177-restarts.txt) include all four
+profile arms, whole-program p95 and p99 histograms, lock attempts,
+retries, the fixed 64-reply batch and two seconds of mixed work. In
+the final eight-CPU unobserved run, shared yields fell from 870 to
+499 against cfc3699. Expiry decisions fell from 411 to 221. Local
+yield counts also varied, so these counts cannot establish a speedup.
+The 64 replies took 192 ms versus 173 ms on eight CPUs and 177 ms
+versus 209 ms on four. With the observer on eight CPUs, p99 wait
+rose from 2.10 to 2.62 ms. The fixed batch runs separately from the
+mixed phase and cannot isolate the policy's effect. More matched
+trials and hardware measurements are needed before a performance claim.
+
+All twelve demand and five wake boots exited 59. Mixed AP/PIT wake
+ratio missed in every wake boot. D01 remains open for competing
+shared queues and migration, including readmission after expiry.
+
+The first full suite stopped after 48 exits at tenants-smp. Guest
+exit 59, host exit 1. Charges reconciled but the 10 ms PIT check
+measured 11,206 us outside 9,000–11,000 us. No BSP pair was admitted
+in that guest. The PIT measurement includes time until the BSP
+observes terminal count by polling port B. The trace cannot assign
+the excess to polling, the host or calibration. Three unchanged
+test-tenants reruns passed with 10,004, 10,004 and 9,999 us on four
+CPUs. Retain the failure and the original gate.
+
+Local xtask check and the unchanged full retry exited 0. The retry
+passed 441 host tests with one ignored and 121 QEMU exits, including
+tenants-smp at 9,999 us and panic exit 35. Final acceptance retired
+four tasks with replies 42 and 118 at CPL=0 HLT=1 IF=0.
