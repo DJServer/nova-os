@@ -332,3 +332,20 @@ probes and both four-arm profiles exited 59. Wake ratios still missed
 in five of five. Both linked stack screens passed. The repeat used
 the new host renewal bound. The AR3 reader accepted these profile
 traces. Other AR3 workloads were not refreshed as a release matrix.
+
+## Shared decision attribution
+
+[Profile outcomes](../measurements/177-shared.txt) isolate the next
+dependency. On eight CPUs without observation, 85 timer handoffs
+accounted for 217 of 306 runtime attempts. Only 14 timer decisions
+rolled the period. Of 198 shared yields, 71 selected dynamic tasks
+from fixed slots and 94 did the reverse. All four arms reconcile
+including retries. These are initial decisions, not a completion
+count for AP migration.
+
+Local profile-lock exited 0 with four QEMU exits 59. The AR3 reader
+accepted all four profiles. Check initially failed Clippy on constant
+chunks in the host parser. Using fixed-size arrays passed the focused
+parser test and repeated check. Full test exited 0 (450 host tests
+passed, one ignored, 121 QEMU exits, replies 42 and 118, CPL=0 HLT=1
+IF=0). The host-only iterator correction was tested separately.

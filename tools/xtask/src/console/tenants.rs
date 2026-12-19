@@ -306,13 +306,14 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
             yields,
             timers,
         )?;
-        verify_paths(
+        let paths = verify_paths(
             crate::serial_value(&trace, "BSP paths: ")?,
             decisions,
             yields,
             timers,
             retained,
         )?;
+        verify_shared(crate::serial_value(&trace, "BSP shared outcomes: ")?, paths)?;
         let total = yields.checked_add(timers).ok_or("BSP switch overflow")?;
         verify_bsp_queue(crate::serial_value(&trace, "BSP queue: ")?, total, timers)?;
         let renewals = crate::serial_value(&trace, "BSP service renewals: ")?.parse::<u64>()?;
@@ -568,7 +569,13 @@ fn verify_decisions(line: &str, yields: u64, timers: u64) -> Result<(u64, u64)> 
     Ok((attempts, retained))
 }
 
-fn verify_paths(line: &str, total: u64, yields: u64, timers: u64, retained: u64) -> Result<()> {
+fn verify_paths(
+    line: &str,
+    total: u64,
+    yields: u64,
+    timers: u64,
+    retained: u64,
+) -> Result<[u64; 4]> {
     let rows = line
         .split_whitespace()
         .map(str::parse::<u64>)
@@ -588,7 +595,61 @@ fn verify_paths(line: &str, total: u64, yields: u64, timers: u64, retained: u64)
     {
         return Err(format!("BSP paths do not reconcile: {line}").into());
     }
+    Ok([shared_y, probes_y, shared_t, probes_t])
+}
+
+fn verify_shared(line: &str, expected: [u64; 4]) -> Result<()> {
+    let values = line
+        .split_whitespace()
+        .map(str::parse::<u64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if values.len() != 48 || values[5] != 0 {
+        return Err("invalid shared outcome layout or throttled yield".into());
+    }
+    let mut totals = [0u64; 4];
+    for (index, group) in values.as_chunks::<16>().0.iter().enumerate() {
+        let base = if index == 0 { 0 } else { 2 };
+        for (&events, &attempts) in group[..8].iter().zip(&group[8..]) {
+            if attempts < events || (events == 0 && attempts != 0) {
+                return Err("invalid shared outcome attempts".into());
+            }
+            for (sum, value) in totals[base..base + 2].iter_mut().zip([events, attempts]) {
+                *sum = sum.checked_add(value).ok_or("shared outcome overflow")?;
+            }
+        }
+    }
+    if totals != expected {
+        return Err(format!("shared outcomes {totals:?} disagree with paths {expected:?}").into());
+    }
     Ok(())
+}
+
+#[test]
+fn shared_outcomes_reconcile_rolled_ticks_and_idle_retries() {
+    let mut rows = [0u64; 48];
+    let check = |rows: &[u64]| {
+        verify_shared(
+            &rows
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+            [1, 1, 2, 4],
+        )
+    };
+    for index in [1, 9, 20, 37, 45] {
+        rows[index] = 1;
+    }
+    rows[28] = 3;
+    assert!(check(&rows).is_ok());
+    assert!(check(&rows[..47]).is_err());
+    rows[28] = 2;
+    assert!(check(&rows).is_err());
+    rows[29] = 1;
+    assert!(check(&rows).is_err());
+    rows[28] = u64::MAX;
+    rows[29] = 0;
+    assert!(check(&rows).is_err());
 }
 
 #[test]

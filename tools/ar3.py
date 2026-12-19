@@ -102,6 +102,19 @@ def report():
                 and ly >= turns[0] and lt >= turns[1] + decisions[5]
                 and all(n <= tickets and bool(n) == bool(tickets)
                         for n, tickets in ((sy, ty), (st, tt))), "dispatch path imbalance")
+        shared = list(map(int, sample(t, "BSP shared outcomes: ").split()))
+        require(len(shared) == 48 and min(shared) >= 0 and not shared[5],
+                "invalid BSP shared outcomes")
+        totals = []
+        for i, kind in enumerate(("yield", "tick", "roll")):
+            events = shared[16*i:16*i+8]
+            attempts = shared[16*i+8:16*i+16]
+            require(all(a >= e and bool(a) == bool(e) for e, a in zip(events, attempts)),
+                    "invalid shared attempts")
+            totals.extend([sum(events), sum(attempts)])
+            print("shared", cpu, mode, kind, *events, *attempts)
+        require(totals[:2] == [sy, ty] and totals[2]+totals[4] == st
+                and totals[3]+totals[5] == tt, "shared outcome imbalance")
         print("paths", cpu, mode, *paths)
         for cause in ("wait", "ap_wait", "hold", "select"):
             print("ns", cpu, mode, cause, sample(t, f"METRIC {cause} "))

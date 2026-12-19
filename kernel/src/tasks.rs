@@ -721,6 +721,7 @@ pub unsafe fn start(
         for count in rotation::DECISIONS
             .iter()
             .chain(&rotation::PATHS)
+            .chain(&rotation::SHARED)
             .chain(&rotation::OFFERS)
             .chain(&rotation::BACKLOG)
         {
@@ -1742,7 +1743,7 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     unsafe { x86::acknowledge_timer() };
 
     #[cfg(feature = "lock-profile")]
-    let _dispatch = rotation::Dispatch::begin(true);
+    let mut dispatch = rotation::Dispatch::begin(true);
     #[cfg(feature = "serial-console")]
     if rotation::switch(current, context, true) {
         return;
@@ -1771,6 +1772,8 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         // The tick charges the running task first, so that the limits see
         // its time before the next task is chosen (ADR 0122).
         runtime.task(current).charge_running(BOOTSTRAP_CPU_SLOT);
+        #[cfg(feature = "lock-profile")]
+        let period = crate::cputime::period_start();
         runtime.roll_cpu_period();
         // An entitled task yields the BSP at a tick only to another
         // entitled task (ADR 0123), and an ordinary one only to a task
@@ -1779,6 +1782,17 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         // A task whose domain reached its CPU limit stops at the tick even
         // when nothing else waits (ADR 0122).
         let throttled = next.is_none() && runtime.task(current).over_cpu_limit();
+        #[cfg(feature = "lock-profile")]
+        let classify = |dispatch: &mut rotation::Dispatch, handed| {
+            if let Some((slot, ..)) = &next {
+                dispatch.selected(current, *slot);
+            } else {
+                dispatch.no_selection(current, handed, throttled);
+            }
+            if period != crate::cputime::period_start() {
+                dispatch.rolled();
+            }
+        };
         if next.is_some() || throttled {
             let waiting = current < TASK_COUNT && runtime.waiting_ipc[current].is_some();
             assert!(!waiting);
@@ -1791,8 +1805,12 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
             && !throttled
             && let Some(offered) = runtime.hand_off(current, *context)
         {
+            #[cfg(feature = "lock-profile")]
+            classify(&mut dispatch, true);
             return (None, offered, true);
         }
+        #[cfg(feature = "lock-profile")]
+        classify(&mut dispatch, false);
         if let Some((index, root, _)) = &next {
             activate_selected(runtime, *index, *root);
         }
@@ -2416,6 +2434,16 @@ fn report_loans(serial: &mut Serial) {
         writeln!(serial).unwrap();
         write!(serial, "BSP restart offers:").unwrap();
         for count in &rotation::OFFERS {
+            write!(
+                serial,
+                " {}",
+                count.load(core::sync::atomic::Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        writeln!(serial).unwrap();
+        write!(serial, "BSP shared outcomes:").unwrap();
+        for count in &rotation::SHARED {
             write!(
                 serial,
                 " {}",

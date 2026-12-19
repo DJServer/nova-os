@@ -573,8 +573,15 @@ pub(super) static INSPECTIONS: core::sync::atomic::AtomicU64 =
 pub(super) static PATHS: [core::sync::atomic::AtomicU64; 6] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 6];
 
+// BSP-only profile totals. Yield, PIT without rollover, PIT with
+// rollover. Each group records decisions then all attempts including idle.
+#[cfg(feature = "lock-profile")]
+pub(super) static SHARED: [core::sync::atomic::AtomicU64; 48] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 48];
+
 #[cfg(feature = "lock-profile")]
 pub(super) struct Dispatch {
+    outcome: Option<usize>,
     start: u64,
     offset: usize,
 }
@@ -584,9 +591,29 @@ impl Dispatch {
     pub(super) fn begin(timer: bool) -> Self {
         attempts::verify(BOOTSTRAP_CPU_SLOT);
         Self {
+            outcome: None,
             start: attempts::ATTEMPTS[BOOTSTRAP_CPU_SLOT].load(Ordering::Relaxed),
             offset: usize::from(timer) * 3,
         }
+    }
+
+    pub(super) fn selected(&mut self, current: usize, next: usize) {
+        self.outcome =
+            Some(2 * usize::from(current >= TASK_COUNT) + usize::from(next >= TASK_COUNT));
+    }
+
+    pub(super) fn no_selection(&mut self, current: usize, handed: bool, throttled: bool) {
+        self.outcome = Some(if handed {
+            4
+        } else if throttled {
+            5
+        } else {
+            6 + usize::from(current >= TASK_COUNT)
+        });
+    }
+
+    pub(super) fn rolled(&mut self) {
+        self.outcome = self.outcome.map(|i| i + 16);
     }
 }
 
@@ -594,6 +621,12 @@ impl Dispatch {
 impl Drop for Dispatch {
     fn drop(&mut self) {
         let n = attempts::ATTEMPTS[BOOTSTRAP_CPU_SLOT].load(Ordering::Relaxed) - self.start;
+        if n != 0 {
+            let index =
+                self.outcome.expect("unclassified shared dispatch") + 16 * (self.offset / 3);
+            SHARED[index].fetch_add(1, Ordering::Relaxed);
+            SHARED[index + 8].fetch_add(n, Ordering::Relaxed);
+        }
         PATHS[self.offset + usize::from(n != 0)].fetch_add(1, Ordering::Relaxed);
         PATHS[self.offset + 2].fetch_add(n, Ordering::Relaxed);
     }

@@ -349,3 +349,14 @@ renewal. The previous single-worker restriction, skipped-window check
 and shared pressure checks remain. This changes no lock edges, execution
 claims, charges, withdrawal or accounting deadlines. A writer may still
 take PAIR and withdraw immediately. No member scan is needed.
+
+## Attributing remaining shared dispatch
+
+A profile-only per-trap value records selection while the scheduler
+guard stabilizes the owner and period. The BSP alone publishes counts
+at trap completion with interrupts masked, after any idle retries.
+There is no reference into a task or lock acquisition in the reporter.
+Reset between programs and reconcile every counted attempt against
+the independent path totals. The counters never affect scheduling.
+See [layout](../TESTING.md#shared-dispatch-outcomes). Changes to code
+layout and counter overhead can affect profile timing.

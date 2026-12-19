@@ -2128,7 +2128,7 @@ pub(super) fn cancel_all(serial: &mut Serial) {
 pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
     set_reply(context, TASK_OK, 0);
     #[cfg(feature = "lock-profile")]
-    let _dispatch = super::rotation::Dispatch::begin(false);
+    let mut dispatch = super::rotation::Dispatch::begin(false);
     if super::rotation::switch(current, context, false) {
         return;
     }
@@ -2152,8 +2152,13 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
             Some((slot, runtime.task(slot).root(), next))
         });
         let Some((slot, root, next)) = selected else {
-            return (None, runtime.hand_off(current, *context));
+            let offered = runtime.hand_off(current, *context);
+            #[cfg(feature = "lock-profile")]
+            dispatch.no_selection(current, offered.is_some(), false);
+            return (None, offered);
         };
+        #[cfg(feature = "lock-profile")]
+        dispatch.selected(current, slot);
         let task_id = if slot == PARENT_SLOT {
             1
         } else {

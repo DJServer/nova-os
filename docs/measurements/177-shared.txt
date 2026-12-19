@@ -1,0 +1,67 @@
+M177 stable FIFO trials, Apple M3 Pro arm64, QEMU 11.1.4
+x86_64 q35 TCG, 256 MiB, EDK2, NOVA_LOCAL_SMP=1, xtask profile-lock.
+2d14c27 with shared outcome attribution. Same program with 1280 workers,
+64 peak replies, two-second mixed phase, competing timer phase and
+512 clock yields. One observation per arm. Timed work varies.
+Counters and latency samples cover whole runs including retries.
+
+case cpu observer peak64_ns replies_per_second clock512_ns yields_per_second
+paths yield_local yield_shared yield_attempts tick_local tick_shared tick_attempts
+decisions total inactive withdrawn expiry policy retained
+queue appended started withdrawn rotations direct_peer_timer
+renewals all fifo
+metric name samples p50_ns p95_ns p99_ns max_ns
+outcomes 4 off 154660730 413.81 30241528 16930.36
+paths 14863 162 162 1002 140 248
+decisions 16167 12379 0 23 5 8
+queue 26 25 1 658 9
+renewals 253 21
+metric wait 33475 1023 229447 1180018 4830522
+metric ap_wait 264 491673 2360038 4195624 4873535
+metric hold 33725 26631 786678 1966698 16607232
+metric select 4581 24582 45069 65555 913287
+14468061 us on the BSP and 56183134 us on 3 APs, at most 19619711 us on one, of 27830885 us elapsed; retired tasks held 70651195 us and their domains 70651195 us; a 10 ms PIT window measured 10004 us.
+outcomes 4 on 223332371 286.57 31494027 16257.05
+paths 4452 196 198 1250 126 239
+decisions 6024 2279 0 24 6 8
+queue 25 22 3 628 3
+renewals 249 16
+metric wait 33205 2046 786207 1441380 8847479
+metric ap_wait 215 786207 2620692 4637678 4637678
+metric hold 33414 26615 786207 2096553 15824491
+metric select 3924 24568 45042 73706 5920313
+17585744 us on the BSP and 46922663 us on 2 APs, at most 24527338 us on one, of 35270638 us elapsed; retired tasks held 64508407 us and their domains 64508407 us; a 10 ms PIT window measured 10000 us.
+outcomes 8 off 157489878 406.38 30410377 16836.36
+paths 4815 198 200 1052 174 306
+decisions 6239 2499 0 21 6 9
+queue 24 21 3 632 4
+renewals 256 21
+metric wait 35839 1022 917333 1572572 6380820
+metric ap_wait 382 1572572 4717718 11532202 11568860
+metric hold 36197 32760 917333 3407240 16387969
+metric select 7534 24570 61427 114665 1077800
+17587510 us on the BSP and 134014536 us on 7 APs, at most 20315582 us on one, of 27166242 us elapsed; retired tasks held 151602047 us and their domains 151602047 us; a 10 ms PIT window measured 10006 us.
+outcomes 8 on 210446263 304.12 32590009 15710.34
+paths 4618 168 168 1373 150 278
+decisions 6309 2536 0 23 6 2
+queue 25 23 2 649 4
+renewals 253 21
+metric wait 38744 18434 1442101 1966501 9221983
+metric ap_wait 408 1835401 3933004 9439213 10276210
+metric hold 39133 30725 917700 3408604 16868628
+metric select 10430 18434 57355 114711 926199
+20650903 us on the BSP and 125288030 us on 6 APs, at most 21968252 us on one, of 31335328 us elapsed; retired tasks held 145938933 us and their domains 145938933 us; a 10 ms PIT window measured 10002 us.
+
+Layout in docs/TESTING.md, Shared dispatch outcomes.
+shared 4 false yield 0 50 88 9 0 0 15 0 0 50 88 9 0 0 15 0
+shared 4 false tick 0 2 10 0 77 0 34 0 0 2 10 0 185 0 34 0
+shared 4 false roll 0 0 0 0 0 0 17 0 0 0 0 0 0 0 17 0
+shared 4 true yield 0 61 100 21 2 0 12 0 0 61 100 21 4 0 12 0
+shared 4 true tick 0 2 2 0 66 0 35 0 0 2 2 0 179 0 35 0
+shared 4 true roll 0 0 1 0 0 0 20 0 0 0 1 0 0 0 20 0
+shared 8 false yield 0 71 94 17 1 0 15 0 0 71 94 17 3 0 15 0
+shared 8 false tick 0 2 12 0 85 0 61 0 0 2 12 0 217 0 61 0
+shared 8 false roll 0 0 0 0 0 0 14 0 0 0 0 0 0 0 14 0
+shared 8 true yield 0 60 86 5 0 0 17 0 0 60 86 5 0 0 17 0
+shared 8 true tick 0 1 13 1 68 0 49 0 0 1 13 1 193 0 49 0
+shared 8 true roll 0 0 0 0 1 0 17 0 0 0 0 0 4 0 17 0

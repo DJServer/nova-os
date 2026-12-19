@@ -530,3 +530,29 @@ consumes at least two worker turns, each FIFO renewal at least two
 additional turns. Both profile-lock and the AR3 reader check this
 bound and positive FIFO coverage. Host tests omit each possible turn
 in two rounds of two to eight workers and check evidence consumption.
+
+### Shared dispatch outcomes
+
+In profile-lock only, BSP shared outcomes contains three groups of
+16 values. Groups are yield, PIT without period change, PIT with
+period change inside roll_cpu_period. Each group reports eight event
+counts followed by eight runtime attempt counts in the same order.
+
+| Index | Initial shared decision |
+| --- | --- |
+| 0 | Fixed to fixed |
+| 1 | Fixed to dynamic |
+| 2 | Dynamic to fixed |
+| 3 | Dynamic to dynamic |
+| 4 | Requeue for AP placement |
+| 5 | Throttle |
+| 6 | Retain fixed |
+| 7 | Retain dynamic |
+
+Fixed means a slot below TASK_COUNT. A handoff records the placement
+decision and does not imply that a remote CPU executed the task.
+Attribute retries including idle reselection to the initial decision.
+A period changed before acquiring RUNTIME does not count as a roll by
+this handler. Totals must match BSP paths independently for yield and
+timer, including all attempts. These counters measure outcomes, not
+the time spent in each or the reason a local attempt rejected a task.
