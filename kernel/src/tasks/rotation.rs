@@ -123,7 +123,7 @@ pub(super) fn offer_restart(
              head,
              queue,
          }| {
-            let pair = cell.as_ref().expect("stable membership");
+            let pair = cell.as_mut().expect("stable membership");
             if pair.program != program
                 || head[0].space.as_ref().expect("head").cpu_domain() != payer
             {
@@ -142,8 +142,9 @@ pub(super) fn offer_restart(
                     frame: *context,
                 }
             });
-            #[cfg(feature = "lock-profile")]
             if accepted {
+                pair.service = Default::default();
+                #[cfg(feature = "lock-profile")]
                 BACKLOG[0].fetch_add(1, Ordering::Relaxed);
             }
             accepted
@@ -327,6 +328,9 @@ pub(super) static BACKLOG: [core::sync::atomic::AtomicU64; 5] =
 pub(super) static OFFERS: [core::sync::atomic::AtomicU64; 3] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 3];
 #[cfg(feature = "lock-profile")]
+pub(super) static FIFO_RENEWED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "lock-profile")]
 pub(super) static RENEWED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "lock-profile")]
 pub(super) static EXTENDED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -377,8 +381,12 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
             let window = crate::cputime::placement_cycles(pair.window_us);
             let expired = elapsed >= window;
             if expired
-                && (queue.items().len() != 0
-                    || !pair.service.reconsider(pair.window_us, elapsed, window))
+                && !pair.service.reconsider(
+                    1 + queue.items().len(),
+                    pair.window_us,
+                    elapsed,
+                    window,
+                )
             {
                 return miss(3);
             }
@@ -394,7 +402,12 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
             if expired {
                 pair.admitted = now;
                 #[cfg(feature = "lock-profile")]
-                RENEWED.fetch_add(1, Ordering::Relaxed);
+                {
+                    RENEWED.fetch_add(1, Ordering::Relaxed);
+                    if queue.items().len() != 0 {
+                        FIFO_RENEWED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             let mut peer = false;
             if timer {
@@ -457,12 +470,10 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
                     let outgoing_frame = if peer { context } else { &mut pair.waiting };
                     mem::swap(&mut next.frame, outgoing_frame);
                     assert!(queue.push_with(|| next));
-                    pair.service = Default::default();
                     #[cfg(feature = "lock-profile")]
                     BACKLOG[3].fetch_add(1, Ordering::Relaxed);
-                } else {
-                    pair.service.complete(USED_SERVICE.load(Ordering::Relaxed));
                 }
+                pair.service.complete(USED_SERVICE.load(Ordering::Relaxed));
             }
             if !peer {
                 pair.running = 1 - pair.running;

@@ -91,9 +91,11 @@ def report():
         print("queue", cpu, mode, *queue)
         renewals = int(sample(t, "BSP service renewals: "))
         ns = int(sample(t, "Scale: 512 competing clock yields in ").split()[0])
-        require(0 < renewals <= sum(turns[:2]) // 2 and 0 < ns <= 10_000_000_000,
+        fifo = int(sample(t, "BSP FIFO renewals: "))
+        require(0 < fifo <= renewals and renewals + fifo <= sum(turns[:2]) // 2
+                and 0 < ns <= 10_000_000_000,
                 "invalid service renewal coverage")
-        print("service", cpu, mode, renewals, ns)
+        print("service", cpu, mode, renewals, fifo, ns)
         paths = list(map(int, sample(t, "BSP paths: ").split()))
         ly, sy, ty, lt, st, tt = paths
         require(min(paths) >= 0 and ly + sy + lt + st == decisions[0]

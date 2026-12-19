@@ -524,3 +524,9 @@ of each matched publication or restoration prologue. The threshold
 leaves space for callers on the 8 KiB interrupt stack. It cannot prove
 a complete path fits. Review pushes, dynamic adjustments, inlining,
 nested calls and other optimized configurations separately.
+
+BSP FIFO renewals are a subset of BSP service renewals. Each renewal
+consumes at least two worker turns, each FIFO renewal at least two
+additional turns. Both profile-lock and the AR3 reader check this
+bound and positive FIFO coverage. Host tests omit each possible turn
+in two rounds of two to eight workers and check evidence consumption.

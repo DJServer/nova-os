@@ -316,11 +316,8 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<()
         let total = yields.checked_add(timers).ok_or("BSP switch overflow")?;
         verify_bsp_queue(crate::serial_value(&trace, "BSP queue: ")?, total, timers)?;
         let renewals = crate::serial_value(&trace, "BSP service renewals: ")?.parse::<u64>()?;
-        if renewals == 0 || renewals > total / 2 {
-            return Err(
-                format!("unexpected service renewals {renewals} for {total} switches").into(),
-            );
-        }
+        let fifo = crate::serial_value(&trace, "BSP FIFO renewals: ")?.parse::<u64>()?;
+        verify_renewals(renewals, fifo, total)?;
         let elapsed = crate::serial_value(&trace, "Scale: 512 competing clock yields in ")?
             .strip_suffix(" ns.")
             .ok_or("missing competing yield duration")?
@@ -746,5 +743,25 @@ fn bsp_queue_requires_conservation_and_real_turns() {
         "0 1 18446744073709551615 2 1",
     ] {
         assert!(verify_bsp_queue(row, 20, 3).is_err());
+    }
+}
+
+// Two turns per renewal, plus at least two more for every multiworker
+// renewal. Use subtraction only after bounding the first term.
+fn verify_renewals(all: u64, fifo: u64, total: u64) -> Result<()> {
+    if fifo == 0 || fifo > all || all > total / 2 || fifo > total / 2 - all {
+        return Err(format!(
+            "unexpected service renewals {all} ({fifo} FIFO) for {total} switches"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[test]
+fn service_renewals_require_distinct_completed_rounds() {
+    assert!(verify_renewals(3, 2, 10).is_ok());
+    for (all, fifo, total) in [(3, 2, 9), (3, 0, 10), (2, 3, 10), (u64::MAX, 1, u64::MAX)] {
+        assert!(verify_renewals(all, fifo, total).is_err());
     }
 }

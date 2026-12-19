@@ -335,3 +335,17 @@ regression or queued peer. Recheck shared pressure, deferred work and
 both domains' accounting eligibility. Placement changes neither the
 accounting period nor the payer. Service-heavy workers may stay through
 multiple windows. Mixed payers and shared contention still need D01 work.
+
+## Renewing a stable FIFO
+
+Extend local reconsideration to both window sizes for two or more
+workers. Under PAIR, reset the consecutive service count on append,
+a turn without successful BSP service, or an expiry decision. With N
+workers, every completed worker turn advances the FIFO by one, even on
+a direct peer timer switch. Consequently 2N consecutive completions
+since reset cover each worker twice. Count completed turns only. A
+busy supervisor and repeated syscalls by one worker cannot authorize
+renewal. The previous single-worker restriction, skipped-window check
+and shared pressure checks remain. This changes no lock edges, execution
+claims, charges, withdrawal or accounting deadlines. A writer may still
+take PAIR and withdraw immediately. No member scan is needed.

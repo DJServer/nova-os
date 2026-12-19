@@ -308,3 +308,27 @@ already rejects active rotation. A trial duplicate check was removed.
 Local xtask check and test exited 0 (447 host tests passed, one ignored,
 121 QEMU exits including panic 35, final replies 42 and 118 with CPL=0
 HLT=1 IF=0). All twelve demand probes exited 59.
+
+## Two-round reconsideration
+
+[Matched runs](../measurements/177-rounds.txt) record one 2274234
+control and two candidate runs per arm. FIFO service renewal occurred
+11 to 21 times per run. At eight CPUs without observation, expiry fell
+from 47 to 31 and 43, shared yields changed from 196 to 198 and 115,
+shared timer paths from 159 to 146 and 138. The fixed 512 yields took
+61.0 vs 31.4 and 30.8 ms. Earlier control trials were also near 31 ms.
+The 64-reply batch got slower on all four arms in the first comparison
+and on three in the second. At eight CPUs without observation the
+control took 170 ms vs 196 and 193 ms. No general speedup is established.
+Retain the local placement decision for demonstrated independent turns.
+D01 still requires attribution of shared dispatch, including paths
+outside the active FIFO. Never infer shared decisions by subtracting
+all inactive probes, since many return locally.
+
+Local xtask check and test exited 0. 449 host tests passed, one ignored.
+121 QEMU exits including panic 35. Acceptance retired four tasks with
+replies 42 and 118, CPL=0 HLT=1 IF=0. All 12 demand probes, five wake
+probes and both four-arm profiles exited 59. Wake ratios still missed
+in five of five. Both linked stack screens passed. The repeat used
+the new host renewal bound. The AR3 reader accepted these profile
+traces. Other AR3 workloads were not refreshed as a release matrix.

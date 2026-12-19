@@ -1,0 +1,133 @@
+M177 stable FIFO trials, Apple M3 Pro arm64, QEMU 11.1.4
+x86_64 q35 TCG, 256 MiB, EDK2, NOVA_LOCAL_SMP=1, xtask profile-lock.
+2274234 and two-round candidate. Same program with 1280 workers,
+64 peak replies, two-second mixed phase, competing timer phase and
+512 clock yields. One observation per row, repeat uses rounds. Timed work varies.
+Counters and latency samples cover whole runs including retries.
+
+case cpu observer peak64_ns replies_per_second clock512_ns yields_per_second
+paths yield_local yield_shared yield_attempts tick_local tick_shared tick_attempts
+decisions total inactive withdrawn expiry policy retained
+queue appended started withdrawn rotations direct_peer_timer
+renewals all fifo
+metric name samples p50_ns p95_ns p99_ns max_ns
+2274234 4 off 156940287 407.8 30981173 16526.17
+paths 8797 206 206 981 152 252
+decisions 10136 6344 0 42 9 9
+queue 45 41 4 631 8
+renewals 235 0
+metric wait 33345 1022 196551 982759 8739510
+metric ap_wait 243 262068 2358623 4717247 7195949
+metric hold 33575 26615 786207 2096553 16852198
+metric select 4210 24568 45042 73706 887747
+14729020 us on the BSP and 56467866 us on 3 APs, at most 19818719 us on one, of 29180944 us elapsed; retired tasks held 71196887 us and their domains 71196887 us; a 10 ms PIT window measured 9999 us.
+2274234 4 on 234703131 272.68 33296513 15376.99
+paths 4557 167 167 1247 148 247
+decisions 6119 2256 0 46 6 8
+queue 46 44 2 671 4
+renewals 235 0
+metric wait 33527 2046 720689 1441380 6790065
+metric ap_wait 229 786207 2358623 4193108 8889467
+metric hold 33748 26615 851724 2096553 17127120
+metric select 4055 24568 45042 73706 872751
+17686927 us on the BSP and 48347661 us on 2 APs, at most 25217180 us on one, of 37966249 us elapsed; retired tasks held 66034589 us and their domains 66034589 us; a 10 ms PIT window measured 9999 us.
+2274234 8 off 169816599 376.88 60964727 8398.3
+paths 5108 196 196 1127 159 264
+decisions 6590 2767 0 47 4 6
+queue 47 45 2 647 8
+renewals 231 0
+metric wait 35855 1022 851809 1572572 9890171
+metric ap_wait 444 1834667 3669336 11532202 19794339
+metric hold 36271 32760 982857 3669336 17106836
+metric select 7561 26618 65522 106475 1077800
+18284550 us on the BSP and 137400001 us on 7 APs, at most 20839524 us on one, of 29069331 us elapsed; retired tasks held 155684552 us and their domains 155684552 us; a 10 ms PIT window measured 10000 us.
+2274234 8 on 202476807 316.09 41158505 12439.71
+paths 6203 161 161 1367 175 333
+decisions 7906 4037 1 51 6 12
+queue 55 53 2 672 15
+renewals 232 0
+metric wait 38616 18429 1441668 1965912 9433198
+metric ap_wait 427 1965912 4718190 11533355 15337697
+metric hold 39027 30716 917425 3407581 19076380
+metric select 10182 20477 57338 106485 1066909
+20814710 us on the BSP and 124340203 us on 6 APs, at most 21806646 us on one, of 32546871 us elapsed; retired tasks held 145154914 us and their domains 145154914 us; a 10 ms PIT window measured 10000 us.
+rounds 4 off 189985871 336.87 30820219 16612.47
+paths 21786 208 220 1021 172 316
+decisions 23187 19441 0 28 6 3
+queue 28 25 3 632 8
+renewals 243 14
+metric wait 34031 1022 294827 982759 16040429
+metric ap_wait 222 294827 2358623 5765524 7764787
+metric hold 34244 30710 851724 2096553 16525291
+metric select 4762 26615 73706 114654 889746
+15345130 us on the BSP and 59915272 us on 3 APs, at most 20692987 us on one, of 30511062 us elapsed; retired tasks held 75260402 us and their domains 75260402 us; a 10 ms PIT window measured 9999 us.
+rounds 4 on 262431231 243.87 33714394 15186.39
+paths 4517 109 109 1336 117 209
+decisions 6079 2214 0 41 5 12
+queue 41 40 1 684 12
+renewals 250 21
+metric wait 33578 7164 786207 1441380 11624688
+metric ap_wait 219 851724 3931039 5241385 5499433
+metric hold 33792 32757 982759 2358623 16438316
+metric select 4103 30710 73706 106464 916738
+18600377 us on the BSP and 52046925 us on 2 APs, at most 27010669 us on one, of 40131754 us elapsed; retired tasks held 70647302 us and their domains 70647302 us; a 10 ms PIT window measured 10009 us.
+rounds 8 off 196271334 326.08 31440330 16284.82
+paths 5409 198 198 1149 146 273
+decisions 6902 3153 0 31 6 8
+queue 32 29 3 627 7
+renewals 243 11
+metric wait 36404 2046 982955 1834851 21767151
+metric ap_wait 394 1441668 5766677 11533355 13496853
+metric hold 36768 36859 1048485 3931825 24585912
+metric select 8031 26620 81912 122868 2112820
+19217960 us on the BSP and 144937623 us on 7 APs, at most 21864698 us on one, of 29944538 us elapsed; retired tasks held 164155584 us and their domains 164155584 us; a 10 ms PIT window measured 10001 us.
+rounds 8 on 273840026 233.71 45892985 11156.39
+paths 5096 101 101 1413 156 298
+decisions 6766 2905 1 45 5 9
+queue 45 44 1 684 7
+renewals 241 16
+metric wait 38589 18763 1467792 2134971 36542340
+metric ap_wait 418 1868100 4003072 10674862 14531421
+metric hold 38985 37527 1000767 3469329 19181802
+metric select 10178 18763 75056 125095 1109657
+21638844 us on the BSP and 132119529 us on 6 APs, at most 23185903 us on one, of 33805882 us elapsed; retired tasks held 153758373 us and their domains 153758373 us; a 10 ms PIT window measured 10184 us.
+repeat 4 off 167483283 382.13 30299367 16898.04
+paths 20008 150 150 1013 147 270
+decisions 21318 17493 1 26 6 6
+queue 31 29 2 661 8
+renewals 258 20
+metric wait 33249 1022 212930 917241 6732081
+metric ap_wait 240 294827 2620692 6289663 9711233
+metric hold 33479 28662 786207 2358623 21296932
+metric select 4183 22520 45042 73706 873751
+15191573 us on the BSP and 57131519 us on 3 APs, at most 20311066 us on one, of 29037089 us elapsed; retired tasks held 72323093 us and their domains 72323093 us; a 10 ms PIT window measured 9999 us.
+repeat 4 on 223028457 286.96 32270805 15865.73
+paths 4207 169 169 1224 132 215
+decisions 5732 1966 1 25 7 9
+queue 29 24 5 644 9
+renewals 249 18
+metric wait 33322 2046 720689 1310345 7509860
+metric ap_wait 210 720689 2620692 4717247 5328481
+metric hold 33524 26615 786207 2096553 15709524
+metric select 3915 24568 45042 73706 881748
+17334209 us on the BSP and 47166450 us on 2 APs, at most 24566980 us on one, of 36486462 us elapsed; retired tasks held 64500660 us and their domains 64500660 us; a 10 ms PIT window measured 9997 us.
+repeat 8 off 192710636 332.1 30761388 16644.24
+paths 4668 115 115 1114 138 271
+decisions 6035 2142 1 43 6 10
+queue 45 45 0 687 7
+renewals 247 15
+metric wait 36077 1022 917425 1572729 7355375
+metric ap_wait 388 1572729 5766677 11533355 14654755
+metric hold 36442 32764 917425 3407581 15361695
+metric select 7788 24572 61433 114677 932920
+17779558 us on the BSP and 137905076 us on 7 APs, at most 21536868 us on one, of 28935761 us elapsed; retired tasks held 155684634 us and their domains 155684634 us; a 10 ms PIT window measured 10000 us.
+repeat 8 on 203182429 314.99 32236039 15882.84
+paths 4250 158 158 1349 152 263
+decisions 5909 2125 0 29 5 7
+queue 30 28 2 647 4
+renewals 248 16
+metric wait 38603 18427 1441524 1965715 8636403
+metric ap_wait 382 1965715 3931432 11532202 12746643
+metric hold 38968 30713 917333 3407240 15866066
+metric select 10233 18427 57332 98284 1068802
+20439959 us on the BSP and 121606368 us on 6 APs, at most 21002080 us on one, of 31327300 us elapsed; retired tasks held 142046328 us and their domains 142046328 us; a 10 ms PIT window measured 10003 us.

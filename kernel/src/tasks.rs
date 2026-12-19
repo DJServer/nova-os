@@ -715,6 +715,7 @@ pub unsafe fn start(
     #[cfg(feature = "lock-profile")]
     {
         LOCAL_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+        rotation::FIFO_RENEWED.store(0, core::sync::atomic::Ordering::Relaxed);
         rotation::RENEWED.store(0, core::sync::atomic::Ordering::Relaxed);
         rotation::EXTENDED.store(0, core::sync::atomic::Ordering::Relaxed);
         for count in rotation::DECISIONS
@@ -2395,6 +2396,12 @@ fn report_loans(serial: &mut Serial) {
             serial,
             "BSP service renewals: {}",
             rotation::RENEWED.load(core::sync::atomic::Ordering::Relaxed)
+        )
+        .unwrap();
+        writeln!(
+            serial,
+            "BSP FIFO renewals: {}",
+            rotation::FIFO_RENEWED.load(core::sync::atomic::Ordering::Relaxed)
         )
         .unwrap();
         write!(serial, "BSP queue:").unwrap();

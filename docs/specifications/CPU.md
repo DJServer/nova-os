@@ -231,9 +231,10 @@ local decision requires a Runtime ticket.
 
 Placement normally expires after 4 ms. Two consecutive collected AP
 returns requiring BSP restart permit one 8 ms admission. A subsequent
-non-restart clears this preference. Only an 8 ms admission with one
-worker can renew locally, with fresh successful BSP service on each
-of the last two completed worker turns and less than one window late. The CPU
+non-restart clears this preference. Local renewal requires two
+full FIFO rounds with successful BSP service every worker turn, stable
+membership and less than one window late. A single worker also requires
+an 8 ms admission. Multiple workers may renew either placement length. The CPU
 period and all per-turn checks still apply.
 
 Open-period AP settlement may append same-payer restarts under PAIR.
