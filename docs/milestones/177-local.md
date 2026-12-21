@@ -581,3 +581,20 @@ changing transfer policy. A successful local claim must keep the
 outgoing frame unavailable for stealing until root departure and
 release. Do not bypass weighted selection based only on an AP mask.
 The failed unrestricted admission trial above remains a counterexample.
+
+### Handoff destination evidence
+
+[Profile results](../measurements/177-destinations.txt) record the BSP
+trap slot after Next is drained. On eight CPUs without observation
+79 of 91 timer handoffs selected the same slot, 28 of those after
+multiple tickets. Only three of 91 yields did so. On four CPUs without
+observation 115 of 123 timer handoffs selected the same slot. No
+inference about AP acceptance or uninterrupted ownership follows from
+a slot comparison. These are whole-run counts with variable work.
+
+Four profiles exited 59. Two initially unconfirmed halts remained
+unmatched in the eight-CPU observed arm. Check and test exited 0,
+461 host tests passed, one ignored, 121 QEMU exits including panic
+35, final replies 42 and 118 at CPL=0 HLT=1 IF=0. Both linked stack
+screens passed. The AR3 reader reconciled all four destination rows
+against the initial handoff decisions and attempt totals.

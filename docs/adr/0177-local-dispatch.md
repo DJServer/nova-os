@@ -591,3 +591,20 @@ halts. Also require the nested counts after ready, late, unconfirmed
 and total to be nondecreasing in that order. Other gates in the same
 run can mask individual unmatched returns. Retain those observations
 for M179 even when the aggregate test passes.
+
+## Profile the BSP destination after a handoff
+
+A shared handoff counter increments on the initial decision even when
+the BSP takes its outgoing slot back. Preserve that event. In profile
+builds the BSP also records the outgoing slot number in the stack-local
+dispatch scope. After consuming Next, sample the installed trap slot
+once under BSP_TRAP with interrupts masked and no scheduler guard.
+The sample grants no authority and never dereferences an old object.
+Count one destination even if selection needed multiple tickets.
+There are no new remote dependencies or acquisition edges. The BSP
+owns the totals until the usual program report and reset.
+
+Compare slots only. An equal slot does not prove uninterrupted execution,
+a stable incarnation, or absence of AP service between the two samples.
+Different slots do not prove that an AP accepted the outgoing task.
+Record observer mode and keep the profile read out of ordinary builds.

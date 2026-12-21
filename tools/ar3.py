@@ -143,6 +143,8 @@ def report():
         shared = list(map(int, sample(t, "BSP shared outcomes: ").split()))
         require(len(shared) == 48 and min(shared) >= 0 and not shared[5],
                 "invalid BSP shared outcomes")
+        destinations = list(map(int, sample(t, "BSP handoff destinations: ").split()))
+        require(len(destinations) == 18 and min(destinations) >= 0, "invalid handoff destinations")
         totals = []
         for i, kind in enumerate(("yield", "tick", "roll")):
             events = shared[16*i:16*i+8]
@@ -150,6 +152,11 @@ def report():
             require(all(a >= e and bool(a) == bool(e) for e, a in zip(events, attempts)),
                     "invalid shared attempts")
             totals.extend([sum(events), sum(attempts)])
+            targets = destinations[6*i:6*i+6]
+            retries = attempts[4] - events[4]
+            require(sum(targets) == events[4] and sum(targets[3:]) <= retries
+                    and bool(sum(targets[3:])) == bool(retries), "handoff imbalance")
+            print("destinations", cpu, mode, kind, *targets)
             print("shared", cpu, mode, kind, *events, *attempts)
         require(totals[:2] == [sy, ty] and totals[2]+totals[4] == st
                 and totals[3]+totals[5] == tt, "shared outcome imbalance")

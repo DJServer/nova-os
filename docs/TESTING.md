@@ -621,3 +621,10 @@ a redraw. Require a complete history frame before each restoration
 action, then poll screenshots for up to two seconds within the guest
 deadline. Do not repeat the input. Retain byte-for-byte comparison
 against the live frame after End, Page Down and typing.
+
+The BSP handoff destinations row has three groups for yield, PIT
+without rollover and PIT with rollover. Each group counts the same
+slot, a fixed slot and another dynamic slot on one ticket, then again
+on multiple tickets. Sum events against shared outcome 4. Each
+multi-ticket event requires at least one additional attempt and any
+extra attempt requires a multi-ticket event.

@@ -1,0 +1,69 @@
+M177 after 42ae353, same 1280-worker timed workload as final 177-weighted-ap.txt.
+Apple M3 Pro arm64, x86_64 QEMU 11.1.4 TCG q35 256 MiB EDK2, one guest per arm.
+destinations cpu observer phase same fixed other_dynamic retried_same retried_fixed retried_other_dynamic
+shared and tickets per 177-tickets.txt, ns cpu observer metric samples p50 p95 p99 max.
+lock-profile 300aa3bbeafcd410da28d36c97c961acdfbc810e8a8a8dfa4fa158599b598a44
+ap_weighted 4 false 1540
+siblings 4 false 558 12 55 310577571 41039411 42029228
+timed 4 false 1403046561 147050809 151970899
+pressure 4 false 11888 32 1606828880 45498587 48265076 278390523
+destinations 4 false yield 9 0 110 0 0 0
+shared 4 false yield 0 18 94 3 119 0 27 0 0 18 94 3 119 0 27 0
+destinations 4 false tick 108 0 7 7 1 0
+shared 4 false tick 0 0 12 1 123 0 50 0 0 0 12 1 131 0 50 0
+destinations 4 false roll 0 0 0 0 0 0
+shared 4 false roll 0 0 0 0 0 0 17 0 0 0 0 0 0 0 17 0
+tickets 4 false 128 250 0 94 8 17
+paths 4 false 104973 261 261 1471 203 211
+ns 4 false wait 48730 1022 425904 2096763 24447479
+ns 4 false ap_wait 269 655237 3145145 5241909 6589781
+ns 4 false hold 48992 45046 786285 2883049 35213488
+ns 4 false select 19468 45046 73713 122856 1908647
+ap_weighted 4 true 985
+siblings 4 true 41 4 11 480289653 44253736 43202927
+timed 4 true 1593444855 147747963 153977974
+pressure 4 true 24693 73 8194298854 45988121 45714690 861341206
+destinations 4 true yield 13 0 243 0 0 0
+shared 4 true yield 0 39 100 8 256 0 26 0 0 39 100 8 256 0 26 0
+destinations 4 true tick 58 2 38 10 0 0
+shared 4 true tick 0 4 14 0 108 0 49 0 0 4 14 0 118 0 49 0
+destinations 4 true roll 0 0 0 0 0 0
+shared 4 true roll 0 0 0 0 0 0 30 0 0 0 0 0 0 0 30 0
+tickets 4 true 165 374 0 105 10 30
+paths 4 true 306404 429 429 2545 205 215
+ns 4 true wait 45022 163498 915594 2092787 27184323
+ns 4 true ap_wait 240 850194 3662379 6801562 9372459
+ns 4 true hold 45252 49048 784794 2354386 18672070
+ns 4 true select 15273 44961 81748 147148 2113593
+ap_weighted 8 false 1164
+siblings 8 false 658 28 71 251104568 52166354 49800791
+timed 8 false 1644838851 195097924 193631195
+pressure 8 false 6158 35 542449695 60108885 58217235 109569740
+destinations 8 false yield 3 0 88 0 0 0
+shared 8 false yield 0 11 90 5 91 0 29 0 0 11 90 5 91 0 29 0
+destinations 8 false tick 50 2 9 28 1 0
+shared 8 false tick 0 4 12 0 90 0 58 0 0 4 12 0 119 0 58 0
+destinations 8 false roll 1 0 0 0 0 0
+shared 8 false roll 0 0 0 0 1 0 15 0 0 0 0 0 1 0 15 0
+tickets 8 false 122 211 0 102 29 16
+paths 8 false 26350 226 226 1496 180 209
+ns 8 false wait 51538 3070 1310476 3669336 23375677
+ns 8 false ap_wait 413 1441524 4193527 10483820 11842810
+ns 8 false hold 51926 45046 851809 3407240 23455662
+ns 8 false select 23145 40951 106475 163808 2689502
+ap_weighted 8 true 1051
+siblings 8 true 104 10 29 377675795 60169756 65489049
+timed 8 true 1731501795 190541390 192862336
+pressure 8 true 11815 72 1418406852 61256794 60874132 213987642
+destinations 8 true yield 2 0 168 0 0 0
+shared 8 true yield 0 20 86 4 170 0 37 0 0 20 86 4 170 0 37 0
+destinations 8 true tick 45 0 20 28 0 0
+shared 8 true tick 0 3 10 0 93 0 69 0 0 3 10 0 123 0 69 0
+destinations 8 true roll 0 0 0 0 0 0
+shared 8 true roll 0 0 0 0 0 0 23 0 0 0 0 0 0 0 23 0
+tickets 8 true 123 293 0 129 30 23
+paths 8 true 47079 317 317 2081 198 228
+ns 8 true wait 52177 425606 1964340 4190594 222673955
+ns 8 true ap_wait 401 1964340 6809717 12571786 38904573
+ns 8 true hold 52557 45015 916691 3404858 115798529
+ns 8 true select 23497 40922 122770 180063 37936430

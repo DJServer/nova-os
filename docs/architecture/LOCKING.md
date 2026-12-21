@@ -91,3 +91,7 @@ work appears for up to one additional millisecond within the existing
 two-tick and 65536-iteration budget. It samples atomic queue indicators
 with IF clear outside the polling instruction. No guard or remote wait
 is added. See [ADR 0177](../adr/0177-local-dispatch.md#idle-delivery-after-publication).
+
+After draining a handoff, the profile-only BSP dispatch scope reads
+one slot under BSP_TRAP with IF clear and no outer guard. The sample
+is not a transfer receipt. See [ADR 0177](../adr/0177-local-dispatch.md#profile-the-bsp-destination-after-a-handoff).

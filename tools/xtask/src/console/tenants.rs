@@ -323,7 +323,11 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<[u
             timers,
             retained,
         )?;
-        verify_shared(crate::serial_value(&trace, "BSP shared outcomes: ")?, paths)?;
+        let handoffs = verify_shared(crate::serial_value(&trace, "BSP shared outcomes: ")?, paths)?;
+        verify_destinations(
+            crate::serial_value(&trace, "BSP handoff destinations: ")?,
+            handoffs,
+        )?;
         let [parent_y, parent_t] = supervisor_turns(
             crate::serial_value(&trace, "BSP worker peers: ")?,
             yields,
@@ -668,7 +672,7 @@ fn verify_paths(
     Ok([shared_y, probes_y, shared_t, probes_t])
 }
 
-fn verify_shared(line: &str, expected: [u64; 4]) -> Result<()> {
+fn verify_shared(line: &str, expected: [u64; 4]) -> Result<[(u64, u64); 3]> {
     let values = line
         .split_whitespace()
         .map(str::parse::<u64>)
@@ -691,7 +695,51 @@ fn verify_shared(line: &str, expected: [u64; 4]) -> Result<()> {
     if totals != expected {
         return Err(format!("shared outcomes {totals:?} disagree with paths {expected:?}").into());
     }
+    Ok(core::array::from_fn(|i| {
+        (values[16 * i + 4], values[16 * i + 12])
+    }))
+}
+
+fn verify_destinations(line: &str, handoffs: [(u64, u64); 3]) -> Result<()> {
+    let mut counts = line.split_whitespace();
+    for (events, attempts) in handoffs {
+        let mut total = 0u64;
+        let mut retried = 0u64;
+        for i in 0..6 {
+            let n = counts
+                .next()
+                .ok_or("missing handoff destination")?
+                .parse::<u64>()?;
+            total = total.checked_add(n).ok_or("handoff destination overflow")?;
+            if i >= 3 {
+                retried += n;
+            }
+        }
+        if total != events
+            || attempts < events
+            || retried > attempts - events
+            || (retried == 0 && attempts != events)
+        {
+            return Err(format!("invalid handoff destinations {line}").into());
+        }
+    }
+    if counts.next().is_some() {
+        return Err("extra handoff destinations".into());
+    }
     Ok(())
+}
+
+#[test]
+fn handoff_destinations_cover_each_return_once_even_after_many_tickets() {
+    let row = "1 2 3 0 0 0 0 0 0 1 2 0 0 0 0 0 0 0";
+    let counts = [(6, 6), (3, 9), (0, 0)];
+    assert!(verify_destinations(row, counts).is_ok());
+    assert!(verify_destinations(row, [(6, 7), (3, 9), (0, 0)]).is_err());
+    assert!(verify_destinations(row, [(6, 6), (3, 5), (0, 0)]).is_err());
+    assert!(verify_destinations(row, [(5, 6), (3, 9), (0, 0)]).is_err());
+    assert!(verify_destinations(&format!("{row} 0"), counts).is_err());
+    assert!(verify_destinations(&row[..row.len() - 2], counts).is_err());
+    assert!(verify_destinations(&format!("{} {row}", u64::MAX), counts).is_err());
 }
 
 #[test]

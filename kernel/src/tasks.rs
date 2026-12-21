@@ -742,6 +742,7 @@ pub unsafe fn start(
             .iter()
             .chain(&rotation::PATHS)
             .chain(&rotation::SHARED)
+            .chain(&rotation::DESTINATIONS)
             .chain(&rotation::OFFERS)
             .chain(&rotation::LAST_RETURN)
             .chain(&rotation::MIXED_PAYERS)
@@ -2505,6 +2506,16 @@ fn report_loans(serial: &mut Serial) {
         writeln!(serial).unwrap();
         write!(serial, "BSP restart offers:").unwrap();
         for count in &rotation::OFFERS {
+            write!(
+                serial,
+                " {}",
+                count.load(core::sync::atomic::Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        writeln!(serial).unwrap();
+        write!(serial, "BSP handoff destinations:").unwrap();
+        for count in &rotation::DESTINATIONS {
             write!(
                 serial,
                 " {}",

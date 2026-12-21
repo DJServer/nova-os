@@ -759,7 +759,14 @@ pub(super) static SHARED: [core::sync::atomic::AtomicU64; 48] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 48];
 
 #[cfg(feature = "lock-profile")]
+// BSP writer only. Same slot, fixed slot or different dynamic slot,
+// first on one ticket and then on multiple tickets, per SHARED phase.
+pub(super) static DESTINATIONS: [core::sync::atomic::AtomicU64; 18] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 18];
+
+#[cfg(feature = "lock-profile")]
 pub(super) struct Dispatch {
+    handed: Option<usize>,
     outcome: Option<usize>,
     start: u64,
     offset: usize,
@@ -770,6 +777,7 @@ impl Dispatch {
     pub(super) fn begin(timer: bool) -> Self {
         attempts::verify(BOOTSTRAP_CPU_SLOT);
         Self {
+            handed: None,
             outcome: None,
             start: attempts::ATTEMPTS[BOOTSTRAP_CPU_SLOT].load(Ordering::Relaxed),
             offset: usize::from(timer) * 3,
@@ -782,6 +790,7 @@ impl Dispatch {
     }
 
     pub(super) fn no_selection(&mut self, current: usize, handed: bool, throttled: bool) {
+        self.handed = handed.then_some(current);
         self.outcome = Some(if handed {
             4
         } else if throttled {
@@ -803,6 +812,20 @@ impl Drop for Dispatch {
         if n != 0 {
             let index =
                 self.outcome.expect("unclassified shared dispatch") + 16 * (self.offset / 3);
+            if let Some(previous) = self.handed {
+                // The caller has drained Next and installed the final user
+                // frame. Sample only its slot, never a task or space pointer.
+                let next = BSP_TRAP.with(|entry| entry.expect("handoff without BSP trap").0);
+                let target = if next == previous {
+                    0
+                } else if next < TASK_COUNT {
+                    1
+                } else {
+                    2
+                };
+                let group = index / 16 * 6 + usize::from(n > 1) * 3;
+                DESTINATIONS[group + target].fetch_add(1, Ordering::Relaxed);
+            }
             SHARED[index].fetch_add(1, Ordering::Relaxed);
             SHARED[index + 8].fetch_add(n, Ordering::Relaxed);
         }
