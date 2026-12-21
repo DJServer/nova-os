@@ -426,3 +426,40 @@ CPL=0 HLT=1 IF=0. Twelve demand, five wake and four profile guests
 exited 59. Mixed wake ratio missed throughout. The linked stack screen
 passed on both images. The AR3 reader reconciled the new profile and
 demand traces. Benchmark and task-scale were not refreshed as a matrix.
+
+## Busy AP queues and worker-only turns
+
+[Pressure experiments](../measurements/177-pressure.txt) introduce
+twelve background tenants. Yielding background work alone covered
+only one local switch beside remote placement in four runs. Changing
+the twelve weights to 101 through 112 and using spinners reproduced
+a ten-second sibling timeout on ed169ba with four CPUs and observation
+off. This is a timeout in the guest test, not proof of a kernel deadlock.
+The guest reported 1931 BSP handoffs and 1934 steals. The split trial
+kept busy AP placements remote through the current BSP window and all
+four configurations completed.
+
+Combining unreserved weighted handoffs removed mandatory reacquisition.
+Admitting a second worker on arbitrary steals caused all three two-CPU
+fixed-work runs to fail. Wake run 3 also recorded 123 halts but only
+122 interrupts, one unconfirmed and none late. Preserve this unresolved
+counterexample. Restricting worker-only pairing to voluntary handoff
+passed all twelve CPU demand cases and all five wake cases with no
+threshold change. The mixed wake ratio still missed throughout.
+
+At eight CPUs without observation, comparing the weighted and validated
+runs, shared yield attempts fell from 1900 to 533 and shared timer
+attempts from 392 to 209. The two siblings finished in 1.44 vs 1.15 s.
+The minimum background CPU delta fell from 32.2 to 28.0 ms. Hold p99
+increased from 2.88 to 3.14 ms. With observation on four CPUs the
+sibling phase took 3.74 vs 4.87 s. Local worker-only turns in the
+validated eight-CPU unobserved arm included 29182 yields and 129 timers
+with zero runtime attempts. Counts cover the entire variable-work run.
+D01 remains open for admission, expiry, placement and shared decisions.
+
+Final local check and test exited 0 with 457 host tests passed, one
+ignored, 121 QEMU exits including panic 35 and final replies 42 and
+118 at CPL=0 HLT=1 IF=0. Both linked stack screens passed. Both
+cooperative profiles completed all four arms with exit 59. The final
+profile also enforced the new host counter bounds. The AR3 reader
+accepted these profiles and demand traces. This was not an M184 matrix.

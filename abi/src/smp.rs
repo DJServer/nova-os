@@ -1611,3 +1611,63 @@ fn local_priority_keeps_equal_payers_in_order_across_wrap() {
         assert!(queue.prefer(earlier).is_none());
     }
 }
+
+/// Scope of runnable work outside a detached BSP queue. A remote
+/// ordinary queue can stay with its busy owner until placement expires.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BspCompetition {
+    Empty,
+    Remote,
+    Shared,
+}
+
+impl BspCompetition {
+    pub fn classify(
+        ordinary: CpuMask,
+        bsp: usize,
+        guaranteed: bool,
+        idle: impl FnOnce() -> bool,
+    ) -> Self {
+        if guaranteed || ordinary.contains(bsp) {
+            Self::Shared
+        } else if ordinary.is_empty() {
+            Self::Empty
+        } else if idle() {
+            Self::Shared
+        } else {
+            Self::Remote
+        }
+    }
+
+    pub fn permits(self, expired: bool) -> bool {
+        self == Self::Empty || (self == Self::Remote && !expired)
+    }
+}
+
+#[test]
+fn remote_placement_never_defers_guarantees_refill_or_expiry() {
+    for bits in 0u8..32 {
+        let mut ordinary = CpuMask::EMPTY;
+        let (local, remote, guaranteed, idle, expired) = (
+            bits & 1 != 0,
+            bits & 2 != 0,
+            bits & 4 != 0,
+            bits & 8 != 0,
+            bits & 16 != 0,
+        );
+        if local {
+            ordinary.insert(0);
+        }
+        if remote {
+            ordinary.insert(2);
+        }
+        let state = BspCompetition::classify(ordinary, 0, guaranteed, || {
+            assert!(remote && !local && !guaranteed);
+            idle
+        });
+        assert_eq!(
+            state.permits(expired),
+            !(local || guaranteed || (remote && (idle || expired)))
+        );
+    }
+}

@@ -65,3 +65,10 @@ The last AP return may move into PAIR. The loan no longer owns its
 continuation after collection. The runtime owner must consult PAIR
 even when no other AP loans remain. A pending restart is requeued on
 withdrawal until its first switch commits.
+
+The BSP can own two ordinary workers while the supervisor is absent.
+A voluntary handoff selects the first and may dequeue a second under
+RUNTIME. Requeue the second on failed admission. Publish both under
+PAIR with no backlog or pending restart. Restore before cancellation,
+policy change or slot reuse. A later AP restart uses shared placement.
+Expiry and idle AP refill withdraw this nonrenewable pair.

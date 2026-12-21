@@ -34,6 +34,13 @@ pub(super) fn worker(reply: &str, park: &str, index: &str) -> Result<(), &'stati
                     domain::yield_now();
                 }
                 #[cfg(feature = "mixed-dispatch")]
+                if token == 4311 {
+                    expect(domain::send(reply, token), "pressure ready")?;
+                    loop {
+                        core::hint::spin_loop();
+                    }
+                }
+                #[cfg(feature = "mixed-dispatch")]
                 if token == 4178 {
                     expect(domain::send(reply, token), "companion ready")?;
                     // Stay runnable on an AP until normal teardown cancels us.
@@ -224,7 +231,10 @@ pub(super) fn run() -> Result<(), &'static str> {
     let elapsed = expect(domain::clock(), "peak clock")? - start_time;
     let _ = writeln!(Console, "Scale: {TENANTS} peak replies in {elapsed} ns.");
     #[cfg(feature = "mixed-dispatch")]
-    sibling_progress(&handles, &slots)?;
+    {
+        sibling_progress(&handles, &slots, "sibling")?;
+        ap_pressure(&handles, &slots)?;
+    }
     let mut cancelled = 0;
     for (tenant, slot) in slots.into_iter().enumerate() {
         let result = expect(domain::destroy(slot), "destroy tenant")?;
@@ -515,7 +525,11 @@ fn exercise_tables() -> Result<(), &'static str> {
 }
 
 #[cfg(feature = "mixed-dispatch")]
-fn sibling_progress(handles: &[(u64, u64)], slots: &[u64]) -> Result<(), &'static str> {
+fn sibling_progress(
+    handles: &[(u64, u64)],
+    slots: &[u64],
+    phase: &str,
+) -> Result<(), &'static str> {
     let mut before = [0; 2];
     for (i, baseline) in before.iter_mut().enumerate() {
         *baseline = expect(domain::time(slots[i]), "initial sibling CPU")?.total;
@@ -551,8 +565,43 @@ fn sibling_progress(handles: &[(u64, u64)], slots: &[u64]) -> Result<(), &'stati
     }
     writeln!(
         Console,
-        "Scale: sibling progress {elapsed} {} {}",
+        "Scale: {phase} progress {elapsed} {} {}",
         used[0], used[1]
     )
     .map_err(|_| "sibling report")
+}
+
+#[cfg(feature = "mixed-dispatch")]
+fn ap_pressure(handles: &[(u64, u64)], slots: &[u64]) -> Result<(), &'static str> {
+    // Each independent tenant leaves one runnable worker behind.
+    // Normal domain teardown must cancel them all and reconcile charges.
+    // Nondefault weights keep the background competitors on the
+    // policy-aware AP queues instead of the unweighted local rings.
+    for (i, &slot) in slots[2..14].iter().enumerate() {
+        let weight = DEFAULT_CPU_WEIGHT + 1 + i as u64;
+        if expect(domain::cpu_weight(slot, weight), "pressure weight")? != weight {
+            return Err("stale pressure weight");
+        }
+    }
+    for &(park, reply) in &handles[2..14] {
+        expect(domain::send(park, 4311), "pressure request")?;
+        if wait_value(reply)? != 4311 {
+            return Err("missing pressure worker");
+        }
+    }
+    let mut samples = [0; 12];
+    for (sample, &domain) in samples.iter_mut().zip(&slots[2..14]) {
+        *sample = expect(domain::time(domain), "initial pressure CPU")?.total;
+    }
+    sibling_progress(handles, slots, "pressure")?;
+    let mut least = u64::MAX;
+    for (sample, &domain) in samples.iter().zip(&slots[2..14]) {
+        let now = expect(domain::time(domain), "final pressure CPU")?.total;
+        least = least.min(
+            now.checked_sub(*sample)
+                .filter(|&n| n > 0)
+                .ok_or("stalled pressure tenant")?,
+        );
+    }
+    writeln!(Console, "Scale: minimum pressure CPU {least} ns.").map_err(|_| "pressure report")
 }

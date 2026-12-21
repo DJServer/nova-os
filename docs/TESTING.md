@@ -575,3 +575,22 @@ yield switches, timer switches and selections that promoted a waiter
 ahead of the worker head while different payers were resident. Each
 is a subset of local switches. Require all three across profile-lock.
 One arm may serialize the requests and report no simultaneous residency.
+
+### Busy AP queues
+
+After the sibling probe, change weights of twelve independent tenants
+to 101 through 112. Start a spinning child in each and repeat the
+sibling work. All tenants retain existing mailbox contenders. Check
+positive progress of both siblings within ten seconds and positive
+minimum CPU delta across the twelve background tenants. The sample
+interval includes setup and reading of the domain counters. It does
+not demonstrate a particular thread's CPU share. Existing cancellation
+and charge reconciliation follow the probe.
+
+BSP remote competition counts complete local yield and timer switches
+beside ordinary remote work with no idle AP. BSP worker peers counts
+the subset of all local switches made without the supervisor. These
+two sets can overlap. Require nonzero worker-only yield and timer
+switches in each arm. Exclude both from the supervised queue, mixed
+payer and service renewal bounds. The linked stack screen includes
+the shared install function after extracting it from publish.

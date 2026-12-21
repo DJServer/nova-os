@@ -445,3 +445,62 @@ six adjacent exchanges to promote the first best waiter and one head
 exchange. The same-payer case skips ordering. AP publication remains
 constant queue work plus ancestry validation. Existing D01 shared
 placement and D02 stopped-owner dependencies remain.
+
+## Dispatch beside busy APs
+
+The shared ordinary band includes both local and remote placements.
+An ordinary task queued for a busy AP is not itself a BSP replacement.
+Classify placement from the ordinary CPU mask, the guaranteed band,
+pending mailbox reply and deferred writes. If an AP can accept shared
+ordinary work, let shared lending reconsider it. Otherwise busy owners
+can service their own queues while the BSP switches locally. Do not
+extend an expired window across remote pressure. An enqueue racing this
+advisory snapshot remains eligible at the next trap. No queue ownership
+or access right transfers on the strength of a mask read.
+
+Separate weighted placement from reserved placement. A task whose
+ancestry has no guarantee or cap may finish requeue and select a
+replacement in one transaction, even if its weight is nondefault.
+Continue to compare sibling usage by weight during selection. Keep
+the existing stricter default-weight rule for AP local rings and the
+supervisor queue. A cap, guarantee or throttled request retains the
+separate wake-and-reselect path. The two-CPU guarantee counterexample
+above still applies.
+
+## Two workers after a voluntary handoff
+
+When an unreserved dynamic worker voluntarily yields with no immediate
+BSP replacement, handoff can select another worker while the supervisor
+waits. After the first selection, one more steal through the existing
+policy path can furnish a local peer. Require active remote pressure,
+no dedicated CPUs and two uncapped workers without guarantees on their
+charged paths. A failed second selection keeps the first decision.
+Requeue an ineligible or displaced candidate under the guard. The AP
+idle mask is advisory and is checked again before each local turn.
+The original selection already excluded queued BSP work.
+
+RUNTIME protects both slots through admission. Publish under PAIR with
+the first worker already running and pinned. Move each identity, space,
+role and the waiting frame into the permanent heads. The BSP owns the
+running frame. No additional AP offer can append to a worker-only pair.
+Each yield transfers execution to the peer. A timer first charges the
+current payer and uses the existing entitlement and relative-weight
+checks. Each switch verifies the runtime attempt baseline, installs the
+new root and releases the old pin and claim at the same charge boundary
+as supervised dispatch. Do not renew the one-quantum window. Idle AP
+refill, new BSP or guaranteed work, replies, deferred writes and period
+expiry still require shared consideration.
+
+A writer restores the actual running worker and queues the other one
+before modifying either task. The observer checks both live child
+identities and the execution pins even without a supervisor in PAIR.
+The second steal can visit the normal bounded victim set and scan past
+throttled tasks up to the live queue population. No extra acquisition
+edge or wait for a remote acknowledgement occurs. D01 still covers
+initial admission and expiry. D02 still covers a stalled guard owner.
+
+Reject the experiment that admitted peers after arbitrary steals. With
+two CPUs, retaining an extra worker on idle entry reduced the service
+share of the heavier domain below the existing threshold on all three
+fixed-work tests. Require a voluntary yield before reserving a peer.
+Keep the weight checks and test threshold unchanged.

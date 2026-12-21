@@ -148,11 +148,11 @@ recall local work before returning. Admission, stealing, new shared
 work and guaranteed or capped scheduling still use RUNTIME.
 
 The BSP checks handoff in the selection transaction on a tick or
-a contended yield. For uncapped, default-weight work without
+a contended yield. For uncapped work without
 guarantees on its path, before requeue for AP placement it leaves the
 outgoing root and releases the execution claim. The first replacement
 or idle decision after this ordinary handoff uses the same guard.
-Policy-sensitive tasks and throttled tasks retain separate selection
+Capped, guaranteed and throttled tasks retain separate selection
 after peer wakeup.
 Wakeups and any subsequent idle wait occur after
 release. A [fixed BSP slot](../adr/0176-bsp-clock.md) charges its permanent
@@ -228,9 +228,10 @@ allows up to two PIT intervals with an independent iteration limit.
 A domain supervisor yielding to a default-weight, unlimited worker can
 retain a supervisor and up to eight ordinary workers during active loans (ADR 0177). The
 PIT can also initiate it after shared selection. Expiration of the
-period or an unrenewed admission window, either shared queue band on any
-CPU, a pending supervisor reply or deferred writes require shared
-reconsideration. A timer charges before testing SYSTEM entitlement
+period or an unrenewed admission window, BSP placements, queued
+guarantees, a pending supervisor reply or deferred writes require shared
+reconsideration. Ordinary remote work permits local switching until
+placement expires or an idle AP needs refill. A timer charges before testing SYSTEM entitlement
 and relative weight. A winning current task keeps its frame and original
 deadline. A yield reports the identity of the selected task. Neither
 local decision requires a Runtime ticket.
@@ -282,3 +283,14 @@ before acceptance. The last two counts must sum to the first.
 A direct restart offer may consume the final AP loan. The BSP does
 not need an unrelated worker to keep running on another CPU. Empty
 loan accounting does not imply empty BSP queues or quiescence.
+
+### BSP worker-only dispatch
+
+A voluntary handoff under remote pressure may select two uncapped
+workers without guarantees. Keep the waiting worker local for up to
+one AP quantum while no AP is idle. A yield switches workers and
+a timer compares their weighted usage after charging the current
+worker. No additional worker may append and no service vote may renew
+the window. Wakeup, mutation and withdrawal preserve the same claim
+and root rules as the supervised queue. Idle selection and PIT handoff
+alone cannot create this pairing.

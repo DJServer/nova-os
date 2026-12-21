@@ -597,6 +597,21 @@ impl Tasks {
         task.restart = false;
     }
 
+    /// Shared bands only. A detached local worker is not a competitor.
+    #[cfg(feature = "serial-console")]
+    pub(super) fn bsp_competition() -> nova_abi::smp::BspCompetition {
+        use nova_abi::smp::BspCompetition;
+        if super::mailboxes::reply_ready() || deferred_writes() {
+            return BspCompetition::Shared;
+        }
+        BspCompetition::classify(
+            READY.queued_cpus(),
+            super::BOOTSTRAP_CPU_SLOT,
+            GUARANTEED.has_work(),
+            || !loans::idle_cpus().is_empty(),
+        )
+    }
+
     /// Whether the BSP's run queue is empty. Tasks placed on APs wait for
     /// their APs, which wake the idle BSP when they change the runtime.
     pub(super) fn bsp_queue_is_empty() -> bool {

@@ -218,12 +218,25 @@ fn path(domain: u16) -> ([u16; nova_abi::domains::MAX_DEPTH as usize + 1], usize
 /// Only unreserved default-weight work may stay in the local queues.
 /// Rechecked on each dispatch so changed policy returns to placement.
 pub(crate) fn ordinary_path(domain: u16) -> bool {
+    unreserved(domain, true)
+}
+
+/// Weighted placement still compares the applicable sibling accounts
+/// under the scheduler guard. Only a guarantee or cap needs a peer
+/// scheduling opportunity before selecting a replacement.
+#[cfg(feature = "serial-console")]
+pub(crate) fn unreserved_path(domain: u16) -> bool {
+    unreserved(domain, false)
+}
+
+fn unreserved(domain: u16, require_default_weight: bool) -> bool {
     let (ids, n) = path(domain);
     n != 0
         && ids[..n].iter().all(|&id| {
             let row = &accounts()[usize::from(id)];
             row.guarantee.load(Ordering::Relaxed) == 0
-                && row.weight.load(Ordering::Relaxed) == nova_abi::domains::DEFAULT_CPU_WEIGHT
+                && (!require_default_weight
+                    || row.weight.load(Ordering::Relaxed) == nova_abi::domains::DEFAULT_CPU_WEIGHT)
                 && row.limit.load(Ordering::Relaxed) == u64::MAX
         })
 }

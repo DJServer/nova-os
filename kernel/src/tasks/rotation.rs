@@ -45,6 +45,7 @@ struct Pair {
     turns: usize,
     peer_turns: usize,
     mixed: bool,
+    workers_only: bool,
     admitted: u64,
     window_us: u64,
     service: nova_abi::time::ServiceTurns,
@@ -116,7 +117,7 @@ pub(super) fn offer_restart(
     worker: usize,
     context: &x86::UserContext,
 ) -> bool {
-    if !queues_empty() || slots::deferred_writes() || worker < TASK_COUNT {
+    if worker < TASK_COUNT || !slots::Tasks::bsp_competition().permits(false) {
         return false;
     }
     if !active() {
@@ -139,7 +140,7 @@ pub(super) fn offer_restart(
              queue,
          }| {
             let pair = cell.as_mut().expect("stable membership");
-            if pair.program != program {
+            if pair.workers_only || pair.program != program {
                 return false;
             }
             let ordinal = queue.items().len() + 1;
@@ -203,15 +204,80 @@ fn publish(
         let space = tasks.space(worker).expect("returned worker");
         assert!(space.execution_cpu().is_none() && space.resident_cpus().is_empty());
     }
-    let id = tasks.task(worker).child.id().expect("selected worker");
     let initial = usize::from(restart.is_some());
     let waiting = match restart {
         Some(context) => *context,
         None => tasks.take_runnable(previous).expect("ready supervisor"),
     };
-    #[cfg(feature = "lock-profile")]
-    let last_return = restart.is_some() && !tasks.any_lent();
     let window_us = tasks.task_mut(worker).restarts.take_window_us();
+    install(
+        tasks,
+        program,
+        [worker, previous],
+        waiting,
+        initial,
+        window_us,
+    );
+    true
+}
+
+/// One extra candidate from the existing steal policy, while RUNTIME
+/// still stabilizes placement and no AP is waiting for work.
+pub(super) fn admit_workers(runtime: &mut Runtime, worker: usize) {
+    if worker < TASK_COUNT
+        || !runtime.program.supervises_domains()
+        || cfg!(feature = "benchmark")
+        || !crate::cpusets::dedicated().is_empty()
+        || slots::Tasks::bsp_competition() != nova_abi::smp::BspCompetition::Remote
+    {
+        return;
+    }
+    let tasks = &mut runtime.tasks;
+    let eligible = |space: &TaskAddressSpace| {
+        let payer = space.cpu_domain();
+        crate::cputime::unreserved_path(payer) && crate::cputime::can_renew(payer, true)
+    };
+    if !eligible(tasks.space(worker).expect("running worker")) {
+        return;
+    }
+    let Some((other, waiting)) = tasks.steal_for_bsp() else {
+        return;
+    };
+    let space = tasks.space(other).expect("queued worker");
+    if other < TASK_COUNT || !eligible(space) || !crate::ap::loans::idle_cpus().is_empty() {
+        tasks.set_runnable(other, waiting);
+        return;
+    }
+    assert!(space.execution_cpu().is_none() && space.resident_cpus().is_empty());
+    let slots = [worker, other];
+    install(
+        tasks,
+        runtime.program,
+        slots,
+        waiting,
+        0,
+        nova_abi::time::AP_QUANTUM_US,
+    );
+}
+
+#[inline(never)]
+fn install(
+    tasks: &mut slots::Tasks,
+    program: Program,
+    [worker, previous]: [usize; 2],
+    waiting: x86::UserContext,
+    initial: usize,
+    window_us: u64,
+) {
+    let workers_only = previous >= TASK_COUNT;
+    let id = tasks.task(worker).child.id().expect("live worker");
+    let other = if workers_only {
+        tasks.task(previous).child.id().expect("live peer")
+    } else {
+        1
+    };
+    #[cfg(feature = "lock-profile")]
+    let last_return = initial == 1 && !tasks.any_lent();
     PAIR.with(
         |Local {
              pair: cell,
@@ -219,7 +285,8 @@ fn publish(
              queue,
          }| {
             assert!(cell.is_none() && queue.items().len() == 0);
-            for (member, (slot, identity)) in head.iter_mut().zip([(worker, id), (previous, 1)]) {
+            for (member, (slot, identity)) in head.iter_mut().zip([(worker, id), (previous, other)])
+            {
                 let task = tasks.task_mut(slot);
                 assert!(member.space.is_none() && task.space.is_some());
                 member.ordinal = 0;
@@ -242,6 +309,7 @@ fn publish(
                 turns: 0,
                 peer_turns: 0,
                 mixed: false,
+                workers_only,
                 // Never compare an AP timestamp against the BSP clock.
                 admitted: if initial == 0 {
                     crate::cputime::now()
@@ -274,7 +342,6 @@ fn publish(
             ACTIVE.store(true, Ordering::Release);
         },
     );
-    true
 }
 
 /// Writers that can touch either member reunite the pair first. No local switch is possible
@@ -356,6 +423,12 @@ pub(super) static BACKLOG: [core::sync::atomic::AtomicU64; 5] =
 // Settlement publishes offers, BSP commits a first turn and scheduler
 // writers withdraw unused offers. Read and reset only between programs.
 #[cfg(feature = "lock-profile")]
+pub(super) static PEERS: [core::sync::atomic::AtomicU64; 2] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+#[cfg(feature = "lock-profile")]
+pub(super) static REMOTE: [core::sync::atomic::AtomicU64; 2] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+#[cfg(feature = "lock-profile")]
 pub(super) static MIXED_PAYERS: [core::sync::atomic::AtomicU64; 3] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 3];
 #[cfg(feature = "lock-profile")]
@@ -431,6 +504,9 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
             };
             let window = crate::cputime::placement_cycles(pair.window_us);
             let expired = elapsed >= window;
+            if pair.workers_only && (expired || !crate::ap::loans::idle_cpus().is_empty()) {
+                return miss(if expired { 3 } else { 4 });
+            }
             if expired
                 && !pair.service.reconsider(
                     1 + queue.items().len(),
@@ -441,10 +517,10 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
             {
                 return miss(3);
             }
-            // AP settlement may now enqueue a BSP restart while both
-            // members remain detached. Check both CPUs' shared bands.
-            if !queues_empty()
-                || slots::deferred_writes()
+            // A busy AP can drain its own ordinary queue. Never extend
+            // placement across such pressure or defer an idle AP refill.
+            let competition = slots::Tasks::bsp_competition();
+            if !competition.permits(expired)
                 || !crate::cputime::can_renew(a, true)
                 || !crate::cputime::can_renew(b, true)
             {
@@ -567,6 +643,14 @@ pub(super) fn switch(current: usize, context: &mut x86::UserContext, timer: bool
             {
                 attempts::verify(cpu);
                 #[cfg(feature = "lock-profile")]
+                if pair.workers_only {
+                    PEERS[usize::from(timer)].fetch_add(1, Ordering::Relaxed);
+                }
+                #[cfg(feature = "lock-profile")]
+                if competition == nova_abi::smp::BspCompetition::Remote {
+                    REMOTE[usize::from(timer)].fetch_add(1, Ordering::Relaxed);
+                }
+                #[cfg(feature = "lock-profile")]
                 if pair.mixed {
                     MIXED_PAYERS[usize::from(timer)].fetch_add(1, Ordering::Relaxed);
                     if priority {
@@ -610,7 +694,11 @@ pub(super) fn inspect(runtime: &Runtime) -> Result<usize, &'static str> {
             let cpu = BOOTSTRAP_CPU_SLOT;
             if runtime.current(cpu) != Some(pair.frozen)
                 || head[0].slot < TASK_COUNT
-                || head[1].slot != children::PARENT_SLOT
+                || (if pair.workers_only {
+                    head[1].slot < TASK_COUNT || queue.items().len() != 0 || pair.initial != 0
+                } else {
+                    head[1].slot != children::PARENT_SLOT
+                })
                 || !pair.waiting.is_user()
                 || pair.running != (pair.initial ^ ((pair.turns - pair.peer_turns) % 2))
             {

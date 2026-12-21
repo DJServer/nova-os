@@ -72,3 +72,10 @@ Under PAIR, mixed ordinary selection compares up to eight worker
 payers using the existing bounded ancestor walks. It may move up to
 seven waiting records. The AP checks ordinary ancestry before append
 under RUNTIME. A BSP turn never takes RUNTIME from PAIR.
+
+BSP voluntary requeue can call the existing weighted steal twice
+under the same scheduler guard. A steal examines bounded victim
+windows and can skip throttled entries until the queues are exhausted.
+Only unreserved tasks may use this combined decision. PAIR holds
+two workers at most in this mode. Local checks read advisory queue
+and AP idle masks, never taking a peer's scheduler guard.

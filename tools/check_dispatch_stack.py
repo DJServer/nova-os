@@ -11,7 +11,7 @@ LIMIT = 4096
 def frames(dump):
     for section in re.split(r"(?m)^[0-9a-f]+ <", dump)[1:]:
         name, _, body = section.partition(">:\n")
-        match = re.search(r"tasks::rotation::(publish|restore)(?:$|::|_active)", name)
+        match = re.search(r"tasks::rotation::(publish|install|restore)(?:$|::|_active)", name)
         if match:
             prefix = "\n".join(body.splitlines()[:25])
             sizes = re.findall(r"subq\s+\$(0x[0-9a-f]+|[0-9]+), %rsp", prefix)
@@ -29,7 +29,7 @@ def check(tool, image):
         print(size, name)
         seen.add(kind)
         ok &= size <= LIMIT
-    if seen != {"publish", "restore"}:
+    if seen != {"publish", "install", "restore"}:
         print("Missing dispatch symbols. Check the image and disassembler.")
         return False
     return ok

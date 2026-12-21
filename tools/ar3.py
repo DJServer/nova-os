@@ -69,13 +69,24 @@ def report():
         turns = list(map(int, sample(t, "BSP mixed switches: ").split()))
         require(len(decisions) == 6 and len(turns) == 4 and
                 decisions[0] == sum(decisions[1:]) + sum(turns[:2]), "decision imbalance")
+        py, pt = map(int, sample(t, "BSP worker peers: ").split())
+        require(0 < py <= turns[0] and 0 < pt <= turns[1], "worker-only dispatch")
+        supervised = sum(turns[:2]) - py - pt
+        print("workers", cpu, mode, py, pt)
         mixed = list(map(int, sample(t, "BSP mixed payers: ").split()))
         y, tick, priority = mixed
         elapsed, a, b = map(int, sample(t, "Scale: sibling progress ").split())
-        require(0 <= y <= turns[0] and 0 <= tick <= turns[1] and 0 <= priority <= y + tick
+        require(0 <= y <= turns[0] - py and 0 <= tick <= turns[1] - pt and 0 <= priority <= y + tick
                 and 0 < elapsed <= 10_000_000_000 and min(a, b) > 0, "invalid sibling progress")
         payer_coverage = [seen or n > 0 for seen, n in zip(payer_coverage, mixed)]
         print("siblings", cpu, mode, *mixed, elapsed, a, b)
+        y, tick = map(int, sample(t, "BSP remote competition: ").split())
+        elapsed, a, b = map(int, sample(t, "Scale: pressure progress ").split())
+        least = sample(t, "Scale: minimum pressure CPU ")
+        require(0 < y <= turns[0] and 0 <= tick <= turns[1] and least.endswith(" ns.")
+                and 0 < elapsed <= 10_000_000_000 and min(a, b, int(least[:-4])) > 0,
+                "missing dispatch under remote competition or stalled pressure tenant")
+        print("pressure", cpu, mode, y, tick, elapsed, a, b, least[:-4])
         first, second, repeated = map(int, sample(t, "BSP turns: ").split())
         require(0 <= second <= first <= turns[3] and repeated >= 0
                 and (not repeated or second > 0) and first + second + repeated == sum(turns[:2]),
@@ -100,13 +111,13 @@ def report():
         queue = list(map(int, sample(t, "BSP queue: ").split()))
         published, started, returned, rotations, peers = queue
         require(min(queue) >= 0 and published == started + returned
-                and 0 < started <= rotations <= sum(turns[:2])
-                and peers <= min(rotations, turns[1]), "invalid BSP queue")
+                and 0 < started <= rotations <= supervised
+                and peers <= min(rotations, turns[1] - pt), "invalid BSP queue")
         print("queue", cpu, mode, *queue)
         renewals = int(sample(t, "BSP service renewals: "))
         ns = int(sample(t, "Scale: 512 competing clock yields in ").split()[0])
         fifo = int(sample(t, "BSP FIFO renewals: "))
-        require(0 < fifo <= renewals and renewals + fifo <= sum(turns[:2]) // 2
+        require(0 < fifo <= renewals and renewals + fifo <= supervised // 2
                 and 0 < ns <= 10_000_000_000,
                 "invalid service renewal coverage")
         print("service", cpu, mode, renewals, fifo, ns)

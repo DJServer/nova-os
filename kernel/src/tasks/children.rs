@@ -2153,6 +2153,14 @@ pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
         });
         let Some((slot, root, next)) = selected else {
             let decision = runtime.hand_off(current, *context);
+            // Only a voluntary handoff predicts another cooperative
+            // turn. Never reserve a second worker on PIT or idle entry.
+            if let Some(super::Next::Run(..)) = &decision {
+                let worker = runtime
+                    .current(super::BOOTSTRAP_CPU_SLOT)
+                    .expect("selected worker");
+                super::rotation::admit_workers(runtime, worker);
+            }
             #[cfg(feature = "lock-profile")]
             dispatch.no_selection(current, decision.is_some(), false);
             return (None, decision);

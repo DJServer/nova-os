@@ -324,17 +324,34 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<[u
             retained,
         )?;
         verify_shared(crate::serial_value(&trace, "BSP shared outcomes: ")?, paths)?;
+        let [parent_y, parent_t] = supervisor_turns(
+            crate::serial_value(&trace, "BSP worker peers: ")?,
+            yields,
+            timers,
+        )?;
         payers = verify_payers(
             crate::serial_value(&trace, "BSP mixed payers: ")?,
             crate::serial_value(&trace, "Scale: sibling progress ")?,
+            parent_y,
+            parent_t,
+        )?;
+        verify_pressure(
+            crate::serial_value(&trace, "BSP remote competition: ")?,
+            crate::serial_value(&trace, "Scale: pressure progress ")?,
+            crate::serial_value(&trace, "Scale: minimum pressure CPU ")?,
             yields,
             timers,
         )?;
         let total = yields.checked_add(timers).ok_or("BSP switch overflow")?;
-        verify_bsp_queue(crate::serial_value(&trace, "BSP queue: ")?, total, timers)?;
+        let supervised = parent_y + parent_t;
+        verify_bsp_queue(
+            crate::serial_value(&trace, "BSP queue: ")?,
+            supervised,
+            parent_t,
+        )?;
         let renewals = crate::serial_value(&trace, "BSP service renewals: ")?.parse::<u64>()?;
         let fifo = crate::serial_value(&trace, "BSP FIFO renewals: ")?.parse::<u64>()?;
-        verify_renewals(renewals, fifo, total)?;
+        verify_renewals(renewals, fifo, supervised)?;
         for prefix in [
             "Scale: 8 single clock yields in ",
             "Scale: 512 competing clock yields in ",
@@ -867,15 +884,8 @@ fn service_renewals_require_distinct_completed_rounds() {
 }
 
 fn verify_payers(line: &str, progress: &str, yields: u64, timers: u64) -> Result<[u64; 3]> {
-    fn triple(s: &str) -> Result<[u64; 3]> {
-        s.split_whitespace()
-            .map(str::parse::<u64>)
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .try_into()
-            .map_err(|_| "expected three payer counters".into())
-    }
-    let [y, t, priority] = triple(line)?;
-    let [elapsed, first, second] = triple(progress)?;
+    let [y, t, priority] = payer_counts(line)?;
+    let [elapsed, first, second] = payer_counts(progress)?;
     if y > yields
         || t > timers
         || priority > y.checked_add(t).ok_or("mixed switch overflow")?
@@ -896,5 +906,73 @@ fn both_payers_must_progress_and_switch_counts_are_subsets() {
     }
     for progress in ["0 1 1", "10000000001 1 1", "10 1 0", "10 0 1"] {
         assert!(verify_payers("1 1 0", progress, 3, 2).is_err());
+    }
+}
+
+fn payer_counts<const N: usize>(line: &str) -> Result<[u64; N]> {
+    line.split_whitespace()
+        .map(str::parse::<u64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .try_into()
+        .map_err(|_| format!("expected {N} payer counters").into())
+}
+
+fn verify_pressure(
+    line: &str,
+    progress: &str,
+    minimum: &str,
+    yields: u64,
+    timers: u64,
+) -> Result<()> {
+    let [y, t] = payer_counts(line)?;
+    let [elapsed, a, b] = payer_counts(progress)?;
+    let least = minimum
+        .strip_suffix(" ns.")
+        .ok_or("missing pressure unit")?
+        .parse::<u64>()?;
+    if y == 0
+        || y > yields
+        || t > timers
+        || !(1..=10_000_000_000).contains(&elapsed)
+        || a == 0
+        || b == 0
+        || least == 0
+    {
+        return Err(format!(
+            "insufficient remote competition or stalled payer: {line}, {progress}, {minimum}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[test]
+fn busy_aps_must_progress_alongside_local_dispatch() {
+    assert!(verify_pressure("15 2", "100 40 48", "7 ns.", 15, 3).is_ok());
+    for (counts, progress, minimum) in [
+        ("0 0", "100 40 48", "7 ns."),
+        ("15 4", "100 40 48", "7 ns."),
+        ("15 2", "100 0 48", "7 ns."),
+        ("15 2", "100 40 48", "0 ns."),
+        ("15 2", "100 40 48", "7"),
+        ("16 2", "100 40 48", "7 ns."),
+    ] {
+        assert!(verify_pressure(counts, progress, minimum, 15, 3).is_err());
+    }
+}
+
+fn supervisor_turns(line: &str, yields: u64, timers: u64) -> Result<[u64; 2]> {
+    let [peer_y, peer_t] = payer_counts(line)?;
+    if peer_y == 0 || peer_t == 0 || peer_y > yields || peer_t > timers {
+        return Err(format!("missing or excess worker-only dispatch: {line}").into());
+    }
+    Ok([yields - peer_y, timers - peer_t])
+}
+
+#[test]
+fn worker_pairs_cannot_supply_supervisor_coverage() {
+    assert_eq!(supervisor_turns("9 3", 10, 7).unwrap(), [1, 4]);
+    for row in ["0 1", "1 0", "11 4", "1 8", "9 3 4"] {
+        assert!(supervisor_turns(row, 10, 7).is_err());
     }
 }

@@ -413,7 +413,7 @@ impl Runtime {
         if !self.tasks.placed_on_ap(current) {
             return None;
         }
-        if !crate::cputime::ordinary_path(self.task(current).cpu_domain()) {
+        if !crate::cputime::unreserved_path(self.task(current).cpu_domain()) {
             // Preserve a scheduling opportunity for a competing guarantee
             // between lending and BSP stealing (two-CPU demand probe).
             self.tasks.set_runnable(current, context);
@@ -737,6 +737,8 @@ pub unsafe fn start(
             .chain(&rotation::OFFERS)
             .chain(&rotation::LAST_RETURN)
             .chain(&rotation::MIXED_PAYERS)
+            .chain(&rotation::REMOTE)
+            .chain(&rotation::PEERS)
             .chain(&rotation::BACKLOG)
         {
             count.store(0, core::sync::atomic::Ordering::Relaxed);
@@ -2445,6 +2447,26 @@ fn report_loans(serial: &mut Serial) {
         .unwrap();
         write!(serial, "BSP queue:").unwrap();
         for count in &rotation::BACKLOG {
+            write!(
+                serial,
+                " {}",
+                count.load(core::sync::atomic::Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        writeln!(serial).unwrap();
+        write!(serial, "BSP worker peers:").unwrap();
+        for count in &rotation::PEERS {
+            write!(
+                serial,
+                " {}",
+                count.load(core::sync::atomic::Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        writeln!(serial).unwrap();
+        write!(serial, "BSP remote competition:").unwrap();
+        for count in &rotation::REMOTE {
             write!(
                 serial,
                 " {}",
