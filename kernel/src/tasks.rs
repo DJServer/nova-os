@@ -734,6 +734,7 @@ pub unsafe fn start(
     slots::reset_deferred_writes();
     #[cfg(feature = "lock-profile")]
     {
+        MIGRATABLE_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
         LOCAL_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
         rotation::FIFO_RENEWED.store(0, core::sync::atomic::Ordering::Relaxed);
         rotation::RENEWED.store(0, core::sync::atomic::Ordering::Relaxed);
@@ -1773,12 +1774,23 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
     if rotation::switch(current, context, true) {
         return;
     }
-    // Desktop children are pinned at spawn. Other dynamic tasks must
-    // retain the handoff opportunity whenever any AP exists.
+    // Desktop children are pinned at spawn. A migratable worker can
+    // stay when there is no shared placement or idle AP refill to serve.
     let local = current < TASK_COUNT || !crate::cpusets::has_ap();
     #[cfg(feature = "serial-console")]
-    let local = !rotation::active() && (local || _program == Program::Desktop);
-    if local
+    let (local, migratable) = if rotation::active() {
+        (false, false)
+    } else if local || _program == Program::Desktop {
+        (true, false)
+    } else {
+        let eligible = crate::cpusets::dedicated().is_empty()
+            && queues_empty()
+            && crate::paging::ordinary_bsp(current);
+        (false, eligible)
+    };
+    #[cfg(not(feature = "serial-console"))]
+    let migratable = false;
+    if (local || migratable)
         && slots::Tasks::bsp_queue_is_empty()
         && !slots::deferred_writes()
         && (crate::ap::loans::idle_cpus().is_empty()
@@ -1789,6 +1801,9 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
         {
             attempts::verify(BOOTSTRAP_CPU_SLOT);
             LOCAL_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if migratable {
+                MIGRATABLE_TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
         }
         return;
     }
@@ -2367,6 +2382,8 @@ pub fn terminal_trap(
 
 // Written by the BSP timer, reset and sampled at program boundaries.
 #[cfg(feature = "lock-profile")]
+static MIGRATABLE_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "lock-profile")]
 static LOCAL_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 // The BSP updates this diagnostic only in completed window transactions.
@@ -2392,6 +2409,13 @@ fn report_loans(serial: &mut Serial) {
         serial,
         "BSP window calls: {}",
         WINDOW_CALLS.load(core::sync::atomic::Ordering::Relaxed)
+    )
+    .unwrap();
+    #[cfg(feature = "lock-profile")]
+    writeln!(
+        serial,
+        "BSP migratable ticks: {}",
+        MIGRATABLE_TICKS.load(core::sync::atomic::Ordering::Relaxed)
     )
     .unwrap();
     #[cfg(feature = "lock-profile")]

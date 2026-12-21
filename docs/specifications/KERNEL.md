@@ -68,3 +68,8 @@ preserve execution claims, root pins and CPU policy validation.
 requires a voluntary return. Neither first placement nor a timer return
 can admit a nondefault weight. A non-root guarantee or cap always
 requires shared scheduling. The local comparison window is 16 entries.
+
+On SMP a running BSP worker can renew across a tick without requeue
+when its ordinary CPU path is unreserved and there is no competing
+shared selection or idle refill. The [renewal checks](../adr/0177-local-dispatch.md#retain-a-migratable-bsp-worker-with-no-shared-contender)
+preserve the deadline and current root ownership.

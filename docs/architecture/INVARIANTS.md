@@ -44,3 +44,8 @@ an unreserved path. A timer departure must return a nondefault worker
 for placement. No weight overrides an ancestor cap or guarantee. The
 [policy decision](../adr/0177-local-dispatch.md#weighted-ap-workers-after-voluntary-yield)
 retains recall before acknowledging a change.
+
+A migratable BSP worker can keep its existing root on PIT only under
+the [uncontested renewal rules](../adr/0177-local-dispatch.md#retain-a-migratable-bsp-worker-with-no-shared-contender).
+Its active execution claim stabilizes the slot clock. A renewed slice
+does not create a second claim, pin or dispatch ticket.

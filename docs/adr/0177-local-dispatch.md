@@ -608,3 +608,32 @@ Compare slots only. An equal slot does not prove uninterrupted execution,
 a stable incarnation, or absence of AP service between the two samples.
 Different slots do not prove that an AP accepted the outgoing task.
 Record observer mode and keep the profile read out of ordinary builds.
+
+## Retain a migratable BSP worker with no shared contender
+
+A dynamic BSP slot on SMP used to need shared handoff on every timer
+outside PAIR, even when there was no alternative placement. Repeated
+same-slot selections motivated a narrower decision. Never use slot
+equality to authorize it. Keep the existing claim, pin, trap role and
+payer continuously. There is no publication, remote acknowledgement,
+cancellation or release of the continuation on success.
+
+Require an inactive PAIR, no dedicated sets, no published shared
+placement in either band, no pending BSP reply or deferred write,
+and a nonempty ordinary default-weight CPU path without guarantees
+or caps. An idle AP must still be offered any queued AP work. A busy
+AP can serve its own admitted queue independently. The final BSP
+queue check catches a newly visible local offer. The same BSP is the
+policy writer and cannot change policy in the masked timer trap.
+An arrival after the checks competes at the next decision. Preserve
+the original gates for fixed, uniprocessor and desktop tasks.
+
+Charge the active clock and revalidate the period and limit as before.
+A failed recheck falls back with the updated charge boundary. No new
+lock, pin, wait or queue scan is needed. No caller may retain a clock
+reference after the execution claim ends. The BSP alone counts these
+retentions in profile builds and verifies zero attempts before resume.
+The first trial required no idle AP and no AP queue at all. That
+excluded useful renewals even when there was no other work to move.
+Keep mixed-demand and weighted service gates. This does not authorize
+bypassing an actual shared candidate or extending an expired pair.

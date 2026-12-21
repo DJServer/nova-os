@@ -136,6 +136,10 @@ def report():
         print("service", cpu, mode, renewals, fifo, ns)
         paths = list(map(int, sample(t, "BSP paths: ").split()))
         ly, sy, ty, lt, st, tt = paths
+        migratable = int(sample(t, "BSP migratable ticks: "))
+        renewed = int(sample(t, "BSP local ticks: "))
+        require(0 < migratable <= renewed <= lt, "migratable BSP timer accounting")
+        print("migratable", cpu, mode, migratable, renewed)
         require(min(paths) >= 0 and ly + sy + lt + st == decisions[0]
                 and ly >= turns[0] and lt >= turns[1] + decisions[5]
                 and all(n <= tickets and bool(n) == bool(tickets)

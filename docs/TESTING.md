@@ -628,3 +628,8 @@ slot, a fixed slot and another dynamic slot on one ticket, then again
 on multiple tickets. Sum events against shared outcome 4. Each
 multi-ticket event requires at least one additional attempt and any
 extra attempt requires a multi-ticket event.
+
+For each profile require a nonzero migratable BSP renewal count
+bounded by all BSP timer renewals. AR3 also checks that the renewal
+count fits the local timer path total. Compare combined yield and
+timer attempts as well as destination counts.

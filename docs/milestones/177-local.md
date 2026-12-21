@@ -598,3 +598,29 @@ unmatched in the eight-CPU observed arm. Check and test exited 0,
 35, final replies 42 and 118 at CPL=0 HLT=1 IF=0. Both linked stack
 screens passed. The AR3 reader reconciled all four destination rows
 against the initial handoff decisions and attempt totals.
+
+### Uncontested migratable BSP timer
+
+[Matched profiles](../measurements/177-migratable.txt) use the same
+timed workload as 6a20303. The strict trial allowed only 7, 0, 4 and
+4 renewals. The [accepted rule](../adr/0177-local-dispatch.md#retain-a-migratable-bsp-worker-with-no-shared-contender)
+separates shared placement and idle refill from work already admitted
+on busy APs. The gated repeat renewed 149, 80, 85 and 73 migratable
+ticks. At eight CPUs without observation, timer attempts were 209,
+198, 96 and 106 for control, strict, relaxed and final. The final
+guest returned to the same slot on just one timer handoff after a
+retry. Yield attempts rose from 226 to 297. Total BSP attempts fell
+from 435 to 403, with 147 selections, 136 on the handoff path and 120
+retentions. Twenty-three requests involved a period change.
+Hold p99 rose from 3.41 to 3.67 ms. With observation at four CPUs
+pressure took 8.81 s vs 8.19 s. One sample per configuration cannot
+establish an overall speedup. D01 remains open for actual contenders.
+
+All twelve profile guests after the control exited 59. Both variants
+with idle refill checks passed all twelve demand boots. All five final
+wake tests passed but missed the mixed wake ratio. The final profile
+left two unconfirmed halts without late gates at eight CPUs without
+observation. The AR3 reader checked the profile and demand records,
+not a fresh full matrix. Local check and test exited 0, 461 host
+passes, one ignored, 121 QEMU exits including panic 35. Final replies
+were 42 and 118 at CPL=0 HLT=1 IF=0. Both stack screens passed.

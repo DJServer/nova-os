@@ -411,8 +411,9 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<[u
         if replies == 0 {
             return Err("no direct mailbox replies delivered to BSP".into());
         }
-        if ticks == 0 {
-            return Err("no BSP timer renewal outside the runtime".into());
+        let migratable = crate::serial_value(&trace, "BSP migratable ticks: ")?.parse::<u64>()?;
+        if migratable == 0 || migratable > ticks {
+            return Err(format!("invalid migratable BSP ticks {migratable} of {ticks}").into());
         }
         if queued == 0 || queued > reused || recalled == 0 {
             return Err(format!(

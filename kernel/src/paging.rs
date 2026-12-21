@@ -221,6 +221,13 @@ impl ExecutionClock {
     }
 }
 
+/// The current BSP execution claim stabilizes the clock and its payer.
+#[cfg(feature = "serial-console")]
+pub(crate) fn ordinary_bsp(slot: usize) -> bool {
+    let clock = crate::scheduler_storage::clock(slot);
+    crate::cputime::ordinary_path(clock.domain.load(Ordering::Relaxed))
+}
+
 /// Called only for the active BSP user trap with IF masked. Its claim
 /// keeps the domain live. A period closing concurrently is serialized
 /// with the charge by the same ledger used for AP execution.
