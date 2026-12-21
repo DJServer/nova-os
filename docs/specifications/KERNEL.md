@@ -63,3 +63,8 @@ When other ordinary placement is visible, a fresh AP local start may
 serve one voluntary yield to a different resident slot before shared
 selection. The [handoff rules](../adr/0177-local-dispatch.md#one-ap-peer-turn-under-placement-pressure)
 preserve execution claims, root pins and CPU policy validation.
+
+[Weighted AP admission](../adr/0177-local-dispatch.md#weighted-ap-workers-after-voluntary-yield)
+requires a voluntary return. Neither first placement nor a timer return
+can admit a nondefault weight. A non-root guarantee or cap always
+requires shared scheduling. The local comparison window is 16 entries.

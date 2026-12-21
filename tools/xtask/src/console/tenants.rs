@@ -335,6 +335,11 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<[u
             parent_y,
             parent_t,
         )?;
+        let [elapsed, first, second] =
+            payer_counts(crate::serial_value(&trace, "Scale: timed progress ")?)?;
+        if !(1..=10_000_000_000).contains(&elapsed) || first.min(second) == 0 {
+            return Err("timed siblings failed to progress".into());
+        }
         verify_pressure(
             crate::serial_value(&trace, "BSP remote competition: ")?,
             crate::serial_value(&trace, "Scale: pressure progress ")?,
@@ -419,6 +424,10 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<[u
             reused,
             timers,
         )?;
+        let weighted = crate::serial_value(&trace, "AP weighted switches: ")?.parse::<u64>()?;
+        if weighted == 0 || weighted > queued {
+            return Err(format!("invalid weighted AP switches {weighted} of {queued}").into());
+        }
         verify_relays(
             crate::serial_value(&trace, "AP competing yields: ")?.parse()?,
             queued,

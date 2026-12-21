@@ -533,3 +533,61 @@ Unbounded rotation would starve shared arrivals. This limited exception
 keeps shared refill on the path and cannot close D01. Profile builds
 assert no runtime ticket between trap entry and local resume and bound
 competing yields by queue switches, direct yields and fresh starts.
+
+## Weighted AP workers after voluntary yield
+
+Amend the default-weight restriction in [ADR 0176](0176-task-queues.md).
+A completed TASK_YIELD may publish an unreserved worker with a nondefault
+ancestor weight to the same AP local queue. Never admit such a worker on
+initial placement or a timer return. A timer ending its local slice returns
+it through STOPPED and ordinary placement. Existing uncontested one-shot
+renewals before departure remain possible. The placement decision cannot
+rely on the user program continuing to cooperate.
+
+Rank up to 16 linked records by relative sibling spare service. A queued
+worker carries its own payer and space until successful unlink or recall.
+Both a local requeue after unpin and a runtime publication after collecting
+a bank record use the completed yield as evidence. Initial placement has
+no such evidence. Classify the full non-root path again before user entry.
+An empty path, any guarantee or finite limit vetoes local execution.
+A policy writer updates accounts then recalls affected loans before
+acknowledgement. The class is advisory during the update. It neither
+replaces recall nor grants authority. Failed admission keeps the ordinary
+return path, failed claim or pin uses existing rollback. No extra guards,
+remote waits, retained pointers or storage lifetimes are introduced.
+Only the owning AP increments its profile cell after successful pinning.
+Reset and aggregation use the existing program quiescence boundary.
+
+The alternative of also admitting weighted spinners on placement and
+timer returns stranded heavy tasks in local queues. Five fixed-work
+cases fell below two thirds despite successful pressure profiles.
+Keep the placement opportunity for CPU-bound work. Voluntary admission
+does not guarantee a precise share for all mixed populations. The
+current bound on bypass under shared pressure remains one peer yield.
+
+## Idle delivery after publication
+
+A scheduler halt returned without a recorded gate three times in
+one four-CPU guest. The aggregate check failed with 125 halts and
+123 gates. An AP can publish work and only then send an interrupt.
+Immediately dropping the idle flag when the queue becomes visible can
+exclude a later gate from the idle counts. This is a possible ordering,
+not an established explanation of all unconfirmed halts.
+
+After an unconfirmed return, remember the first observation of BSP
+work on the BSP stack. Give delivery up to another millisecond from
+that observation within the original two-tick and 65536-poll bounds.
+The initial 64 polls remain the fallback without calibration. Polling
+temporarily enables interrupts under the same gate contract as HLT.
+No peer acknowledgement or lock is required. Seeing work never counts
+as a wakeup. The BSP can retry shared selection even if no gate runs.
+The additional latency to ready work is a cost, especially in emulation.
+TSC bounds cannot bound host scheduling delay. The BSP counts gates
+during this extra opportunity separately within late interrupts and
+resets the counters at the existing quiescent program boundary.
+
+The host still requires actual interrupt totals to cover completed
+halts. Also require the nested counts after ready, late, unconfirmed
+and total to be nondecreasing in that order. Other gates in the same
+run can mask individual unmatched returns. Retain those observations
+for M179 even when the aggregate test passes.

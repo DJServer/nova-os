@@ -510,15 +510,23 @@ fn next_for_bsp(mut decision: Next) -> Option<x86::UserContext> {
                         // observes delivery. Give pending IRQs a bounded
                         // window without another halt or runtime ticket.
                         // Include one interval of timer delivery slack.
-                        // AP-only placement cannot wake the BSP by itself.
-                        // Keep servicing pending IPIs until the BSP has
-                        // work, a gate runs, or the recovery budget expires.
+                        // An AP publishes work before sending its wake.
+                        // Allow a short delivery window after first seeing
+                        // work, still bounded by the original idle deadline.
                         let start = crate::cputime::now();
-                        let limit = (crate::cputime::hz() / u64::from(x86::TIMER_HZ)) * 2;
+                        let hz = crate::cputime::hz();
+                        let limit = (hz / u64::from(x86::TIMER_HZ)) * 2;
+                        let mut ready = None;
                         for poll in 0..65536 {
+                            let elapsed = crate::cputime::now().wrapping_sub(start);
+                            if ready.is_none() && !slots::Tasks::bsp_queue_is_empty() {
+                                ready = Some(elapsed);
+                            }
                             if poll >= 64
-                                && (crate::cputime::now().wrapping_sub(start) >= limit
-                                    || !slots::Tasks::bsp_queue_is_empty())
+                                && (elapsed >= limit
+                                    || ready.is_some_and(|seen| {
+                                        elapsed.saturating_sub(seen) >= hz / 1000
+                                    }))
                             {
                                 break;
                             }
@@ -526,7 +534,7 @@ fn next_for_bsp(mut decision: Next) -> Option<x86::UserContext> {
                             // as above. No scheduler lock is held.
                             unsafe { x86::poll_interrupts() };
                             if crate::ap::loans::idle_interrupts() != before {
-                                crate::ap::loans::note_late_irq();
+                                crate::ap::loans::note_late_irq(ready.is_some() && poll >= 64);
                                 break;
                             }
                         }
@@ -2552,9 +2560,12 @@ fn report_loans(serial: &mut Serial) {
     )
     .unwrap();
     writeln!(serial, "BSP unconfirmed halts: {}", loans.unconfirmed).unwrap();
+    writeln!(serial, "BSP interrupts after ready: {}", loans.ready_irqs).unwrap();
     writeln!(serial, "BSP late interrupts: {}", loans.late_irqs).unwrap();
     writeln!(serial, "BSP local quota ticks: {}", loans.quota_skips).unwrap();
     writeln!(serial, "AP policy recalls: {}", loans.policy_recalls).unwrap();
+    #[cfg(feature = "lock-profile")]
+    writeln!(serial, "AP weighted switches: {}", loans.weighted_local).unwrap();
     #[cfg(feature = "lock-profile")]
     writeln!(serial, "AP competing yields: {}", loans.relays).unwrap();
     writeln!(serial, "AP task queue switches: {}", loans.local_queue).unwrap();

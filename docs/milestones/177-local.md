@@ -507,3 +507,59 @@ set. D01 still includes the next competing turn and timer selection.
 Local check and test exited 0 with 459 host passes, one ignored test
 and 121 QEMU exits including panic 35. Final replies were 42 and 118
 at CPL=0 HLT=1 IF=0. Both linked dispatch stack screens passed.
+
+### Weighted AP admission and late wake delivery
+
+[Profile and CPU records](../measurements/177-weighted-ap.txt) include
+the rejected unrestricted policy, two voluntary admission trials and
+a timed sibling probe. Each profile guest runs 1280 workers. Timed and
+final add work and cannot be compared directly with earlier whole-run
+numbers. CPU records labelled final before the last repeat were taken
+after extracting LocalPolicy and before extending idle delivery.
+
+Allowing all unreserved weighted workers into AP queues passed the four
+profile guests but failed fixed-work service in 2/3 two-CPU boots and
+3/3 four-CPU boots. On two CPUs the lower share was 1312438 us vs
+1450496 us for the lighter tenant. Restricting weighted admission to
+voluntary returns passed all twelve demand cases twice. In the matched
+eight-CPU unobserved trial the AP collection/refill count fell from
+48926 to 23894 and p99 from 180 to 164 us. Four-CPU observed sibling
+pressure elapsed time rose from 2.89 to 5.84 seconds. Single samples
+and variable background work do not establish a general improvement.
+
+The next wake test failed case 5 despite balanced reserved cycles. Its
+125 halts had 32 AP wakes, 91 PIT ticks, three unconfirmed returns and
+no late interrupt. The [bounded delivery change](../adr/0177-local-dispatch.md#idle-delivery-after-publication)
+then passed ten wake boots. The first profile with it observed six
+interrupts after work was already visible beyond the initial polls.
+Two of 219 initially unconfirmed halts remained unmatched. All four
+guests exited 59 but the profile failed overall because no timer turn
+occurred with a mixed payer queue. Keep that failure. The original
+250 us sibling bursts provide little opportunity for PIT overlap.
+
+The additional timed pair retained the original phases and produced
+17, 5, 2 and 4 mixed timer turns across four guests. One of 266
+initially unconfirmed returns remained unresolved. The measurements
+count queue composition on real switches. They cannot attribute a
+particular interrupt to the new phase or establish hardware behaviour.
+
+The final profile had 1706, 924, 1171 and 1087 direct weighted AP
+switches and 3, 6, 11 and 15 mixed BSP timer switches. All 201
+initially unconfirmed halts had a late gate, seven after ready work.
+All twelve repeated CPU cases, five wake guests and four profile
+guests exited 59. The mixed wake ratio still missed in all five cases.
+The AR3 reader consumed the new demand and profile data with older
+unrelated samples. In the eight-CPU unobserved guest, 311 BSP yield
+attempts and 224 timer attempts still reached shared scheduling.
+M177 and D01 remain open.
+
+The first full test failed at the Page Down screen comparison after
+35 QEMU exits. The captured 1280x800 frame differed on 518 scanlines
+from the live capture. End and typing matched exactly. A fixed delay
+after sending input gives no evidence of redraw completion. With
+bounded frame observation and explicit intermediate history checks
+three focused keyboard guests exited 59. No keys were resent.
+
+Final local check and full test exited 0 with 460 host tests passed,
+one ignored and 121 QEMU exits including panic 35. Final replies were
+42 and 118 at CPL=0 HLT=1 IF=0. Both linked stack screens passed.

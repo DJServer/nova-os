@@ -2,6 +2,57 @@
 //! kernel counts CPU time in TSC cycles and converts it to nanoseconds with
 //! the frequency it calibrated against the PIT at startup.
 
+/// Local placement class of a complete non-root CPU path. Each entry
+/// supplies the guarantee, limit (cycles) and sibling weight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPolicy {
+    Shared,
+    Ordinary,
+    Weighted,
+}
+
+impl LocalPolicy {
+    pub fn classify(path: impl Iterator<Item = (u64, u64, u64)>) -> Self {
+        let mut result = Self::Shared;
+        for (guarantee, limit, weight) in path {
+            if guarantee != 0 || limit != u64::MAX {
+                return Self::Shared;
+            }
+            if weight != crate::domains::DEFAULT_CPU_WEIGHT {
+                result = Self::Weighted;
+            } else if result == Self::Shared {
+                result = Self::Ordinary;
+            }
+        }
+        result
+    }
+
+    pub fn admit(self, yielded: bool) -> bool {
+        self == Self::Ordinary || (self == Self::Weighted && yielded)
+    }
+}
+
+#[test]
+fn only_voluntary_returns_admit_weighted_paths_and_no_reservation_can_be_bypassed() {
+    let ordinary = (0, u64::MAX, crate::domains::DEFAULT_CPU_WEIGHT);
+    let weighted = (0, u64::MAX, 300);
+    assert_eq!(
+        LocalPolicy::classify(core::iter::empty()),
+        LocalPolicy::Shared
+    );
+    assert!(LocalPolicy::classify([ordinary; 2].into_iter()).admit(false));
+    for path in [[ordinary, weighted], [weighted, ordinary]] {
+        let policy = LocalPolicy::classify(path.into_iter());
+        assert!(!policy.admit(false));
+        assert!(policy.admit(true));
+    }
+    for reserved in [(1, u64::MAX, 100), (0, 1000, 300)] {
+        for path in [[weighted, reserved], [reserved, ordinary]] {
+            assert!(!LocalPolicy::classify(path.into_iter()).admit(true));
+        }
+    }
+}
+
 /// The CPU scheduling period: domains' CPU guarantees and limits are
 /// microseconds of CPU time per period (ADR 0122).
 pub const CPU_PERIOD_US: u64 = 100_000;

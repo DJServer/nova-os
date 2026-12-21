@@ -215,30 +215,26 @@ fn path(domain: u16) -> ([u16; nova_abi::domains::MAX_DEPTH as usize + 1], usize
     (path, length)
 }
 
-/// Only unreserved default-weight work may stay in the local queues.
-/// Rechecked on each dispatch so changed policy returns to placement.
+#[cfg(feature = "serial-console")]
 pub(crate) fn ordinary_path(domain: u16) -> bool {
-    unreserved(domain, true)
+    local_policy(domain) == nova_abi::time::LocalPolicy::Ordinary
 }
 
-/// Weighted placement still compares the applicable sibling accounts
-/// under the scheduler guard. Only a guarantee or cap needs a peer
-/// scheduling opportunity before selecting a replacement.
 #[cfg(feature = "serial-console")]
 pub(crate) fn unreserved_path(domain: u16) -> bool {
-    unreserved(domain, false)
+    local_policy(domain) != nova_abi::time::LocalPolicy::Shared
 }
 
-fn unreserved(domain: u16, require_default_weight: bool) -> bool {
+pub(crate) fn local_policy(domain: u16) -> nova_abi::time::LocalPolicy {
     let (ids, n) = path(domain);
-    n != 0
-        && ids[..n].iter().all(|&id| {
-            let row = &accounts()[usize::from(id)];
-            row.guarantee.load(Ordering::Relaxed) == 0
-                && (!require_default_weight
-                    || row.weight.load(Ordering::Relaxed) == nova_abi::domains::DEFAULT_CPU_WEIGHT)
-                && row.limit.load(Ordering::Relaxed) == u64::MAX
-        })
+    nova_abi::time::LocalPolicy::classify(ids[..n].iter().map(|&id| {
+        let row = &accounts()[usize::from(id)];
+        (
+            row.guarantee.load(Ordering::Relaxed),
+            row.limit.load(Ordering::Relaxed),
+            row.weight.load(Ordering::Relaxed),
+        )
+    }))
 }
 
 /// The domain below the root on domain `domain`'s path, or [`NO_DOMAIN`]

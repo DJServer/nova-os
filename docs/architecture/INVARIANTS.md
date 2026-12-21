@@ -38,3 +38,9 @@ While placement remains visible, each fresh AP local start allows at
 most one direct voluntary handoff to another local slot. A winning
 outgoing slot stays queued for shared selection. Profile counts must
 fit all three bounds in [ADR 0177](../adr/0177-local-dispatch.md#one-ap-peer-turn-under-placement-pressure).
+
+Weighted AP queue admission requires an actual completed yield and
+an unreserved path. A timer departure must return a nondefault worker
+for placement. No weight overrides an ancestor cap or guarantee. The
+[policy decision](../adr/0177-local-dispatch.md#weighted-ap-workers-after-voluntary-yield)
+retains recall before acknowledging a change.

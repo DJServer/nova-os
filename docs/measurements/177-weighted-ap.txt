@@ -1,0 +1,741 @@
+M177 stable FIFO trials, Apple M3 Pro arm64, QEMU 11.1.4
+x86_64 q35 TCG, 256 MiB, EDK2, NOVA_LOCAL_SMP=1, xtask profile-lock.
+c4806fc control, all = rejected unrestricted weighted local admission,
+yield = voluntary admission only, grace = shared classification and
+idle recovery change (failed mixed timer gate), timed and final add a
+third sibling phase (128 x 1 ms each with supervisor bursts). Compare
+whole-program metrics only within the same workload. Final adds host
+idle counter checks. One observation per arm. Same 1280 workers,
+12 weighted tenants, two sibling pairs of 128 bursts per worker.
+ap = queue switches, competing yields, weighted local switches (where
+instrumented). SELECT measures AP collection and refill.
+Each duration covers one phase. Path counts include retries across the
+entire guest, including variable work from polling and spinning.
+pressure elapsed_ns first_cpu_ns second_cpu_ns min_background_ns bursts_per_second
+remote and peers columns are yield and timer switches respectively.
+Counters and latency samples cover whole runs including retries.
+
+case cpu observer peak64_ns replies_per_second clock512_ns yields_per_second
+paths yield_local yield_shared yield_attempts tick_local tick_shared tick_attempts
+decisions total inactive withdrawn expiry policy retained
+queue appended started withdrawn rotations direct_peer_timer
+renewals all fifo
+metric name samples p50_ns p95_ns p99_ns max_ns
+c4806fc 4 off 190711177 335.59 30729713 16661.4
+pressure 1125782147 55595412 57520820 33474168 227.4
+ap 822235 24238 -
+payers 340 3 21
+idle unconfirmed late after_ready 45 44 -
+remote 22110 59
+peers 21606 57
+paths 93668 352 352 1335 230 249
+decisions 95585 68687 7 238 23 50
+queue 39 38 1 886 14
+renewals 259 34
+metric wait 60156 2042 392279 2353681 9150177
+metric ap_wait 285 490349 4707364 10226610 10226610
+metric hold 60430 53120 719179 2353681 16402881
+metric select 30652 49034 98069 163449 5809145
+19760237 us on the BSP and 71037787 us on 3 APs, at most 24217050 us on one, of 36778369 us elapsed; retired tasks held 90798024 us and their domains 90798024 us; a 10 ms PIT window measured 9978 us.
+c4806fc 4 on 288496709 221.84 33743141 15173.45
+pressure 2889201346 48405167 48701904 13852741 88.61
+ap 738853 19812 -
+payers 182 2 9
+idle unconfirmed late after_ready 34 34 -
+remote 111293 346
+peers 110767 346
+paths 210946 1327 1327 2232 259 269
+decisions 214764 97489 4 1103 54 152
+queue 38 34 4 736 10
+renewals 255 17
+metric wait 55342 425606 982169 2357209 26320708
+metric ap_wait 238 1178604 4190594 8381190 8802210
+metric hold 55573 57292 785735 2357209 41460311
+metric select 24533 53199 90031 180063 24554271
+29458799 us on the BSP and 56555514 us on 2 APs, at most 29386642 us on one, of 50557405 us elapsed; retired tasks held 86014313 us and their domains 86014313 us; a 10 ms PIT window measured 9992 us.
+c4806fc 8 off 306518367 208.8 35003027 14627.31
+pressure 1158359305 66496755 67020501 43780771 221.0
+ap 861316 40644 -
+payers 297 4 67
+idle unconfirmed late after_ready 49 46 -
+remote 30418 147
+peers 29877 142
+paths 60708 583 583 1583 188 221
+decisions 63062 27541 6 472 38 76
+queue 53 52 1 901 14
+renewals 257 25
+metric wait 77716 245639 1179075 3930253 69461317
+metric ap_wait 417 1572100 5764371 11528744 19448569
+metric hold 78112 61409 720545 3406219 66632689
+metric select 48926 53221 131007 180135 1810122
+24114904 us on the BSP and 155796890 us on 7 APs, at most 23208739 us on one, of 35225601 us elapsed; retired tasks held 179911794 us and their domains 179911794 us; a 10 ms PIT window measured 9998 us.
+c4806fc 8 on 235732265 271.49 34608679 14793.98
+pressure 1762371649 65616743 65317858 31409910 145.26
+ap 928739 45162 -
+payers 73 0 4
+idle unconfirmed late after_ready 62 58 -
+remote 100496 542
+peers 99954 541
+paths 141173 1470 1470 2379 221 246
+decisions 145243 38419 6 1269 69 124
+queue 35 35 0 706 16
+renewals 255 16
+metric wait 83649 851639 1703279 4192689 53252502
+metric ap_wait 388 1703279 4716775 17539249 17539249
+metric hold 84015 65509 720617 3144516 115384587
+metric select 53806 57320 131020 196531 1267512
+32714299 us on the BSP and 147532187 us on 6 APs, at most 25546802 us on one, of 45033987 us elapsed; retired tasks held 180246486 us and their domains 180246486 us; a 10 ms PIT window measured 10065 us.
+all 4 off 177395501 360.78 33043369 15494.79
+pressure 381836479 57678495 45003177 36322122 670.44
+ap 832343 4022 -
+payers 632 3 50
+idle unconfirmed late after_ready 34 32 -
+remote 2632 3
+peers 6398 14
+paths 103801 244 244 1208 277 287
+decisions 105530 93907 15 81 18 29
+queue 34 31 3 1029 16
+renewals 266 33
+metric wait 36127 1022 392945 1047857 12855195
+metric ap_wait 281 785892 3405538 13622157 16478713
+metric hold 36397 36837 1047857 2357680 25129788
+metric select 6774 32744 90049 114608 8135428
+18697462 us on the BSP and 72445015 us on 3 APs, at most 24938674 us on one, of 35734978 us elapsed; retired tasks held 91142477 us and their domains 91142477 us; a 10 ms PIT window measured 10018 us.
+all 4 on 249560898 256.45 33529447 15270.16
+pressure 249199001 39623711 41202261 17072136 1027.29
+ap 713981 2844 -
+payers 528 5 33
+idle unconfirmed late after_ready 35 35 -
+remote 2579 9
+peers 4202 12
+paths 36196 155 155 1482 173 183
+decisions 38006 28724 5 71 7 26
+queue 36 35 1 999 21
+renewals 279 42
+metric wait 34116 4093 851724 1441380 17157111
+metric ap_wait 248 982759 3406900 5765524 9135397
+metric hold 34359 36852 1048276 2620692 17453027
+metric select 4606 36852 81895 147413 1350615
+20762898 us on the BSP and 54508081 us on 2 APs, at most 28280409 us on one, of 40965508 us elapsed; retired tasks held 75270979 us and their domains 75270979 us; a 10 ms PIT window measured 10016 us.
+all 8 off 184580207 346.73 32132353 15934.1
+pressure 323856035 57642228 57474394 47643077 790.47
+ap 877316 4517 -
+payers 588 7 59
+idle unconfirmed late after_ready 75 71 -
+remote 519 2
+peers 1241 5
+paths 15212 152 152 1342 164 193
+decisions 16870 10611 1 77 4 32
+queue 53 51 2 1040 12
+renewals 257 27
+metric wait 35699 2044 785657 1833201 18921364
+metric ap_wait 469 1702258 5761492 12570530 13863346
+metric hold 36148 40918 1309429 3928290 53981833
+metric select 7338 32734 98206 163677 4800272
+21372540 us on the BSP and 163559438 us on 7 APs, at most 25269278 us on one, of 32921564 us elapsed; retired tasks held 184931978 us and their domains 184931978 us; a 10 ms PIT window measured 10000 us.
+all 8 on 249944003 256.06 38480509 13305.44
+pressure 410841939 57219710 62511153 56836199 623.11
+ap 926537 6365 -
+payers 282 3 79
+idle unconfirmed late after_ready 61 58 -
+remote 513 3
+peers 1476 8
+paths 18604 189 189 1592 167 193
+decisions 20552 14007 1 78 11 20
+queue 56 51 5 877 7
+renewals 250 15
+metric wait 37543 5099 1305646 2350164 19728358
+metric ap_wait 446 1958470 4700330 10445180 11922682
+metric hold 37975 36720 1175081 3655812 18913523
+metric select 9093 28560 81601 130563 1773111
+23888320 us on the BSP and 146099771 us on 6 APs, at most 25976810 us on one, of 35721140 us elapsed; retired tasks held 169988091 us and their domains 169988091 us; a 10 ms PIT window measured 9972 us.
+yield 4 off 200463886 319.26 31744955 16128.55
+pressure 1573501696 48911065 48600153 262512208 162.69
+ap 727471 17074 1651
+payers 58 0 25
+idle unconfirmed late after_ready 42 40 -
+remote 16917 52
+peers 16333 52
+paths 74884 328 328 1332 154 164
+decisions 76698 55029 8 189 22 33
+queue 38 35 3 731 13
+renewals 255 22
+metric wait 50129 1022 425861 1834484 8391609
+metric ap_wait 258 393103 2882761 7862079 9216374
+metric hold 50378 49137 786207 2358623 22409615
+metric select 20913 45042 81895 122844 1068695
+18906782 us on the BSP and 68587637 us on 3 APs, at most 23225491 us on one, of 34100459 us elapsed; retired tasks held 87494420 us and their domains 87494420 us; a 10 ms PIT window measured 9998 us.
+yield 4 on 238479475 268.37 37781670 13551.54
+pressure 5840946369 43971955 44073631 607972688 43.83
+ap 714177 8936 732
+payers 60 1 28
+idle unconfirmed late after_ready 27 26 -
+remote 17989 67
+peers 17461 66
+paths 200957 353 353 2075 216 236
+decisions 203601 180836 8 243 19 42
+queue 44 42 2 735 8
+renewals 245 15
+metric wait 42391 97990 979918 2351804 60577070
+metric ap_wait 232 783934 3135740 6271481 11133541
+metric hold 42610 48994 849262 2351804 27489449
+metric select 12664 44911 106156 195982 2227904
+27459889 us on the BSP and 62966536 us on 2 APs, at most 32677418 us on one, of 47962840 us elapsed; retired tasks held 90426425 us and their domains 90426425 us; a 10 ms PIT window measured 9970 us.
+yield 8 off 224260572 285.38 32293818 15854.43
+pressure 644647305 67814521 62356173 127435029 397.12
+ap 885790 20422 1254
+payers 543 8 30
+idle unconfirmed late after_ready 66 61 -
+remote 6660 34
+peers 6153 33
+paths 26721 241 241 1406 195 236
+decisions 28563 17307 5 141 25 35
+queue 47 46 1 991 12
+renewals 253 33
+metric wait 52444 3066 1439509 3664207 31101707
+metric ap_wait 426 1701238 6281499 10469166 15541368
+metric hold 52846 49073 916051 3664207 50179471
+metric select 23894 44983 114505 163579 1715281
+22649509 us on the BSP and 166337397 us on 7 APs, at most 25356761 us on one, of 34761420 us elapsed; retired tasks held 188986906 us and their domains 188986906 us; a 10 ms PIT window measured 9998 us.
+yield 8 on 432844945 147.86 47678565 10738.58
+pressure 1302427169 58013070 59969401 190118722 196.56
+ap 953872 16797 856
+payers 32 0 12
+idle unconfirmed late after_ready 74 69 -
+remote 6245 35
+peers 5726 33
+paths 38609 204 204 1827 198 235
+decisions 40838 29843 3 150 18 32
+queue 61 61 0 724 4
+renewals 243 9
+metric wait 49094 299710 1864872 4262567 31931376
+metric ap_wait 409 2131283 6393851 14918988 19033823
+metric hold 49482 49950 999038 3729746 18183201
+metric select 20529 41625 116553 166505 2016290
+27350997 us on the BSP and 157277378 us on 6 APs, at most 27894474 us on one, of 40757046 us elapsed; retired tasks held 184628376 us and their domains 184628376 us; a 10 ms PIT window measured 10167 us.
+grace 4 off 152454093 419.8 32463273 15771.67
+pressure 1107705791 43520489 44299799 177207189 231.11
+ap 720706 13103 1151
+payers 47 0 20
+idle unconfirmed late after_ready 40 40 1
+remote 11641 30
+peers 11087 29
+paths 79222 271 271 1265 203 216
+decisions 80961 64704 16 157 23 39
+queue 48 46 2 724 9
+renewals 249 14
+metric wait 46010 1022 491084 1964340 15774041
+metric ap_wait 272 589301 3404858 11524137 12676782
+metric hold 46272 45015 785735 2357209 16033811
+metric select 16854 45015 81846 147324 3862582
+18689677 us on the BSP and 66165685 us on 3 APs, at most 22841146 us on one, of 33012584 us elapsed; retired tasks held 84855363 us and their domains 84855363 us; a 10 ms PIT window measured 10013 us.
+grace 4 on 256366686 249.64 34678184 14764.33
+pressure 8252202457 47333048 47286071 859327307 31.02
+ap 733713 10352 878
+payers 197 0 38
+idle unconfirmed late after_ready 34 34 1
+remote 17548 55
+peers 16998 52
+paths 286334 336 336 2281 193 205
+decisions 289144 266841 2 184 22 44
+queue 37 34 3 804 15
+renewals 257 22
+metric wait 44530 131007 851554 1965126 22281195
+metric ap_wait 224 851554 3406219 9432609 10268020
+metric hold 44746 49127 786049 2358151 39274955
+metric select 14818 45033 90067 163759 1714168
+29228449 us on the BSP and 65949271 us on 2 APs, at most 34168085 us on one, of 49990418 us elapsed; retired tasks held 95177721 us and their domains 95177721 us; a 10 ms PIT window measured 10007 us.
+grace 8 off 210493734 304.05 34174758 14981.82
+pressure 461455658 56961595 60694291 99898600 554.77
+ap 806841 17149 884
+payers 49 0 22
+idle unconfirmed late after_ready 77 77 3
+remote 5451 29
+peers 4898 29
+paths 22849 204 204 1383 158 186
+decisions 24594 14570 4 126 17 30
+queue 51 50 1 733 10
+renewals 251 12
+metric wait 49024 3068 1309560 3404858 13060442
+metric ap_wait 418 1571472 4714419 12571786 13119390
+metric hold 49420 45015 916691 3404858 20103210
+metric select 20685 40922 114585 163694 2435844
+21129113 us on the BSP and 150519833 us on 7 APs, at most 22740127 us on one, of 31889999 us elapsed; retired tasks held 171648947 us and their domains 171648947 us; a 10 ms PIT window measured 9998 us.
+grace 8 on 290921528 219.99 39992646 12802.35
+pressure 1392210399 60160064 60143153 208326031 183.88
+ap 924310 18984 1002
+payers 27 0 11
+idle unconfirmed late after_ready 68 66 1
+remote 10378 43
+peers 9833 42
+paths 47881 321 321 1795 196 228
+decisions 50193 35194 5 165 22 50
+queue 36 34 2 678 7
+renewals 251 15
+metric wait 51410 358552 1694977 4172253 77628744
+metric ap_wait 409 2086126 5736848 11473698 19474082
+metric hold 51795 48892 912679 3389955 17638781
+metric select 22839 40743 114084 162977 1803468
+26393681 us on the BSP and 144858401 us on 6 APs, at most 25470912 us on one, of 38245284 us elapsed; retired tasks held 171252083 us and their domains 171252083 us; a 10 ms PIT window measured 9958 us.
+timed 4 off 218746677 292.58 39224825 13052.96
+pressure 1265843350 45932913 46982614 213289232 202.24
+ap 887478 11229 897
+payers 651 17 46
+timed 2158397054 161229064 161497987
+idle unconfirmed late after_ready 66 66 3
+remote 5867 22
+peers 5299 22
+paths 74928 229 229 1635 203 224
+decisions 76995 66032 2 129 21 43
+queue 64 59 5 1065 17
+renewals 303 37
+metric wait 43457 2046 524137 2096553 24567000
+metric ap_wait 251 458620 2358623 8386217 11765647
+metric hold 43698 49137 982759 2358623 24330068
+metric select 14063 45042 114654 196551 2681236
+22809978 us on the BSP and 80800343 us on 3 APs, at most 28134347 us on one, of 40301533 us elapsed; retired tasks held 103610321 us and their domains 103610321 us; a 10 ms PIT window measured 9997 us.
+timed 4 on 266974239 239.72 34750624 14733.55
+pressure 7102148326 47751620 46138241 754976403 36.05
+ap 782540 10984 922
+payers 89 5 36
+timed 2066122733 161956662 159085767
+idle unconfirmed late after_ready 30 30 1
+remote 32351 90
+peers 31817 90
+paths 283185 545 545 2539 239 252
+decisions 286508 248655 5 364 24 92
+queue 55 50 5 730 11
+renewals 298 12
+metric wait 45318 147398 917149 2096344 39062964
+metric ap_wait 249 786128 3406559 5764948 27504413
+metric hold 45557 49132 851639 2358387 20220217
+metric select 15383 45037 90076 163775 1986235
+32290475 us on the BSP and 69746056 us on 2 APs, at most 35885812 us on one, of 53022181 us elapsed; retired tasks held 102036531 us and their domains 102036531 us; a 10 ms PIT window measured 9998 us.
+timed 8 off 216747525 295.27 32448042 15779.07
+pressure 590274639 61075846 61867067 126449460 433.7
+ap 913642 21543 1364
+payers 191 2 48
+timed 1374092658 214552687 188498349
+idle unconfirmed late after_ready 91 91 2
+remote 10003 49
+peers 9503 47
+paths 32023 274 274 1541 173 209
+decisions 34011 18803 10 187 21 55
+queue 69 62 7 833 13
+renewals 313 17
+metric wait 53720 4090 1309429 3404517 9604540
+metric ap_wait 502 1964144 7856581 11522986 11955225
+metric hold 54197 49102 851128 3404517 17391870
+metric select 25218 40918 114574 163677 2447589
+23246458 us on the BSP and 164098694 us on 7 APs, at most 24389605 us on one, of 34465700 us elapsed; retired tasks held 187345152 us and their domains 187345152 us; a 10 ms PIT window measured 9992 us.
+timed 8 on 292697911 218.66 33509819 15279.1
+pressure 1152771649 59943130 54188486 171802572 222.07
+ap 993794 18116 925
+payers 60 4 17
+timed 1244007213 173067657 172403238
+idle unconfirmed late after_ready 79 78 0
+remote 12412 70
+peers 11861 69
+paths 43842 314 314 1905 182 207
+decisions 46243 28521 5 210 27 51
+queue 57 52 5 743 11
+renewals 308 19
+metric wait 50596 326410 1697341 4178071 103380382
+metric ap_wait 418 1827905 7311626 11489699 13274430
+metric hold 50995 48960 913952 3655812 27134586
+metric select 21963 40800 114243 163204 2086892
+27400448 us on the BSP and 153120531 us on 6 APs, at most 26598401 us on one, of 39652081 us elapsed; retired tasks held 180520980 us and their domains 180520980 us; a 10 ms PIT window measured 9963 us.
+final 4 off 152794001 418.86 33063679 15485.27
+pressure 2164765665 57787078 50661508 387227122 118.26
+ap 789933 16941 1706
+payers 257 3 51
+timed 1316676217 147039847 148455180
+idle unconfirmed late after_ready 37 37 0
+remote 11314 26
+peers 10818 26
+paths 95943 286 286 1563 192 205
+decisions 97984 81522 14 154 20 46
+queue 61 54 7 847 7
+renewals 295 12
+metric wait 51265 1021 392475 1962380 10067024
+metric ap_wait 260 425181 2878158 9419428 10715801
+metric hold 51515 49058 784951 2093205 20484389
+metric select 22054 44970 81764 122647 1709777
+21313118 us on the BSP and 72387191 us on 3 APs, at most 24988867 us on one, of 36349011 us elapsed; retired tasks held 93700309 us and their domains 93700309 us; a 10 ms PIT window measured 9983 us.
+final 4 on 273893965 233.67 34297228 14928.32
+pressure 7488896346 48341227 51719265 758326946 34.18
+ap 753777 10853 924
+payers 42 6 15
+timed 1779956875 159044687 155994556
+idle unconfirmed late after_ready 18 18 0
+remote 28672 82
+peers 28120 81
+paths 283996 460 460 2432 207 222
+decisions 287095 252937 5 320 30 73
+queue 57 53 4 709 7
+renewals 298 11
+metric wait 44870 147413 917241 2358623 31432044
+metric ap_wait 224 786207 3931039 9434495 15077704
+metric hold 45083 49137 786207 2620692 30655266
+metric select 15076 49137 106464 180171 1309626
+31195399 us on the BSP and 67579190 us on 2 APs, at most 35305692 us on one, of 51355174 us elapsed; retired tasks held 98774589 us and their domains 98774589 us; a 10 ms PIT window measured 10006 us.
+final 8 off 242603320 263.81 34558419 14815.49
+pressure 550343002 57262329 58201498 110696045 465.16
+ap 922083 21261 1171
+payers 106 11 45
+timed 1467233645 174910222 198949949
+idle unconfirmed late after_ready 74 74 4
+remote 10058 49
+peers 9554 46
+paths 30678 311 311 1515 184 224
+decisions 32688 17459 9 193 16 66
+queue 57 52 5 778 11
+renewals 307 20
+metric wait 53719 4091 1309560 3404858 11569761
+metric ap_wait 375 1440516 5238243 14667084 15911919
+metric hold 54071 49107 851213 3404858 18953228
+metric select 25183 45015 122770 163694 1231909
+22913003 us on the BSP and 161501353 us on 7 APs, at most 24529488 us on one, of 33996473 us elapsed; retired tasks held 184414356 us and their domains 184414356 us; a 10 ms PIT window measured 9993 us.
+final 8 on 196123760 326.32 53923867 9494.87
+pressure 1642581343 60921880 66548397 253478358 155.85
+ap 1003183 19580 1087
+payers 174 15 52
+timed 1545536124 180210034 190164336
+idle unconfirmed late after_ready 72 72 3
+remote 9355 61
+peers 8849 61
+paths 51678 328 328 2010 207 250
+decisions 54223 39637 2 194 32 56
+queue 63 55 8 808 9
+renewals 299 23
+metric wait 52208 359266 1959641 4703141 24812494
+metric ap_wait 427 1698356 3919284 12541713 14613995
+metric hold 52615 48990 914498 3396713 21918999
+metric select 23539 44907 122476 179632 7393712
+28912686 us on the BSP and 156931552 us on 6 APs, at most 27588194 us on one, of 41220557 us elapsed; retired tasks held 185844238 us and their domains 185844238 us; a 10 ms PIT window measured 9968 us.
+CPU demand fixed and reversed windows, CPU times in microseconds.
+all
+cpu-demand.demand-1-1
+CPU fixed: tenants weighted 100 and 300 used 237453 us and 579163 us of CPU time in 819024 us with 2 and 1 tasks on 1 CPUs.
+CPU reverse: 1461777 523379 2003331.
+CPU: tenants weighted 100 and 300 used 536905 us and 1448813 us of CPU time in 2005098 us with 2 and 1 tasks on 1 CPUs.
+all
+cpu-demand.demand-1-2
+CPU fixed: tenants weighted 100 and 300 used 571626 us and 1152383 us of CPU time in 870818 us with 4 and 2 tasks on 2 CPUs.
+CPU reverse: 1480833 506760 2000047.
+CPU: tenants weighted 100 and 300 used 507823 us and 1482525 us of CPU time in 2000113 us with 4 and 2 tasks on 2 CPUs.
+all
+cpu-demand.demand-1-4
+CPU fixed: tenants weighted 100 and 300 used 3060411 us and 2309434 us of CPU time in 1805465 us with 8 and 4 tasks on 4 CPUs.
+CPU reverse: 2944962 1024002 2000074.
+CPU: tenants weighted 100 and 300 used 1013365 us and 2962161 us of CPU time in 2000125 us with 8 and 4 tasks on 4 CPUs.
+all
+cpu-demand.demand-1-8
+CPU fixed: tenants weighted 100 and 300 used 4440330 us and 5513556 us of CPU time in 1440745 us with 16 and 8 tasks on 8 CPUs.
+CPU reverse: 8748729 3146921 2000136.
+CPU: tenants weighted 100 and 300 used 3157532 us and 8762472 us of CPU time in 2000192 us with 16 and 8 tasks on 8 CPUs.
+all
+cpu-demand.demand-2-1
+CPU fixed: tenants weighted 100 and 300 used 210602 us and 596471 us of CPU time in 811394 us with 2 and 1 tasks on 1 CPUs.
+CPU reverse: 1437191 550985 2008717.
+CPU: tenants weighted 100 and 300 used 535729 us and 1445111 us of CPU time in 2007566 us with 2 and 1 tasks on 1 CPUs.
+all
+cpu-demand.demand-2-2
+CPU fixed: tenants weighted 100 and 300 used 1450496 us and 1312438 us of CPU time in 1399930 us with 4 and 2 tasks on 2 CPUs.
+CPU reverse: 1479406 506380 2000047.
+CPU: tenants weighted 100 and 300 used 501859 us and 1471585 us of CPU time in 2000176 us with 4 and 2 tasks on 2 CPUs.
+all
+cpu-demand.demand-2-4
+CPU fixed: tenants weighted 100 and 300 used 1413174 us and 2483604 us of CPU time in 1316092 us with 8 and 4 tasks on 4 CPUs.
+CPU reverse: 2949914 1019488 2000075.
+CPU: tenants weighted 100 and 300 used 1009309 us and 2965731 us of CPU time in 2000208 us with 8 and 4 tasks on 4 CPUs.
+all
+cpu-demand.demand-2-8
+CPU fixed: tenants weighted 100 and 300 used 3376026 us and 5362814 us of CPU time in 1264435 us with 16 and 8 tasks on 8 CPUs.
+CPU reverse: 8791661 3122747 2000195.
+CPU: tenants weighted 100 and 300 used 3093031 us and 8806521 us of CPU time in 2000225 us with 16 and 8 tasks on 8 CPUs.
+all
+cpu-demand.demand-3-1
+CPU fixed: tenants weighted 100 and 300 used 231518 us and 575488 us of CPU time in 810482 us with 2 and 1 tasks on 1 CPUs.
+CPU reverse: 1458295 532459 2003683.
+CPU: tenants weighted 100 and 300 used 548277 us and 1437642 us of CPU time in 2004300 us with 2 and 1 tasks on 1 CPUs.
+all
+cpu-demand.demand-3-2
+CPU fixed: tenants weighted 100 and 300 used 1277293 us and 1152545 us of CPU time in 1234953 us with 4 and 2 tasks on 2 CPUs.
+CPU reverse: 1485322 498206 2000063.
+CPU: tenants weighted 100 and 300 used 496883 us and 1493461 us of CPU time in 2000132 us with 4 and 2 tasks on 2 CPUs.
+all
+cpu-demand.demand-3-4
+CPU fixed: tenants weighted 100 and 300 used 1533727 us and 2579216 us of CPU time in 1392416 us with 8 and 4 tasks on 4 CPUs.
+CPU reverse: 2968837 1005652 2000071.
+CPU: tenants weighted 100 and 300 used 1033117 us and 2942334 us of CPU time in 2000117 us with 8 and 4 tasks on 4 CPUs.
+all
+cpu-demand.demand-3-8
+CPU fixed: tenants weighted 100 and 300 used 3999914 us and 5680285 us of CPU time in 1402463 us with 16 and 8 tasks on 8 CPUs.
+CPU reverse: 8806293 3129143 2000131.
+CPU: tenants weighted 100 and 300 used 3175781 us and 8740445 us of CPU time in 2000236 us with 16 and 8 tasks on 8 CPUs.
+yield
+cpu-demand.demand-1-1
+CPU fixed: tenants weighted 100 and 300 used 220074 us and 594423 us of CPU time in 820405 us with 2 and 1 tasks on 1 CPUs.
+CPU reverse: 1423764 551795 2006171.
+CPU: tenants weighted 100 and 300 used 554865 us and 1417956 us of CPU time in 2006515 us with 2 and 1 tasks on 1 CPUs.
+yield
+cpu-demand.demand-1-2
+CPU fixed: tenants weighted 100 and 300 used 437925 us and 1242459 us of CPU time in 862659 us with 4 and 2 tasks on 2 CPUs.
+CPU reverse: 1447532 501453 2000065.
+CPU: tenants weighted 100 and 300 used 507732 us and 1449242 us of CPU time in 2000194 us with 4 and 2 tasks on 2 CPUs.
+yield
+cpu-demand.demand-1-4
+CPU fixed: tenants weighted 100 and 300 used 811026 us and 2321976 us of CPU time in 1067643 us with 8 and 4 tasks on 4 CPUs.
+CPU reverse: 2915328 992347 2000080.
+CPU: tenants weighted 100 and 300 used 1005345 us and 2913391 us of CPU time in 2000134 us with 8 and 4 tasks on 4 CPUs.
+yield
+cpu-demand.demand-1-8
+CPU fixed: tenants weighted 100 and 300 used 2941858 us and 5687382 us of CPU time in 1315308 us with 16 and 8 tasks on 8 CPUs.
+CPU reverse: 8490856 2882547 2000131.
+CPU: tenants weighted 100 and 300 used 2969458 us and 8219594 us of CPU time in 2002685 us with 16 and 8 tasks on 8 CPUs.
+yield
+cpu-demand.demand-2-1
+CPU fixed: tenants weighted 100 and 300 used 228980 us and 625026 us of CPU time in 856691 us with 2 and 1 tasks on 1 CPUs.
+CPU reverse: 1434615 544873 2004362.
+CPU: tenants weighted 100 and 300 used 539543 us and 1433088 us of CPU time in 2003000 us with 2 and 1 tasks on 1 CPUs.
+yield
+cpu-demand.demand-2-2
+CPU fixed: tenants weighted 100 and 300 used 407394 us and 1155252 us of CPU time in 795663 us with 4 and 2 tasks on 2 CPUs.
+CPU reverse: 1458763 505271 2000050.
+CPU: tenants weighted 100 and 300 used 512753 us and 1439038 us of CPU time in 2000124 us with 4 and 2 tasks on 2 CPUs.
+yield
+cpu-demand.demand-2-4
+CPU fixed: tenants weighted 100 and 300 used 917514 us and 2466251 us of CPU time in 1156546 us with 8 and 4 tasks on 4 CPUs.
+CPU reverse: 2897607 1012227 2000082.
+CPU: tenants weighted 100 and 300 used 1011085 us and 2896593 us of CPU time in 2000123 us with 8 and 4 tasks on 4 CPUs.
+yield
+cpu-demand.demand-2-8
+CPU fixed: tenants weighted 100 and 300 used 1974533 us and 5278979 us of CPU time in 1087575 us with 16 and 8 tasks on 8 CPUs.
+CPU reverse: 8430150 2972486 2000120.
+CPU: tenants weighted 100 and 300 used 2921857 us and 8450579 us of CPU time in 2000248 us with 16 and 8 tasks on 8 CPUs.
+yield
+cpu-demand.demand-3-1
+CPU fixed: tenants weighted 100 and 300 used 240909 us and 604730 us of CPU time in 847960 us with 2 and 1 tasks on 1 CPUs.
+CPU reverse: 1417884 563530 2009082.
+CPU: tenants weighted 100 and 300 used 526750 us and 1460507 us of CPU time in 2009600 us with 2 and 1 tasks on 1 CPUs.
+yield
+cpu-demand.demand-3-2
+CPU fixed: tenants weighted 100 and 300 used 462079 us and 1161174 us of CPU time in 824232 us with 4 and 2 tasks on 2 CPUs.
+CPU reverse: 1458379 502738 2000381.
+CPU: tenants weighted 100 and 300 used 493459 us and 1483257 us of CPU time in 2000113 us with 4 and 2 tasks on 2 CPUs.
+yield
+cpu-demand.demand-3-4
+CPU fixed: tenants weighted 100 and 300 used 833346 us and 2324758 us of CPU time in 1087888 us with 8 and 4 tasks on 4 CPUs.
+CPU reverse: 2946704 999679 2000075.
+CPU: tenants weighted 100 and 300 used 986856 us and 2920276 us of CPU time in 2000171 us with 8 and 4 tasks on 4 CPUs.
+yield
+cpu-demand.demand-3-8
+CPU fixed: tenants weighted 100 and 300 used 2030446 us and 5631516 us of CPU time in 1169296 us with 16 and 8 tasks on 8 CPUs.
+CPU reverse: 8273471 3063250 2000126.
+CPU: tenants weighted 100 and 300 used 2957633 us and 8526657 us of CPU time in 2000233 us with 16 and 8 tasks on 8 CPUs.
+final
+cpu-demand.demand-1-1
+CPU fixed: tenants weighted 100 and 300 used 236848 us and 578987 us of CPU time in 823066 us with 2 and 1 tasks on 1 CPUs.
+CPU reverse: 1425654 563042 2009707.
+CPU: tenants weighted 100 and 300 used 545958 us and 1436967 us of CPU time in 2000214 us with 2 and 1 tasks on 1 CPUs.
+final
+cpu-demand.demand-1-2
+CPU fixed: tenants weighted 100 and 300 used 404121 us and 1165633 us of CPU time in 796529 us with 4 and 2 tasks on 2 CPUs.
+CPU reverse: 1455990 501630 2000038.
+CPU: tenants weighted 100 and 300 used 490609 us and 1470705 us of CPU time in 2000121 us with 4 and 2 tasks on 2 CPUs.
+final
+cpu-demand.demand-1-4
+CPU fixed: tenants weighted 100 and 300 used 897234 us and 2366511 us of CPU time in 1117102 us with 8 and 4 tasks on 4 CPUs.
+CPU reverse: 2894017 990625 2000107.
+CPU: tenants weighted 100 and 300 used 991350 us and 2910840 us of CPU time in 2000133 us with 8 and 4 tasks on 4 CPUs.
+final
+cpu-demand.demand-1-8
+CPU fixed: tenants weighted 100 and 300 used 2445147 us and 5902975 us of CPU time in 1266345 us with 16 and 8 tasks on 8 CPUs.
+CPU reverse: 8513500 2861866 2000179.
+CPU: tenants weighted 100 and 300 used 2974131 us and 8452043 us of CPU time in 2000236 us with 16 and 8 tasks on 8 CPUs.
+final
+cpu-demand.demand-2-1
+CPU fixed: tenants weighted 100 and 300 used 231879 us and 579691 us of CPU time in 813823 us with 2 and 1 tasks on 1 CPUs.
+CPU reverse: 1414806 573294 2007309.
+CPU: tenants weighted 100 and 300 used 555539 us and 1428020 us of CPU time in 2007600 us with 2 and 1 tasks on 1 CPUs.
+final
+cpu-demand.demand-2-2
+CPU fixed: tenants weighted 100 and 300 used 496348 us and 1176824 us of CPU time in 851914 us with 4 and 2 tasks on 2 CPUs.
+CPU reverse: 1451008 502873 2000067.
+CPU: tenants weighted 100 and 300 used 525354 us and 1442231 us of CPU time in 2030610 us with 4 and 2 tasks on 2 CPUs.
+final
+cpu-demand.demand-2-4
+CPU fixed: tenants weighted 100 and 300 used 889048 us and 2549744 us of CPU time in 1184912 us with 8 and 4 tasks on 4 CPUs.
+CPU reverse: 2916282 984397 2000096.
+CPU: tenants weighted 100 and 300 used 1000380 us and 2913749 us of CPU time in 2000145 us with 8 and 4 tasks on 4 CPUs.
+final
+cpu-demand.demand-2-8
+CPU fixed: tenants weighted 100 and 300 used 2512965 us and 6206525 us of CPU time in 1326171 us with 16 and 8 tasks on 8 CPUs.
+CPU reverse: 8411079 3012797 2000151.
+CPU: tenants weighted 100 and 300 used 3000303 us and 8488976 us of CPU time in 2000540 us with 16 and 8 tasks on 8 CPUs.
+final
+cpu-demand.demand-3-1
+CPU fixed: tenants weighted 100 and 300 used 232342 us and 598125 us of CPU time in 833325 us with 2 and 1 tasks on 1 CPUs.
+CPU reverse: 1421525 563039 2006129.
+CPU: tenants weighted 100 and 300 used 540882 us and 1445848 us of CPU time in 2005995 us with 2 and 1 tasks on 1 CPUs.
+final
+cpu-demand.demand-3-2
+CPU fixed: tenants weighted 100 and 300 used 491977 us and 1154575 us of CPU time in 834340 us with 4 and 2 tasks on 2 CPUs.
+CPU reverse: 1463101 496452 2000057.
+CPU: tenants weighted 100 and 300 used 506705 us and 1458241 us of CPU time in 2000119 us with 4 and 2 tasks on 2 CPUs.
+final
+cpu-demand.demand-3-4
+CPU fixed: tenants weighted 100 and 300 used 785980 us and 2357242 us of CPU time in 1071354 us with 8 and 4 tasks on 4 CPUs.
+CPU reverse: 2887007 1016273 2000162.
+CPU: tenants weighted 100 and 300 used 1007461 us and 2883102 us of CPU time in 2000217 us with 8 and 4 tasks on 4 CPUs.
+final
+cpu-demand.demand-3-8
+CPU fixed: tenants weighted 100 and 300 used 2649705 us and 6617179 us of CPU time in 1449365 us with 16 and 8 tasks on 8 CPUs.
+CPU reverse: 8487954 2901897 2000345.
+CPU: tenants weighted 100 and 300 used 2982205 us and 8441438 us of CPU time in 2000364 us with 16 and 8 tasks on 8 CPUs.
+repeated
+cpu-demand.demand-1-1
+CPU fixed: tenants weighted 100 and 300 used 246283 us and 590027 us of CPU time in 838836 us with 2 and 1 tasks on 1 CPUs.
+CPU reverse: 1457767 530547 2009090.
+CPU: tenants weighted 100 and 300 used 551509 us and 1437206 us of CPU time in 2008385 us with 2 and 1 tasks on 1 CPUs.
+repeated
+cpu-demand.demand-1-2
+CPU fixed: tenants weighted 100 and 300 used 401776 us and 1158147 us of CPU time in 794052 us with 4 and 2 tasks on 2 CPUs.
+CPU reverse: 1444383 499285 2000050.
+CPU: tenants weighted 100 and 300 used 495912 us and 1467509 us of CPU time in 2000133 us with 4 and 2 tasks on 2 CPUs.
+repeated
+cpu-demand.demand-1-4
+CPU fixed: tenants weighted 100 and 300 used 915991 us and 2316252 us of CPU time in 1098807 us with 8 and 4 tasks on 4 CPUs.
+CPU reverse: 2926090 997326 2000072.
+CPU: tenants weighted 100 and 300 used 995176 us and 2922394 us of CPU time in 2000133 us with 8 and 4 tasks on 4 CPUs.
+repeated
+cpu-demand.demand-1-8
+CPU fixed: tenants weighted 100 and 300 used 2280946 us and 5531678 us of CPU time in 1183583 us with 16 and 8 tasks on 8 CPUs.
+CPU reverse: 8560581 2979686 2000173.
+CPU: tenants weighted 100 and 300 used 2967315 us and 8601708 us of CPU time in 2000217 us with 16 and 8 tasks on 8 CPUs.
+repeated
+cpu-demand.demand-2-1
+CPU fixed: tenants weighted 100 and 300 used 227272 us and 588380 us of CPU time in 822841 us with 2 and 1 tasks on 1 CPUs.
+CPU reverse: 1431428 556213 2004553.
+CPU: tenants weighted 100 and 300 used 552548 us and 1439583 us of CPU time in 2004750 us with 2 and 1 tasks on 1 CPUs.
+repeated
+cpu-demand.demand-2-2
+CPU fixed: tenants weighted 100 and 300 used 432582 us and 1181193 us of CPU time in 823102 us with 4 and 2 tasks on 2 CPUs.
+CPU reverse: 1470701 501154 2000178.
+CPU: tenants weighted 100 and 300 used 494882 us and 1471234 us of CPU time in 2000123 us with 4 and 2 tasks on 2 CPUs.
+repeated
+cpu-demand.demand-2-4
+CPU fixed: tenants weighted 100 and 300 used 873595 us and 2330075 us of CPU time in 1088966 us with 8 and 4 tasks on 4 CPUs.
+CPU reverse: 2904331 976195 2000076.
+CPU: tenants weighted 100 and 300 used 982705 us and 2914099 us of CPU time in 2000158 us with 8 and 4 tasks on 4 CPUs.
+repeated
+cpu-demand.demand-2-8
+CPU fixed: tenants weighted 100 and 300 used 2438052 us and 5717616 us of CPU time in 1227928 us with 16 and 8 tasks on 8 CPUs.
+CPU reverse: 8433804 3005202 2000304.
+CPU: tenants weighted 100 and 300 used 2915453 us and 8591248 us of CPU time in 2000397 us with 16 and 8 tasks on 8 CPUs.
+repeated
+cpu-demand.demand-3-1
+CPU fixed: tenants weighted 100 and 300 used 225033 us and 612817 us of CPU time in 840282 us with 2 and 1 tasks on 1 CPUs.
+CPU reverse: 1428421 552123 2006977.
+CPU: tenants weighted 100 and 300 used 546573 us and 1435009 us of CPU time in 2008559 us with 2 and 1 tasks on 1 CPUs.
+repeated
+cpu-demand.demand-3-2
+CPU fixed: tenants weighted 100 and 300 used 456119 us and 1253579 us of CPU time in 874477 us with 4 and 2 tasks on 2 CPUs.
+CPU reverse: 1454514 501474 2000043.
+CPU: tenants weighted 100 and 300 used 493444 us and 1454208 us of CPU time in 2002210 us with 4 and 2 tasks on 2 CPUs.
+repeated
+cpu-demand.demand-3-4
+CPU fixed: tenants weighted 100 and 300 used 847283 us and 2324163 us of CPU time in 1082732 us with 8 and 4 tasks on 4 CPUs.
+CPU reverse: 2926357 1002063 2000082.
+CPU: tenants weighted 100 and 300 used 1000523 us and 2902056 us of CPU time in 2000127 us with 8 and 4 tasks on 4 CPUs.
+repeated
+cpu-demand.demand-3-8
+CPU fixed: tenants weighted 100 and 300 used 2195064 us and 5650851 us of CPU time in 1189653 us with 16 and 8 tasks on 8 CPUs.
+CPU reverse: 8065912 2748783 2000397.
+CPU: tenants weighted 100 and 300 used 3027696 us and 8483119 us of CPU time in 2000210 us with 16 and 8 tasks on 8 CPUs.
+Failure before grace, domains-wake-5, host rejected loan summary
+CPU time: TSC at 999984 kHz, calibrated over 10000 us of PIT channel 2; invariant TSC: no.
+BSP unconfirmed halts: 3
+BSP late interrupts: 0
+AP loans: 131 slices of ordinary tasks ran on 2 APs; the APs served 1105 system calls, 3 of them heap changes and 2 object calls, 56 slices ended at a served yield, 6 at a served mailbox wait and 5 at a served exit; 4 system calls and 0 faults restart on the BSP, 2 of the calls given back for a recall; 60 slices were preempted; the BSP recalled 14 running and cancelled 0 offered, and idled 125 times beside lent tasks, woken 32 times by APs and 91 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+AP reserved cycles: 162818050 settled 162818050
+CPU time: tasks were charged 315618 us on the BSP and 348319 us on 2 APs, at most 219985 us on one, of 1283944 us elapsed; retired tasks held 663938 us and their domains 663938 us; a 10 ms PIT window measured 10029 us.
+grace177-test-wakes
+domains-wake-1: mixed wake ratio missed, AP 35 PIT 109, without loans AP 2 PIT 91
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59
+domains-wake-2: mixed wake ratio missed, AP 39 PIT 94, without loans AP 1 PIT 79
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59
+domains-wake-3: mixed wake ratio missed, AP 36 PIT 100, without loans AP 0 PIT 86
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59
+domains-wake-4: mixed wake ratio missed, AP 36 PIT 98, without loans AP 0 PIT 81
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59
+domains-wake-5: mixed wake ratio missed, AP 38 PIT 97, without loans AP 0 PIT 86
+BSP unconfirmed halts: 1
+BSP interrupts after ready: 0
+BSP late interrupts: 1
+QEMU exit status: 59
+grace177-test-wakes2
+domains-wake-1: mixed wake ratio missed, AP 31 PIT 98, without loans AP 1 PIT 84
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59
+domains-wake-2: mixed wake ratio missed, AP 38 PIT 94, without loans AP 0 PIT 79
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59
+domains-wake-3: mixed wake ratio missed, AP 34 PIT 87, without loans AP 0 PIT 75
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59
+domains-wake-4: mixed wake ratio missed, AP 38 PIT 85, without loans AP 0 PIT 73
+BSP unconfirmed halts: 1
+BSP interrupts after ready: 1
+BSP late interrupts: 1
+QEMU exit status: 59
+domains-wake-5: mixed wake ratio missed, AP 38 PIT 98, without loans AP 0 PIT 83
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59
+finalap177-test-wakes
+domains-wake-1: mixed wake ratio missed, AP 37 PIT 106, without loans AP 0 PIT 89
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59
+domains-wake-2: mixed wake ratio missed, AP 39 PIT 103, without loans AP 0 PIT 88
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59
+domains-wake-3: mixed wake ratio missed, AP 38 PIT 112, without loans AP 0 PIT 93
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59
+domains-wake-4: mixed wake ratio missed, AP 37 PIT 95, without loans AP 0 PIT 79
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59
+domains-wake-5: mixed wake ratio missed, AP 40 PIT 105, without loans AP 2 PIT 92
+BSP unconfirmed halts: 0
+BSP interrupts after ready: 0
+BSP late interrupts: 0
+QEMU exit status: 59

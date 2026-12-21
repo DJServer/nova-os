@@ -183,6 +183,10 @@ fn pending(cpu: usize) -> bool {
 }
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
+// Each AP counts its own weighted handoffs. Reset at program quiescence.
+#[cfg(feature = "lock-profile")]
+static WEIGHTED_LOCAL: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
 /// Counted loans of the current program.
 // Only runtime owners publish admissions. The BSP resets the count
 // before publishing the next program.
@@ -222,6 +226,8 @@ static YIELDED: AtomicU64 = AtomicU64::new(0);
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static EXITED: AtomicU64 = AtomicU64::new(0);
 // Subset of unconfirmed waits with a real gate observed during polling.
+// Only the BSP increments this subset after seeing ready work.
+static READY_IRQS: AtomicU64 = AtomicU64::new(0);
 static LATE_IRQS: AtomicU64 = AtomicU64::new(0);
 static UNCONFIRMED: AtomicU64 = AtomicU64::new(0);
 static IDLED: AtomicU64 = AtomicU64::new(0);
@@ -258,6 +264,10 @@ pub(crate) fn enable() {
 /// Reset the counts at a program start, when no task is lent.
 pub(crate) fn reset() {
     ready::reset();
+    #[cfg(feature = "lock-profile")]
+    for n in &WEIGHTED_LOCAL {
+        n.store(0, Ordering::Relaxed);
+    }
     for counter in [
         #[cfg(feature = "lock-profile")]
         &FIRST_LOCAL,
@@ -281,6 +291,7 @@ pub(crate) fn reset() {
         &EXITED,
         &IDLED,
         &UNCONFIRMED,
+        &READY_IRQS,
         &LATE_IRQS,
         &PIC_SPURIOUS,
         &APIC_SPURIOUS,
@@ -414,7 +425,10 @@ pub(crate) unsafe fn offer(
     loan.state.store(OFFERED, Ordering::SeqCst);
 }
 
-pub(crate) fn note_late_irq() {
+pub(crate) fn note_late_irq(after_ready: bool) {
+    if after_ready {
+        READY_IRQS.fetch_add(1, Ordering::Relaxed);
+    }
     LATE_IRQS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -697,13 +711,14 @@ unsafe fn run_claimed(
         )
     };
     let local = usize::from(CURRENT[cpu].load(Ordering::Relaxed)) >= RECORDS;
+    let policy = local.then(|| crate::cputime::local_policy(space.cpu_domain()));
     if (local || handoff.is_some())
         && (loan.wanted.load(Ordering::Acquire)
             || crate::tasks::guaranteed_work()
             || !crate::cpusets::allows(cpu, space.cpu_domain())
             || space.cpu_entitled()
             || !crate::cputime::can_renew(space.cpu_domain(), true)
-            || (local && !can_admit(space.cpu_domain())))
+            || policy == Some(nova_abi::time::LocalPolicy::Shared))
     {
         give_up(cpu, loan);
         return true;
@@ -720,6 +735,10 @@ unsafe fn run_claimed(
         return true;
     }
     if local {
+        #[cfg(feature = "lock-profile")]
+        if handoff.is_some() && policy == Some(nova_abi::time::LocalPolicy::Weighted) {
+            WEIGHTED_LOCAL[cpu].fetch_add(1, Ordering::Relaxed);
+        }
         ready::started(cpu, handoff);
     }
     if let Some(kind) = handoff {
@@ -1170,6 +1189,8 @@ pub(crate) struct Counts {
     pub transfers: u64,
     pub policy_recalls: u64,
     #[cfg(feature = "lock-profile")]
+    pub weighted_local: u64,
+    #[cfg(feature = "lock-profile")]
     pub relays: u64,
     pub local_queue: u64,
     pub direct: u64,
@@ -1181,6 +1202,7 @@ pub(crate) struct Counts {
     pub exited: u64,
     pub idled: u64,
     pub unconfirmed: u64,
+    pub ready_irqs: u64,
     pub late_irqs: u64,
     pub quota_ticks: u64,
     pub quota_skips: u64,
@@ -1217,6 +1239,11 @@ pub(crate) fn counts() -> Option<Counts> {
         deferred: DEFERRED.load(Ordering::Relaxed),
         policy_recalls: ready::policy_recalls(),
         #[cfg(feature = "lock-profile")]
+        weighted_local: WEIGHTED_LOCAL
+            .iter()
+            .map(|n| n.load(Ordering::Relaxed))
+            .sum(),
+        #[cfg(feature = "lock-profile")]
         relays: ready::relays(),
         local_queue: ready::switches(),
         direct: DIRECT.load(Ordering::Relaxed),
@@ -1228,6 +1255,7 @@ pub(crate) fn counts() -> Option<Counts> {
         waited: WAITED.load(Ordering::Relaxed),
         exited: EXITED.load(Ordering::Relaxed),
         unconfirmed: UNCONFIRMED.load(Ordering::Relaxed),
+        ready_irqs: READY_IRQS.load(Ordering::Relaxed),
         late_irqs: LATE_IRQS.load(Ordering::Relaxed),
         idled: IDLED.load(Ordering::Relaxed),
         quota_ticks: quota_ticks(),

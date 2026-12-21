@@ -898,7 +898,7 @@ impl Tasks {
         // claims in transit and pending guarantees on the bank path.
         if !space.cpu_entitled() {
             if (resident || (!Self::guaranteed_work() && space.execution_cpu().is_none()))
-                && loans::can_admit(domain)
+                && loans::can_admit(domain, false)
                 && !self.bound_to_bsp(slot)
                 && cpusets::allows(cpu, domain)
                 && crate::cputime::can_renew(domain, true)
@@ -1473,7 +1473,7 @@ impl Tasks {
                 if cpu < loans::RECORDS
                     && (returned.yielded || (returned.timer && !Self::placed_work()))
                     && !self.bound_to_bsp(slot)
-                    && loans::can_admit(domain)
+                    && loans::can_admit(domain, returned.yielded)
                     && cpusets::allows(owner, domain)
                     && crate::cputime::can_renew(domain, true)
                 {

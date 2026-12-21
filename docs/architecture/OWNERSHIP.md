@@ -78,3 +78,8 @@ masked. A local start after scheduler entry overwrites the bit. Only a
 successful competing peer switch consumes it. It conveys no task rights
 and retains no reference across program teardown. See
 [ADR 0177](../adr/0177-local-dispatch.md#one-ap-peer-turn-under-placement-pressure).
+
+An AP owns weighted queue entries by the same unlink protocol as
+default-weight entries. It owns its weighted profile cell until program
+quiescence. [ADR 0177](../adr/0177-local-dispatch.md#weighted-ap-workers-after-voluntary-yield)
+changes eligibility without extending the lifetime of a loan.

@@ -20,9 +20,9 @@ pub(super) fn worker(reply: &str, park: &str, index: &str) -> Result<(), &'stati
             Err(TASK_BUSY | TASK_EMPTY) => domain::yield_now(),
             Ok(token) => {
                 #[cfg(feature = "mixed-dispatch")]
-                if matches!(token, 4300 | 4301) {
+                if matches!(token, 4300 | 4301 | 4320 | 4321) {
                     for _ in 0..128 {
-                        busy_for(250_000)?;
+                        busy_for(if token >= 4320 { 1_000_000 } else { 250_000 })?;
                         domain::yield_now();
                     }
                 }
@@ -232,7 +232,8 @@ pub(super) fn run() -> Result<(), &'static str> {
     let _ = writeln!(Console, "Scale: {TENANTS} peak replies in {elapsed} ns.");
     #[cfg(feature = "mixed-dispatch")]
     {
-        sibling_progress(&handles, &slots, "sibling")?;
+        sibling_progress(&handles, &slots, "sibling", false)?;
+        sibling_progress(&handles, &slots, "timed", true)?;
         ap_pressure(&handles, &slots)?;
     }
     let mut cancelled = 0;
@@ -529,22 +530,29 @@ fn sibling_progress(
     handles: &[(u64, u64)],
     slots: &[u64],
     phase: &str,
+    timed: bool,
 ) -> Result<(), &'static str> {
+    let base = if timed { 4320 } else { 4300 };
     let mut before = [0; 2];
     for (i, baseline) in before.iter_mut().enumerate() {
         *baseline = expect(domain::time(slots[i]), "initial sibling CPU")?.total;
     }
     let start = expect(domain::clock(), "start siblings")?;
     for (i, &(park, _)) in handles[..2].iter().enumerate() {
-        expect(domain::send(park, 4300 + i as u64), "sibling request")?;
+        expect(domain::send(park, base + i as u64), "sibling request")?;
     }
     let mut done = [false; 2];
     while done != [true; 2] {
+        // Keep the supervisor active long enough for a PIT interrupt
+        // while workers from two different tenants await service.
+        if timed {
+            busy_for(2_000_000)?;
+        }
         domain::yield_now();
         for (i, complete) in done.iter_mut().enumerate() {
             if !*complete {
                 match domain::receive(handles[i].1) {
-                    Ok(value) if value == 4300 + i as u64 => *complete = true,
+                    Ok(value) if value == base + i as u64 => *complete = true,
                     Err(TASK_EMPTY | TASK_BUSY) => {}
                     _ => return Err("wrong sibling reply"),
                 }
@@ -575,8 +583,8 @@ fn sibling_progress(
 fn ap_pressure(handles: &[(u64, u64)], slots: &[u64]) -> Result<(), &'static str> {
     // Each independent tenant leaves one runnable worker behind.
     // Normal domain teardown must cancel them all and reconcile charges.
-    // Nondefault weights keep the background competitors on the
-    // policy-aware AP queues instead of the unweighted local rings.
+    // The spinners never yield. Other workers of these same weighted
+    // tenants can join a local queue after a cooperative yield.
     for (i, &slot) in slots[2..14].iter().enumerate() {
         let weight = DEFAULT_CPU_WEIGHT + 1 + i as u64;
         if expect(domain::cpu_weight(slot, weight), "pressure weight")? != weight {
@@ -593,7 +601,7 @@ fn ap_pressure(handles: &[(u64, u64)], slots: &[u64]) -> Result<(), &'static str
     for (sample, &domain) in samples.iter_mut().zip(&slots[2..14]) {
         *sample = expect(domain::time(domain), "initial pressure CPU")?.total;
     }
-    sibling_progress(handles, slots, "pressure")?;
+    sibling_progress(handles, slots, "pressure", false)?;
     let mut least = u64::MAX;
     for (sample, &domain) in samples.iter().zip(&slots[2..14]) {
         let now = expect(domain::time(domain), "final pressure CPU")?.total;

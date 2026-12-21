@@ -600,3 +600,24 @@ bounded by AP queue switches, direct switches minus timer switches and
 total slices minus direct switches. A competing yield must claim a
 different slot. The trap-to-resume assertion covers each such claim.
 See [the paired trials](measurements/177-relay.txt).
+
+Each lock profile arm also requires a positive count of weighted AP
+local switches bounded by all AP task queue switches. Keep the fixed
+workload alongside the forward and reverse CPU windows. It detects
+regressions missed by the pressure profile when heavy workers cannot
+be redistributed during the tail of a batch.
+
+The mixed dispatch profile retains the two 128-burst sibling probes
+and adds a separate timed pair between them. Each worker runs 128
+one-millisecond bursts and yields. The supervisor spends two milliseconds
+per polling turn. Require both charges and replies within ten seconds.
+The preexisting cross-arm timer requirement remains in force. Report
+mixed queue counts over the complete run. They do not identify a
+particular pair of tasks or prove a payer change on every turn.
+
+Use `NOVA_LOCAL_SMP=1 cargo xtask test-keyboard` to isolate the QEMU
+keyboard and scrollback scenario. A monitor command can finish before
+a redraw. Require a complete history frame before each restoration
+action, then poll screenshots for up to two seconds within the guest
+deadline. Do not repeat the input. Retain byte-for-byte comparison
+against the live frame after End, Page Down and typing.

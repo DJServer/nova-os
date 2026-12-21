@@ -622,6 +622,14 @@ pub(crate) fn verify_loans(trace: &str) -> Result<Loans> {
     else {
         return Err(format!("unexpected AP loan summary: {summary:?}").into());
     };
+    let unconfirmed = serial_value(trace, "BSP unconfirmed halts: ")?.parse::<u64>()?;
+    let late = serial_value(trace, "BSP late interrupts: ")?.parse::<u64>()?;
+    let after_ready = serial_value(trace, "BSP interrupts after ready: ")?.parse::<u64>()?;
+    if after_ready > late || late > unconfirmed || unconfirmed > idled {
+        return Err(format!(
+            "invalid idle counters {after_ready} after ready, {late} late, {unconfirmed} unconfirmed, {idled} halts"
+        ).into());
+    }
     // Every slice ends once: at a served yield, mailbox wait or exit, an
     // unserved call, a fault or an interrupt.
     if summary != expected
@@ -2733,16 +2741,62 @@ fn capture_scrollback(guest: &mut Guest, disk: &Path) -> Result<ScrollbackCaptur
         guest.keys(&["h", "e", "l", "p", "ret"])?;
         guest.prompt(prompts)?;
     }
-    guest.capture(&captures.live)?;
+    // QEMU accepts sendkey before the guest has completed the redraw.
+    // Observe the history label before sending a restoration key. Never
+    // resend input or accept a partial frame as a successful transition.
+    let live = scrollback_frame(guest, &captures.live, "live", |_, _, _| true)?;
+    let history = |width: usize, height: usize, pixels: &[u8]| {
+        let scale = if width >= 640 && height >= 400 { 2 } else { 1 };
+        let rows = (height.saturating_sub(32) / (9 * scale)).min(MAX_VISIBLE_ROWS);
+        let y = 16 + rows * 9 * scale;
+        width > 16
+            && height > y
+            && release::screen_pixel(width, pixels, 16, y) == [0xad, 0xbe, 0xd2]
+    };
+    let restored = |_: usize, _: usize, pixels: &[u8]| pixels == live;
     guest.keys(&["pgup", "pgup", "pgup", "pgup"])?;
-    guest.capture(&captures.older)?;
+    scrollback_frame(guest, &captures.older, "history", history)?;
     guest.keys(&["end"])?;
-    guest.capture(&captures.after_end)?;
-    guest.keys(&["pgup", "pgdn"])?;
-    guest.capture(&captures.after_down)?;
-    guest.keys(&["pgup", "x", "backspace"])?;
-    guest.capture(&captures.after_typing)?;
+    scrollback_frame(guest, &captures.after_end, "End", restored)?;
+    let page = disk.with_extension("keyboard-page.ppm");
+    guest.keys(&["pgup"])?;
+    scrollback_frame(guest, &page, "before Page Down", history)?;
+    guest.keys(&["pgdn"])?;
+    scrollback_frame(guest, &captures.after_down, "Page Down", restored)?;
+    guest.keys(&["pgup"])?;
+    scrollback_frame(guest, &page, "before typing", history)?;
+    guest.keys(&["x", "backspace"])?;
+    scrollback_frame(guest, &captures.after_typing, "typing", restored)?;
     Ok(captures)
+}
+
+fn scrollback_frame(
+    guest: &mut Guest,
+    path: &Path,
+    action: &str,
+    matches: impl Fn(usize, usize, &[u8]) -> bool,
+) -> Result<Vec<u8>> {
+    let deadline = guest.deadline.min(Instant::now() + Duration::from_secs(2));
+    loop {
+        guest.capture(path)?;
+        loop {
+            thread::sleep(Duration::from_millis(20));
+            if Instant::now() >= deadline || guest.child.try_wait()?.is_some() {
+                return Err(format!(
+                    "missing scrollback frame for {action} at {}",
+                    path.display()
+                )
+                .into());
+            }
+            match release::read_screen(path) {
+                Ok((width, height, pixels)) if matches(width, height, &pixels) => {
+                    return Ok(pixels);
+                }
+                Ok(_) => break,
+                Err(_) => continue, // The monitor may still be writing this dump.
+            }
+        }
+    }
 }
 
 fn verify_scrollback(

@@ -111,8 +111,10 @@ pub(crate) fn local_work() -> bool {
 pub(crate) fn has_local(cpu: usize) -> bool {
     READY.queued_cpus().contains(cpu)
 }
-pub(crate) fn can_admit(domain: u16) -> bool {
-    crate::cputime::ordinary_path(domain)
+// Only a completed voluntary yield admits non-default weights.
+// A timer sends CPU-bound workers back to cross-CPU selection.
+pub(crate) fn can_admit(domain: u16, yielded: bool) -> bool {
+    crate::cputime::local_policy(domain).admit(yielded)
 }
 pub(super) fn stop(cpu: usize) {
     let id = CURRENT[cpu].load(Ordering::Relaxed);
@@ -197,7 +199,7 @@ pub(super) unsafe fn depart(cpu: usize, id: usize, root: u64, timer: bool) {
     let payer = loan.payer.load(Ordering::Relaxed);
     if !(timer || loan.yielded.load(Ordering::Relaxed))
         || loan.wanted.load(Ordering::Acquire)
-        || !can_admit(payer)
+        || !can_admit(payer, !timer)
         || !crate::cputime::can_renew(payer, true)
         || crate::tasks::guaranteed_work()
     {

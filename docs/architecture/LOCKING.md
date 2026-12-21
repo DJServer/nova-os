@@ -85,3 +85,9 @@ rank at most 16 slots and optionally unlink one. It samples placement
 and idle masks outside the guard. No runtime wait, remote lock or pin
 operation occurs under that guard. Failed validation follows ordinary
 settlement after release.
+
+BSP recovery after an unconfirmed HLT may poll interrupt windows after
+work appears for up to one additional millisecond within the existing
+two-tick and 65536-iteration budget. It samples atomic queue indicators
+with IF clear outside the polling instruction. No guard or remote wait
+is added. See [ADR 0177](../adr/0177-local-dispatch.md#idle-delivery-after-publication).
