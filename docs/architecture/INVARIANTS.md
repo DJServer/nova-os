@@ -33,3 +33,8 @@ probes, retain the production path and compare observable outcomes.
 A timeout is a failure requiring a trace. Never weaken a gate to make
 a retry pass. Keep formal evidence, guest measurements and physical
 qualification distinct.
+
+While placement remains visible, each fresh AP local start allows at
+most one direct voluntary handoff to another local slot. A winning
+outgoing slot stays queued for shared selection. Profile counts must
+fit all three bounds in [ADR 0177](../adr/0177-local-dispatch.md#one-ap-peer-turn-under-placement-pressure).

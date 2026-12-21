@@ -79,3 +79,9 @@ windows and can skip throttled entries until the queues are exhausted.
 Only unreserved tasks may use this combined decision. PAIR holds
 two workers at most in this mode. Local checks read advisory queue
 and AP idle masks, never taking a peer's scheduler guard.
+
+An AP competing yield takes only the existing local queue guard to
+rank at most 16 slots and optionally unlink one. It samples placement
+and idle masks outside the guard. No runtime wait, remote lock or pin
+operation occurs under that guard. Failed validation follows ordinary
+settlement after release.

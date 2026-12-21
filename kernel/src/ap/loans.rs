@@ -645,6 +645,12 @@ pub(super) fn offered(cpu: usize) -> bool {
     records(cpu).any(|id| record(id).state.load(Ordering::SeqCst) == OFFERED)
 }
 
+#[derive(Clone, Copy)]
+enum Handoff {
+    Switch { reused: bool, timer: bool },
+    Relay,
+}
+
 /// Start the task offered to this AP, or return false if none is. Returns
 /// true without running it if the AP cannot take it.
 ///
@@ -657,7 +663,7 @@ pub(super) unsafe fn start(cpu: usize, kernel_root: u64, lapic: &lapic::LocalApi
         .compare_exchange(OFFERED, RUNNING, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        if let Some(next) = ready::claim(cpu) {
+        if let Some(next) = ready::claim(cpu, None) {
             // SAFETY: The AP removed the task from its queue on the
             // bootstrap stack and owns its RUNNING record.
             return unsafe { run_claimed(cpu, kernel_root, lapic, next, None) };
@@ -676,7 +682,7 @@ unsafe fn run_claimed(
     kernel_root: u64,
     lapic: &lapic::LocalApic,
     loan: &Loan,
-    handoff: Option<(bool, bool)>,
+    handoff: Option<Handoff>,
 ) -> bool {
     // SAFETY: The AP stays on the bootstrap root. Reloading it drops stale
     // translations of the object page that holds the task's record.
@@ -713,10 +719,14 @@ unsafe fn run_claimed(
         give_up(cpu, loan);
         return true;
     }
-    if local && handoff.is_some() {
-        ready::note_switch();
+    if local {
+        ready::started(cpu, handoff);
     }
-    if let Some((reused, timer)) = handoff {
+    if let Some(kind) = handoff {
+        let (reused, timer) = match kind {
+            Handoff::Switch { reused, timer } => (reused, timer),
+            Handoff::Relay => (true, false),
+        };
         DIRECT.fetch_add(1, Ordering::Relaxed);
         if reused {
             REUSED.fetch_add(1, Ordering::Relaxed);
@@ -1130,7 +1140,10 @@ pub(super) unsafe fn depart(cpu: usize, kernel_root: u64) -> bool {
                         kernel_root,
                         &super::this_apic(),
                         next,
-                        Some((reuse, timer)),
+                        Some(Handoff::Switch {
+                            reused: reuse,
+                            timer,
+                        }),
                     )
                 };
                 break;
@@ -1156,6 +1169,8 @@ pub(crate) struct Counts {
     pub deferred: u64,
     pub transfers: u64,
     pub policy_recalls: u64,
+    #[cfg(feature = "lock-profile")]
+    pub relays: u64,
     pub local_queue: u64,
     pub direct: u64,
     pub reused: u64,
@@ -1201,6 +1216,8 @@ pub(crate) fn counts() -> Option<Counts> {
         served: SERVED.load(Ordering::Relaxed),
         deferred: DEFERRED.load(Ordering::Relaxed),
         policy_recalls: ready::policy_recalls(),
+        #[cfg(feature = "lock-profile")]
+        relays: ready::relays(),
         local_queue: ready::switches(),
         direct: DIRECT.load(Ordering::Relaxed),
         reused: REUSED.load(Ordering::Relaxed),

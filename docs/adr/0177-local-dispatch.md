@@ -504,3 +504,32 @@ two CPUs, retaining an extra worker on idle entry reduced the service
 share of the heavier domain below the existing threshold on all three
 fixed-work tests. Require a voluntary yield before reserving a peer.
 Keep the weight checks and test threshold unchanged.
+
+## One AP peer turn under placement pressure
+
+Previously any stealable placement interrupted an AP local queue, even
+when two ordinary workers were already resident. After a successful
+local start from the AP loop, permit one voluntary handoff to a distinct
+local slot while placement is visible. Use the ordinary 16-entry ranking
+and leave the winner linked if it is the outgoing slot. This applies to
+own and stealable placement. Idle APs, a waiting BSP, guarantees, timer
+expiry and recall veto this exception. Idle and placement samples are
+advisory and do not authorize a task. A later arrival can wait for the
+next scheduling decision. Under continuous placement pressure a further
+departure returns to shared selection. A task may still retain the
+remainder of its original slice under existing same-task rules.
+
+Each AP owns one bit while interrupts are masked. Arm only after the
+local start has claimed execution and pinned its root. Consume on the
+successful competing handoff before user entry. A failed claim or pin
+uses normal return and settlement, without charging a successful handoff.
+No context reference survives publication. A subsequent local start
+overwrites the bit, so teardown needs no additional drain. No new lock,
+remote probe or wait is required. An AP stopped with a running context
+still prevents its reclamation. Another CPU can recall queued work.
+The original task authority and CPU payer follow each context.
+
+Unbounded rotation would starve shared arrivals. This limited exception
+keeps shared refill on the path and cannot close D01. Profile builds
+assert no runtime ticket between trap entry and local resume and bound
+competing yields by queue switches, direct yields and fresh starts.

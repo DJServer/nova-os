@@ -72,3 +72,9 @@ RUNTIME. Requeue the second on failed admission. Publish both under
 PAIR with no backlog or pending restart. Restore before cancellation,
 policy change or slot reuse. A later AP restart uses shared placement.
 Expiry and idle AP refill withdraw this nonrenewable pair.
+
+Each AP exclusively owns its competing-yield allowance while IRQs are
+masked. A local start after scheduler entry overwrites the bit. Only a
+successful competing peer switch consumes it. It conveys no task rights
+and retains no reference across program teardown. See
+[ADR 0177](../adr/0177-local-dispatch.md#one-ap-peer-turn-under-placement-pressure).

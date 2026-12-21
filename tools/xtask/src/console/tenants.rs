@@ -419,6 +419,12 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<[u
             reused,
             timers,
         )?;
+        verify_relays(
+            crate::serial_value(&trace, "AP competing yields: ")?.parse()?,
+            queued,
+            loans.slices - direct,
+            direct - timers,
+        )?;
         let transfers = crate::serial_value(&trace, "AP mailbox transfers without runtime: ")?
             .parse::<u64>()?;
         let local = crate::serial_value(&trace, "AP yields within slice: ")?.parse::<u64>()?;
@@ -457,6 +463,22 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<[u
 
 // Every first pass has one primary and at most seven fresh successors.
 // Reclaimed resident turns can exceed the number of fresh offers.
+fn verify_relays(relays: u64, queued: u64, starts: u64, yields: u64) -> Result<()> {
+    if relays == 0 || relays > queued.min(starts).min(yields) {
+        return Err(format!("invalid AP competing yields {relays} for {queued} queue switches, {starts} starts and {yields} direct yields").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn competing_yields_need_a_fresh_start_and_a_local_switch() {
+    assert!(verify_relays(2, 2, 2, 2).is_ok());
+    assert!(verify_relays(0, 2, 2, 2).is_err());
+    assert!(verify_relays(2, 1, 2, 2).is_err());
+    assert!(verify_relays(2, 2, 1, 2).is_err());
+    assert!(verify_relays(2, 2, 2, 1).is_err());
+}
+
 fn verify_direct(
     slices: u64,
     yielded: u64,

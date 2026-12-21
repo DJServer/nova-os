@@ -463,3 +463,47 @@ ignored, 121 QEMU exits including panic 35 and final replies 42 and
 cooperative profiles completed all four arms with exit 59. The final
 profile also enforced the new host counter bounds. The AR3 reader
 accepted these profiles and demand traces. This was not an M184 matrix.
+
+### Rejected cross-queue renewal after 7111c14
+
+A trial inspected up to four busy placement queues with a nonblocking
+16-candidate comparison per queue before granting one additional BSP
+worker quantum. All four profile arms exited 59. It granted 82/674
+and 66/670 extensions at four CPUs (observer off/on), then 0/698 and
+0/378 at eight. At eight without observation, shared yield attempts
+rose from 533 to 917, timer attempts from 209 to 265 and pressure time
+from 1.151 to 1.490 s. One run per arm cannot establish causation.
+The trial added remote queue traffic without enabling a single renewal
+at eight CPUs. It was removed.
+
+### AP peer dispatch under competing placement
+
+[Raw measurements](../measurements/177-relay.txt) compare the same
+profile on 7111c14, the rejected BSP scan, and two runs with the
+[AP handoff](../adr/0177-local-dispatch.md#one-ap-peer-turn-under-placement-pressure).
+The second AP run enforces the host bounds. The AP may consume one
+competing voluntary turn per fresh local start, never on a timer or by
+selecting the outgoing slot. The queue test orders peer recall both
+before and after selection.
+
+All eight AP profile guests exited 59. The second run counted 24238,
+19812, 40644 and 45162 competing yields (4 off/on, 8 off/on), each
+covered by the no-ticket assertion. At four CPUs without observation,
+AP collection/refill samples fell from 65881 to 40824 and 30652,
+while p99 rose from 115 to 163 us in the second run. At eight without
+observation the samples were 48893, 45450 and 48926 and p99 was
+164, 179 and 180 us. Minimum background CPU in the last arm was
+43.8 ms vs 28.0 ms on the control. At eight with observation the
+second run had 1470 shared BSP yield attempts. Neither a general
+speedup nor zero shared decisions follows from direct switch counts.
+
+All twelve demand boots and five wake boots exited 59. The heavier
+tenant received 71–74% in the forward windows. Mixed wake ratios
+missed in every boot (AP/PIT 35/107, 35/97, 40/97, 37/102, 39/92).
+No late interrupts or unconfirmed halts were reported. AR3 accepted
+the fresh profile and demand traces only as part of a mixed-age data
+set. D01 still includes the next competing turn and timer selection.
+
+Local check and test exited 0 with 459 host passes, one ignored test
+and 121 QEMU exits including panic 35. Final replies were 42 and 118
+at CPL=0 HLT=1 IF=0. Both linked dispatch stack screens passed.

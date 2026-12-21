@@ -594,3 +594,9 @@ two sets can overlap. Require nonzero worker-only yield and timer
 switches in each arm. Exclude both from the supervised queue, mixed
 payer and service renewal bounds. The linked stack screen includes
 the shared install function after extracting it from publish.
+
+For each local lock profile arm, require positive AP competing yields
+bounded by AP queue switches, direct switches minus timer switches and
+total slices minus direct switches. A competing yield must claim a
+different slot. The trap-to-resume assertion covers each such claim.
+See [the paired trials](measurements/177-relay.txt).

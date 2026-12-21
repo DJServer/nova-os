@@ -1267,3 +1267,22 @@ fn queues_use_runtime_storage_across_legacy_slot_boundary() {
     }
     assert!(!queue.has_work());
 }
+
+#[test]
+fn competing_yield_cannot_reclaim_itself_when_recall_wins() {
+    let queues = CpuQueues::<8>::new();
+    let claim_peer = || queues.pop_best(1, 16, |_, _| false, |best| best == 3);
+    queues.push(1, 5);
+    queues.push(1, 3);
+    queues.push(2, 6);
+    assert_eq!(queues.remove(5), Some(1));
+    assert_eq!(claim_peer(), None);
+    assert_eq!(queues.pop(2), Some(6));
+    assert_eq!(queues.pop(1), Some(3));
+    queues.push(1, 5);
+    queues.push(1, 3);
+    assert_eq!(claim_peer(), Some(5));
+    assert_eq!(queues.remove(5), None);
+    assert_eq!(queues.pop(1), Some(3));
+    assert!(!queues.has_work());
+}

@@ -56,3 +56,10 @@ when a full quantum of guarantee remains in its branch. The
 [renewal policy](../adr/0164-ap-renewal.md) checks the guaranteed queue
 mask, recall flag and renewal bound. All other paths retain ordinary
 loan settlement. The diagnostic renewal count excludes new dispatches.
+
+### AP dispatch under placement pressure
+
+When other ordinary placement is visible, a fresh AP local start may
+serve one voluntary yield to a different resident slot before shared
+selection. The [handoff rules](../adr/0177-local-dispatch.md#one-ap-peer-turn-under-placement-pressure)
+preserve execution claims, root pins and CPU policy validation.

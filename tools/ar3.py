@@ -69,6 +69,13 @@ def report():
         turns = list(map(int, sample(t, "BSP mixed switches: ").split()))
         require(len(decisions) == 6 and len(turns) == 4 and
                 decisions[0] == sum(decisions[1:]) + sum(turns[:2]), "decision imbalance")
+        relays = int(sample(t, "AP competing yields: "))
+        starts = int(sample(t, "AP loans: ").split()[0])
+        direct = int(sample(t, "AP direct switches: "))
+        timers = int(sample(t, "AP timer switches: "))
+        queued = int(sample(t, "AP task queue switches: "))
+        require(0 < relays <= min(queued, starts - direct, direct - timers), "AP competing yields")
+        print("ap_competing", cpu, mode, relays)
         py, pt = map(int, sample(t, "BSP worker peers: ").split())
         require(0 < py <= turns[0] and 0 < pt <= turns[1], "worker-only dispatch")
         supervised = sum(turns[:2]) - py - pt

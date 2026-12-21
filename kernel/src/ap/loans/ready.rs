@@ -13,6 +13,30 @@ static POOL: AtomicPtr<Loan> = AtomicPtr::new(core::ptr::null_mut());
 static READY: CpuQueues<MAX_TASKS> = CpuQueues::new();
 static POLICY_RECALLS: AtomicU64 = AtomicU64::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
+// Only the owning AP changes this bit with IRQs masked. A fresh start
+// from the AP loop, never a direct switch, permits one competing yield.
+static RELAY: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+#[cfg(feature = "lock-profile")]
+static RELAYS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+#[cfg(feature = "lock-profile")]
+pub(super) fn relays() -> u64 {
+    RELAYS.iter().map(|n| n.load(Ordering::Relaxed)).sum()
+}
+
+pub(super) fn started(cpu: usize, handoff: Option<Handoff>) {
+    if handoff.is_none() {
+        RELAY[cpu].store(true, Ordering::Relaxed);
+    } else {
+        note_switch();
+        if matches!(handoff, Some(Handoff::Relay)) {
+            assert!(RELAY[cpu].swap(false, Ordering::Relaxed));
+            #[cfg(feature = "lock-profile")]
+            RELAYS[cpu].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 // One stopped local context can await settlement per AP. An earlier recall
 // can already have reclaimed it by the time the runtime ticket arrives.
 static STOPPED: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(0) }; MAX_CPUS];
@@ -55,6 +79,10 @@ pub(super) fn reset() {
     // settlement ticket. No notice from that program remains relevant.
     for notice in &STOPPED {
         notice.store(0, Ordering::Relaxed);
+    }
+    #[cfg(feature = "lock-profile")]
+    for n in &RELAYS {
+        n.store(0, Ordering::Relaxed);
     }
     SWITCHES.store(0, Ordering::Relaxed);
     POLICY_RECALLS.store(0, Ordering::Relaxed);
@@ -149,13 +177,13 @@ pub(crate) fn runs_before(cpu: usize, other: u16) -> bool {
         .is_some_and(|best| crate::cputime::runs_before(domain(best), other))
 }
 
-pub(super) fn claim(cpu: usize) -> Option<&'static Loan> {
+pub(super) fn claim(cpu: usize, outgoing: Option<usize>) -> Option<&'static Loan> {
     let domain = |slot| record_for(slot).payer.load(Ordering::Relaxed);
     let slot = READY.pop_best(
         cpu,
         16,
         |a, b| crate::cputime::runs_before(domain(a), domain(b)),
-        |_| false,
+        |slot| outgoing == Some(slot),
     )?;
     CURRENT[cpu].store((RECORDS + slot) as u16, Ordering::Relaxed);
     Some(unlinked(slot, RUNNING))
@@ -178,9 +206,17 @@ pub(super) unsafe fn depart(cpu: usize, id: usize, root: u64, timer: bool) {
         return;
     }
     enqueue(cpu, id - RECORDS);
-    if !crate::tasks::placed_for(cpu)
-        && let Some(next) = claim(cpu)
+    let competing = crate::tasks::placed_for(cpu);
+    if competing
+        && (timer
+            || !RELAY[cpu].load(Ordering::Relaxed)
+            || BSP_IDLE.load(Ordering::SeqCst)
+            || !idle_cpus().is_empty())
     {
+        return;
+    }
+    // If recall or steal removed the peer, leave the outgoing slot linked.
+    if let Some(next) = claim(cpu, competing.then_some(id - RECORDS)) {
         // SAFETY: The queue transferred ownership to this AP, still
         // on the bootstrap root with interrupts masked.
         unsafe {
@@ -189,7 +225,14 @@ pub(super) unsafe fn depart(cpu: usize, id: usize, root: u64, timer: bool) {
                 root,
                 &super::super::this_apic(),
                 next,
-                Some((true, timer)),
+                Some(if competing {
+                    Handoff::Relay
+                } else {
+                    Handoff::Switch {
+                        reused: true,
+                        timer,
+                    }
+                }),
             )
         };
     }

@@ -2555,6 +2555,8 @@ fn report_loans(serial: &mut Serial) {
     writeln!(serial, "BSP late interrupts: {}", loans.late_irqs).unwrap();
     writeln!(serial, "BSP local quota ticks: {}", loans.quota_skips).unwrap();
     writeln!(serial, "AP policy recalls: {}", loans.policy_recalls).unwrap();
+    #[cfg(feature = "lock-profile")]
+    writeln!(serial, "AP competing yields: {}", loans.relays).unwrap();
     writeln!(serial, "AP task queue switches: {}", loans.local_queue).unwrap();
     writeln!(serial, "AP resident switches: {}", loans.reused).unwrap();
     writeln!(serial, "AP timer switches: {}", loans.timer_switches).unwrap();
