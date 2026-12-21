@@ -1,0 +1,26 @@
+M177 BSP outcomes, candidate 138c922. Same four final guests as 177-weighted-ap.txt.
+shared cpu observer phase events[8] attempts[8]
+Each block lists fixed-fixed fixed-dynamic dynamic-fixed dynamic-dynamic handoff throttle fixed-retain dynamic-retain.
+tickets cpu observer select handoff throttle retain retries_subset roll_subset
+paths cpu observer local_yield shared_yield yield_attempts local_tick shared_tick tick_attempts
+lock-profile 01663b043da170a761cc1649a5ebb03e2f99c731e0d5783ae56f03453df06827
+shared 4 false yield 0 38 104 7 113 0 24 0 0 38 104 7 113 0 24 0
+shared 4 false tick 0 4 19 0 91 0 55 0 0 4 19 0 102 0 55 0
+shared 4 false roll 0 0 1 0 2 0 20 0 0 0 1 0 4 0 20 0
+tickets 4 false 173 219 0 99 13 25
+paths 4 false 95943 286 286 1563 192 205
+shared 4 true yield 0 37 105 8 286 0 24 0 0 37 105 8 286 0 24 0
+shared 4 true tick 0 2 12 0 102 0 61 0 0 2 12 0 115 0 61 0
+shared 4 true roll 0 0 0 0 3 0 27 0 0 0 0 0 5 0 27 0
+tickets 4 true 164 406 0 112 15 32
+paths 4 true 283996 460 460 2432 207 222
+shared 8 false yield 0 30 104 7 145 0 25 0 0 30 104 7 145 0 25 0
+shared 8 false tick 0 4 14 0 97 0 49 0 0 4 14 0 137 0 49 0
+shared 8 false roll 0 0 1 0 0 0 19 0 0 0 1 0 0 0 19 0
+tickets 8 false 160 282 0 93 40 20
+paths 8 false 30678 311 311 1515 184 224
+shared 8 true yield 0 41 97 9 149 0 32 0 0 41 97 9 149 0 32 0
+shared 8 true tick 0 3 19 0 103 0 63 0 0 3 19 0 146 0 63 0
+shared 8 true roll 0 0 1 0 0 0 18 0 0 0 1 0 0 0 18 0
+tickets 8 true 170 295 0 113 43 19
+paths 8 true 51678 328 328 2010 207 250

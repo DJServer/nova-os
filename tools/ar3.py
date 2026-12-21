@@ -153,6 +153,12 @@ def report():
             print("shared", cpu, mode, kind, *events, *attempts)
         require(totals[:2] == [sy, ty] and totals[2]+totals[4] == st
                 and totals[3]+totals[5] == tt, "shared outcome imbalance")
+        # Count actual tickets, including retries, by initial outcome.
+        # Period roll is a subset, never an additional dispatch.
+        tickets = [sum(shared[j::16]) for j in range(8, 16)]
+        groups = (sum(tickets[:4]), tickets[4], tickets[5], sum(tickets[6:]))
+        require(sum(groups) == ty + tt, "ticket attribution imbalance")
+        print("tickets", cpu, mode, *groups, ty + tt - sy - st, totals[5])
         print("paths", cpu, mode, *paths)
         for cause in ("wait", "ap_wait", "hold", "select"):
             print("ns", cpu, mode, cause, sample(t, f"METRIC {cause} "))

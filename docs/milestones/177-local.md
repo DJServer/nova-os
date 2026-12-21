@@ -563,3 +563,21 @@ three focused keyboard guests exited 59. No keys were resent.
 Final local check and full test exited 0 with 460 host tests passed,
 one ignored and 121 QEMU exits including panic 35. Final replies were
 42 and 118 at CPL=0 HLT=1 IF=0. Both linked stack screens passed.
+
+### Attribution at 138c922
+
+[All four arms](../measurements/177-tickets.txt) reconcile actual BSP
+ticket attempts by initial dispatch outcome. At eight CPUs without
+observation, 535 requests comprised 160 selections, 282 handoff-path
+attempts (242 initial and 40 additional), zero throttle-only and 93
+retentions. Twenty attempts were on ticks with period rollover.
+Rollover and retry counts overlap the outcome groups. A handoff is
+a requeue request and may result in BSP reselection. It does not
+demonstrate migration. Of 160 selections, 119 went from dynamic to
+fixed slots, 34 fixed to dynamic and seven dynamic to dynamic.
+
+Separate first placement from returns to the same owner before
+changing transfer policy. A successful local claim must keep the
+outgoing frame unavailable for stealing until root departure and
+release. Do not bypass weighted selection based only on an AP mask.
+The failed unrestricted admission trial above remains a counterexample.
