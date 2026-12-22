@@ -1098,3 +1098,30 @@ fn worker_pairs_cannot_supply_supervisor_coverage() {
         assert!(supervisor_turns(row, 10, 7).is_err());
     }
 }
+
+pub fn test_home_wake(disk: &Path) -> Result<()> {
+    let command = crate::qemu_with_cpus(disk, 256, "none", 2)?;
+    let mut guest = Guest::start_configured(command, disk, "home-wake", false)?;
+    guest.prompt(1)?;
+    let trace = guest.command(b"run unobserved\r", 1)?;
+    if !trace.contains("Home wake: 128 replies, peer progressed, baseline restored.")
+        || !trace.contains("Tenants completed.")
+        || trace.contains("FAILED")
+    {
+        return Err("home wake guest did not complete".into());
+    }
+    super::verify_cpu_time(&trace)?;
+    let values = crate::serial_value(&trace, "AP mailbox wakes: ")?
+        .split_whitespace()
+        .map(str::parse::<u64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let &[published, direct, from_loop, recovered] = values.as_slice() else {
+        return Err("invalid wake accounting".into());
+    };
+    if direct == 0 || published > 128 || published != direct + from_loop + recovered {
+        return Err(format!("missing direct wake or inconsistent accounting {values:?}").into());
+    }
+    guest.send(b"halt\r")?;
+    guest.exit(59)?;
+    Ok(())
+}

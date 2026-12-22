@@ -11,6 +11,7 @@ a dependency.
 | RUNTIME | PAIR | [synchronized](../../kernel/src/tasks.rs) restores detached spaces before ordinary shared access. [inspect](../../kernel/src/tasks/rotation.rs) takes a short snapshot after the queue scan. |
 | RUNTIME and PAIR | Run queue operations | Restore requeues up to eight waiters in place before clearing ACTIVE. Settlement appends at most one restart under PAIR. Do not call back into runtime selection from a queue operation. |
 | PAIR on BSP | BSP_TRAP, execution accounting in separate steps | Switch with interrupts masked. Publish trap identity after CR3, release the outgoing claim after unpinning. Never wait for RUNTIME from the pair. |
+| RUNTIME then TABLE | AP local queue | [Home wake](../adr/0177-local-dispatch.md#publish-a-parked-receiver-to-its-active-home-ap) appends one completed reply with IRQs masked. No wait for AP acceptance. Claim and withdrawal drop the queue guard before any mailbox or runtime operation. |
 | RUNTIME | TABLE | [Mailbox control](../../kernel/src/tasks/mailboxes.rs) performs graph changes, registration and fallback. Drop TABLE before scheduling or draining a reply. |
 | RUNTIME | PeriodGate close | [roll_period](../../kernel/src/cputime.rs) waits for charges and resets counters. No gate callback may enter RUNTIME or reenter the gate. |
 | RUNTIME, possibly TABLE | Remote departure | [Loan recall](../../kernel/src/ap/loans.rs) depends on the remote CPU publishing a return. An AP must be able to leave without acquiring the caller's locks. |

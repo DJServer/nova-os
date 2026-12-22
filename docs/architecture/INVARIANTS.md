@@ -63,3 +63,10 @@ queue, in tests/tests/smp.rs. In tests/tests/handoff.rs the shortest
 broken remote-first trace is PD (publish then decide). This models
 ordered queue events, without proving weak-memory timing or liveness
 for a stopped owner.
+
+M177 I1/I6. Once a parked reply is committed, its frame has one
+destination. tests/tests/handoff.rs interleaves publication and recall
+with two local choices in all six orders. Dual publication fails at P.
+The other task must run and the reused slot must have no old link.
+This models serialized queue commits. The two-CPU guest checks real
+handoffs, token identity, cancellation, peer CPU time and reclamation.

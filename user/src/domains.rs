@@ -75,6 +75,8 @@ fn main(args: Args<'_>) -> u64 {
         ["claimant"] => claimant(),
         ["tenant"] => tenant(),
         ["echo", request, reply] => echo(request, reply),
+        #[cfg(feature = "home-wake")]
+        ["tenants"] if cfg!(feature = "home-wake") => task_scale::home_wake(),
         #[cfg(feature = "task-scale")]
         ["tenants"] if cfg!(feature = "task-scale") => task_scale::run(),
         #[cfg(feature = "task-scale")]

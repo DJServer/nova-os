@@ -645,3 +645,18 @@ twenty registrations at the first endpoint, all 64 peak replies, all
 20 distinct notifications on close, normal cancellation, resource
 conservation and exit 59. Existing test-task-scale and profile-lock keep
 the original single-waiter load. See [measurements](measurements/177-receivers.txt).
+
+### Parked receiver on a busy AP
+
+Run `NOVA_LOCAL_SMP=1 cargo xtask test-home-wake`. Two vCPUs run
+the lock-profile kernel without an observer. An independent tenant
+yields continuously beside a receiver. The supervisor sends 128
+numbered requests one at a time with a 1 ms gap. The guest must
+verify each reply, peer progress, cancellation and release of frames,
+mailboxes, grants and tasks. The host checks CPU conservation,
+successful completion, exit 59 and at least one direct AP switch.
+The four AP mailbox wakes fields are publications, direct starts,
+AP loop starts and recoveries before entry. The latter three must
+sum to the first. This command complements the unchanged pressure
+profile. The gap and supervisor polling preclude interpreting guest
+elapsed time as a per-message latency distribution.

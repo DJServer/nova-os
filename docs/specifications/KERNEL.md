@@ -79,3 +79,12 @@ On SMP a running BSP worker can renew across a tick without requeue
 when its ordinary CPU path is unreserved and there is no competing
 shared selection or idle refill. The [renewal checks](../adr/0177-local-dispatch.md#retain-a-migratable-bsp-worker-with-no-shared-contender)
 preserve the deadline and current root ownership.
+
+### Receiver dispatch
+
+A successful answer to a parked worker can enter its active home
+AP's local loan queue without an intermediate shared run-queue entry.
+Use the [admission and rollback rules](../adr/0177-local-dispatch.md#publish-a-parked-receiver-to-its-active-home-ap).
+The sender still holds RUNTIME and TABLE through publication. The
+ordinary comparison window stays at 16. Creating the first loan on
+an idle CPU still requires the existing idle protocol.

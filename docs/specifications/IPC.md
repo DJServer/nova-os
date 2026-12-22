@@ -63,3 +63,9 @@ join an exclusive waiter. Both return TASK_BUSY on conflict. Receiver
 cancellation removes only that receiver. Destruction answers remaining
 waiters with TASK_NOT_FOUND. Existing all-blocked recovery can still
 answer an individual wait with TASK_EMPTY.
+
+[Direct home dispatch](../adr/0177-local-dispatch.md#publish-a-parked-receiver-to-its-active-home-ap)
+can change the destination queue after successful parked delivery.
+Receive rights, registration order, reply contents and the point at
+which the sender consumes the waiter are unchanged. A reply to a
+still-lent receiver remains in the task record until settlement.

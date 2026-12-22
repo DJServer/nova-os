@@ -1,0 +1,106 @@
+M177 direct wake, Apple M3 Pro arm64 QEMU 11.1.4 TCG q35 x86_64 EDK2
+256 MiB, NOVA_LOCAL_SMP=1. One run per case. Whole-program counters.
+METRIC columns: samples, p50 p95 p99 max (ns).
+test-home-wake: 2 CPUs unobserved, 128 sequential requests, 1 ms gap,
+one continuously yielding peer in a different tenant. Same user ELF.
+Run order: new then control. Control used archive 408770f plus user
+and xtask changes only. Other compilation work overlapped the control.
+It completed the guest and CPU checks. The new reader then exited 1
+before halt because 408770f has no AP mailbox wakes counter.
+A successful guest control is not a passing regression test.
+Wake fields: published, direct, AP loop, recovered before entry.
+SHA256 user 09cd57c34b5f9ac97c25edb50bd56168763b66e3d1eee454e713045009f17f57
+SHA256 kernel 408770f 208a863d3ad8c5420b7f19f2751caf21fa605d2920d1feac69967dcf28b3a07e
+SHA256 kernel candidate 0c468dcf9658ce76a12cda2a59b21b9d99d04320492bcb6f34a9744d10970916
+
+Control 408770f
+Home wake: 128 replies, peer progressed, baseline restored.
+BSP paths: 0 1 1 36 3 3
+AP task queue switches: 364
+AP local publications: 61
+Task placement: 148 times an ordinary task was queued on an AP; APs took 61 slices from their own queues and stole 0; the BSP handed 1 running tasks to APs and took 87 from APs' queues.
+CPU time: tasks were charged 379352 us on the BSP and 329497 us on 1 APs, at most 329497 us on one, of 452055 us elapsed; retired tasks held 708849 us and their domains 708849 us; a 10 ms PIT window measured 9976 us.
+Unobserved tickets: 337 waits in 771.
+METRIC wait 724 3062 326768 784246 2687515
+METRIC hold 769 228737 784246 1437786 7248812
+METRIC select 201 18379 65353 196060 665147
+METRIC ap_wait 45 26549 849600 2450176 2450176
+Tenants completed.
+
+Candidate
+Home wake: 128 replies, peer progressed, baseline restored.
+BSP paths: 0 0 0 32 1 1
+AP mailbox wakes: 128 127 1 0
+AP task queue switches: 143
+AP local publications: 132
+Task placement: 4 times an ordinary task was queued on an AP; APs took 4 slices from their own queues and stole 0; the BSP handed 0 running tasks to APs and took 0 from APs' queues.
+CPU time: tasks were charged 294718 us on the BSP and 323343 us on 1 APs, at most 323343 us on one, of 389202 us elapsed; retired tasks held 618062 us and their domains 618062 us; a 10 ms PIT window measured 9997 us.
+Unobserved tickets: 168 waits in 687.
+METRIC wait 556 2046 196531 589596 1064590
+METRIC hold 685 196531 851639 1310214 5053055
+METRIC select 132 14329 26612 180153 572779
+METRIC ap_wait 129 18423 294797 425819 661745
+Tenants completed.
+QEMU exit status: 59
+
+Original profile-lock cases, candidate, 4 off/on then 8 off/on. See 177-ap-owners.txt for 408770f.
+Scale: 64 peak replies in 177795111 ns.
+Scale: pressure progress 1883639445 53876549 47935994
+BSP paths: 134302 282 282 1692 90 90
+AP mailbox wakes: 0 0 0 0
+AP task queue switches: 779151
+AP local publications: 4275
+Task placement: 17613 times an ordinary task was queued on an AP; APs took 10427 slices from their own queues and stole 6848; the BSP handed 137 running tasks to APs and took 292 from APs' queues.
+CPU time: tasks were charged 21708491 us on the BSP and 71324085 us on 3 APs, at most 25178644 us on one, of 35540021 us elapsed; retired tasks held 93032577 us and their domains 93032577 us; a 10 ms PIT window measured 9994 us.
+Unobserved tickets: 11672 waits in 49853.
+METRIC wait 49618 1021 523718 1963948 9588597
+METRIC hold 49851 49097 785578 2094878 18249201
+METRIC select 20467 45006 73647 114562 9725448
+METRIC ap_wait 242 261858 2618598 18853912 26131649
+Tenants completed.
+QEMU exit status: 59
+Scale: 64 peak replies in 278740469 ns.
+Scale: pressure progress 9631134306 50124633 50226532
+BSP paths: 325680 435 435 2619 145 147
+AP mailbox wakes: 2 0 2 0
+AP task queue switches: 593589
+AP local publications: 2958
+Task placement: 15105 times an ordinary task was queued on an AP; APs took 10725 slices from their own queues and stole 3728; the BSP handed 311 running tasks to APs and took 603 from APs' queues.
+CPU time: tasks were charged 31849635 us on the BSP and 61129872 us on 2 APs, at most 32386242 us on one, of 46723832 us elapsed; retired tasks held 92979507 us and their domains 92979507 us; a 10 ms PIT window measured 10015 us.
+Runtime lock: AP 1 checked 96721 snapshots of up to 1281 live and 221 runnable tasks; the kernel lock was taken 142952 times, 52045 after waiting.
+METRIC wait 45840 180045 916600 1833201 12289895
+METRIC hold 46065 53194 785657 2095087 16097145
+METRIC select 16319 49102 81838 147309 925088
+METRIC ap_wait 236 916600 3928290 6809036 7712404
+Tenants completed.
+QEMU exit status: 59
+Scale: 64 peak replies in 175941122 ns.
+Scale: pressure progress 484181713 59876041 56457749
+BSP paths: 24320 289 289 1514 92 92
+AP mailbox wakes: 0 0 0 0
+AP task queue switches: 895954
+AP local publications: 4956
+Task placement: 18105 times an ordinary task was queued on an AP; APs took 4203 slices from their own queues and stole 13664; the BSP handed 97 running tasks to APs and took 202 from APs' queues.
+CPU time: tasks were charged 21806300 us on the BSP and 154568832 us on 7 APs, at most 23002375 us on one, of 32475964 us elapsed; retired tasks held 176375133 us and their domains 176375133 us; a 10 ms PIT window measured 9991 us.
+Unobserved tickets: 22004 waits in 50567.
+METRIC wait 50144 3067 1178368 3666037 8037280
+METRIC hold 50565 45006 851043 3404177 15639033
+METRIC select 21752 40914 106379 163661 1138764
+METRIC ap_wait 449 1571158 4189757 10474395 13171710
+Tenants completed.
+QEMU exit status: 59
+Scale: 64 peak replies in 299979591 ns.
+Scale: pressure progress 1456760456 63847961 60289160
+BSP paths: 49477 401 401 1993 124 124
+AP mailbox wakes: 0 0 0 0
+AP task queue switches: 938163
+AP local publications: 4291
+Task placement: 18858 times an ordinary task was queued on an AP; APs took 4789 slices from their own queues and stole 13593; the BSP handed 226 running tasks to APs and took 443 from APs' queues.
+CPU time: tasks were charged 27956308 us on the BSP and 147685439 us on 6 APs, at most 26018769 us on one, of 38818541 us elapsed; retired tasks held 175641748 us and their domains 175641748 us; a 10 ms PIT window measured 9996 us.
+Runtime lock: AP 1 checked 66804 snapshots of up to 1281 live and 200 runnable tasks; the kernel lock was taken 119070 times, 47844 after waiting.
+METRIC wait 51687 359517 1830275 4183489 24351055
+METRIC hold 52069 49024 849770 3399084 28086400
+METRIC select 23166 44938 114391 179758 1155014
+METRIC ap_wait 406 1961010 4706425 13596342 28735721
+Tenants completed.
+QEMU exit status: 59

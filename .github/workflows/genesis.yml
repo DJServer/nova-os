@@ -101,6 +101,8 @@ jobs:
           python3 tools/ar3.py > target/genesis/ar3.txt || status=1
           cat target/genesis/ar3.txt
           exit "$status"
+      - name: Check direct receiver handoff beside a busy peer
+        run: NOVA_LOCAL_SMP=1 cargo xtask test-home-wake
       - name: Compare exclusive mailbox waits with queued receivers
         run: NOVA_LOCAL_SMP=1 cargo xtask test-wait-queue
       - name: Preserve AR3 measurements

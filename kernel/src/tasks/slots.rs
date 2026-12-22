@@ -232,7 +232,7 @@ static GUARANTEED: QueueSet<Band> = QueueSet::with_links(Band::Guaranteed);
 
 /// How many tasks near the head of an ordinary queue a CPU compares by
 /// weight (ADR 0124).
-const WEIGHT_WINDOW: usize = 16;
+const WEIGHT_WINDOW: usize = nova_abi::smp::ORDINARY_WINDOW;
 
 /// How many other APs' ordinary queues a CPU compares before it takes its
 /// own best (ADR 0124).
@@ -1325,6 +1325,38 @@ impl Tasks {
         task.parked = true;
     }
 
+    /// A completed message can go straight to a busy home AP. Only
+    /// RUNTIME can remove a local loan from the ownership ledger. The
+    /// owner must therefore revisit its local queue or settle under
+    /// this guard before becoming idle. Never create a first loan here.
+    #[cfg(feature = "serial-console")]
+    fn wake_owner(&self, slot: usize) -> Option<usize> {
+        let task = self.task(slot);
+        let owner = usize::from(task.home?);
+        if owner == super::BOOTSTRAP_CPU_SLOT
+            || self.bound_to_bsp(slot)
+            || !self.lendable()
+            || !nova_abi::smp::accepts_local_wake(
+                owner,
+                usize::from(self.local[owner]),
+                READY.queued_cpus(),
+                loans::idle_cpus(),
+                Self::guaranteed_work(),
+            )
+        {
+            return None;
+        }
+        let space = task.space.as_ref()?;
+        let domain = space.cpu_domain();
+        (task.charge.domain == Some(usize::from(domain))
+            && space.execution_cpu().is_none()
+            && space.resident_cpus().is_empty()
+            && cpusets::allows(owner, domain)
+            && loans::can_admit(domain, false)
+            && crate::cputime::can_renew(domain, true))
+        .then_some(owner)
+    }
+
     #[cfg(feature = "serial-console")]
     /// Answer the wait of task `slot` on mailbox entry `entry` with `status`
     /// and `value`. A parked task is queued again; a lent one keeps the
@@ -1341,7 +1373,16 @@ impl Tasks {
             let mut context = task.saved.take().expect("a parked task has a context");
             context.set_status(status);
             context.set_value(value);
-            self.set_runnable(slot, context);
+            if status == nova_abi::user::TASK_OK
+                && let Some(owner) = self.wake_owner(slot)
+            {
+                assert!(self.task(slot).lent.is_none() && queue_of(slot).is_none());
+                #[cfg(feature = "lock-profile")]
+                loans::mark_wake(slot);
+                self.publish(owner, loans::RECORDS + slot, slot, context, 0);
+            } else {
+                self.set_runnable(slot, context);
+            }
         } else {
             assert!(
                 task.lent.is_some(),

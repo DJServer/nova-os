@@ -1803,3 +1803,50 @@ fn stopped_owner_cannot_fund_repeated_local_switches() {
     sample.reset();
     assert_eq!(sample.observe(b, |_| 0), Shared);
 }
+
+/// Both ordinary selectors inspect this many candidates. A direct wake
+/// must fit in the destination's first ranking window even if its running
+/// task returns to the queue before publication.
+pub const ORDINARY_WINDOW: usize = 16;
+
+/// A mailbox wake can join a busy local dispatcher without an idle
+/// notification. The caller separately checks placement and CPU policy.
+pub fn accepts_local_wake(
+    owner: usize,
+    local_loans: usize,
+    placed: CpuMask,
+    idle: CpuMask,
+    guaranteed: bool,
+) -> bool {
+    (1..ORDINARY_WINDOW).contains(&local_loans)
+        && !placed.contains(owner)
+        && idle.is_empty()
+        && !guaranteed
+}
+
+#[test]
+fn wake_does_not_skip_refill_priority_or_overflow_the_selection_window() {
+    for n in [
+        0,
+        1,
+        ORDINARY_WINDOW - 1,
+        ORDINARY_WINDOW,
+        ORDINARY_WINDOW + 1,
+    ] {
+        for flags in 0..8 {
+            let mut placed = CpuMask::only(2);
+            if flags & 1 != 0 {
+                placed.insert(1);
+            }
+            let idle = if flags & 2 == 0 {
+                CpuMask::EMPTY
+            } else {
+                CpuMask::only(2)
+            };
+            assert_eq!(
+                accepts_local_wake(1, n, placed, idle, flags & 4 != 0),
+                n > 0 && n < ORDINARY_WINDOW && flags == 0
+            );
+        }
+    }
+}

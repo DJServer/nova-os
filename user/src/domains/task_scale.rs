@@ -347,7 +347,7 @@ pub(super) fn fill(reply: &str, park: &str, index: &str) -> Result<(), &'static 
     worker(reply, park, index)
 }
 
-#[cfg(feature = "mixed-dispatch")]
+#[cfg(any(feature = "mixed-dispatch", feature = "home-wake"))]
 fn busy_for(ns: u64) -> Result<(), &'static str> {
     let start = expect(domain::clock(), "peer start")?;
     while expect(domain::clock(), "peer time")? - start < ns {
@@ -677,4 +677,63 @@ fn ap_pressure(handles: &[(u64, u64)], slots: &[u64]) -> Result<(), &'static str
         );
     }
     writeln!(Console, "Scale: minimum pressure CPU {least} ns.").map_err(|_| "pressure report")
+}
+
+#[cfg(feature = "home-wake")]
+pub(super) fn home_wake() -> Result<(), &'static str> {
+    let initial = memory(ROOT, "initial memory")?;
+    let receiver = expect(domain::create(ROOT), "receiver domain")?.0;
+    let peer = expect(domain::create(ROOT), "peer domain")?.0;
+    let park = expect(domain::create_mailbox(receiver), "requests")?;
+    let reply = expect(domain::create_mailbox(receiver), "replies")?;
+    let mut line = Line {
+        bytes: [0; 64],
+        length: 0,
+    };
+    write!(line, "ready {reply} {park} 0").map_err(|_| "arguments")?;
+    let worker = expect(domain::spawn(receiver, line.as_str()), "receiver")?;
+    expect(
+        domain::grant_mailbox(park, worker, MAILBOX_RECEIVE),
+        "receive right",
+    )?;
+    expect(
+        domain::grant_mailbox(reply, worker, MAILBOX_SEND),
+        "reply right",
+    )?;
+    if wait_value(reply)? != 0 {
+        return Err("receiver readiness");
+    }
+    let spinner = expect(domain::spawn(peer, "spin"), "independent peer")?;
+    let start = expect(domain::time(peer), "initial peer time")?.total;
+    for token in 1..=128 {
+        // Space independent requests so that the receiver can park again.
+        // Whether it actually parked is measured by the kernel.
+        busy_for(1_000_000)?;
+        expect(domain::send(park, token), "request")?;
+        if wait_value(reply)? != token {
+            return Err("incorrect reply");
+        }
+    }
+    if expect(domain::time(peer), "peer time")?.total <= start {
+        return Err("peer stalled");
+    }
+    for (slot, task) in [(receiver, worker), (peer, spinner)] {
+        if expect(domain::destroy(slot), "destroy")? != (1, 1)
+            || expect(domain::wait(task), "reap")? != TASK_CANCELLED
+        {
+            return Err("wake teardown");
+        }
+    }
+    if memory(ROOT, "remaining memory")? != initial
+        || charged(Resource::Tasks, ROOT, "remaining tasks")? != 1
+        || charged(Resource::Mailboxes, ROOT, "remaining mailboxes")? != 0
+        || charged(Resource::Grants, ROOT, "remaining grants")? != 0
+    {
+        return Err("wake resource leak");
+    }
+    writeln!(
+        Console,
+        "Home wake: 128 replies, peer progressed, baseline restored."
+    )
+    .map_err(|_| "report")
 }

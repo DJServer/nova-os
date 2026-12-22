@@ -195,7 +195,7 @@ pub(crate) fn steal_local(cpu: usize) -> Option<usize> {
 pub(crate) fn runs_before(cpu: usize, other: u16) -> bool {
     let domain = |slot| record_for(slot).payer.load(Ordering::Relaxed);
     READY
-        .best(cpu, 16, |a, b| {
+        .best(cpu, nova_abi::smp::ORDINARY_WINDOW, |a, b| {
             crate::cputime::runs_before(domain(a), domain(b))
         })
         .is_some_and(|best| crate::cputime::runs_before(domain(best), other))
@@ -205,7 +205,7 @@ pub(super) fn claim(cpu: usize, outgoing: Option<usize>) -> Option<&'static Loan
     let domain = |slot| record_for(slot).payer.load(Ordering::Relaxed);
     let slot = READY.pop_best(
         cpu,
-        16,
+        nova_abi::smp::ORDINARY_WINDOW,
         |a, b| crate::cputime::runs_before(domain(a), domain(b)),
         |slot| outgoing == Some(slot),
     )?;

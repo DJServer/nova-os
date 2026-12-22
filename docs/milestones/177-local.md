@@ -707,3 +707,38 @@ were 42 and 118, CPL=0 HLT=1 IF=0. Both dispatch stack screens passed.
 Three demand rounds at 1, 2, 4 and 8 vCPUs exited 59 each. The AR3
 reader accepted these records and the new profiles. Benchmark and
 task-scale inputs were not refreshed for a full AR3 qualification.
+
+### Direct parked replies after 408770f
+
+[Home AP publication](../adr/0177-local-dispatch.md#publish-a-parked-receiver-to-its-active-home-ap)
+removes a shared queue round trip between successful delivery and
+dispatch for an ordinary receiver on a busy owner. The [serial
+extracts](../measurements/177-home-wake.txt) include a control built
+from 408770f with the same user ELF and new host reader. The control
+guest completed 128 echoes and restored its baseline. The reader
+exited 1 before halt because the old kernel lacks the new wake row.
+
+On two CPUs without observation the new guest completed all 128
+requests. 127 dispatches went directly from another AP slice to the
+receiver with no RUNTIME request during that switch. One entered
+from the AP loop. The two runs recorded 148 then 4 shared AP placements,
+771 then 687 runtime tickets and 337 then 168 contended acquisitions.
+Wait p99 was 784246 then 589596 ns (724 and 556 samples). These are
+whole-program counts, including the peer's varying yield traffic.
+One trial per build with compilation overlapping the control cannot
+establish a speedup.
+
+The unchanged 1280-worker pressure profiles exercised only two such
+publications, both AP loop starts at four CPUs with observation. That
+phase took 9.631 s of the 10 s allowance. No direct wake occurred in
+the four pressure profiles. Do not attribute differences in their
+throughput or lock tails to the new path. D01 remains open for busy
+queues outside the selection window, empty owners, shared admission,
+BSP withdrawal and sender-side wait graph coordination.
+
+Local check, test-home-wake, profile-lock, test-wait-queue and test
+exited 0 with NOVA_LOCAL_SMP=1. The nine focused guests exited 59.
+The full suite recorded 468 host passes, one ignored, 121 QEMU exits
+including panic 35 and final replies 42 and 118 at CPL=0 HLT=1 IF=0.
+Both stack screens passed. The AR3 reader accepted the refreshed
+profiles. Other AR3 inputs were not refreshed for this change.

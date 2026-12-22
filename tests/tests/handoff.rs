@@ -325,3 +325,61 @@ fn i8_remote_pressure_cannot_hide_owner_arrival() {
         None
     });
 }
+
+#[test]
+fn i1_i6_parked_wake_has_one_destination() {
+    use nova_abi::smp::{CpuMask, CpuQueues, ORDINARY_WINDOW, accepts_local_wake};
+
+    // Sender publishes and may then recall the receiver. Two local
+    // selections race this sequence. Slot 0 is an unrelated local task.
+    // The broken publisher also puts the receiver on shared placement.
+    verify(b"PR", b"DD", "P", |trace, broken| {
+        let local = CpuQueues::<2>::new();
+        let shared = CpuQueues::<2>::new();
+        local.push(1, 0);
+        let mut published = false;
+        let mut taken = 0;
+        let mut recovered = 0;
+        let mut victim = 0;
+        for (i, event) in trace.iter().enumerate() {
+            match event {
+                b'P' => {
+                    assert!(accepts_local_wake(
+                        1,
+                        1,
+                        shared.queued_cpus(),
+                        CpuMask::EMPTY,
+                        false
+                    ));
+                    local.push(1, 1);
+                    published = true;
+                    if broken {
+                        shared.push(1, 1);
+                    }
+                }
+                b'R' => recovered += usize::from(local.remove(1).is_some()),
+                b'D' => match local.pop_best(1, ORDINARY_WINDOW, |_, _| false, |_| false) {
+                    Some(0) => {
+                        victim += 1;
+                        local.push(1, 0);
+                    }
+                    Some(1) => taken += 1,
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
+            let queued = usize::from(local.queue_of(1).is_some())
+                + usize::from(shared.queue_of(1).is_some());
+            if queued + taken + recovered != usize::from(published) {
+                return Some(i + 1);
+            }
+        }
+        assert!(victim > 0);
+        assert_eq!(taken + recovered, 1);
+        assert_eq!(local.remove(0), Some(1));
+        shared.push(2, 1);
+        assert_eq!(local.remove(1), None);
+        assert_eq!(shared.pop(2), Some(1));
+        None
+    });
+}

@@ -99,3 +99,10 @@ The placement selector increments the destination's own dequeue count
 under RUNTIME. Each observing AP alone writes its row of one byte per
 owner with IRQs masked (64 KiB total for 256 CPUs). Relaxed reads carry no authority over any
 queue or payload. Reset samples and counters at quiescent program start.
+
+A parked [mailbox receiver](../adr/0177-local-dispatch.md#publish-a-parked-receiver-to-its-active-home-ap)
+can transfer its answered frame directly to its previous AP. RUNTIME
+stabilizes its identity, payer and home through queue insertion. The
+existing local loan then owns it. Recall before entry returns the
+completed frame exactly once. Profile builds attach a one-use marker
+to the loan until successful entry or recovery, cleared before reuse.

@@ -698,3 +698,53 @@ against both decisions. The bounded model enumerates publication among
 two successive decisions and detects a broken remote-first classifier
 at PD. The AR3 reader checks remote yield and tick coverage across the
 four profiles and reconciles the disjoint switch counts.
+
+## Publish a parked receiver to its active home AP
+
+Trace before this change (408770f). A successful send to a parked
+worker leaves TABLE-only transfer because it must edit task membership.
+Under RUNTIME then TABLE, post unlinks one waiter. Tasks::answer moves
+the frame out of saved, fills in status and value and immediately calls
+set_runnable. That writes the same frame back into saved and links a
+shared band. The AP's local selector cannot consume this frame. Some
+scheduler transaction under RUNTIME must remove it and publish a loan
+before the AP can execute it. This dependency exists even if the
+receiver's previous AP has a local dispatcher already running.
+
+Use the existing per-task AP loan as the sole destination when safe.
+Under both guards, after validating the send and unlinking the waiter,
+check a successful parked reply, a matching payer, an unclaimed and
+unpinned root, placement permission, an ordinary default-weight path
+without caps or guarantees, and an open period. Preserve BSP affinity
+and restart restrictions. Do not bypass a pending guarantee, the
+destination's shared queue or an idle refill. Bound local occupancy
+including running tasks by the same window used to rank successors.
+Any failed check leaves the completed frame with the shared placement
+path. A reply before parking still belongs to the returning loan.
+Close and deadlock recovery use their original paths.
+
+No fresh idle CPU is selected. A positive local count under RUNTIME
+means the owner has an existing loan. A queued offer has the original
+wake protocol, a running owner rechecks its queue, and an owner with
+a stopped loan must settle under RUNTIME before sleeping. Only RUNTIME
+can clear the ledger count. The AP checks offers again after announcing
+idle. This decision adds neither an IPI nor a wait for acknowledgment.
+
+Commit only at local queue insertion after the record, home, authority,
+payer and loan identity are initialized. No post-commit retry on a
+shared band. The destination may claim before the sender releases TABLE.
+It switches roots to refresh mappings and checks policy and recall
+again before execution. Recall, steal or failed validation recover
+the answered context via the existing loan protocol. Do not reinsert
+the waiter or redeliver the message. Keep the charged task and space
+alive until claim release, unpin and loan collection before slot reuse.
+A stalled peer can still block recall of a running task (D02). A queued
+task is removable by its existing queue guard.
+
+This removes an intermediate shared placement for eligible messages.
+Senders still enter RUNTIME for the wait graph. A direct AP handoff
+verifies the local dispatch ticket baseline. AP loop starts may include
+shared work. The profile distinguishes both and accounts for every
+publication recovered before entry. Counters cover this destination
+only. They cannot establish whole-system speedup or end-to-end
+lock freedom.

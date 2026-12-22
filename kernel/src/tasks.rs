@@ -2616,6 +2616,16 @@ fn report_loans(serial: &mut Serial) {
         loans.remote[0], loans.remote[1]
     )
     .unwrap();
+    #[cfg(feature = "lock-profile")]
+    {
+        let [published, direct, from_loop, recovered] = loans.mailbox_wakes;
+        assert_eq!(published, direct + from_loop + recovered);
+        writeln!(
+            serial,
+            "AP mailbox wakes: {published} {direct} {from_loop} {recovered}"
+        )
+        .unwrap();
+    }
     writeln!(serial, "AP task queue switches: {}", loans.local_queue).unwrap();
     writeln!(serial, "AP resident switches: {}", loans.reused).unwrap();
     writeln!(serial, "AP timer switches: {}", loans.timer_switches).unwrap();

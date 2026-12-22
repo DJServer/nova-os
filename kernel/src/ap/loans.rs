@@ -66,6 +66,8 @@ const INT_IMM8_LENGTH: u64 = 2;
 
 struct Loan {
     state: AtomicU8,
+    #[cfg(feature = "lock-profile")]
+    wake: AtomicBool,
     /// The lent task's slot in the runtime.
     slot: UnsafeCell<usize>,
     /// The lent task's address space, live in the runtime while lent.
@@ -103,6 +105,8 @@ impl Loan {
     const fn new() -> Self {
         Self {
             state: AtomicU8::new(FREE),
+            #[cfg(feature = "lock-profile")]
+            wake: AtomicBool::new(false),
             slot: UnsafeCell::new(0),
             space: UnsafeCell::new(core::ptr::null()),
             context: UnsafeCell::new(MaybeUninit::uninit()),
@@ -159,6 +163,27 @@ fn record(id: usize) -> &'static Loan {
     // or retire. Loan's ownership protocol protects interior mutation.
     unsafe { &*ptr.add(id / MAX_CPUS) }
 }
+// One terminal outcome per marked publication: direct entry, AP loop
+// entry or recovery before entry (recall, steal or failed validation).
+#[cfg(feature = "lock-profile")]
+static WAKES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[cfg(feature = "lock-profile")]
+pub(crate) fn mark_wake(slot: usize) {
+    let loan = ready::record_for(slot);
+    assert_eq!(loan.state.load(Ordering::Acquire), FREE);
+    assert!(!loan.wake.swap(true, Ordering::Relaxed));
+    WAKES[0].fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(feature = "lock-profile")]
+fn finish_wake(loan: &Loan, outcome: usize) {
+    if loan.wake.load(Ordering::Relaxed) {
+        loan.wake.store(false, Ordering::Relaxed);
+        WAKES[outcome].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 static DIRECT: AtomicU64 = AtomicU64::new(0);
 static REUSED: AtomicU64 = AtomicU64::new(0);
 static TIMER_SWITCHES: AtomicU64 = AtomicU64::new(0);
@@ -268,7 +293,7 @@ pub(crate) fn reset() {
         counter.store(0, Ordering::Relaxed);
     }
     #[cfg(feature = "lock-profile")]
-    for n in &WEIGHTED_LOCAL {
+    for n in WEIGHTED_LOCAL.iter().chain(&WAKES) {
         n.store(0, Ordering::Relaxed);
     }
     for counter in [
@@ -581,6 +606,8 @@ pub(crate) struct Returned {
 /// The caller's exchange to `FREE` made it the record's owner, and the
 /// record held a loan.
 unsafe fn returned(loan: &Loan) -> Returned {
+    #[cfg(feature = "lock-profile")]
+    finish_wake(loan, 3);
     loan.refund();
     // SAFETY: As above. `offer` initialized the context before publishing
     // the loan, and the AP wrote `restart` before returning it; an
@@ -742,6 +769,8 @@ unsafe fn run_claimed(
         if handoff.is_some() && policy == Some(nova_abi::time::LocalPolicy::Weighted) {
             WEIGHTED_LOCAL[cpu].fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "lock-profile")]
+        finish_wake(loan, if handoff.is_some() { 1 } else { 2 });
         ready::started(cpu, handoff);
     }
     if let Some(kind) = handoff {
@@ -1198,6 +1227,8 @@ pub(crate) struct Counts {
     pub relays: u64,
     #[cfg(feature = "lock-profile")]
     pub remote: [u64; 2],
+    #[cfg(feature = "lock-profile")]
+    pub mailbox_wakes: [u64; 4],
     pub local_queue: u64,
     pub direct: u64,
     pub reused: u64,
@@ -1253,6 +1284,8 @@ pub(crate) fn counts() -> Option<Counts> {
         relays: ready::relays(),
         #[cfg(feature = "lock-profile")]
         remote: ready::remote(),
+        #[cfg(feature = "lock-profile")]
+        mailbox_wakes: core::array::from_fn(|i| WAKES[i].load(Ordering::Relaxed)),
         local_queue: ready::switches(),
         direct: DIRECT.load(Ordering::Relaxed),
         reused: REUSED.load(Ordering::Relaxed),
