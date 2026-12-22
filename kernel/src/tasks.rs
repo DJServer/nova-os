@@ -989,6 +989,7 @@ pub(crate) fn serve_lent_call(
         TASK_DOMAIN_MEMORY, TASK_DOMAIN_QUERY, TASK_DOMAIN_QUOTAS, TASK_DOMAIN_RELEASE,
         TASK_HEAP_GROW, TASK_HEAP_SHRINK, TASK_MAILBOX_CREATE, TASK_MAILBOX_DESTROY,
         TASK_MAILBOX_GRANT, TASK_MAILBOX_RECEIVE, TASK_MAILBOX_SEND, TASK_MAILBOX_WAIT,
+        TASK_MAILBOX_WAIT_QUEUE,
     };
     let operation = context.operation();
     if !matches!(
@@ -996,6 +997,7 @@ pub(crate) fn serve_lent_call(
         TASK_MAILBOX_SEND
             | TASK_MAILBOX_RECEIVE
             | TASK_MAILBOX_WAIT
+            | TASK_MAILBOX_WAIT_QUEUE
             | TASK_HEAP_GROW
             | TASK_HEAP_SHRINK
             | TASK_MAILBOX_CREATE

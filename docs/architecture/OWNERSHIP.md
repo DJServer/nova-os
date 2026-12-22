@@ -83,3 +83,9 @@ An AP owns weighted queue entries by the same unlink protocol as
 default-weight entries. It owns its weighted profile cell until program
 quiescence. [ADR 0177](../adr/0177-local-dispatch.md#weighted-ap-workers-after-voluntary-yield)
 changes eligibility without extending the lifetime of a loan.
+
+[Mailbox receiver queues](../adr/0177-mailbox-receivers.md) store the
+head, tail and mode in the charged mailbox. Each charged task owns one
+pair of links. The wait entry identifies the only queue that may remove
+them. Registration, answer and cancellation commit before releasing
+TABLE under RUNTIME. Slot retirement must finish unlink before reuse.

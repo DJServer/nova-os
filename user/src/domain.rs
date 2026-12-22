@@ -263,6 +263,11 @@ pub fn wait_receive(handle: u64) -> Result<u64, u64> {
     result(control(user::TASK_MAILBOX_WAIT, handle, 0, 0)).map(|(value, _)| value)
 }
 
+/// Join the FIFO of receivers. An existing exclusive wait refuses sharing.
+pub fn wait_queued(handle: u64) -> Result<u64, u64> {
+    result(control(user::TASK_MAILBOX_WAIT_QUEUE, handle, 0, 0)).map(|(value, _)| value)
+}
+
 /// Destroy the mailbox `handle` and revoke its grants.
 pub fn destroy_mailbox(handle: u64) -> Result<(), u64> {
     result(control(user::TASK_MAILBOX_DESTROY, handle, 0, 0)).map(|_| ())

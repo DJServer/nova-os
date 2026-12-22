@@ -30,7 +30,7 @@ use nova_abi::{
     user::{
         MAILBOX_RECEIVE, MAILBOX_SEND, TASK_BAD_ARGUMENT, TASK_BUSY, TASK_DENIED, TASK_EMPTY,
         TASK_MAILBOX_CREATE, TASK_MAILBOX_DESTROY, TASK_MAILBOX_GRANT, TASK_MAILBOX_RECEIVE,
-        TASK_MAILBOX_SEND, TASK_MAILBOX_WAIT, TASK_NOT_FOUND, TASK_OK,
+        TASK_MAILBOX_SEND, TASK_MAILBOX_WAIT, TASK_MAILBOX_WAIT_QUEUE, TASK_NOT_FOUND, TASK_OK,
     },
 };
 use nova_hal::{Serial, x86};
@@ -132,8 +132,7 @@ struct Mailbox {
     /// The domain slot charged for the mailbox and its record.
     domain: usize,
     pending: Option<u64>,
-    /// The task slot that waits on the empty mailbox (ADR 0114).
-    waiter: Option<usize>,
+    waiters: nova_abi::ipc::WaitQueue,
     grants: Grants<Grant>,
 }
 
@@ -274,6 +273,7 @@ pub(super) fn control(
             | TASK_MAILBOX_SEND
             | TASK_MAILBOX_RECEIVE
             | TASK_MAILBOX_WAIT
+            | TASK_MAILBOX_WAIT_QUEUE
             | TASK_MAILBOX_DESTROY
     ) {
         return false;
@@ -303,11 +303,17 @@ pub(super) fn control(
             TASK_MAILBOX_RECEIVE => {
                 with_runtime(|_| reported(receive(&mut locked(), index, first, false)))
             }
-            TASK_MAILBOX_WAIT => {
+            TASK_MAILBOX_WAIT | TASK_MAILBOX_WAIT_QUEUE => {
                 let waited = with_runtime_mut(|runtime| {
                     // Drop TABLE before selection can drain a committed reply
                     // or break a wait. Both operations acquire TABLE again.
-                    let result = wait(&mut locked(), runtime, index, first);
+                    let result = wait(
+                        &mut locked(),
+                        runtime,
+                        index,
+                        first,
+                        context.operation() == TASK_MAILBOX_WAIT_QUEUE,
+                    );
                     match result {
                         Ok(Some(taken)) => Err(reported(Ok(taken))),
                         Err(status) => Err((status, 0)),
@@ -359,7 +365,7 @@ pub(crate) fn transfer(
     let operation = context.operation();
     if !matches!(
         operation,
-        TASK_MAILBOX_SEND | TASK_MAILBOX_RECEIVE | TASK_MAILBOX_WAIT
+        TASK_MAILBOX_SEND | TASK_MAILBOX_RECEIVE | TASK_MAILBOX_WAIT | TASK_MAILBOX_WAIT_QUEUE
     ) {
         return false;
     }
@@ -396,7 +402,9 @@ pub(crate) fn transfer(
         }
     } else {
         let result = receive(&mut table, caller, handle, operation == TASK_MAILBOX_WAIT);
-        if operation == TASK_MAILBOX_WAIT && matches!(result, Err(TASK_EMPTY)) {
+        if matches!(operation, TASK_MAILBOX_WAIT | TASK_MAILBOX_WAIT_QUEUE)
+            && matches!(result, Err(TASK_EMPTY))
+        {
             return false;
         }
         result
@@ -417,7 +425,13 @@ pub(super) fn serve(runtime: &mut Runtime, context: &mut x86::UserContext, index
     } else {
         match context.operation() {
             TASK_MAILBOX_SEND => reported(send(&mut locked(), runtime, index, first, second)),
-            TASK_MAILBOX_WAIT => match wait(&mut locked(), runtime, index, first) {
+            TASK_MAILBOX_WAIT | TASK_MAILBOX_WAIT_QUEUE => match wait(
+                &mut locked(),
+                runtime,
+                index,
+                first,
+                context.operation() == TASK_MAILBOX_WAIT_QUEUE,
+            ) {
                 Ok(Some(taken)) => reported(Ok(taken)),
                 Ok(None) => return true,
                 Err(status) => (status, 0),
@@ -574,7 +588,7 @@ fn create(
         creator: caller,
         domain,
         pending: None,
-        waiter: None,
+        waiters: Default::default(),
         // SAFETY: This entry is reserved under the runtime lock. Its previous
         // owner drained all leaves before releasing the record.
         grants: unsafe { Grants::new(object_page(entry), domain) },
@@ -665,11 +679,12 @@ fn post(
         return Err(TASK_BUSY);
     }
     // A waiter takes the value at once; the mailbox stays empty.
-    let delivered = match mailbox.waiter {
-        Some(children::PARENT_SLOT) if defer_parent => {
+    let delivered = match mailbox.waiters.front() {
+        Some(children::PARENT_SLOT)
+            if defer_parent && mailbox.waiters.take_sole(children::PARENT_SLOT) =>
+        {
             // Consume the waiter exactly once under TABLE. A later send
             // can use pending even before the BSP schedules the receiver.
-            mailbox.waiter = None;
             assert!(table.reply.replace((entry, value)).is_none());
             REPLY_READY.store(true, Ordering::SeqCst);
             true
@@ -678,7 +693,7 @@ fn post(
             let Some(runtime) = runtime else {
                 return Ok(None);
             };
-            mailbox.waiter = None;
+            mailbox.waiters.unlink(&mut runtime.tasks, waiter);
             runtime.tasks.answer(waiter, entry, TASK_OK, value);
             true
         }
@@ -708,10 +723,10 @@ fn receive(
     if mailbox.rights(caller) & MAILBOX_RECEIVE == 0 {
         return Err(TASK_DENIED);
     }
-    // There is only one waiter. Reject a second wait here, after
+    // Reject a second exclusive wait here, after
     // validating rights, without requesting a scheduler transition.
     let value = mailbox.pending.take().ok_or_else(|| {
-        if waiting && mailbox.waiter.is_some() {
+        if waiting && mailbox.waiters.front().is_some() {
             TASK_BUSY
         } else {
             TASK_EMPTY
@@ -728,6 +743,7 @@ fn wait(
     runtime: &mut Runtime,
     caller: usize,
     handle: u64,
+    shared: bool,
 ) -> Result<Option<(u64, Report)>, u64> {
     let entry = table.find(handle)?;
     let mailbox = table.get_mut(entry).expect("a found mailbox");
@@ -737,10 +753,9 @@ fn wait(
     if let Some(value) = mailbox.pending.take() {
         return Ok(Some((value, Report::Receive { handle, value })));
     }
-    if mailbox.waiter.is_some() {
+    if !mailbox.waiters.register(&mut runtime.tasks, caller, shared) {
         return Err(TASK_BUSY);
     }
-    mailbox.waiter = Some(caller);
     runtime.tasks.wait_on(caller, entry);
     if cfg!(feature = "benchmark") {
         return Ok(None);
@@ -764,11 +779,7 @@ pub(super) fn break_wait(runtime: &mut Runtime) -> bool {
         return false;
     };
     let mailbox = table.get_mut(entry).expect("a waiter's mailbox");
-    assert_eq!(
-        mailbox.waiter.take(),
-        Some(slot),
-        "a parked task is not its mailbox's waiter"
-    );
+    mailbox.waiters.unlink(&mut runtime.tasks, slot);
     let handle = mailbox.handle;
     runtime.tasks.answer(slot, entry, TASK_EMPTY, 0);
     // SAFETY: As in `wait`.
@@ -782,7 +793,7 @@ pub(super) fn break_wait(runtime: &mut Runtime) -> bool {
 
 /// Forget task `slot`, which retires, as the waiter of mailbox entry
 /// `entry`.
-pub(super) fn forget_waiter(_runtime: &mut Runtime, entry: usize, slot: usize) {
+pub(super) fn forget_waiter(runtime: &mut Runtime, entry: usize, slot: usize) {
     let mut table = locked();
     if slot == children::PARENT_SLOT
         && let Some((waiting, _)) = table.take_reply()
@@ -791,11 +802,7 @@ pub(super) fn forget_waiter(_runtime: &mut Runtime, entry: usize, slot: usize) {
         return;
     }
     let mailbox = table.get_mut(entry).expect("a waiter's mailbox");
-    assert_eq!(
-        mailbox.waiter.take(),
-        Some(slot),
-        "a retired task did not wait here"
-    );
+    mailbox.waiters.unlink(&mut runtime.tasks, slot);
 }
 
 fn destroy(
@@ -816,7 +823,9 @@ fn destroy(
 /// destroy. The caller runs under the bootstrap root.
 fn free(table: &mut Mailboxes, runtime: &mut Runtime, entry: usize) -> Report {
     let mut mailbox = table.take(&mut runtime.programs, entry);
-    if let Some(waiter) = mailbox.waiter {
+    let ended = mailbox.waiters.front().is_some();
+    while let Some(waiter) = mailbox.waiters.front() {
+        mailbox.waiters.unlink(&mut runtime.tasks, waiter);
         runtime.tasks.answer(waiter, entry, TASK_NOT_FOUND, 0);
     }
     let mut revoked = 0;
@@ -836,7 +845,7 @@ fn free(table: &mut Mailboxes, runtime: &mut Runtime, entry: usize) -> Report {
     Report::Destroy {
         handle: mailbox.handle,
         revoked,
-        ended: mailbox.waiter.is_some(),
+        ended,
     }
 }
 

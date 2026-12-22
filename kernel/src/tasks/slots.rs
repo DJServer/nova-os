@@ -96,6 +96,8 @@ pub(super) struct Task {
     /// The tenant mailbox entry the task waits on, until a send or the
     /// mailbox's end answers the wait (ADR 0114).
     waiting: Option<usize>,
+    #[cfg(feature = "serial-console")]
+    wait_links: nova_abi::ipc::WaitLinks,
     /// The status and value that answered the wait of a task that was still
     /// lent, for its AP's return to deliver.
     answer: Option<(u64, u64)>,
@@ -133,6 +135,8 @@ impl Task {
             authority: super::authority::Authority::NONE,
             parent: None,
             waiting: None,
+            #[cfg(feature = "serial-console")]
+            wait_links: nova_abi::ipc::WaitLinks::EMPTY,
             answer: None,
             parked: false,
             #[cfg(feature = "benchmark")]
@@ -287,6 +291,13 @@ pub(super) struct Tasks {
     /// The paged slots that hold a record.
     #[cfg(feature = "serial-console")]
     paged: super::objects::Index,
+}
+
+#[cfg(feature = "serial-console")]
+impl nova_abi::ipc::WaitStore for Tasks {
+    fn links(&mut self, slot: usize) -> &mut nova_abi::ipc::WaitLinks {
+        &mut self.task_mut(slot).wait_links
+    }
 }
 
 impl Tasks {

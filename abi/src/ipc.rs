@@ -102,3 +102,120 @@ impl Mailbox {
         }
     }
 }
+
+/// One pair of links in each task record. Registration and unlink run
+/// under the scheduler and mailbox guards in that order. Only a task's
+/// recorded mailbox may unlink it, always before slot reuse.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitLinks {
+    previous: Option<u16>,
+    next: Option<u16>,
+}
+
+impl WaitLinks {
+    pub const EMPTY: Self = Self {
+        previous: None,
+        next: None,
+    };
+}
+
+pub trait WaitStore {
+    fn links(&mut self, slot: usize) -> &mut WaitLinks;
+}
+
+#[derive(Default)]
+pub struct WaitQueue {
+    first: Option<u16>,
+    last: Option<u16>,
+    shared: bool,
+}
+
+impl WaitQueue {
+    pub fn front(&self) -> Option<usize> {
+        self.first.map(usize::from)
+    }
+
+    /// The caller has checked that this task is not already waiting.
+    pub fn register(&mut self, tasks: &mut impl WaitStore, slot: usize, shared: bool) -> bool {
+        if self.first.is_some() && !(shared && self.shared) {
+            return false;
+        }
+        let id = u16::try_from(slot).expect("task index fits");
+        assert_eq!(*tasks.links(slot), WaitLinks::default());
+        if let Some(tail) = self.last {
+            assert_ne!(tail, id);
+            tasks.links(usize::from(tail)).next = Some(id);
+            tasks.links(slot).previous = Some(tail);
+        } else {
+            self.first = Some(id);
+        }
+        self.last = Some(id);
+        self.shared = shared;
+        true
+    }
+
+    /// A sole waiter has no task links. TABLE alone can commit a deferred
+    /// supervisor reply without borrowing a task page in this case.
+    pub fn take_sole(&mut self, slot: usize) -> bool {
+        if self.front() != Some(slot) || self.first != self.last {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+
+    /// The scheduler has established membership from the task's wait entry
+    /// or from the queue head. Cancellation may target an interior node.
+    pub fn unlink(&mut self, tasks: &mut impl WaitStore, slot: usize) {
+        let id = Some(u16::try_from(slot).expect("task index fits"));
+        let WaitLinks { previous, next } = core::mem::take(tasks.links(slot));
+        if let Some(prev) = previous {
+            let left = tasks.links(usize::from(prev));
+            assert_eq!(left.next, id);
+            left.next = next;
+        } else {
+            assert_eq!(self.first, id);
+            self.first = next;
+        }
+        if let Some(next) = next {
+            let right = tasks.links(usize::from(next));
+            assert_eq!(right.previous, id);
+            right.previous = previous;
+        } else {
+            assert_eq!(self.last, id);
+            self.last = previous;
+        }
+    }
+}
+
+#[test]
+fn mailbox_waiters_preserve_exclusivity_fifo_and_reuse() {
+    struct Tasks([WaitLinks; 5]);
+    impl WaitStore for Tasks {
+        fn links(&mut self, slot: usize) -> &mut WaitLinks {
+            &mut self.0[slot]
+        }
+    }
+    let mut tasks = Tasks([WaitLinks::default(); 5]);
+    for cancel in 0..4 {
+        let mut q = WaitQueue::default();
+        assert!(q.register(&mut tasks, 0, false));
+        assert!(!q.register(&mut tasks, 1, true));
+        assert!(q.take_sole(0));
+        for i in 0..4 {
+            assert!(q.register(&mut tasks, i, true));
+        }
+        assert!(!q.register(&mut tasks, 4, false));
+        assert!(!q.take_sole(0));
+        q.unlink(&mut tasks, cancel);
+        let mut unrelated = WaitQueue::default();
+        assert!(unrelated.register(&mut tasks, cancel, true));
+        for i in (0..4).filter(|&i| i != cancel) {
+            assert_eq!(q.front(), Some(i));
+            q.unlink(&mut tasks, i);
+        }
+        assert_eq!(q.front(), None);
+        assert!(unrelated.take_sole(cancel));
+        assert_eq!(tasks.0, [WaitLinks::default(); 5]);
+    }
+}

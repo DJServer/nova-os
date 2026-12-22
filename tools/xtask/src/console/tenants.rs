@@ -242,6 +242,48 @@ fn number_after(trace: &str, prefix: &str, key: &str) -> Result<u64> {
     Ok(digits.parse()?)
 }
 
+pub fn test_wait_queue(control: &Path, queued: &Path) -> Result<()> {
+    for cpus in [4, 8] {
+        for (disk, mode) in [(control, "exclusive"), (queued, "fifo")] {
+            run_scale(disk, cpus, true, false)?;
+            let trace =
+                std::fs::read_to_string(disk.with_extension(format!("task-scale-{cpus}.serial")))?;
+            let close = crate::serial_value(&trace, "Wait close: ")?;
+            let (park, seen) = close.split_once(' ').ok_or("missing close mask")?;
+            let before = trace
+                .split_once("Wait sample: ")
+                .ok_or("missing wait sample")?
+                .0;
+            let registration = format!("Mailbox wait: handle={park}");
+            let registered = before.lines().filter(|line| *line == registration).count();
+            if seen.parse::<u64>()? != (1 << 20) - 1
+                || registered != if mode == "fifo" { 20 } else { 1 }
+            {
+                return Err(format!(
+                    "invalid {mode} receiver group {registered}, close mask {seen}"
+                )
+                .into());
+            }
+            let sample = crate::serial_value(&trace, "Wait sample: ")?;
+            let fields = sample
+                .split_whitespace()
+                .map(str::parse::<u64>)
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let [elapsed, cpu] = fields[..] else {
+                return Err("invalid wait observation".into());
+            };
+            if elapsed < 200_000_000
+                || (mode == "fifo" && cpu != 0)
+                || (mode == "exclusive" && cpu == 0)
+            {
+                return Err(format!("unexpected {mode} wait observation {sample}").into());
+            }
+            println!("Wait comparison {cpus} {mode} {elapsed} {cpu}");
+        }
+    }
+    Ok(())
+}
+
 pub fn test_task_scale(disk: &Path) -> Result<()> {
     for cpus in [1, 2, 4, crate::matrix_high()] {
         run_scale(disk, cpus, true, false)?;

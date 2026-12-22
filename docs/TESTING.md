@@ -633,3 +633,15 @@ For each profile require a nonzero migratable BSP renewal count
 bounded by all BSP timer renewals. AR3 also checks that the renewal
 count fits the local timer path total. Compare combined yield and
 timer attempts as well as destination counts.
+
+Run `NOVA_LOCAL_SMP=1 cargo xtask test-wait-queue` for paired 4 and 8
+vCPU QEMU boots. Both images use the task-scale kernel, a runtime observer,
+64 tenants, 20 workers each, the same capabilities and the same replies.
+Only the wait operation differs. After a 200 ms settling interval the
+supervisor samples all tenant clocks around at least 200 ms without
+requests. Sequential reads add time and skew. Require positive CPU in
+the exclusive polling control and zero in the FIFO case. Check one vs
+twenty registrations at the first endpoint, all 64 peak replies, all
+20 distinct notifications on close, normal cancellation, resource
+conservation and exit 59. Existing test-task-scale and profile-lock keep
+the original single-waiter load. See [measurements](measurements/177-receivers.txt).

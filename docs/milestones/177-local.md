@@ -624,3 +624,46 @@ observation. The AR3 reader checked the profile and demand records,
 not a fresh full matrix. Local check and test exited 0, 461 host
 passes, one ignored, 121 QEMU exits including panic 35. Final replies
 were 42 and 118 at CPL=0 HLT=1 IF=0. Both stack screens passed.
+
+### Distinguish waiting work from runnable work after acab06d
+
+[Receiver queues](../adr/0177-mailbox-receivers.md) address a source
+of needless dispatch. With one possible sleeper per mailbox, up to
+64 × 19 workers can repeatedly request a wait and yield without any
+message. The new operation parks all eligible receivers. Operation 67
+and its pressure tests remain unchanged. The prior unrelated trial
+that preserved detached rotations across mailbox fallbacks failed with
+`Domains: FAILED: sibling stalled` on four observed CPUs. It was removed.
+
+[Two paired trials](../measurements/177-receivers.txt) used identical
+kernel binaries within each comparison. The second trial included a
+close and acknowledgement check after the peak batch. On 4 and 8
+vCPUs the FIFO receiver charge delta was zero in both quiet windows.
+Control deltas were 343 and 360 ms at four CPUs and 1356 and 1189 ms
+at eight. The samples exclude the supervisor, use sequential reads
+and are not measurements of total idle power or of kernel utilization.
+
+In the second eight-CPU run the AP slice count fell from 999669 to
+110343, and guest elapsed time also fell.
+The count of lock acquisitions after waiting rose from 30048 to 30967.
+Observer activity also changed. At eight CPUs the 64-reply batch
+changed from 275 to 663 ms in the first comparison and 267 to 152 ms
+in the second. Delivery speed remains inconclusive. Neither trial
+establishes a hardware advantage or removes the runtime dependency.
+
+The separate legacy pressure test kept all original thresholds and
+exited 59 in all four arms. At eight CPUs without the observer, BSP
+dispatch still needed 283 yield tickets and 87 timer tickets. One
+unconfirmed halt had no late gate. The four-CPU observed pressure
+phase took 9.595 s against its 10 s deadline. D01, D04 and D07 stay
+open. The next architectural boundary is publishing a wake to its
+owning CPU without restoring unrelated execution contexts. It needs
+the transfer and cancellation protocol in the handoff review.
+
+Local check, test, profile-lock and test-wait-queue exited 0 with
+NOVA_LOCAL_SMP=1. The receiver comparison produced four exits of 59
+per trial. The final trial verified all twenty distinct close receipts.
+The full suite recorded 462 host passes, one ignored and 121 QEMU
+exits including the expected panic exit 35. Final replies were 42 and
+118 at CPL=0 HLT=1 IF=0. The dispatch stack screen passed for both
+serial-console-probe and lock-profile.

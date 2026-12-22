@@ -95,3 +95,11 @@ is added. See [ADR 0177](../adr/0177-local-dispatch.md#idle-delivery-after-publi
 After draining a handoff, the profile-only BSP dispatch scope reads
 one slot under BSP_TRAP with IF clear and no outer guard. The sample
 is not a transfer receipt. See [ADR 0177](../adr/0177-local-dispatch.md#profile-the-bsp-destination-after-a-handoff).
+
+[Queued receive](../adr/0177-mailbox-receivers.md) keeps RUNTIME before
+TABLE for task link changes with IRQs masked. A sole deferred supervisor
+reply touches no links. An AP encountering neighbours retries under
+the ordered guards after dropping TABLE. Queue insertion and removal
+touch at most two neighbours. Close answers up to the live task count
+under the existing guards. No independent progress guarantee applies
+while a holder stalls.

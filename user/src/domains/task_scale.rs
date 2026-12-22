@@ -16,7 +16,27 @@ pub(super) fn worker(reply: &str, park: &str, index: &str) -> Result<(), &'stati
     }
     // Only the supervisor can send to this mailbox. Teardown cancels waiters.
     loop {
-        match domain::wait_receive(park) {
+        #[cfg(feature = "wait-queue")]
+        let request = domain::wait_queued(park);
+        #[cfg(not(feature = "wait-queue"))]
+        let request = domain::wait_receive(park);
+        match request {
+            #[cfg(any(feature = "wait-control", feature = "wait-queue"))]
+            Err(TASK_NOT_FOUND) => {
+                loop {
+                    match domain::send(reply, index) {
+                        Ok(()) => break,
+                        Err(TASK_BUSY) => domain::yield_now(),
+                        Err(_) => return Err("close notification"),
+                    }
+                }
+                loop {
+                    domain::yield_now();
+                }
+            }
+            Err(TASK_BUSY) if cfg!(feature = "wait-queue") => {
+                return Err("queued receiver was rejected");
+            }
             Err(TASK_BUSY | TASK_EMPTY) => domain::yield_now(),
             Ok(token) => {
                 #[cfg(feature = "mixed-dispatch")]
@@ -219,6 +239,8 @@ pub(super) fn run() -> Result<(), &'static str> {
             return Err("stale live weight");
         }
     }
+    #[cfg(any(feature = "wait-control", feature = "wait-queue"))]
+    measure_waiters(&slots)?;
     let start_time = expect(domain::clock(), "peak clock")?;
     for (i, (park, _)) in handles.iter().copied().enumerate() {
         expect(domain::send(park, 1000 + i as u64), "peak request")?;
@@ -235,6 +257,20 @@ pub(super) fn run() -> Result<(), &'static str> {
         sibling_progress(&handles, &slots, "sibling", false)?;
         sibling_progress(&handles, &slots, "timed", true)?;
         ap_pressure(&handles, &slots)?;
+    }
+    #[cfg(any(feature = "wait-control", feature = "wait-queue"))]
+    {
+        let (park, reply) = handles[0];
+        expect(domain::destroy_mailbox(park), "close receiver group")?;
+        let mut seen = 0u64;
+        for _ in 0..PER_TENANT {
+            let index = wait_value(reply)?;
+            if index >= PER_TENANT || seen & (1 << index) != 0 {
+                return Err("duplicate or invalid close notification");
+            }
+            seen |= 1 << index;
+        }
+        writeln!(Console, "Wait close: {park} {seen}").map_err(|_| "close report")?;
     }
     let mut cancelled = 0;
     for (tenant, slot) in slots.into_iter().enumerate() {
@@ -269,6 +305,35 @@ pub(super) fn run() -> Result<(), &'static str> {
         end.total
     );
     Ok(())
+}
+
+#[cfg(any(feature = "wait-control", feature = "wait-queue"))]
+fn measure_waiters(slots: &[u64]) -> Result<(), &'static str> {
+    let sample = || -> Result<u64, &'static str> {
+        let mut sum = 0u64;
+        for &slot in slots {
+            sum = sum
+                .checked_add(expect(domain::time(slot), "receiver charge")?.total)
+                .ok_or("receiver charge overflow")?;
+        }
+        Ok(sum)
+    };
+    let delay = || -> Result<(), &'static str> {
+        let start = expect(domain::clock(), "start idle")?;
+        while expect(domain::clock(), "idle clock")? - start < 200_000_000 {
+            domain::yield_now();
+        }
+        Ok(())
+    };
+    delay()?;
+    let start = expect(domain::clock(), "first clock")?;
+    let before = sample()?;
+    delay()?;
+    let cpu = sample()?
+        .checked_sub(before)
+        .ok_or("receiver clock reversed")?;
+    let elapsed = expect(domain::clock(), "last clock")? - start;
+    writeln!(Console, "Wait sample: {elapsed} {cpu}").map_err(|_| "idle report")
 }
 
 const OWNERS: usize = 16;

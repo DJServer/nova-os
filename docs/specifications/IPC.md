@@ -52,3 +52,14 @@ the current grant.
 Domain teardown commits mailbox removal before printing the batch
 of destruction and wait-end diagnostics. See the
 [bulk cleanup decision](../adr/0176-local-runtime-watch.md).
+
+### Tenant receiver groups
+
+[ADR 0177](../adr/0177-mailbox-receivers.md) adds opt-in FIFO receive.
+A send satisfies one registered receiver in registration order. A
+nonblocking receive cannot take a value committed to another task.
+An exclusive wait cannot join any occupied queue. A queued wait cannot
+join an exclusive waiter. Both return TASK_BUSY on conflict. Receiver
+cancellation removes only that receiver. Destruction answers remaining
+waiters with TASK_NOT_FOUND. Existing all-blocked recovery can still
+answer an individual wait with TASK_EMPTY.

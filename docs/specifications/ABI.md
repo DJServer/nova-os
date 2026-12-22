@@ -184,3 +184,11 @@ resource limits for the current session. The domain entry budget excludes
 root and system. The task budget includes the supervisor and excludes
 unavailable fixed slots. Frame quotas and the per-address-space shared
 window still apply independently of record limits.
+
+### Queued tenant receive
+
+Task-control operation 94 (`TASK_MAILBOX_WAIT_QUEUE`) takes the handle
+in RDI, requires the same DOMAINS authority and mailbox receive right
+as operation 67, and returns the same status and value registers.
+Use `nova_user::domain::wait_queued` for shared receivers. Operation
+67 remains exclusive. See [receiver groups](IPC.md#tenant-receiver-groups).

@@ -58,7 +58,7 @@ pub fn test_disk_wall(disk: &Path) -> Result<()> {
 pub use manager::test as test_manager;
 pub use manager::{test_scale as test_manager_scale, test_server};
 pub use namespaces::test as test_namespaces;
-pub use tenants::{profile_lock, test as test_tenants, test_task_scale};
+pub use tenants::{profile_lock, test as test_tenants, test_task_scale, test_wait_queue};
 
 const PROMPT: &str = "nova> ";
 const SHELL_PROMPT: &str = "nova$ ";

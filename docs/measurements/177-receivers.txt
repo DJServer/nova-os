@@ -1,0 +1,110 @@
+M177 mailbox receivers after acab06d, Apple M3 Pro arm64, x86_64
+QEMU 11.1.4 TCG q35 256 MiB EDK2, AP observer enabled, NOVA_LOCAL_SMP=1.
+One kernel per pair. test-wait-queue executes control then FIFO.
+First = initial comparison, second = same comparison plus a group
+close following the 64 replies. Do not pool whole-program measurements
+across revisions. All guests exited 59. Wall clocks are guest clocks.
+The worker CPU sample sums deltas from 64 sequential domain reads
+around a 200 ms quiet interval. Elapsed includes both sets of reads.
+Whole-run totals include initialization, grants, readiness, teardown
+and any retries. Observer acquisitions are included in runtime totals.
+No per-message distribution was captured. One batch is 64 replies.
+
+trial cpus mode quiet_elapsed_ns receiver_cpu_ns batch_ns replies_per_second
+first 4 control 339356444 343243562 236132498 271.03
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 798101 slices of ordinary tasks ran on 2 APs; the APs served 1599163 system calls, 0 of them heap changes and 0 object calls, 797777 slices ended at a served yield, 204 at a served mailbox wait and 0 at a served exit; 20 system calls and 0 faults restart on the BSP, 4 of the calls given back for a recall; 100 slices were preempted; the BSP recalled 1278 running and cancelled 0 offered, and idled 3059 times beside lent tasks, woken 868 times by APs and 2233 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+BSP unconfirmed halts: 32
+BSP late interrupts: 32
+Runtime lock: AP 1 checked 62230 snapshots of up to 1281 live and 19 runnable tasks; the kernel lock was taken 95423 times, 31419 after waiting.
+CPU time: tasks were charged 18664743 us on the BSP and 55494131 us on 2 APs, at most 27772631 us on one, of 40792987 us elapsed; retired tasks held 74158874 us and their domains 74158874 us; a 10 ms PIT window measured 10000 us.
+
+first 4 queue 325459274 0 168223071 380.45
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 54294 slices of ordinary tasks ran on 2 APs; the APs served 125516 system calls, 0 of them heap changes and 0 object calls, 52869 slices ended at a served yield, 1342 at a served mailbox wait and 0 at a served exit; 29 system calls and 0 faults restart on the BSP, 10 of the calls given back for a recall; 54 slices were preempted; the BSP recalled 129 running and cancelled 0 offered, and idled 143 times beside lent tasks, woken 151 times by APs and 13 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+BSP unconfirmed halts: 0
+BSP late interrupts: 0
+Runtime lock: AP 1 checked 16733 snapshots of up to 1281 live and 8 runnable tasks; the kernel lock was taken 48194 times, 29752 after waiting.
+CPU time: tasks were charged 16646046 us on the BSP and 13231079 us on 2 APs, at most 6644160 us on one, of 17367685 us elapsed; retired tasks held 29877125 us and their domains 29877125 us; a 10 ms PIT window measured 10027 us.
+
+first 8 control 428452085 1355530243 274713261 232.97
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 1018190 slices of ordinary tasks ran on 6 APs; the APs served 2090860 system calls, 0 of them heap changes and 0 object calls, 1017305 slices ended at a served yield, 230 at a served mailbox wait and 3 at a served exit; 49 system calls and 0 faults restart on the BSP, 33 of the calls given back for a recall; 603 slices were preempted; the BSP recalled 1291 running and cancelled 0 offered, and idled 1981 times beside lent tasks, woken 786 times by APs and 1276 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+BSP unconfirmed halts: 67
+BSP late interrupts: 67
+Runtime lock: AP 1 checked 33025 snapshots of up to 1281 live and 19 runnable tasks; the kernel lock was taken 69774 times, 29994 after waiting.
+CPU time: tasks were charged 22229574 us on the BSP and 152285149 us on 6 APs, at most 25624309 us on one, of 34801880 us elapsed; retired tasks held 174514723 us and their domains 174514723 us; a 10 ms PIT window measured 9998 us.
+
+first 8 queue 372703037 0 663423206 96.47
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 123721 slices of ordinary tasks ran on 6 APs; the APs served 371657 system calls, 0 of them heap changes and 0 object calls, 121901 slices ended at a served yield, 1344 at a served mailbox wait and 0 at a served exit; 34 system calls and 0 faults restart on the BSP, 13 of the calls given back for a recall; 442 slices were preempted; the BSP recalled 426 running and cancelled 0 offered, and idled 34 times beside lent tasks, woken 31 times by APs and 6 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+BSP unconfirmed halts: 1
+BSP late interrupts: 1
+Runtime lock: AP 1 checked 17138 snapshots of up to 1281 live and 3 runnable tasks; the kernel lock was taken 50523 times, 32119 after waiting.
+CPU time: tasks were charged 21676377 us on the BSP and 43414909 us on 6 APs, at most 8703059 us on one, of 21923336 us elapsed; retired tasks held 65091287 us and their domains 65091287 us; a 10 ms PIT window measured 10004 us.
+
+second 4 control 358440659 360371142 257715718 248.34
+Wait close: 1029 1048575
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 751588 slices of ordinary tasks ran on 2 APs; the APs served 1505786 system calls, 0 of them heap changes and 0 object calls, 751319 slices ended at a served yield, 196 at a served mailbox wait and 0 at a served exit; 21 system calls and 0 faults restart on the BSP, 5 of the calls given back for a recall; 52 slices were preempted; the BSP recalled 1277 running and cancelled 0 offered, and idled 3001 times beside lent tasks, woken 934 times by APs and 2117 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+BSP unconfirmed halts: 32
+BSP late interrupts: 32
+Runtime lock: AP 1 checked 58966 snapshots of up to 1281 live and 19 runnable tasks; the kernel lock was taken 92229 times, 31386 after waiting.
+CPU time: tasks were charged 17620426 us on the BSP and 52852762 us on 2 APs, at most 26496164 us on one, of 38774832 us elapsed; retired tasks held 70473189 us and their domains 70473189 us; a 10 ms PIT window measured 10000 us.
+
+second 4 queue 327257410 0 161515075 396.25
+Wait close: 1029 1048575
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 56278 slices of ordinary tasks ran on 2 APs; the APs served 128626 system calls, 0 of them heap changes and 0 object calls, 54889 slices ended at a served yield, 1345 at a served mailbox wait and 0 at a served exit; 30 system calls and 0 faults restart on the BSP, 10 of the calls given back for a recall; 14 slices were preempted; the BSP recalled 129 running and cancelled 0 offered, and idled 185 times beside lent tasks, woken 193 times by APs and 28 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+BSP unconfirmed halts: 1
+BSP late interrupts: 1
+Runtime lock: AP 1 checked 16632 snapshots of up to 1281 live and 20 runnable tasks; the kernel lock was taken 48069 times, 29629 after waiting.
+CPU time: tasks were charged 15671222 us on the BSP and 12477096 us on 2 APs, at most 6301511 us on one, of 16363975 us elapsed; retired tasks held 28148318 us and their domains 28148318 us; a 10 ms PIT window measured 10006 us.
+
+second 8 control 360973156 1189367134 266745002 239.93
+Wait close: 1029 1048575
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 999669 slices of ordinary tasks ran on 6 APs; the APs served 2027525 system calls, 0 of them heap changes and 0 object calls, 998946 slices ended at a served yield, 235 at a served mailbox wait and 2 at a served exit; 44 system calls and 0 faults restart on the BSP, 27 of the calls given back for a recall; 442 slices were preempted; the BSP recalled 1287 running and cancelled 0 offered, and idled 2009 times beside lent tasks, woken 819 times by APs and 1249 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+BSP unconfirmed halts: 47
+BSP late interrupts: 47
+Runtime lock: AP 1 checked 33300 snapshots of up to 1281 live and 19 runnable tasks; the kernel lock was taken 70280 times, 30048 after waiting.
+CPU time: tasks were charged 21260881 us on the BSP and 147741287 us on 6 APs, at most 24930351 us on one, of 33839942 us elapsed; retired tasks held 169002168 us and their domains 169002168 us; a 10 ms PIT window measured 10039 us.
+
+second 8 queue 325836251 0 151912764 421.29
+Wait close: 1029 1048575
+Scale: 1280 cancelled, 18 frames restored to baseline.
+AP loans: 110343 slices of ordinary tasks ran on 6 APs; the APs served 341973 system calls, 0 of them heap changes and 0 object calls, 108599 slices ended at a served yield, 1344 at a served mailbox wait and 2 at a served exit; 27 system calls and 0 faults restart on the BSP, 8 of the calls given back for a recall; 371 slices were preempted; the BSP recalled 436 running and cancelled 0 offered, and idled 30 times beside lent tasks, woken 29 times by APs and 4 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+BSP unconfirmed halts: 1
+BSP late interrupts: 1
+Runtime lock: AP 1 checked 16224 snapshots of up to 1281 live and 20 runnable tasks; the kernel lock was taken 49399 times, 30967 after waiting.
+CPU time: tasks were charged 17464564 us on the BSP and 37484273 us on 6 APs, at most 7206981 us on one, of 17710389 us elapsed; retired tasks held 54948837 us and their domains 54948837 us; a 10 ms PIT window measured 10002 us.
+
+Original profile-lock stress (operation 67). All guests exited 59.
+These are separate workloads from the comparison above.
+ns cpu observer metric samples p50 p95 p99 max
+paths cpu observer local_y shared_y attempts_y local_tick shared_tick attempts_tick
+lock-profile 7f10fc235ff4d1405dc3154691d2be7face50e9460519b87d11d7e16c17eebdb
+pressure 4 false 14167 39 2052099648 49059247 48161669 368041695
+paths 4 false 85330 313 313 1569 100 100
+ns 4 false wait 51813 1021 425308 1832103 10483384
+ns 4 false ap_wait 236 392592 3925936 8375333 11901138
+ns 4 false hold 52036 49073 785186 2093832 16597694
+ns 4 false select 22583 44983 81789 122684 1267990
+pressure 4 true 39531 115 9595202243 47427973 49800771 1027046791
+paths 4 true 421205 546 546 2767 118 118
+ns 4 true wait 48025 229355 851894 1703790 47548962
+ns 4 true ap_wait 237 851894 2621216 5766677 7560358
+ns 4 true hold 48251 53242 786364 2096972 79552244
+ns 4 true select 18201 49146 81912 147442 1518871
+pressure 8 false 9524 51 538217504 58602992 57694249 113837470
+paths 8 false 30277 283 283 1571 85 87
+ns 8 false wait 52884 4071 1303180 4691451 34680380
+ns 8 false ap_wait 465 1824452 4170179 9382904 10702090
+ns 8 false hold 53332 48868 847066 3648906 26855644
+ns 8 false select 24544 44795 122172 162896 10996387
+pressure 8 true 11501 61 1383343205 60887742 58680149 222283897
+paths 8 true 45484 364 364 1965 107 107
+ns 8 true wait 51100 360380 1703619 3931432 18711540
+ns 8 true ap_wait 427 1703619 4717718 10483820 11423887
+ns 8 true hold 51495 49141 851809 3407240 33131873
+ns 8 true select 22570 40951 114665 163808 1082799

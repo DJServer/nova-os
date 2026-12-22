@@ -185,6 +185,8 @@ pub const TASK_DESKTOP_CLOSE_CLIENT: u64 = 66;
 /// task could answer, because every live task waits, ends with TASK_EMPTY.
 /// See ADR 0114.
 pub const TASK_MAILBOX_WAIT: u64 = 67;
+/// FIFO blocking receive. An exclusive waiter still returns busy to peers.
+pub const TASK_MAILBOX_WAIT_QUEUE: u64 = 94;
 /// Start the desktop image in Terminal mode with read-only VFS access.
 /// Only the Desktop parent may issue this operation. The Terminal may run
 /// programs of the RAM catalog and installed packages as its own children,

@@ -101,6 +101,8 @@ jobs:
           python3 tools/ar3.py > target/genesis/ar3.txt || status=1
           cat target/genesis/ar3.txt
           exit "$status"
+      - name: Compare exclusive mailbox waits with queued receivers
+        run: NOVA_LOCAL_SMP=1 cargo xtask test-wait-queue
       - name: Preserve AR3 measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
