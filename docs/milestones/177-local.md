@@ -667,3 +667,43 @@ The full suite recorded 462 host passes, one ignored and 121 QEMU
 exits including the expected panic exit 35. Final replies were 42 and
 118 at CPL=0 HLT=1 IF=0. The dispatch stack screen passed for both
 serial-console-probe and lock-profile.
+
+### AP dispatch with remote placement after aa8b34b
+
+[Separate owner service from stealing](../adr/0177-local-dispatch.md#separate-ap-dispatch-from-remote-stealing).
+The [measurements](../measurements/177-ap-owners.txt) retain two
+rejections. Unconditional bypass failed at four CPUs with observation
+after the timed siblings. The guest printed `Domains: FAILED: sibling stalled`
+and xtask exited 1 for a missing pressure report. The guest had returned
+to the prompt without a successful halt. The single-owner sample passed
+profile-lock but failed the new AR3 timer coverage check.
+
+Per-owner samples passed the original four pressure profiles, exit 59
+each, including cancellation, teardown and ledger checks. The 9471 remote
+yield switches and two remote timer switches passed the trap-to-entry
+zero-attempt check. Some yields could previously use the one-turn
+relay. These numbers are neither incremental switches nor saved tickets.
+Both timer samples came from eight CPUs. Coverage is sparse and there
+is no four-CPU timer evidence for this branch.
+
+| CPUs | Observer | AP selection samples before / after | BSP yield + timer tickets before / after | Wait p99 ms before / after |
+| --- | --- | --- | --- | --- |
+| 4 | off | 22583 / 20688 | 413 / 473 | 1.83 / 1.83 |
+| 4 | on | 18201 / 14627 | 664 / 586 | 1.70 / 1.96 |
+| 8 | off | 24544 / 23823 | 370 / 435 | 4.69 / 3.41 |
+| 8 | on | 22570 / 22547 | 471 / 446 | 3.93 / 3.93 |
+
+Selection samples count settlement/refill transactions. Exact work in
+the fixed reply batches is comparable. Polling volume, retries, observer
+activity and scheduler work vary. At four CPUs with observation the
+maximum wait reached 94.5 ms. One run per cell cannot establish a
+throughput or latency improvement. D01 remains open. Shared admission
+of work addressed to this CPU, recovery when there is no local peer,
+the primary loan bank and BSP restoration still require RUNTIME.
+
+Final local check and test exited 0. Host results were 466 passed
+and one ignored. The 121 QEMU exits included panic 35. Final replies
+were 42 and 118, CPL=0 HLT=1 IF=0. Both dispatch stack screens passed.
+Three demand rounds at 1, 2, 4 and 8 vCPUs exited 59 each. The AR3
+reader accepted these records and the new profiles. Benchmark and
+task-scale inputs were not refreshed for a full AR3 qualification.

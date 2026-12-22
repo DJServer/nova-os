@@ -450,7 +450,11 @@ pub(crate) fn placed_work() -> bool {
 
 /// Work placed on this AP or an eligible steal victim.
 pub(crate) fn placed_for(cpu: usize) -> bool {
-    slots::Tasks::placed_for(cpu)
+    placement_pressure(cpu) != nova_abi::smp::ApPlacement::Empty
+}
+
+pub(crate) fn placement_pressure(cpu: usize) -> nova_abi::smp::ApPlacement {
+    slots::Tasks::placement_pressure(cpu)
 }
 
 /// Selection commits execution and root ownership before returning.
@@ -2605,6 +2609,13 @@ fn report_loans(serial: &mut Serial) {
     writeln!(serial, "AP weighted switches: {}", loans.weighted_local).unwrap();
     #[cfg(feature = "lock-profile")]
     writeln!(serial, "AP competing yields: {}", loans.relays).unwrap();
+    #[cfg(feature = "lock-profile")]
+    writeln!(
+        serial,
+        "AP remote placement switches: {} {}",
+        loans.remote[0], loans.remote[1]
+    )
+    .unwrap();
     writeln!(serial, "AP task queue switches: {}", loans.local_queue).unwrap();
     writeln!(serial, "AP resident switches: {}", loans.reused).unwrap();
     writeln!(serial, "AP timer switches: {}", loans.timer_switches).unwrap();

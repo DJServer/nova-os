@@ -234,7 +234,7 @@ static IDLED: AtomicU64 = AtomicU64::new(0);
 static HEAPS: AtomicU64 = AtomicU64::new(0);
 /// Placement counts (ADR 0118).
 static PLACED: AtomicU64 = AtomicU64::new(0);
-static OWN: AtomicU64 = AtomicU64::new(0);
+static OWN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static STOLEN: AtomicU64 = AtomicU64::new(0);
 // A local publication may rotate in place many times. A steal ends
 // that publication, so it cannot count against shared queue placement.
@@ -264,6 +264,9 @@ pub(crate) fn enable() {
 /// Reset the counts at a program start, when no task is lent.
 pub(crate) fn reset() {
     ready::reset();
+    for counter in &OWN {
+        counter.store(0, Ordering::Relaxed);
+    }
     #[cfg(feature = "lock-profile")]
     for n in &WEIGHTED_LOCAL {
         n.store(0, Ordering::Relaxed);
@@ -301,7 +304,6 @@ pub(crate) fn reset() {
         &IDLE_TICKS,
         &HEAPS,
         &PLACED,
-        &OWN,
         &STOLEN,
         &LOCAL_PUBLICATIONS,
         &LOCAL_STOLEN,
@@ -356,8 +358,8 @@ pub(crate) fn note_placed() {
 }
 
 /// Count a task an AP took from its own run queue.
-pub(crate) fn note_own() {
-    OWN.fetch_add(1, Ordering::Relaxed);
+pub(crate) fn note_own(cpu: usize) {
+    OWN[cpu].fetch_add(1, Ordering::Relaxed);
 }
 
 /// Count a task an AP stole from another AP's run queue.
@@ -663,6 +665,7 @@ pub(super) fn offered(cpu: usize) -> bool {
 enum Handoff {
     Switch { reused: bool, timer: bool },
     Relay,
+    Remote { timer: bool },
 }
 
 /// Start the task offered to this AP, or return false if none is. Returns
@@ -744,6 +747,7 @@ unsafe fn run_claimed(
     if let Some(kind) = handoff {
         let (reused, timer) = match kind {
             Handoff::Switch { reused, timer } => (reused, timer),
+            Handoff::Remote { timer } => (true, timer),
             Handoff::Relay => (true, false),
         };
         DIRECT.fetch_add(1, Ordering::Relaxed);
@@ -1192,6 +1196,8 @@ pub(crate) struct Counts {
     pub weighted_local: u64,
     #[cfg(feature = "lock-profile")]
     pub relays: u64,
+    #[cfg(feature = "lock-profile")]
+    pub remote: [u64; 2],
     pub local_queue: u64,
     pub direct: u64,
     pub reused: u64,
@@ -1245,6 +1251,8 @@ pub(crate) fn counts() -> Option<Counts> {
             .sum(),
         #[cfg(feature = "lock-profile")]
         relays: ready::relays(),
+        #[cfg(feature = "lock-profile")]
+        remote: ready::remote(),
         local_queue: ready::switches(),
         direct: DIRECT.load(Ordering::Relaxed),
         reused: REUSED.load(Ordering::Relaxed),
@@ -1267,7 +1275,7 @@ pub(crate) fn counts() -> Option<Counts> {
         wakes: BSP_WAKES.load(Ordering::Relaxed),
         heaps: HEAPS.load(Ordering::Relaxed),
         placed: PLACED.load(Ordering::Relaxed),
-        own: OWN.load(Ordering::Relaxed),
+        own: OWN.iter().map(|count| count.load(Ordering::Relaxed)).sum(),
         stolen: STOLEN.load(Ordering::Relaxed),
         local_publications: LOCAL_PUBLICATIONS.load(Ordering::Relaxed),
         local_stolen: LOCAL_STOLEN.load(Ordering::Relaxed),

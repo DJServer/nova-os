@@ -62,6 +62,7 @@ def report():
 
     print("profile vCPU observer attempts inactive withdrawn expired eligibility retained yields timers overlap admissions first second repeated settlements extended")
     payer_coverage = [False] * 3
+    remote_coverage = [0, 0]
     for cpu, mode in itertools.product((4, 8), ("false", "true")):
         t = (ROOT / f"lock-profile.lock-{cpu}-{mode}.serial").read_text(errors="replace")
         ledger(t)
@@ -79,6 +80,12 @@ def report():
         print("ap_weighted", cpu, mode, weighted)
         require(0 < relays <= min(queued, starts - direct, direct - timers), "AP competing yields")
         print("ap_competing", cpu, mode, relays)
+        remote_y, remote_t = map(int, sample(t, "AP remote placement switches: ").split())
+        require(0 <= remote_y <= direct - timers - relays and 0 <= remote_t <= timers
+                and remote_y + remote_t + relays <= queued, "remote dispatch imbalance")
+        remote_coverage[0] += remote_y
+        remote_coverage[1] += remote_t
+        print("ap_remote", cpu, mode, remote_y, remote_t)
         py, pt = map(int, sample(t, "BSP worker peers: ").split())
         require(0 < py <= turns[0] and 0 < pt <= turns[1], "worker-only dispatch")
         supervised = sum(turns[:2]) - py - pt
@@ -174,6 +181,7 @@ def report():
         for cause in ("wait", "ap_wait", "hold", "select"):
             print("ns", cpu, mode, cause, sample(t, f"METRIC {cause} "))
 
+    require(all(remote_coverage), "missing AP remote yield or timer switch")
     require(all(payer_coverage), "missing mixed payer coverage")
     print("demand vCPU round periods longest_us min_service_us")
     for cpu, trial in itertools.product(CPUS, range(1, 4)):

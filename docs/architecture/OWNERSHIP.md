@@ -74,8 +74,8 @@ policy change or slot reuse. A later AP restart uses shared placement.
 Expiry and idle AP refill withdraw this nonrenewable pair.
 
 Each AP exclusively owns its competing-yield allowance while IRQs are
-masked. A local start after scheduler entry overwrites the bit. Only a
-successful competing peer switch consumes it. It conveys no task rights
+masked. A local start after scheduler entry overwrites the bit. Only a successful
+peer switch under shared placement pressure consumes it. It conveys no task rights
 and retains no reference across program teardown. See
 [ADR 0177](../adr/0177-local-dispatch.md#one-ap-peer-turn-under-placement-pressure).
 
@@ -89,3 +89,13 @@ head, tail and mode in the charged mailbox. Each charged task owns one
 pair of links. The wait entry identifies the only queue that may remove
 them. Registration, answer and cancellation commit before releasing
 TABLE under RUNTIME. Slot retirement must finish unlink before reuse.
+
+[Remote placement](../adr/0177-local-dispatch.md#separate-ap-dispatch-from-remote-stealing)
+retains the victim's queue ownership. A busy AP can take only its own
+unlinked successor. It records the cause after claim and pin in its
+profile row, reset at program quiescence. No cross-CPU pointer survives.
+
+The placement selector increments the destination's own dequeue count
+under RUNTIME. Each observing AP alone writes its row of one byte per
+owner with IRQs masked (64 KiB total for 256 CPUs). Relaxed reads carry no authority over any
+queue or payload. Reset samples and counters at quiescent program start.

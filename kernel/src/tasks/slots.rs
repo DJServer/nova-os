@@ -543,11 +543,10 @@ impl Tasks {
     /// including while the dedicated mask and owner are being updated.
     /// This is only an advisory check. Placement and execution validate
     /// ownership separately and policy changes recall affected loans.
-    pub(super) fn placed_for(cpu: usize) -> bool {
+    pub(super) fn placement_pressure(cpu: usize) -> nova_abi::smp::ApPlacement {
         let mut candidates = queued_cpus();
         candidates.remove(super::BOOTSTRAP_CPU_SLOT);
-        candidates.contains(cpu)
-            || (!candidates.is_empty() && !cpusets::peers(cpu, candidates).is_empty())
+        nova_abi::smp::ApPlacement::classify(cpu, candidates, |mask| cpusets::peers(cpu, mask))
     }
 
     /// The APs that serve loans now: idle ones and those that run a lent
@@ -984,7 +983,7 @@ impl Tasks {
             let selecting = super::domain_metrics::stamp();
             let guaranteed = match GUARANTEED.pop(cpu) {
                 Some(slot) => {
-                    loans::note_own();
+                    loans::note_own(cpu);
                     Some(slot)
                 }
                 None => {
@@ -1001,7 +1000,7 @@ impl Tasks {
                 if stolen {
                     loans::note_stolen();
                 } else {
-                    loans::note_own();
+                    loans::note_own(cpu);
                 }
                 Some(slot)
             })?;
@@ -1451,7 +1450,7 @@ impl Tasks {
         if stolen {
             loans::note_stolen();
         } else {
-            loans::note_own();
+            loans::note_own(cpu);
         }
         let context = self.task_mut(slot).saved.take().expect("queued task");
         // The runtime owner excludes changes to all ancestor limits.

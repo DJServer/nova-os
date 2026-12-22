@@ -2,7 +2,7 @@
 
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering},
 };
 
 /// Startup mode in RCX that selects the first user program's AP dispatch
@@ -1670,4 +1670,136 @@ fn remote_placement_never_defers_guarantees_refill_or_expiry() {
             !(local || guaranteed || (remote && (idle || expired)))
         );
     }
+}
+
+/// Shared placement is a refill source. A remote ordinary queue is
+/// stealable, but its owner is responsible for servicing it first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApPlacement {
+    Empty,
+    Shared,
+    Remote(CpuMask),
+}
+
+impl ApPlacement {
+    pub fn classify(
+        cpu: usize,
+        candidates: CpuMask,
+        peers: impl FnOnce(CpuMask) -> CpuMask,
+    ) -> Self {
+        if candidates.contains(cpu) {
+            return Self::Shared;
+        }
+        if candidates.is_empty() {
+            return Self::Empty;
+        }
+        let eligible = peers(candidates);
+        if eligible.is_empty() {
+            Self::Empty
+        } else {
+            Self::Remote(eligible)
+        }
+    }
+
+    /// Only after recall, guarantees and budget have been checked. In
+    /// either pressure case the queue must supply a distinct successor.
+    pub fn local_turn(self, timer: bool, relay: bool, idle: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Shared => !timer && relay && !idle(),
+            Self::Remote(_) => !idle(),
+        }
+    }
+}
+
+#[test]
+fn local_dispatch_separates_owner_refill_from_idle_stealing() {
+    use ApPlacement::*;
+    for flags in 0u8..64 {
+        let mut mask = CpuMask::EMPTY;
+        if flags & 1 != 0 {
+            mask.insert(1);
+        }
+        if flags & 2 != 0 {
+            mask.insert(2);
+        }
+        let placement = ApPlacement::classify(1, mask, |mut peers| {
+            if flags & 4 != 0 {
+                peers.remove(2);
+            }
+            peers
+        });
+        let own = flags & 1 != 0;
+        let remote = flags & 6 == 2;
+        let timer = flags & 8 != 0;
+        let relay = flags & 16 != 0;
+        let idle = flags & 32 != 0;
+        assert_eq!(placement != Empty, own || remote);
+        assert_eq!(placement == Shared, own);
+        assert_eq!(placement == Remote(CpuMask::only(2)), !own && remote);
+        assert_eq!(
+            placement.local_turn(timer, relay, || idle),
+            (!own && !remote) || (!idle && (!own || (!timer && relay)))
+        );
+    }
+}
+
+/// Single writer on the observing CPU, IRQs masked. The sample is a
+/// scheduling hint only. It carries no slot identity or execution rights.
+pub struct OwnerSample {
+    dequeues: [AtomicU8; MAX_CPUS],
+}
+
+impl OwnerSample {
+    pub const fn empty() -> Self {
+        Self {
+            dequeues: [const { AtomicU8::new(0) }; MAX_CPUS],
+        }
+    }
+
+    pub fn reset(&self) {
+        for count in &self.dequeues {
+            count.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Every eligible owner must have removed work since its previous
+    /// observation. A whole number of 256 removals conservatively falls
+    /// back. Count equality never authorizes a transfer or task reuse.
+    pub fn observe(&self, pressure: ApPlacement, read: impl Fn(usize) -> u64) -> ApPlacement {
+        let ApPlacement::Remote(owners) = pressure else {
+            return pressure;
+        };
+        let mut advanced = true;
+        for owner in owners.iter() {
+            let count = read(owner) as u8;
+            advanced &= count != self.dequeues[owner].load(Ordering::Relaxed);
+            self.dequeues[owner].store(count, Ordering::Relaxed);
+        }
+        if advanced {
+            pressure
+        } else {
+            ApPlacement::Shared
+        }
+    }
+}
+
+#[test]
+fn stopped_owner_cannot_fund_repeated_local_switches() {
+    use ApPlacement::*;
+    let sample = OwnerSample::empty();
+    let a = Remote(CpuMask::only(2));
+    let b = Remote(CpuMask::only(3));
+    let both = ApPlacement::classify(1, CpuMask::only(2) | CpuMask::only(3), |m| m);
+    assert_eq!(sample.observe(a, |_| 0), Shared);
+    assert_eq!(sample.observe(a, |_| 5), a);
+    assert_eq!(sample.observe(b, |_| 7), b);
+    assert_eq!(sample.observe(a, |_| 5), Shared);
+    assert_eq!(sample.observe(both, |_| 7), Shared);
+    assert_eq!(sample.observe(both, |_| 8), both);
+    assert_eq!(sample.observe(a, |_| 264), Shared);
+    assert_eq!(sample.observe(a, |_| 511), a);
+    assert_eq!(sample.observe(a, |_| 512), a);
+    sample.reset();
+    assert_eq!(sample.observe(b, |_| 0), Shared);
 }

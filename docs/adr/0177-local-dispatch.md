@@ -637,3 +637,64 @@ The first trial required no idle AP and no AP queue at all. That
 excluded useful renewals even when there was no other work to move.
 Keep mixed-demand and weighted service gates. This does not authorize
 bypassing an actual shared candidate or extending an expired pair.
+
+## Separate AP dispatch from remote stealing
+
+Previously the same Boolean decided whether an idle CPU could find a
+victim and whether a busy CPU had to abandon local selection. Thus a
+single ordinary placement on one CPU could force all eligible APs to
+seek RUNTIME on their next timer or after one peer yield. This tied
+independent queues together even when a distinct successor was ready.
+
+Classify placement once after publishing the outgoing task. An arrival
+on this AP takes precedence over every victim and retains the one-yield
+rule above. The first remote-only prototype skipped stealing whenever
+another CPU had work. It failed the observed four-CPU sibling deadline
+after 92382 peer yields and ten timer switches. The trace shows a stall,
+without proving which individual task was delayed. Remote placement
+alone cannot demonstrate service.
+
+Split the existing own-queue dequeue counter by destination CPU.
+A prototype tracking only the last visible owner discarded information
+whenever other queues arrived. The four profiles passed but only 63
+yield switches used this path, with no timer coverage. The new AR3
+coverage check failed. Preserve independent history per owner.
+
+While all serving CPUs are busy, permit a distinct eligible local winner
+on timer or yield without relay credit or RUNTIME only if every eligible
+victim has taken work since its last observation by this AP. Each
+observer stores the low byte of each peer's cumulative count, initially
+zero. An unchanged byte, including an exact multiple of 256 advances,
+keeps shared-pressure policy. Record all samples even on rejection.
+A previously unseen dequeue can justify one decision, even if it came
+before the current placement. Count selection including staging, not
+completion or guaranteed service of any individual tenant. No sample
+confers access to a record. Retain own-arrival priority and resample
+at the next decision. An idle indication
+or lack of a different winner under pressure returns to settlement and
+stealing. Idle scanning still sees every eligible victim. Excluding a
+victim via CPU sets grants no permission to run its tasks.
+
+The AP runs with IRQs masked. After root release, enqueue publishes
+the outgoing record. Only the winner of the existing queue unlink
+against steal or recall can change QUEUED to RUNNING. The outgoing
+index is a comparison key only. Recheck recall, CPU policy, guarantees
+and open budget before claiming execution and pinning the incoming root.
+Failure publishes a return for settlement, including releasing any
+claim on pin failure. Successful entry keeps the original authority
+and payer. Neither decision stores a new reference or receipt. Quiesce,
+recall and retire loans before reuse as before. The profile counts only
+successful local starts and verifies the per-CPU runtime ticket baseline.
+
+A final count change can justify at most one extra decision per
+observing AP. Relaxed counters cannot bound propagation delay. There is no
+independent progress guarantee for that owner's backlog. A peer with no
+distinct local winner can still steal. Period close, own arrivals, idle
+refill, calls and cancellation still reach shared state. This decision
+does not cover the BSP, the primary loan bank or the D02 stall.
+
+The host classifier covers 64 combinations. The queue test races recall
+against both decisions. The bounded model enumerates publication among
+two successive decisions and detects a broken remote-first classifier
+at PD. The AR3 reader checks remote yield and tick coverage across the
+four profiles and reconciles the disjoint switch counts.

@@ -59,10 +59,16 @@ loan settlement. The diagnostic renewal count excludes new dispatches.
 
 ### AP dispatch under placement pressure
 
-When other ordinary placement is visible, a fresh AP local start may
+When ordinary placement targets this AP, a fresh AP local start may
 serve one voluntary yield to a different resident slot before shared
 selection. The [handoff rules](../adr/0177-local-dispatch.md#one-ap-peer-turn-under-placement-pressure)
 preserve execution claims, root pins and CPU policy validation.
+With only [remote ordinary placement](../adr/0177-local-dispatch.md#separate-ap-dispatch-from-remote-stealing),
+a busy AP may switch to another local task on yield or timer without
+entering shared selection if each eligible remote owner has a changed
+low byte of its own dequeue count since this AP last sampled it. Own arrivals take precedence. An idle CPU,
+idle BSP, missing distinct winner, recall or expired period retains
+the shared refill path under pressure.
 
 [Weighted AP admission](../adr/0177-local-dispatch.md#weighted-ap-workers-after-voluntary-yield)
 requires a voluntary return. Neither first placement nor a timer return

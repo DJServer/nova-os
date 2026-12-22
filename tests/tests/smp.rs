@@ -1286,3 +1286,36 @@ fn competing_yield_cannot_reclaim_itself_when_recall_wins() {
     assert_eq!(queues.pop(1), Some(3));
     assert!(!queues.has_work());
 }
+
+#[test]
+fn remote_placement_leaves_each_owner_its_ready_work() {
+    use nova_abi::smp::ApPlacement;
+    for timer in [false, true] {
+        for recall_first in [false, true] {
+            let shared = CpuQueues::<8>::new();
+            let local = CpuQueues::<8>::new();
+            shared.push(2, 6);
+            local.push(1, 5);
+            local.push(1, 3);
+            let pressure = |cpu| ApPlacement::classify(cpu, shared.queued_cpus(), |mask| mask);
+            // Even after the relay allowance is spent, a remote arrival
+            // needs its owner to refill, not every CPU to start stealing.
+            assert!(pressure(1).local_turn(timer, false, || false));
+            assert!(!pressure(2).local_turn(timer, false, || false));
+            if recall_first {
+                assert_eq!(local.remove(5), Some(1));
+            }
+            let claim = local.pop_best(1, 16, |_, _| false, |best| best == 3);
+            assert_eq!(claim, (!recall_first).then_some(5));
+            assert_eq!(local.remove(5), None);
+            assert_eq!(shared.pop(2), Some(6));
+            // An arrival for this owner must win the next refill. The
+            // outgoing context remains available even after a lost race.
+            shared.push(1, 7);
+            assert!(!pressure(1).local_turn(timer, false, || false));
+            assert_eq!(shared.pop(1), Some(7));
+            assert_eq!(local.pop(1), Some(3));
+            assert!(!local.has_work() && !shared.has_work());
+        }
+    }
+}

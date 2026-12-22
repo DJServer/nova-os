@@ -103,3 +103,9 @@ the ordered guards after dropping TABLE. Queue insertion and removal
 touch at most two neighbours. Close answers up to the live task count
 under the existing guards. No independent progress guarantee applies
 while a holder stalls.
+
+For a remote-only ordinary placement the AP timer and yield paths
+sample advisory masks and one counter per eligible victim (at most
+MAX_CPUS minus two) outside the queue guard, rank up to 16 local slots and unlink at most one. No new acquisition edge or remote wait.
+Own pressure, idle refill and missing peer can still reach RUNTIME
+after releasing the queue guard. See [placement ownership](../adr/0177-local-dispatch.md#separate-ap-dispatch-from-remote-stealing).

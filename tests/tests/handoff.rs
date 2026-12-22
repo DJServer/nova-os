@@ -289,3 +289,39 @@ fn i1_restart_offer_vs_withdraw_and_lend() {
         None
     });
 }
+
+#[test]
+fn i8_remote_pressure_cannot_hide_owner_arrival() {
+    use nova_abi::smp::{ApPlacement, CpuQueues};
+    // Two successive decisions on CPU 1 race publication to its queue
+    // while CPU 2 already has work. No relay credit remains. Misclassifying
+    // the combined mask as remote would bypass the new arrival indefinitely.
+    verify(b"DD", b"P", "PD", |trace, broken| {
+        let shared = CpuQueues::<3>::new();
+        shared.push(2, 2);
+        let mut waiting = false;
+        for (i, event) in trace.iter().enumerate() {
+            if *event == b'P' {
+                shared.push(1, 1);
+                waiting = true;
+                continue;
+            }
+            let pressure = if broken {
+                ApPlacement::Remote(nova_abi::smp::CpuMask::only(2))
+            } else {
+                ApPlacement::classify(1, shared.queued_cpus(), |m| m)
+            };
+            if pressure.local_turn(false, false, || false) {
+                if waiting {
+                    return Some(i + 1);
+                }
+            } else {
+                assert_eq!(shared.pop(1), Some(1));
+                waiting = false;
+            }
+        }
+        assert_eq!(shared.pop(1), waiting.then_some(1));
+        assert_eq!(shared.pop(2), Some(2));
+        None
+    });
+}

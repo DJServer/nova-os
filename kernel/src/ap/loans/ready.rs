@@ -15,6 +15,8 @@ static POLICY_RECALLS: AtomicU64 = AtomicU64::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 // Only the owning AP changes this bit with IRQs masked. A fresh start
 // from the AP loop, never a direct switch, permits one competing yield.
+static OBSERVED: [nova_abi::smp::OwnerSample; MAX_CPUS] =
+    [const { nova_abi::smp::OwnerSample::empty() }; MAX_CPUS];
 static RELAY: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 #[cfg(feature = "lock-profile")]
 static RELAYS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -24,11 +26,28 @@ pub(super) fn relays() -> u64 {
     RELAYS.iter().map(|n| n.load(Ordering::Relaxed)).sum()
 }
 
+#[cfg(feature = "lock-profile")]
+static REMOTE: [[AtomicU64; 2]; MAX_CPUS] = [const { [const { AtomicU64::new(0) }; 2] }; MAX_CPUS];
+
+#[cfg(feature = "lock-profile")]
+pub(super) fn remote() -> [u64; 2] {
+    core::array::from_fn(|i| {
+        REMOTE
+            .iter()
+            .map(|row| row[i].load(Ordering::Relaxed))
+            .sum()
+    })
+}
+
 pub(super) fn started(cpu: usize, handoff: Option<Handoff>) {
     if handoff.is_none() {
         RELAY[cpu].store(true, Ordering::Relaxed);
     } else {
         note_switch();
+        #[cfg(feature = "lock-profile")]
+        if let Some(Handoff::Remote { timer }) = handoff {
+            REMOTE[cpu][usize::from(timer)].fetch_add(1, Ordering::Relaxed);
+        }
         if matches!(handoff, Some(Handoff::Relay)) {
             assert!(RELAY[cpu].swap(false, Ordering::Relaxed));
             #[cfg(feature = "lock-profile")]
@@ -77,11 +96,14 @@ pub(super) fn reset() {
     }
     // Teardown can reclaim a stopped loan before its AP gets its
     // settlement ticket. No notice from that program remains relevant.
+    for sample in &OBSERVED {
+        sample.reset();
+    }
     for notice in &STOPPED {
         notice.store(0, Ordering::Relaxed);
     }
     #[cfg(feature = "lock-profile")]
-    for n in &RELAYS {
+    for n in RELAYS.iter().chain(REMOTE.iter().flatten()) {
         n.store(0, Ordering::Relaxed);
     }
     SWITCHES.store(0, Ordering::Relaxed);
@@ -208,13 +230,14 @@ pub(super) unsafe fn depart(cpu: usize, id: usize, root: u64, timer: bool) {
         return;
     }
     enqueue(cpu, id - RECORDS);
-    let competing = crate::tasks::placed_for(cpu);
-    if competing
-        && (timer
-            || !RELAY[cpu].load(Ordering::Relaxed)
-            || BSP_IDLE.load(Ordering::SeqCst)
-            || !idle_cpus().is_empty())
-    {
+    use nova_abi::smp::ApPlacement;
+    let pressure = OBSERVED[cpu].observe(crate::tasks::placement_pressure(cpu), |owner| {
+        OWN[owner].load(Ordering::Relaxed)
+    });
+    let competing = pressure != ApPlacement::Empty;
+    if !pressure.local_turn(timer, RELAY[cpu].load(Ordering::Relaxed), || {
+        BSP_IDLE.load(Ordering::SeqCst) || !idle_cpus().is_empty()
+    }) {
         return;
     }
     // If recall or steal removed the peer, leave the outgoing slot linked.
@@ -227,13 +250,13 @@ pub(super) unsafe fn depart(cpu: usize, id: usize, root: u64, timer: bool) {
                 root,
                 &super::super::this_apic(),
                 next,
-                Some(if competing {
-                    Handoff::Relay
-                } else {
-                    Handoff::Switch {
+                Some(match pressure {
+                    ApPlacement::Shared => Handoff::Relay,
+                    ApPlacement::Remote(_) => Handoff::Remote { timer },
+                    ApPlacement::Empty => Handoff::Switch {
                         reused: true,
                         timer,
-                    }
+                    },
                 }),
             )
         };

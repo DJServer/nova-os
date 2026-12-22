@@ -56,3 +56,10 @@ pending settlement. A successful send removes exactly one head before
 answering. Cancellation and deadlock recovery can remove an interior
 node. Slot reuse requires both links cleared. A deferred supervisor
 answer may bypass task link access only for a singleton.
+
+M177 I1/I8. A remote candidate cannot hide an own arrival. Check
+both orders of peer recall and claim, including an outgoing-only
+queue, in tests/tests/smp.rs. In tests/tests/handoff.rs the shortest
+broken remote-first trace is PD (publish then decide). This models
+ordered queue events, without proving weak-memory timing or liveness
+for a stopped owner.

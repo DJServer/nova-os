@@ -1,0 +1,216 @@
+M177 AP remote placement after aa8b34b
+Apple M3 Pro arm64, QEMU 11.1.4 TCG x86_64 q35 EDK2 256 MiB
+NOVA_LOCAL_SMP=1 cargo xtask profile-lock, operation 67. Order 4 off/on, 8 off/on.
+One run per cell. Counts span the program, including setup, idle and teardown.
+METRIC columns are samples, p50, p95, p99 and maximum in ns.
+peak_per_s = 64 / peak batch duration. Pressure is a separate phase.
+Observer snapshots also acquire RUNTIME. Compare like observer modes only.
+AP remote placement switches are a subset of AP task queue switches.
+AP competing yields retain the legacy relay budget. BSP paths are local,
+shared and actual tickets (yield then timer). Counts do not estimate saved tickets.
+
+Rejected remote-only classifier, 4 off exit 59, 4 on failed before halt.
+
+Scale: 64 peak replies in 253850445 ns. peak_per_s 252.12
+Scale: sibling progress 211637029 44271241 41541473
+Scale: timed progress 1188014122 154845852 149804279
+Scale: pressure progress 2464205757 61930741 61367789
+Scale: minimum pressure CPU 348345420 ns.
+BSP paths: 107651 354 354 1540 98 103
+AP competing yields: 14052
+AP remote placement switches: 41035 8
+AP task queue switches: 595736
+AP timer switches: 288
+Task placement: 16708 times an ordinary task was queued on an AP; APs took 10707 slices from their own queues and stole 5604; the BSP handed 168 running tasks to APs and took 346 from APs' queues.
+Unobserved tickets: 12032 waits in 48680.
+METRIC wait 48423 1022 180207 917425 7185389
+METRIC hold 48678 49146 720833 2096972 18289446
+METRIC select 19214 45051 73720 90103 883924
+METRIC ap_wait 266 655303 2621216 5242433 7537359
+QEMU exit status: 59
+Scale: 64 peak replies in 695465037 ns. peak_per_s 92.02
+Scale: sibling progress 307134346 59941898 41965830
+Scale: timed progress 3086163168 250754858 202758334
+Domains: FAILED: sibling stalled
+BSP paths: 323194 619 619 2735 125 125
+AP competing yields: 6632
+AP remote placement switches: 92382 10
+AP task queue switches: 473772
+AP timer switches: 249
+Task placement: 10669 times an ordinary task was queued on an AP; APs took 8229 slices from their own queues and stole 1587; the BSP handed 405 running tasks to APs and took 802 from APs' queues.
+Runtime lock: AP 1 checked 73687 snapshots of up to 1281 live and 700 runnable tasks; the kernel lock was taken 110709 times, 41621 after waiting.
+METRIC wait 36666 131086 1179782 2359566 87625084
+METRIC hold 36822 53253 917608 1573044 86979009
+METRIC select 11536 49156 122893 229401 8242948
+METRIC ap_wait 160 589890 3146089 5767830 5839672
+
+Rejected single-owner history. Four exits 59, AR3 rejected missing timer coverage.
+Scale: pressure progress 1750289011 49203937 49238885
+AP remote placement switches: 21 0
+Scale: pressure progress 7658743229 47874785 50251632
+AP remote placement switches: 18 0
+Scale: pressure progress 531189524 59099318 61883779
+AP remote placement switches: 9 0
+Scale: pressure progress 1672735422 63096023 70879806
+AP remote placement switches: 15 0
+
+Baseline aa8b34b
+Scale: 64 peak replies in 167809041 ns. peak_per_s 381.39
+Scale: sibling progress 186214870 41203697 40067498
+Scale: timed progress 1745397737 158693488 188074922
+Scale: pressure progress 2052099648 49059247 48161669
+Scale: minimum pressure CPU 368041695 ns.
+BSP paths: 85330 313 313 1569 100 100
+AP competing yields: 17374
+AP task queue switches: 796031
+AP timer switches: 299
+Task placement: 19171 times an ordinary task was queued on an AP; APs took 10682 slices from their own queues and stole 8118; the BSP handed 160 running tasks to APs and took 326 from APs' queues.
+Unobserved tickets: 13162 waits in 52038.
+METRIC wait 51813 1021 425308 1832103 10483384
+METRIC hold 52036 49073 785186 2093832 16597694
+METRIC select 22583 44983 81789 122684 1267990
+METRIC ap_wait 236 392592 3925936 8375333 11901138
+QEMU exit status: 59
+Scale: 64 peak replies in 214493786 ns. peak_per_s 298.38
+Scale: sibling progress 289594410 41963437 42161419
+Scale: timed progress 1611645150 157139657 158865511
+Scale: pressure progress 9595202243 47427973 49800771
+Scale: minimum pressure CPU 1027046791 ns.
+BSP paths: 421205 546 546 2767 118 118
+AP competing yields: 13287
+AP task queue switches: 761424
+AP timer switches: 245
+Task placement: 17351 times an ordinary task was queued on an AP; APs took 11939 slices from their own queues and stole 4581; the BSP handed 394 running tasks to APs and took 793 from APs' queues.
+Runtime lock: AP 1 checked 107394 snapshots of up to 1281 live and 227 runnable tasks; the kernel lock was taken 155801 times, 55757 after waiting.
+METRIC wait 48025 229355 851894 1703790 47548962
+METRIC hold 48251 53242 786364 2096972 79552244
+METRIC select 18201 49146 81912 147442 1518871
+METRIC ap_wait 237 851894 2621216 5766677 7560358
+QEMU exit status: 59
+Scale: 64 peak replies in 221933155 ns. peak_per_s 288.38
+Scale: sibling progress 380880671 51931585 53754043
+Scale: timed progress 1538374769 186230687 187563974
+Scale: pressure progress 538217504 58602992 57694249
+Scale: minimum pressure CPU 113837470 ns.
+BSP paths: 30277 283 283 1571 85 87
+AP competing yields: 20720
+AP task queue switches: 941305
+AP timer switches: 682
+Task placement: 21242 times an ordinary task was queued on an AP; APs took 5009 slices from their own queues and stole 15927; the BSP handed 141 running tasks to APs and took 283 from APs' queues.
+Unobserved tickets: 24397 waits in 53334.
+METRIC wait 52884 4071 1303180 4691451 34680380
+METRIC hold 53332 48868 847066 3648906 26855644
+METRIC select 24544 44795 122172 162896 10996387
+METRIC ap_wait 465 1824452 4170179 9382904 10702090
+QEMU exit status: 59
+Scale: 64 peak replies in 213595504 ns. peak_per_s 299.63
+Scale: sibling progress 334057229 54547914 48936951
+Scale: timed progress 1333255466 182003346 170373497
+Scale: pressure progress 1383343205 60887742 58680149
+Scale: minimum pressure CPU 222283897 ns.
+BSP paths: 45484 364 364 1965 107 107
+AP competing yields: 18756
+AP task queue switches: 995261
+AP timer switches: 633
+Task placement: 17812 times an ordinary task was queued on an AP; APs took 4373 slices from their own queues and stole 13095; the BSP handed 162 running tasks to APs and took 330 from APs' queues.
+Runtime lock: AP 1 checked 66366 snapshots of up to 1281 live and 199 runnable tasks; the kernel lock was taken 118039 times, 47727 after waiting.
+METRIC wait 51100 360380 1703619 3931432 18711540
+METRIC hold 51495 49141 851809 3407240 33131873
+METRIC select 22570 40951 114665 163808 1082799
+METRIC ap_wait 427 1703619 4717718 10483820 11423887
+QEMU exit status: 59
+
+Per-owner samples
+Scale: 64 peak replies in 174508731 ns. peak_per_s 366.74
+Scale: sibling progress 615289226 51010568 54567909
+Scale: timed progress 1819348582 155304283 157977789
+Scale: pressure progress 1354288577 48587015 47343245
+Scale: minimum pressure CPU 235007545 ns.
+BSP paths: 126709 349 349 1725 108 124
+AP competing yields: 16286
+AP remote placement switches: 1739 0
+AP task queue switches: 822180
+AP timer switches: 284
+Task placement: 17613 times an ordinary task was queued on an AP; APs took 10108 slices from their own queues and stole 7066; the BSP handed 198 running tasks to APs and took 395 from APs' queues.
+Unobserved tickets: 13135 waits in 50232.
+METRIC wait 49979 1022 589713 1834667 8585412
+METRIC hold 50230 49141 786285 2096763 28392749
+METRIC select 20688 45046 81903 122856 7888541
+METRIC ap_wait 266 589713 4193527 7862865 8567415
+QEMU exit status: 59
+Scale: 64 peak replies in 239727445 ns. peak_per_s 266.97
+Scale: sibling progress 397803608 41640708 43143224
+Scale: timed progress 1153394269 144321220 147867634
+Scale: pressure progress 7512007641 46577971 45520128
+Scale: minimum pressure CPU 826390333 ns.
+BSP paths: 271343 454 454 2475 132 132
+AP competing yields: 10354
+AP remote placement switches: 1181 0
+AP task queue switches: 629764
+AP timer switches: 235
+Task placement: 13533 times an ordinary task was queued on an AP; APs took 9601 slices from their own queues and stole 3302; the BSP handed 300 running tasks to APs and took 584 from APs' queues.
+Runtime lock: AP 1 checked 95451 snapshots of up to 1281 live and 227 runnable tasks; the kernel lock was taken 140071 times, 49854 after waiting.
+METRIC wait 44241 163351 914772 1960227 94510897
+METRIC hold 44465 53088 849431 2613637 97234766
+METRIC select 14627 49004 81675 147016 1250268
+METRIC ap_wait 237 718749 3136365 8363642 14794839
+QEMU exit status: 59
+Scale: 64 peak replies in 193237268 ns. peak_per_s 331.2
+Scale: sibling progress 389817919 56570540 58690148
+Scale: timed progress 1480574226 207991540 189139026
+Scale: pressure progress 498625799 59901923 60277854
+Scale: minimum pressure CPU 100306452 ns.
+BSP paths: 32618 333 333 1603 102 102
+AP competing yields: 19512
+AP remote placement switches: 3201 1
+AP task queue switches: 956677
+AP timer switches: 618
+Task placement: 20243 times an ordinary task was queued on an AP; APs took 4911 slices from their own queues and stole 15000; the BSP handed 142 running tasks to APs and took 297 from APs' queues.
+Unobserved tickets: 24068 waits in 52715.
+METRIC wait 52313 4094 1310476 3407240 14969232
+METRIC hold 52713 49141 851809 3669336 34159683
+METRIC select 23823 45046 114665 163808 917830
+METRIC ap_wait 420 1703619 4717718 10483820 13112575
+QEMU exit status: 59
+Scale: 64 peak replies in 220468001 ns. peak_per_s 290.29
+Scale: sibling progress 332501269 55011323 51875471
+Scale: timed progress 1547837881 171186753 195342209
+Scale: pressure progress 1469391609 63959194 61018209
+Scale: minimum pressure CPU 219588603 ns.
+BSP paths: 46690 331 331 2074 113 115
+AP competing yields: 18575
+AP remote placement switches: 3350 1
+AP task queue switches: 994055
+AP timer switches: 617
+Task placement: 18192 times an ordinary task was queued on an AP; APs took 4571 slices from their own queues and stole 13208; the BSP handed 197 running tasks to APs and took 385 from APs' queues.
+Runtime lock: AP 1 checked 67051 snapshots of up to 1281 live and 214 runnable tasks; the kernel lock was taken 118683 times, 47745 after waiting.
+METRIC wait 51076 392945 1964733 3929467 18017659
+METRIC hold 51465 49117 916875 3405538 26047160
+METRIC select 22547 45024 122794 180099 7597796
+METRIC ap_wait 405 1964733 4191432 13622157 15101656
+QEMU exit status: 59
+
+Final local images and demand runs, all twelve exited 59.
+lock-profile 97039f8fa4db0eb1ac8ba4f0cfe9e23f52be668a6f841c694e343a3b79a4bdd3
+cpu-demand 1a927245f9b1650ad66ab81d7ea18bebf66dd3da96e3d856564df6125261e43d
+ap_remote 4 false 1739 0
+tickets 4 false 157 214 0 102 16 24
+ap_remote 4 true 1181 0
+tickets 4 true 190 300 0 96 0 31
+ap_remote 8 false 3201 1
+tickets 8 false 183 142 0 110 0 17
+ap_remote 8 true 3350 1
+tickets 8 true 140 199 0 107 2 22
+demand vCPU round periods longest_us min_service_us
+demand 1 1 13 110921 79884
+demand 1 2 13 110739 81633
+demand 1 3 13 111402 85830
+demand 2 1 13 104694 149952
+demand 2 2 13 105846 151762
+demand 2 3 13 112731 154715
+demand 4 1 14 104765 151752
+demand 4 2 14 108045 159710
+demand 4 3 14 102767 151056
+demand 8 1 14 104075 186495
+demand 8 2 13 102865 190586
+demand 8 3 14 104711 195779
