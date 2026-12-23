@@ -700,3 +700,19 @@ CPU per participating domain in the one-second probe. This workload
 regression floor detects polling-only progress. It is not a reservation
 or proof that the spinner itself ran. Use test-cpu-isolation for
 guarantees, weight reversal and dedicated CPUs.
+
+### Equal work across CPU counts
+
+`cargo xtask test-fixed-work` runs the same sixteen workers on 1, 2, 4 and
+8 vCPUs without the observer. One phase computes, the other exchanges 128
+messages in each direction between eight independent pairs. The guest
+checks every result. The command prints the median, minimum and maximum of
+six rounds and the speedup over one vCPU. Times are not gated. Use it for
+throughput claims and repeat it on a quiet host.
+
+### Hold time by site and phase
+
+A `lock-profile` image prints cumulative `Runtime hold:` lines before each
+`Scale:` line. Split them by phase with
+`python3 tools/lock_phases.py target/genesis/lock-profile.lock-4-false.serial`.
+Compare hold time and elapsed time, not only the number of acquisitions.

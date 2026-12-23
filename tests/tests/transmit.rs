@@ -67,3 +67,65 @@ fn panic_diagnostics_are_bounded() {
     assert_eq!(text.len(), 512);
     assert!(text.starts_with("PANIC: "));
 }
+
+fn text<const N: usize>(backlog: &transmit::Backlog<N>, limit: usize) -> String {
+    let mut out = String::new();
+    backlog
+        .drain(limit, |byte| {
+            out.push(byte as char);
+            Ok(())
+        })
+        .unwrap();
+    out
+}
+
+#[test]
+fn backlog_keeps_whole_lines_in_order_across_wrap() {
+    let backlog = transmit::Backlog::<16>::new();
+    for n in 100..200 {
+        assert!(backlog.push(format_args!("a={n};")));
+        assert!(backlog.push(format_args!("b={n};")));
+        // The rejected line leaves no partial bytes behind.
+        assert!(!backlog.push(format_args!("c={n};")));
+        assert_eq!(text(&backlog, 3), "a=".to_owned() + &n.to_string()[..1]);
+        assert_eq!(
+            text(&backlog, usize::MAX),
+            format!("{};b={n};", &n.to_string()[1..])
+        );
+        assert!(backlog.is_empty());
+    }
+}
+
+#[test]
+fn failed_device_drops_the_backlog_and_accepts_new_lines() {
+    let backlog = transmit::Backlog::<16>::new();
+    assert!(backlog.push(format_args!("lost")));
+    assert!(backlog.drain(usize::MAX, |_| Err(std::fmt::Error)).is_err());
+    assert!(backlog.is_empty());
+    assert!(backlog.push(format_args!("sent")));
+    assert_eq!(text(&backlog, usize::MAX), "sent");
+}
+
+#[test]
+fn backlog_transfers_between_a_producer_and_a_consumer() {
+    let backlog = transmit::Backlog::<64>::new();
+    let mut out = String::new();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for n in 0..10_000 {
+                while !backlog.push(format_args!("{n}\n")) {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        // Every number with its newline.
+        while out.len() < 48_890 {
+            let part = text(&backlog, 7);
+            if part.is_empty() {
+                std::thread::yield_now();
+            }
+            out += &part;
+        }
+    });
+    assert!(out.lines().map(|n| n.parse::<u32>().unwrap()).eq(0..10_000));
+}

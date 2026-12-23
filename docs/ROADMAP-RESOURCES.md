@@ -60,7 +60,7 @@ Keep the M176 release criteria. Limit local runs to at most eight vCPUs.
 
 | Stage | Required evidence before advancing |
 | --- | --- |
-| M177 CPU-local dispatch (D01, D16, D18) | BSP and AP queues own runnable contexts. Switch competing tasks on timer and yield with zero runtime attempts. Check single execution ownership and root pins. |
+| M177 CPU-local dispatch (D01, D16, D18) | BSP and AP queues own runnable contexts. Switch competing tasks on timer and yield with zero runtime attempts. Choose further slices by [hold time and equal work](adr/0177-lock-holder-work.md), not by acquisition counts alone. Check single execution ownership and root pins. |
 | M178 CPU accounting (D03, D09, D16, D17) | Charge hierarchical leases and renew periods independently of task selection. Race exhaustion, rollover and cancellation and reconcile every ancestor. |
 | M179 Remote wake and migration (D02, D04) | Transfer a generation-tagged execution claim exactly once. Race idle entry, steal, affinity changes and recall. Check lost wakes and duplicate starts. |
 | M180 IPC (D07, D19) | Synchronize endpoints independently. Race send, receive, close and revocation under pressure. Preserve capability checks and payer identity. |

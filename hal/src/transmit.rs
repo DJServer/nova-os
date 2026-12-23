@@ -1,6 +1,6 @@
 //! The owner is the CPU executing the synchronous callback. A failed
 //! acquisition cannot construct the guard or run the callback.
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 pub struct Transmitter {
     // A writer may reserve the next turn while a line is being sent.
@@ -54,6 +54,79 @@ impl<'a> Owner<'a> {
 impl Drop for Owner<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Whole lines formatted by a lock holder and sent after its release.
+/// The kernel lock serializes producers. The active transmitter is the
+/// only consumer. Neither side waits for the other.
+pub struct Backlog<const N: usize> {
+    bytes: [AtomicU8; N],
+    // Free-running positions. The producer owns `head` and the consumer
+    // owns `tail`. Each release publishes the bytes or the space behind it.
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+impl<const N: usize> Backlog<N> {
+    pub const fn new() -> Self {
+        assert!(N.is_power_of_two());
+        Self {
+            bytes: [const { AtomicU8::new(0) }; N],
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
+    }
+
+    /// Publish the complete line or nothing. Return false when it does
+    /// not fit, so that the caller can send it directly without loss.
+    pub fn push(&self, args: core::fmt::Arguments<'_>) -> bool {
+        struct Line<'a, const N: usize>(&'a Backlog<N>, usize, usize);
+        impl<const N: usize> core::fmt::Write for Line<'_, N> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let used = self.1.wrapping_sub(self.2);
+                if s.len() > N - used {
+                    return Err(core::fmt::Error);
+                }
+                for byte in s.bytes() {
+                    self.0.bytes[self.1 % N].store(byte, Ordering::Relaxed);
+                    self.1 = self.1.wrapping_add(1);
+                }
+                Ok(())
+            }
+        }
+        let head = self.head.load(Ordering::Relaxed);
+        let mut line = Line(self, head, self.tail.load(Ordering::Acquire));
+        if core::fmt::write(&mut line, args).is_err() {
+            return false;
+        }
+        self.head.store(line.1, Ordering::Release);
+        true
+    }
+
+    /// Send at most `limit` of the bytes published before the call, in
+    /// order. A failed device loses them, as a failed direct write would.
+    /// Only the active transmitter may call this.
+    pub fn drain(
+        &self,
+        limit: usize,
+        mut send: impl FnMut(u8) -> core::fmt::Result,
+    ) -> core::fmt::Result {
+        let head = self.head.load(Ordering::Acquire);
+        let mut tail = self.tail.load(Ordering::Relaxed);
+        for _ in 0..head.wrapping_sub(tail).min(limit) {
+            if let Err(error) = send(self.bytes[tail % N].load(Ordering::Relaxed)) {
+                self.tail.store(head, Ordering::Release);
+                return Err(error);
+            }
+            tail = tail.wrapping_add(1);
+            self.tail.store(tail, Ordering::Release);
+        }
+        Ok(())
     }
 }
 

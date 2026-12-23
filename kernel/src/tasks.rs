@@ -310,6 +310,7 @@ struct Runtime {
 use nova_hal::metrics;
 
 mod bsp;
+mod guard;
 #[cfg(feature = "serial-console")]
 mod rotation;
 
@@ -827,6 +828,13 @@ static BSP_OBJECT_VIEW: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 #[cfg(feature = "serial-console")]
 static BSP_OBJECT_FLUSHES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Whether another CPU unmapped object pages since the BSP last recorded its
+/// view. A caller that flushes without the kernel lock leaves the view as is.
+#[cfg(feature = "serial-console")]
+fn bsp_objects_stale() -> bool {
+    crate::paging::object_unmaps() != BSP_OBJECT_VIEW.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The BSP's view of object pages while it holds the kernel lock. Taking it
 /// flushes translations of pages that an AP unmapped since the BSP last
 /// held the lock. Dropping it records the count, since the BSP's own unmaps
@@ -838,7 +846,7 @@ impl ObjectView {
         #[cfg(feature = "serial-console")]
         {
             use core::sync::atomic::Ordering;
-            if crate::paging::object_unmaps() != BSP_OBJECT_VIEW.load(Ordering::Relaxed) {
+            if bsp_objects_stale() {
                 // SAFETY: The BSP is in ring zero with interrupts masked and
                 // PCID and global pages off. Reloading the active root keeps
                 // every mapping and drops every cached translation.
@@ -902,7 +910,7 @@ fn call_guard(
     cpu: usize,
     pending: &mut Option<RecallTicket>,
     wanted: impl Fn() -> bool,
-) -> Option<nova_abi::smp::KernelGuard<'static, RuntimeSlot>> {
+) -> Option<guard::Reporting> {
     if wanted() {
         return None;
     }
@@ -919,7 +927,7 @@ fn call_guard(
         }
         core::hint::spin_loop();
     }
-    Some(ticket.enter())
+    Some(guard::Reporting::new(ticket.enter(), cpu))
 }
 
 /// Queue the task that AP `cpu` returned after a lent slice, under the
@@ -1350,7 +1358,7 @@ fn console_allowed(index: usize) -> bool {
 fn emit_console_byte(byte: u8) -> Result<(), core::fmt::Error> {
     // SAFETY: The gate masks interrupts on the BSP, which owns COM1. COM1
     // was configured at boot. Leave its FIFOs intact during byte writes.
-    emit_console_byte_to(&mut unsafe { Serial::use_initialized() }, byte)
+    unsafe { Serial::use_initialized() }.transmit(|serial| emit_console_byte_to(serial, byte))
 }
 
 fn emit_console_byte_to(serial: &mut Serial, byte: u8) -> Result<(), core::fmt::Error> {
@@ -1456,6 +1464,11 @@ fn console_write(index: usize, root: u64, address: u64, length: u64) -> Result<u
         Some(true) => return Ok(length as u64),
         Some(false) => return Err(children::RETRY),
         None => {}
+    }
+    #[cfg(feature = "lock-profile")]
+    if bytes.starts_with(b"Scale: ") {
+        // SAFETY: As below.
+        contention::phase(&mut unsafe { Serial::use_initialized() });
     }
     // The gate keeps interrupts masked until it returns, so no kernel
     // report or other task's write on this CPU can enter between these

@@ -503,7 +503,7 @@ fn read_commands(
                 return Ok(Program::Domains);
             }
             "run domains" => terminal.write_str("Domain programs are unavailable.\r\n")?,
-            #[cfg(feature = "lock-profile")]
+            #[cfg(any(feature = "lock-profile", feature = "fixed-work"))]
             "run unobserved" if has_domains => {
                 crate::ap::observer::disable_for_boot();
                 terminal.write_str("Starting tenants without observer.\r\n")?;

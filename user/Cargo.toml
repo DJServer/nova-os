@@ -46,6 +46,7 @@ bench = false
 period-probe = []
 cpu-demand = ["period-probe"]
 task-scale = []
+fixed-work = []
 home-wake = ["task-scale"]
 wait-control = ["task-scale"]
 wait-queue = ["task-scale"]

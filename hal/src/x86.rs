@@ -513,6 +513,16 @@ pub unsafe fn check_paging_mode() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The base of the loaded GDT, which identifies the CPU: each one loads
+/// its own table before it runs kernel work.
+pub fn descriptor_table() -> u64 {
+    let mut register = TableRegister { limit: 0, base: 0 };
+    // SAFETY: SGDT writes ten bytes to this local record. The HAL runs in
+    // ring zero, where UMIP does not restrict it.
+    unsafe { asm!("sgdt [{}]", in(reg) &raw mut register, options(nostack, preserves_flags)) };
+    register.base
+}
+
 /// # Safety
 /// Read CR3 at ring zero with PCID disabled.
 pub unsafe fn active_root() -> u64 {

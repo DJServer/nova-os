@@ -641,9 +641,8 @@ unsafe fn start_loan(slot: *mut Slot, launch: &Launch, lapic: &lapic::LocalApic)
 unsafe fn settle_loan(cpu: usize, again: bool, root: u64) {
     crate::tasks::settle_loan(cpu, again, || {
         // SAFETY: The AP stays on the bootstrap root, which maps its code,
-        // stack and data. Reloading it drops translations of object pages
-        // that the BSP unmapped before this acquisition.
-        unsafe { x86::switch_root(root) }
+        // stack and data, and holds the kernel lock.
+        unsafe { crate::paging::refresh_objects(cpu, root) }
     });
     // The returned task is queued or parked; the idle BSP looks again.
     loans::wake_bsp();
@@ -799,7 +798,7 @@ extern "C" fn serve_control(_root: u64, slot: *mut ()) -> ! {
         ticket.settle(launch.cpu_slot, || {
             // SAFETY: The bootstrap root is still active. Flush stale
             // object translations after the previous holder's edits.
-            unsafe { x86::switch_root(launch.root) }
+            unsafe { crate::paging::refresh_objects(launch.cpu_slot, launch.root) }
         });
         loans::wake_bsp();
         // SAFETY: The reservation is consumed and IF remains clear.

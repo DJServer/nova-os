@@ -36,7 +36,8 @@ use core::{
     cell::UnsafeCell,
     mem::MaybeUninit,
     sync::atomic::{
-        AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence,
+        AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+        fence,
     },
 };
 
@@ -131,6 +132,15 @@ pub(super) const BANK_BYTES: usize = size_of::<[Loan; LANES]>();
 const _: () = assert!(super::PAGE.is_multiple_of(align_of::<Loan>()));
 static BANKS: [AtomicPtr<Loan>; MAX_CPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
+// One past the last slot with a bank. Startup raises it on the BSP before
+// that AP can serve loans, and it never falls.
+static BANK_END: AtomicUsize = AtomicUsize::new(0);
+
+/// The slots that can hold loans. Scans under the scheduler guard stop
+/// here instead of visiting every architectural CPU slot.
+pub(crate) fn banks() -> core::ops::Range<usize> {
+    0..BANK_END.load(Ordering::Acquire)
+}
 
 /// # Safety
 /// The BSP exclusively owns BANK_BYTES at this page-aligned address.
@@ -143,6 +153,7 @@ pub(super) unsafe fn initialize(cpu: usize, base: u64) {
         unsafe { ptr.add(lane).write(Loan::new()) };
     }
     BANKS[cpu].store(ptr, Ordering::Release);
+    BANK_END.fetch_max(cpu + 1, Ordering::Release);
 }
 
 mod ready;
@@ -1032,9 +1043,9 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
                 context,
                 || loan.wanted.load(Ordering::Acquire),
                 || {
-                    // SAFETY: This AP still pins the active root. Reload after
-                    // taking TABLE to discard stale mailbox and grant mappings.
-                    unsafe { x86::switch_root(root) }
+                    // SAFETY: This AP still pins the active root. TABLE covers
+                    // the mailbox and grant records it reads next.
+                    unsafe { crate::paging::refresh_objects(cpu, root) }
                 },
             )
         {
@@ -1091,10 +1102,9 @@ fn serve_runtime(
         slot,
         context,
         || loan.wanted.load(Ordering::Acquire),
-        // SAFETY: The task's root stays active. Reloading it drops
-        // translations of object pages that the lock's previous holders
-        // unmapped.
-        || unsafe { x86::switch_root(root) },
+        // SAFETY: The task's root stays active on this AP, which now holds
+        // the kernel lock.
+        || unsafe { crate::paging::refresh_objects(cpu, root) },
     );
     match served {
         Some(served) => {
@@ -1151,7 +1161,7 @@ unsafe fn serve_exit(
         context,
         || loan.wanted.load(Ordering::Acquire),
         // SAFETY: The task's root stays active until the runtime leaves it.
-        || unsafe { x86::switch_root(root) },
+        || unsafe { crate::paging::refresh_objects(cpu, root) },
     );
     if !exited {
         if loan.wanted.load(Ordering::Relaxed) {

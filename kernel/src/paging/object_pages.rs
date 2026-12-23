@@ -67,3 +67,29 @@ pub unsafe fn unmap_object(index: usize) -> u64 {
     OBJECT_UNMAPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     physical
 }
+
+/// The unmap count that each AP's cached object translations reflect. Only
+/// that AP writes its entry, with interrupts masked. No count matches the
+/// initial value, so its first use flushes.
+static AP_VIEWS: [core::sync::atomic::AtomicU64; nova_abi::smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; nova_abi::smp::MAX_CPUS];
+
+/// Drop AP `cpu`'s stale object translations before it reads a record. An
+/// equal count proves that no object page was unmapped since its last
+/// flush, so everything it cached since then is still mapped (ADR 0119).
+///
+/// # Safety
+/// The caller runs on AP `cpu` in ring zero with interrupts masked. It holds
+/// the lock that covers every record it reads next. `root` is active.
+pub unsafe fn refresh_objects(cpu: usize, root: u64) {
+    use core::sync::atomic::Ordering;
+    // Read the count before the flush. An unmap that races with it under
+    // another lock changes the count again and forces the next flush.
+    let count = object_unmaps();
+    if AP_VIEWS[cpu].load(Ordering::Relaxed) != count {
+        // SAFETY: Reloading the active root keeps every mapping. PCID and
+        // global pages are off, so it drops every cached translation.
+        unsafe { nova_hal::x86::switch_root(root) };
+        AP_VIEWS[cpu].store(count, Ordering::Relaxed);
+    }
+}

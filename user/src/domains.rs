@@ -79,6 +79,13 @@ fn main(args: Args<'_>) -> u64 {
         ["tenants"] if cfg!(feature = "home-wake") => task_scale::home_wake(),
         #[cfg(feature = "task-scale")]
         ["tenants"] if cfg!(feature = "task-scale") => task_scale::run(),
+        #[cfg(feature = "fixed-work")]
+        ["tenants"] if cfg!(feature = "fixed-work") => fixed_work::run(),
+        #[cfg(feature = "fixed-work")]
+        ["fixed", ports @ ..] => match ports.try_into() {
+            Ok(ports) => fixed_work::worker(ports),
+            Err(_) => Err("worker arguments"),
+        },
         #[cfg(feature = "task-scale")]
         ["retire"] => Ok(()),
         #[cfg(feature = "task-scale")]
@@ -1694,6 +1701,9 @@ const SCALE_MAILBOXES: u64 = 3;
 /// The request base of the scale scenario; tenant `i` gets `BASE + i`.
 const BASE: u64 = 1000;
 
+#[cfg(feature = "fixed-work")]
+#[path = "domains/fixed_work.rs"]
+mod fixed_work;
 #[cfg(feature = "task-scale")]
 #[path = "domains/task_scale.rs"]
 mod task_scale;

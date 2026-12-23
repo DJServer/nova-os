@@ -498,15 +498,14 @@ impl Tasks {
         if let Some(cpu) = preferred.filter(|&cpu| cpusets::allows(cpu, domain)) {
             return cpu;
         }
-        let serving = cpusets::allowed_among(domain, self.serving());
-        if let Some(cpu) = self
-            .task(slot)
-            .home
-            .map(usize::from)
-            .filter(|&cpu| serving.contains(cpu))
-        {
+        // Every delivered message takes this path. Ask about the home alone
+        // before collecting the set of all serving APs.
+        if let Some(cpu) = self.task(slot).home.map(usize::from).filter(|&cpu| {
+            cpu != super::BOOTSTRAP_CPU_SLOT && cpusets::allows(cpu, domain) && self.serves(cpu)
+        }) {
             return cpu;
         }
+        let serving = cpusets::allowed_among(domain, self.serving());
         let shortest = |cpus: CpuMask| {
             cpus.iter().min_by_key(|&cpu| {
                 READY.len(cpu) + GUARANTEED.len(cpu) + usize::from(self.local[cpu])
@@ -544,19 +543,22 @@ impl Tasks {
         nova_abi::smp::ApPlacement::classify(cpu, candidates, |mask| cpusets::peers(cpu, mask))
     }
 
+    /// Whether any loan of CPU `cpu` is out, in its bank or its local queue.
+    fn lent_to(&self, cpu: usize) -> bool {
+        self.local[cpu] != 0 || loans::records(cpu).any(|id| self.loans[id].is_some())
+    }
+
+    /// Whether AP `cpu` is a member of [`Self::serving`].
+    fn serves(&self, cpu: usize) -> bool {
+        self.lent_to(cpu) || loans::idle_cpus().contains(cpu)
+    }
+
     /// The APs that serve loans now: idle ones and those that run a lent
     /// task.
     fn serving(&self) -> CpuMask {
         let mut cpus = loans::idle_cpus();
-        for (cpu, &count) in self.local.iter().enumerate() {
-            if count != 0 {
-                cpus.insert(cpu);
-            }
-        }
-        for (cpu, loan) in self.loans.iter().enumerate() {
-            if loan.is_some() {
-                cpus.insert(cpu % MAX_CPUS);
-            }
+        for cpu in loans::banks().filter(|&cpu| self.lent_to(cpu)) {
+            cpus.insert(cpu);
         }
         cpus.remove(super::BOOTSTRAP_CPU_SLOT);
         cpus
@@ -1534,7 +1536,7 @@ impl Tasks {
     /// Whether any task is lent, which no program outlives.
     #[cfg(feature = "serial-console")]
     pub(super) fn any_lent(&self) -> bool {
-        self.loans.iter().any(Option::is_some) || self.local.iter().any(|&count| count != 0)
+        loans::banks().any(|cpu| self.lent_to(cpu))
     }
 
     /// Check that a slot is runnable exactly when it is queued, only live

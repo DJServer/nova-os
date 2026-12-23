@@ -66,3 +66,8 @@ QEMU TCG on a macOS arm64 host, four vCPUs:
 - The BSP takes a lent task back whenever its own task waits and nothing is queued, because it has no idle loop. With waits, APs run fewer slices, and more of the work runs on the BSP. An idle BSP that sleeps until a task returns or an answer arrives would leave lent tasks on their APs. That needs an idle context on the BSP, and it remains for item 7.
 - Waits have no timeout. A task that waits on a mailbox nobody sends to stays parked until the mailbox goes, the task is cancelled, or every task waits.
 - The legacy IPC gate keeps its own blocking receive for the fixed service tasks.
+
+## Later change
+
+Since [M177](0177-lock-holder-work.md) only test images print the send,
+receive and wait lines.

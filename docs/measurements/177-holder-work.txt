@@ -1,0 +1,80 @@
+M177 lock holder work, Apple M3 Pro arm64, QEMU 11.1.4
+x86_64 q35 TCG, 256 MiB, EDK2, NOVA_LOCAL_SMP=1. Guests ran one at a
+time in alternating order. Base revision fc6193d. No hardware run.
+
+EQUAL WORK, cargo xtask test-fixed-work
+Both arms contain deferred output and print no message lines. The control
+has the previous placement scan and unconditional AP and BSP reloads in
+the message path. Six rounds per row.
+arm trial work vCPU median_us min_us max_us speedup
+control 1 compute 1 254072 237337 292486 1.00
+control 1 exchange 1 137246 136780 143365 1.00
+control 1 compute 2 172225 167685 211033 1.48
+control 1 exchange 2 215468 199138 232189 0.64
+control 1 compute 4 72755 69173 77794 3.49
+control 1 exchange 4 159694 151648 166797 0.86
+control 1 compute 8 39392 38261 43391 6.45
+control 1 exchange 8 141478 127981 236983 0.97
+control 2 compute 1 240384 234546 244823 1.00
+control 2 exchange 1 136385 135163 146805 1.00
+control 2 compute 2 167339 164614 170464 1.44
+control 2 exchange 2 191030 186859 215420 0.71
+control 2 compute 4 75322 73130 85148 3.19
+control 2 exchange 4 156032 153685 248473 0.87
+control 2 compute 8 39782 39203 42946 6.04
+control 2 exchange 8 140363 132219 185731 0.97
+final 1 compute 1 244406 235894 248963 1.00
+final 1 exchange 1 92793 90186 99127 1.00
+final 1 compute 2 165785 160498 173468 1.47
+final 1 exchange 2 104752 100921 106733 0.89
+final 1 compute 4 69614 68108 70417 3.51
+final 1 exchange 4 124906 114250 140535 0.74
+final 1 compute 8 40159 35757 42678 6.09
+final 1 exchange 8 115305 97343 122677 0.80
+final 2 compute 1 239352 233087 280852 1.00
+final 2 exchange 1 88213 87474 89327 1.00
+final 2 compute 2 205477 167510 235454 1.16
+final 2 exchange 2 100281 99183 103758 0.88
+final 2 compute 4 71522 68776 73271 3.35
+final 2 exchange 4 118383 116220 122011 0.75
+final 2 compute 8 39739 37574 44457 6.02
+final 2 exchange 8 107472 95909 138203 0.82
+
+HOLD SHARE BY PHASE, 4 vCPU, lock-profile unobserved, one run per arm
+Direct output against an experimental ring with the same line set.
+phase direct_percent deferred_percent
+create_1280_tasks 17 7
+64_peak_replies 45 11
+timed_siblings 2 2
+pressure 15 12
+timer_pressure 11 12
+cancel_1280_tasks 78 14
+Whole runs took 36.7 to 56.0 s direct and 41.0 to 50.2 s deferred on
+4 vCPU. No whole-run speedup is established by deferral.
+
+SUPERVISOR WAIT WHILE STARTING 1280 WORKERS, 4 vCPU, one run per arm
+Sum of 160 replies per group of eight tenants, us.
+tenants exclusive_polling fifo
+8 545183 242611
+16 801759 196005
+24 1568952 170038
+32 1842047 175088
+40 2106213 198383
+48 2592222 298228
+56 3326923 178199
+64 4511898 183046
+
+REJECTED: share the remaining competing quantum between AP yields
+An unmerged change let further voluntary yields use the rest of one AP
+quantum without RUNTIME. Three alternating pairs on the final kernel,
+4 vCPU unobserved. pressure_phase includes setup of the background load.
+arm trial pressure_phase_ms pressure_holds minimum_background_cpu_ns
+final 1 1495.1 11869 167005119
+final 2 1880.5 10891 202625008
+final 3 1671.6 11251 194184167
+remainder 1 5503.2 7476 87669954
+remainder 2 6179.7 8575 85407476
+remainder 3 9626.8 13935 84984787
+It takes fewer tickets per unit of time but the phase takes about three
+to six times longer and the weakest background domain gets about half the
+CPU. Fewer acquisitions alone did not mean better service.

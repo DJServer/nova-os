@@ -75,3 +75,11 @@ M177 I1/I8. Each local task uses exactly one link across both
 [ready chains](../adr/0177-preempted-ready.md). Removing the last task
 of one chain leaves the CPU ready while the other remains populated.
 A rejected pick preserves both lists and the next tie preference.
+
+A CPU may read an object page only under the lock that covers the record,
+and only if its recorded unmap count equals the global one or it flushed
+after taking that lock. The unmapper clears the entry before it raises the
+count. See [the lazy flush](../adr/0177-lock-holder-work.md#lazy-object-flush-on-aps).
+
+Queued serial lines precede any later direct line. A line that does not
+fit is written directly, never truncated or dropped.

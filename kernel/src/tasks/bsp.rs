@@ -40,6 +40,7 @@ pub(super) fn with_slot<T>(access: impl FnOnce(&mut RuntimeSlot) -> T) -> T {
     if local() {
         access(&mut PRIVATE.0.borrow_mut())
     } else {
-        RUNTIME.with(super::this_cpu(), access)
+        let cpu = super::this_cpu();
+        access(&mut super::guard::Reporting::new(RUNTIME.lock(cpu), cpu))
     }
 }

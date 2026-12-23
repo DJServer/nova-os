@@ -119,3 +119,13 @@ ticket, which lives on its kernel stack through settlement.
 across both FIFO chains. The active CPU updates the preemption hint
 in the execution clock. The lifecycle owner clears it when parking
 or reusing the slot. Publication samples it before queue insertion.
+
+The RUNTIME holder owns the producer end of the [serial backlog](../adr/0177-lock-holder-work.md#deferred-serial-output),
+the active COM1 transmitter owns the consumer end. guard::Reporting names
+the holder by its descriptor table and clears the name before release. A
+line is published whole. No task, record or tenant memory is referenced
+from the ring, so task retirement and slot reuse do not wait for it.
+
+Each AP owns the count of object unmaps that its translations reflect. It
+writes it with IRQs masked after a flush under RUNTIME or TABLE. It is not
+a claim on any page. The unmapper never waits for it.

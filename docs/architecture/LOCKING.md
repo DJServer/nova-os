@@ -15,6 +15,8 @@ a dependency.
 | RUNTIME | TABLE | [Mailbox control](../../kernel/src/tasks/mailboxes.rs) performs graph changes, registration and fallback. Drop TABLE before scheduling or draining a reply. |
 | RUNTIME | PeriodGate close | [roll_period](../../kernel/src/cputime.rs) waits for charges and resets counters. No gate callback may enter RUNTIME or reenter the gate. |
 | RUNTIME, possibly TABLE | Remote departure | [Loan recall](../../kernel/src/ap/loans.rs) depends on the remote CPU publishing a return. An AP must be able to leave without acquiring the caller's locks. |
+| RUNTIME | COM1 transmitter | Only when the [deferred output](../adr/0177-lock-holder-work.md#deferred-serial-output) ring is full or a scope does not use guard::Reporting. Otherwise the holder queues whole lines without waiting. The BSP sends them after release. An AP sends a bounded part only if COM1 is free. |
+| TABLE | COM1 transmitter | Test images report messages served without RUNTIME directly. Bounded by the transmit poll budget. Images without smoke print no message lines. |
 | RUNTIME or BSP private borrow | Bootstrap window | [with_bootstrap](../../kernel/src/tasks.rs) changes the active root, executes the operation and restores the caller before releasing ownership. No user return while borrowed. |
 
 ## Escape paths to preserve

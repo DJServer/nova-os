@@ -1946,7 +1946,19 @@ pub(crate) unsafe fn read_shared_probe() -> u64 {
 #[cfg(feature = "serial-console")]
 mod object_pages;
 #[cfg(feature = "serial-console")]
-pub use object_pages::{map_object, object_address, object_mapped, object_unmaps, unmap_object};
+pub use object_pages::{
+    map_object, object_address, object_mapped, object_unmaps, refresh_objects, unmap_object,
+};
+
+/// Images without the console have no object pages. Keep the plain reload.
+///
+/// # Safety
+/// The caller runs in ring zero with interrupts masked and `root` active.
+#[cfg(not(feature = "serial-console"))]
+pub unsafe fn refresh_objects(_cpu: usize, root: u64) {
+    // SAFETY: Reloading the active root keeps every mapping.
+    unsafe { x86::switch_root(root) };
+}
 
 fn window_entry() -> *mut u64 {
     let table = ptr::with_exposed_provenance_mut::<u64>(WINDOW_TABLE_ADDRESS as usize);

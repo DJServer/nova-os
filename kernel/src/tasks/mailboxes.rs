@@ -289,9 +289,12 @@ pub(super) fn control(
             context,
             || false,
             || {
-                // SAFETY: The validated, pinned BSP root stays active with IRQs
-                // masked. Discard stale object translations after acquiring TABLE.
-                unsafe { x86::switch_root(caller_root) }
+                if super::bsp_objects_stale() {
+                    // SAFETY: The validated, pinned BSP root stays active with
+                    // IRQs masked. TABLE is held, so no record it covers can
+                    // be unmapped after this flush.
+                    unsafe { x86::switch_root(caller_root) }
+                }
             },
         ) {
             return true;
@@ -486,6 +489,14 @@ fn reported(result: Result<(u64, Report), u64>) -> (u64, u64) {
     }
 }
 
+/// Whether sends, receives and waits report each message. Only test images
+/// read these lines. One line on a 115200 baud UART takes about 4 ms, more
+/// than the transfer it describes.
+const LOG_MESSAGES: bool = cfg!(all(
+    feature = "smoke",
+    not(any(feature = "benchmark", feature = "fixed-work"))
+));
+
 /// What a successful operation reports on the serial console.
 enum Report {
     Create {
@@ -519,7 +530,9 @@ enum Report {
 impl Report {
     fn write(self, serial: &mut Serial) {
         // Exclude per-message UART cost and mailbox payloads in both arms.
-        if cfg!(feature = "benchmark") {
+        if cfg!(feature = "benchmark")
+            || (!LOG_MESSAGES && matches!(self, Self::Send { .. } | Self::Receive { .. }))
+        {
             return;
         }
         match self {
@@ -757,7 +770,7 @@ fn wait(
         return Err(TASK_BUSY);
     }
     runtime.tasks.wait_on(caller, entry);
-    if cfg!(feature = "benchmark") {
+    if !LOG_MESSAGES {
         return Ok(None);
     }
     // SAFETY: The caller is in ring zero with interrupts masked, and

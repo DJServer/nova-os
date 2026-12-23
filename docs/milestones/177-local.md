@@ -839,3 +839,21 @@ establish throughput improvement. AR3 read the new profiles and reused
 the unrelated inputs. The CPU isolation checks at one, four and eight
 CPUs passed including weight reversal. All seven matrix guests exited
 59. Shared fallback and M177 remain open.
+
+## Work under the kernel lock
+
+[Decision](../adr/0177-lock-holder-work.md) and
+[measurements](../measurements/177-holder-work.txt). Attribution moved from
+acquisition counts to hold time per site and phase and to equal work on 1,
+2, 4 and 8 vCPUs. Reports of the lock holder now reach COM1 after release.
+Message delivery no longer scans all CPU slots, and APs flush object
+translations only after an unmap.
+
+Median exchange time fell in both trials on every CPU count. Independent
+exchange still does not speed up with more CPUs, because RUNTIME and TABLE
+serialize it. M180 has to solve that. Computation reached about 6x on
+eight vCPUs in both arms.
+
+A change that shared the remaining competing quantum between AP yields was
+tested on this kernel and rejected. The pressure phase became three to six
+times longer and the smallest background CPU share halved. M177 stays open.

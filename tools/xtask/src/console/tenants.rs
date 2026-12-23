@@ -284,6 +284,52 @@ pub fn test_wait_queue(control: &Path, queued: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Run the same work on 1, 2, 4 and 8 CPUs without the observer. The guest
+/// checks every result. Times are reported, not gated: host load moves them.
+pub fn test_fixed_work(disk: &Path) -> Result<()> {
+    println!("work vCPU median_us min_us max_us speedup");
+    let mut base = [0; 2];
+    for cpus in [1, 2, 4, 8] {
+        let command = crate::qemu_with_cpus(disk, 256, "none", cpus)?;
+        let mut guest =
+            Guest::start_configured(command, disk, &format!("fixed-work-{cpus}"), false)?;
+        guest.deadline = std::time::Instant::now() + Duration::from_secs(120);
+        guest.prompt(1)?;
+        let trace = guest.command(b"run unobserved\r", 1)?;
+        guest.send(b"halt\r")?;
+        guest.exit(59)?;
+        if !trace.contains("Tenants completed.") {
+            return Err(format!("fixed work failed on {cpus} CPUs").into());
+        }
+        for (base, name) in base.iter_mut().zip(["compute", "exchange"]) {
+            let prefix = format!("Fixed work: {name} ");
+            let mut times = trace
+                .lines()
+                .filter_map(|line| line.strip_prefix(&prefix)?.split_once(' '))
+                // The first round also places the workers on their CPUs.
+                .filter(|(round, _)| *round != "0")
+                .map(|(_, time)| time.parse::<u64>())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            times.sort_unstable();
+            if times.len() != 6 || times[0] == 0 {
+                return Err(format!("{name}: {} rounds on {cpus} CPUs", times.len()).into());
+            }
+            let median = (times[2] + times[3]) / 2;
+            if cpus == 1 {
+                *base = median;
+            }
+            println!(
+                "{name} {cpus} {} {} {} {:.2}",
+                median / 1000,
+                times[0] / 1000,
+                times[5] / 1000,
+                *base as f64 / median as f64
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn test_task_scale(disk: &Path) -> Result<()> {
     for cpus in [1, 2, 4, crate::matrix_high()] {
         run_scale(disk, cpus, true, false)?;

@@ -61,3 +61,8 @@ QEMU TCG on a macOS arm64 host, four vCPUs, 64-tenant guest:
 - The APs served 1861 calls, 452 of them object calls: the hoarder's 64 churned creates and destroys, its 320 hoarded creates, and the tenants' calls.
 - 3 system calls restarted on the BSP. Milestone 118 restarted 18 in the same scenario.
 - `Object pages: APs unmapped 64 object pages, and the BSP flushed stale translations 64 times before touching object pages.`
+
+## Later change
+
+Since [M177](0177-lock-holder-work.md#lazy-object-flush-on-aps) an AP also
+compares the count and reloads its root only when it moved.

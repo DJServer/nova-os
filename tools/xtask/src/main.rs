@@ -175,7 +175,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         Some("home-wake") => (Some("lock-profile"), feature),
         Some("lock-profile") => (feature, Some("mixed-dispatch")),
         Some("cold-io") => (Some("serial-console-probe"), feature),
-        Some("task-scale" | "benchmark" | "storage-progress" | "period-probe") => {
+        Some("task-scale" | "fixed-work" | "benchmark" | "storage-progress" | "period-probe") => {
             (feature, feature)
         }
         _ => (feature, None),
@@ -198,6 +198,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
                 | "storage-progress"
                 | "period-probe"
                 | "task-scale"
+                | "fixed-work"
                 | "lock-profile"
                 | DESKTOP_BOOT
                 | "serial-console-probe"
@@ -266,6 +267,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
                         | "wait-control"
                         | "wait-queue"
                         | "task-scale"
+                        | "fixed-work"
                         | "lock-profile"
                         | "benchmark"
                         | "storage-progress"
@@ -1458,6 +1460,7 @@ fn main() -> Result<()> {
             "profile-lock" => console::profile_lock(&image(Some("lock-profile"))?),
             "test-home-wake" => console::test_home_wake(&image(Some("home-wake"))?),
             "test-wait-queue" => console::test_wait_queue(&image(Some("wait-control"))?, &image(Some("wait-queue"))?),
+            "test-fixed-work" => console::test_fixed_work(&image(Some("fixed-work"))?),
             "test-task-scale" => console::test_task_scale(&image(Some("task-scale"))?),
             "test-tenants" => console::test_tenants(&image(Some("serial-console-domains-probe"))?),
             "test-cpu-isolation" => console::test_cpu_isolation(&image(Some("serial-console-domains-probe"))?),
@@ -1523,6 +1526,7 @@ fn main() -> Result<()> {
                     Some("multi-service-probe"),
                     Some("serial-console"),
                     Some("task-scale"),
+                    Some("fixed-work"),
                     Some("lock-profile"),
                     Some("serial-console-probe"),
                     Some("serial-console-no-rsdp-probe"),
@@ -1534,6 +1538,7 @@ fn main() -> Result<()> {
                     None,
                     Some("benchmark"),
                     Some("task-scale"),
+                    Some("fixed-work"),
                     Some("home-wake"),
                     Some("wait-control"),
                     Some("wait-queue"),
@@ -1667,7 +1672,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, benchmark, test-storage-progress, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-inventory, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-keyboard, test-wakes, test-tenants, profile-lock, test-home-wake, test-wait-queue, test-task-scale, test-delivery, test-cpu-demand, test-cpu-topologies, test-periods, test-disk-wall, test-disk-reopen, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, server-image, server --volume PATH, test-server, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-idle-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
+            _ => Err("expected build, image, benchmark, test-storage-progress, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-inventory, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-keyboard, test-wakes, test-tenants, profile-lock, test-home-wake, test-wait-queue, test-fixed-work, test-task-scale, test-delivery, test-cpu-demand, test-cpu-topologies, test-periods, test-disk-wall, test-disk-reopen, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, server-image, server --volume PATH, test-server, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-idle-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
         },
         [task, cpus, mode] if task == "profile-lock" => {
             let cpus = match cpus.as_str() {
