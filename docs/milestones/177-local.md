@@ -787,3 +787,26 @@ aggregates cannot distinguish missing overlap from failed claims.
 Both targeted remote placement host tests passed. Guest coverage
 remains open. Preserve the rejection and distinguish overlap, claim
 and commit in a focused guest probe before drawing a causal conclusion.
+
+## Remote timer diagnosis
+
+[Decision](../adr/0177-local-dispatch.md#distinguish-remote-timer-opportunities-from-successful-starts)
+and [serial extracts](../measurements/177-remote-timer.txt). Preserve
+the earlier zero at 685a14e. The diagnostic control observed remote
+work in only six of 1,975 eligible placement decisions. Four committed
+and two did not select a distinct successor. Neither four-CPU case
+saw remote work at those decisions. The original run lacked these
+counters, so its exact rejection points cannot be reconstructed.
+
+With the additional mixed phase 209 decisions saw remote work, 38
+passed the owner check, all 38 passed the idle check and 37 claimed
+and started a successor. Four and eight CPUs without and with the
+observer recorded 1, 5, 18 and 13 starts respectively. No admission
+policy or acceptance threshold changed. All four guests exited 59
+and reclaimed all 1,280 workers. The four-CPU observed ordinary
+minimum was only 904,381 ns over the one-second interval. Progress
+does not prove fair service. No previous failure was erased.
+
+The AR3 reader accepted fresh profile inputs with other inputs reused.
+No full matrix or hardware claim. M177 remains open for shared dispatch
+and independent fallback.

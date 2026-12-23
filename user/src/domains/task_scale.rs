@@ -257,6 +257,7 @@ pub(super) fn run() -> Result<(), &'static str> {
         sibling_progress(&handles, &slots, "sibling", false)?;
         sibling_progress(&handles, &slots, "timed", true)?;
         ap_pressure(&handles, &slots)?;
+        timer_pressure(&handles, &slots)?;
     }
     #[cfg(any(feature = "wait-control", feature = "wait-queue"))]
     {
@@ -642,6 +643,42 @@ fn sibling_progress(
         used[0], used[1]
     )
     .map_err(|_| "sibling report")
+}
+
+// Keep the original weighted phase intact. Its spinners must return to
+// shared selection on a timer. Give local queues independent CPU-bound
+// work as well, without changing any weight or forcing a placement.
+#[cfg(feature = "mixed-dispatch")]
+fn timer_pressure(handles: &[(u64, u64)], slots: &[u64]) -> Result<(), &'static str> {
+    for &(park, reply) in &handles[14..22] {
+        expect(domain::send(park, 4311), "ordinary spinner request")?;
+        if wait_value(reply)? != 4311 {
+            return Err("missing ordinary spinner");
+        }
+    }
+    let mut before = [0; 20];
+    for (sample, &slot) in before.iter_mut().zip(&slots[2..22]) {
+        *sample = expect(domain::time(slot), "timer baseline")?.total;
+    }
+    // Keep the supervisor runnable alongside both classes. This interval
+    // is independent of the kernel counters and never retries on a miss.
+    busy_for(1_000_000_000)?;
+    let mut minimum = [u64::MAX; 2];
+    for (i, (&start, &slot)) in before.iter().zip(&slots[2..22]).enumerate() {
+        let delta = expect(domain::time(slot), "timer sample")?
+            .total
+            .checked_sub(start)
+            .filter(|&n| n > 0)
+            .ok_or("stalled timer tenant")?;
+        let class = usize::from(i >= 12);
+        minimum[class] = minimum[class].min(delta);
+    }
+    writeln!(
+        Console,
+        "Scale: timer CPU minima {} {}",
+        minimum[0], minimum[1]
+    )
+    .map_err(|_| "timer charge report")
 }
 
 #[cfg(feature = "mixed-dispatch")]

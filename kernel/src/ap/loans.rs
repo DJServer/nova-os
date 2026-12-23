@@ -1298,6 +1298,8 @@ pub(crate) struct Counts {
     #[cfg(feature = "lock-profile")]
     pub remote: [u64; 2],
     #[cfg(feature = "lock-profile")]
+    pub timer_path: [u64; 6],
+    #[cfg(feature = "lock-profile")]
     pub mailbox_wakes: [u64; 4],
     #[cfg(feature = "lock-profile")]
     pub admissions: [[u64; 4]; 2],
@@ -1356,6 +1358,8 @@ pub(crate) fn counts() -> Option<Counts> {
         relays: ready::relays(),
         #[cfg(feature = "lock-profile")]
         remote: ready::remote(),
+        #[cfg(feature = "lock-profile")]
+        timer_path: ready::timer_path(),
         #[cfg(feature = "lock-profile")]
         admissions: [&ARRIVALS, &BACKLOG]
             .map(|row| core::array::from_fn(|i| row[i].load(Ordering::Relaxed))),

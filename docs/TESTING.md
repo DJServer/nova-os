@@ -672,3 +672,18 @@ wakes may overlap backlog. tools/ar3.py checks conservation, subset
 bounds and direct backlog coverage over the four local profiles. It
 also needs the other AR3 inputs. Reusing older inputs does not qualify
 as a new full AR3 run.
+
+### Remote AP timer coverage
+
+Run cargo xtask profile-lock with NOVA_LOCAL_SMP=1. For each arm read
+the AP timer placement row as empty, own, remote, owners advanced,
+busy and claimed. The first three partition locally renewable timer
+departures reaching placement. The last three are successive subsets
+of remote. The timer field of AP remote placement switches counts
+successful starts. AP timer switches also includes bank handoffs.
+Scale timer CPU minima reports the smallest domain CPU delta in ns
+among twelve weighted and eight ordinary tenants, respectively.
+These are domain totals across workers. Both must be positive.
+The existing peak and weighted phases precede the additional load.
+Whole-program counters across these workload versions are unsuitable
+for speed comparisons.

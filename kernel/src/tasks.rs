@@ -2677,6 +2677,17 @@ fn report_loans(serial: &mut Serial) {
     {
         writeln!(
             serial,
+            "AP timer placement: {} {} {} {} {} {}",
+            loans.timer_path[0],
+            loans.timer_path[1],
+            loans.timer_path[2],
+            loans.timer_path[3],
+            loans.timer_path[4],
+            loans.timer_path[5]
+        )
+        .unwrap();
+        writeln!(
+            serial,
             "BSP retained across AP IPC: {} {}",
             rotation::IPC_RETAINED[0].load(core::sync::atomic::Ordering::Relaxed),
             rotation::IPC_RETAINED[1].load(core::sync::atomic::Ordering::Relaxed)

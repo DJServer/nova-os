@@ -85,6 +85,14 @@ def report():
         remote_y, remote_t = map(int, sample(t, "AP remote placement switches: ").split())
         require(0 <= remote_y <= direct - timers - relays and 0 <= remote_t <= timers
                 and remote_y + remote_t + relays <= queued, "remote dispatch imbalance")
+        empty, own, remote, advanced, busy, claimed = map(
+            int, sample(t, "AP timer placement: ").split())
+        require(min(empty, own) >= 0 and remote_t <= claimed <= busy <= advanced <= remote,
+                "AP remote timer funnel imbalance")
+        weighted_min, ordinary_min = map(int, sample(t, "Scale: timer CPU minima ").split())
+        require(min(weighted_min, ordinary_min) > 0, "stalled timer participant")
+        print("ap_timer", cpu, mode, empty, own, remote, advanced, busy, claimed,
+              remote_t, weighted_min, ordinary_min)
         remote_coverage[0] += remote_y
         remote_coverage[1] += remote_t
         print("ap_remote", cpu, mode, remote_y, remote_t)

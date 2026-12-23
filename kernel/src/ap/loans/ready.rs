@@ -39,6 +39,22 @@ pub(super) fn remote() -> [u64; 2] {
     })
 }
 
+// Only the departing AP writes its row with interrupts masked. Sum
+// after program quiescence. Track the same timer through each gate.
+#[cfg(feature = "lock-profile")]
+static TIMER_PATH: [[AtomicU64; 6]; MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; 6] }; MAX_CPUS];
+
+#[cfg(feature = "lock-profile")]
+pub(crate) fn timer_path() -> [u64; 6] {
+    core::array::from_fn(|i| {
+        TIMER_PATH
+            .iter()
+            .map(|row| row[i].load(Ordering::Relaxed))
+            .sum()
+    })
+}
+
 pub(super) fn started(cpu: usize, handoff: Option<Handoff>) {
     if handoff.is_none() {
         RELAY[cpu].store(true, Ordering::Relaxed);
@@ -103,7 +119,11 @@ pub(super) fn reset() {
         notice.store(0, Ordering::Relaxed);
     }
     #[cfg(feature = "lock-profile")]
-    for n in RELAYS.iter().chain(REMOTE.iter().flatten()) {
+    for n in RELAYS
+        .iter()
+        .chain(REMOTE.iter().flatten())
+        .chain(TIMER_PATH.iter().flatten())
+    {
         n.store(0, Ordering::Relaxed);
     }
     SWITCHES.store(0, Ordering::Relaxed);
@@ -231,17 +251,39 @@ pub(super) unsafe fn depart(cpu: usize, id: usize, root: u64, timer: bool) {
     }
     enqueue(cpu, id - RECORDS);
     use nova_abi::smp::ApPlacement;
-    let pressure = OBSERVED[cpu].observe(crate::tasks::placement_pressure(cpu), |owner| {
-        OWN[owner].load(Ordering::Relaxed)
-    });
+    let placement = crate::tasks::placement_pressure(cpu);
+    #[cfg(feature = "lock-profile")]
+    if timer {
+        let index = match placement {
+            ApPlacement::Empty => 0,
+            ApPlacement::Shared => 1,
+            ApPlacement::Remote(_) => 2,
+        };
+        TIMER_PATH[cpu][index].fetch_add(1, Ordering::Relaxed);
+    }
+    let pressure = OBSERVED[cpu].observe(placement, |owner| OWN[owner].load(Ordering::Relaxed));
+    #[cfg(feature = "lock-profile")]
+    let remote_timer = timer && matches!(pressure, ApPlacement::Remote(_));
+    #[cfg(feature = "lock-profile")]
+    if remote_timer {
+        TIMER_PATH[cpu][3].fetch_add(1, Ordering::Relaxed);
+    }
     let competing = pressure != ApPlacement::Empty;
     if !pressure.local_turn(timer, RELAY[cpu].load(Ordering::Relaxed), || {
         BSP_IDLE.load(Ordering::SeqCst) || !idle_cpus().is_empty()
     }) {
         return;
     }
+    #[cfg(feature = "lock-profile")]
+    if remote_timer {
+        TIMER_PATH[cpu][4].fetch_add(1, Ordering::Relaxed);
+    }
     // If recall or steal removed the peer, leave the outgoing slot linked.
     if let Some(next) = claim(cpu, competing.then_some(id - RECORDS)) {
+        #[cfg(feature = "lock-profile")]
+        if remote_timer {
+            TIMER_PATH[cpu][5].fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: The queue transferred ownership to this AP, still
         // on the bootstrap root with interrupts masked.
         unsafe {

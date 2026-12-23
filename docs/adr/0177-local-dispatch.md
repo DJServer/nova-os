@@ -749,3 +749,34 @@ shared work. The profile distinguishes both and accounts for every
 publication recovered before entry. Counters cover this destination
 only. They cannot establish whole-system speedup or end-to-end
 lock freedom.
+
+## Distinguish remote timer opportunities from successful starts
+
+At 685a14e the four profiles had 1,687 AP timer switches and no
+remote timer starts. Those aggregates do not show where the paths
+diverged. A local timer departure first needs a renewable ordinary
+payer. The twelve sustained pressure workers all have non-default
+weights. They must return for shared selection at expiry. Most ordinary
+workers in that workload yield or block before their one-shot timer
+expires. A successful remote yield therefore says little about timer
+coverage.
+
+Keep the original phases and all placement, weight and service rules.
+After measuring weighted pressure, activate eight independent ordinary
+spinners alongside the twelve weighted tenants. Use existing receive
+rights and the normal start acknowledgement. For a fixed one-second
+guest interval keep the supervisor runnable. Require positive CPU
+deltas for all twenty domains and retain cancellation, reaping and
+resource reconciliation. No kernel counters or placement hints are
+visible to workers. This creates opportunities without guaranteeing
+an interleaving. Continue rejecting a matrix with zero remote timer
+starts.
+
+Only in lock-profile, each AP counts its timer decisions after requeue
+with IRQs masked. Six relaxed counters per CPU share the program
+lifetime and reset boundary of the existing handoff counters. No new
+queue, guard, authority, pin or wait. The first three classify the
+original snapshot. Subsequent counts use the actual owner observation,
+idle decision and successful unlink. Count successful starts at the
+existing post-pin boundary. A failed claim leaves the normal fallback
+and rollback rules unchanged. Selection alone cannot satisfy coverage.

@@ -1,0 +1,148 @@
+M177 remote timers after 685a14e. Apple M3 Pro, QEMU 11.1.4 TCG,
+q35 EDK2 x86_64 256 MiB, NOVA_LOCAL_SMP=1 cargo xtask profile-lock.
+One run per arm and workload, same instrumented kernel. Counts are
+whole-program. Additional work changes totals. No speed comparison.
+Placement columns: empty own remote advanced busy claimed.
+Switch fields: committed remote yields and timers.
+Timer CPU minima: weighted and ordinary domain deltas in ns.
+METRIC fields: sample count, p50 p95 p99 max in ns.
+
+gates
+Lock profile: 4 CPUs observer=false
+Scale: 64 peak replies in 232641399 ns.
+Scale: pressure progress 1916010120 49909825 49528125
+Scale: minimum pressure CPU 323987702 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP paths: 114671 292 292 1677 91 91
+AP remote placement switches: 346 0
+AP timer placement: 273 2 0 0 0 0
+AP timer switches: 273
+Unobserved tickets: 8062 waits in 45298.
+METRIC wait 45041 1022 327422 1964537 6960536
+METRIC hold 45296 45019 785814 2357444 15806593
+METRIC select 16213 40926 106411 163710 1033189
+METRIC ap_wait 264 589360 3143259 11525288 14309768
+QEMU exit status: 59
+
+gates
+Lock profile: 4 CPUs observer=true
+Scale: 64 peak replies in 226399101 ns.
+Scale: pressure progress 6949501627 46675028 46849803
+Scale: minimum pressure CPU 751491413 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP paths: 287145 470 470 2431 128 128
+AP remote placement switches: 220 0
+AP timer placement: 231 0 0 0 0 0
+AP timer switches: 231
+Runtime lock: AP 1 checked 110862 snapshots of up to 1281 live and 224 runnable tasks; the kernel lock was taken 153677 times, 47498 after waiting.
+METRIC wait 42342 98176 719969 1701748 45165966
+METRIC hold 42571 53178 850873 2356267 66666340
+METRIC select 12894 49087 73632 130902 1393209
+METRIC ap_wait 236 1178133 3141690 9425072 12225291
+QEMU exit status: 59
+
+gates
+Lock profile: 8 CPUs observer=false
+Scale: 64 peak replies in 241624538 ns.
+Scale: pressure progress 547387665 58791460 60895755
+Scale: minimum pressure CPU 102385445 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP paths: 29676 319 319 1600 103 105
+AP remote placement switches: 1211 4
+AP timer placement: 749 2 5 5 5 4
+AP timer switches: 753
+Unobserved tickets: 21840 waits in 50215.
+METRIC wait 49833 3067 1309037 3403497 15318317
+METRIC hold 50213 44997 916325 3403497 16325024
+METRIC select 21767 40906 114539 163628 1648881
+METRIC ap_wait 416 1309037 5236151 14661224 17144970
+QEMU exit status: 59
+
+gates
+Lock profile: 8 CPUs observer=true
+Scale: 64 peak replies in 399702999 ns.
+Scale: pressure progress 1543895678 67436761 64934473
+Scale: minimum pressure CPU 227909229 ns.
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP paths: 49275 268 268 2032 117 119
+AP remote placement switches: 1107 0
+AP timer placement: 712 0 1 1 1 0
+AP timer switches: 710
+Runtime lock: AP 1 checked 71480 snapshots of up to 1281 live and 205 runnable tasks; the kernel lock was taken 118190 times, 41658 after waiting.
+METRIC wait 46140 213015 1966305 3932611 16654916
+METRIC hold 46531 49156 1048695 3408263 15461779
+METRIC select 17983 45060 131086 196629 8343960
+METRIC ap_wait 407 2097392 7340875 14681752 16700922
+QEMU exit status: 59
+
+mixed
+Lock profile: 4 CPUs observer=false
+Scale: 64 peak replies in 183539887 ns.
+Scale: pressure progress 1067666961 63143072 45499893
+Scale: minimum pressure CPU 179974927 ns.
+Scale: timer CPU minima 164390133 18399444
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP paths: 173441 306 306 1786 161 161
+AP remote placement switches: 412 1
+AP timer placement: 301 70 6 1 1 1
+AP timer switches: 301
+Unobserved tickets: 10403 waits in 51520.
+METRIC wait 51264 1015 243908 1821193 14789822
+METRIC hold 51518 44715 780510 2081364 15558988
+METRIC select 22287 40650 73172 113823 14769972
+METRIC ap_wait 267 325212 2601705 5723753 9777837
+QEMU exit status: 59
+
+mixed
+Lock profile: 4 CPUs observer=true
+Scale: 64 peak replies in 270625648 ns.
+Scale: pressure progress 6262223984 46373239 46287298
+Scale: minimum pressure CPU 665142442 ns.
+Scale: timer CPU minima 109815787 904381
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP paths: 243811 397 397 2443 212 212
+AP remote placement switches: 225 5
+AP timer placement: 259 22 5 5 5 5
+AP timer switches: 264
+Runtime lock: AP 1 checked 114072 snapshots of up to 1281 live and 226 runnable tasks; the kernel lock was taken 158646 times, 50531 after waiting.
+METRIC wait 44155 147354 785892 1833751 38665517
+METRIC hold 44392 53210 851383 2619644 36108269
+METRIC select 14597 49117 73676 130981 6561506
+METRIC ap_wait 244 1309821 3667503 6811078 20943655
+QEMU exit status: 59
+
+mixed
+Lock profile: 8 CPUs observer=false
+Scale: 64 peak replies in 305342404 ns.
+Scale: pressure progress 602714469 66228262 66069356
+Scale: minimum pressure CPU 118426731 ns.
+Scale: timer CPU minima 200479739 90599008
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP paths: 23102 244 244 1771 160 164
+AP remote placement switches: 1194 18
+AP timer placement: 1022 117 136 19 19 18
+AP timer switches: 1039
+Unobserved tickets: 30383 waits in 62340.
+METRIC wait 61897 5116 1571943 5239814 39380965
+METRIC hold 62338 53215 851468 3667869 51780713
+METRIC select 33678 49122 122807 196492 1967848
+METRIC ap_wait 464 1964929 7335740 16767407 19606532
+QEMU exit status: 59
+
+mixed
+Lock profile: 8 CPUs observer=true
+Scale: 64 peak replies in 372335452 ns.
+Scale: pressure progress 1379613017 60497665 65043460
+Scale: minimum pressure CPU 204038060 ns.
+Scale: timer CPU minima 150885834 32794097
+Scale: 1280 cancelled, 18 frames restored to baseline.
+BSP paths: 40292 312 312 2631 251 254
+AP remote placement switches: 1260 13
+AP timer placement: 1030 96 62 13 13 13
+AP timer switches: 1041
+Runtime lock: AP 1 checked 70045 snapshots of up to 1281 live and 204 runnable tasks; the kernel lock was taken 126156 times, 53246 after waiting.
+METRIC wait 55512 524032 2620168 7860507 31356794
+METRIC hold 55935 57315 1441092 4716304 36252420
+METRIC select 26725 49127 147383 212887 4261933
+METRIC ap_wait 443 2358151 7860507 14672947 21745455
+QEMU exit status: 59
