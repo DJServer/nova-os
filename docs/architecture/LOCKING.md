@@ -20,8 +20,9 @@ a dependency.
 ## Escape paths to preserve
 
 - [KernelTicket](../../abi/src/smp.rs) reservation creates an obligation
-  even before entry. On recall, call_guard stores a pending ticket in the
-  CPU cell. Settlement consumes it once. A second reservation would leave
+  even before entry. On recall, call_guard transfers the ticket to the
+  [same AP stack](../adr/0177-execution-ownership.md). After root departure
+  settlement consumes it once before user entry. A second reservation would leave
   a gap in the ticket sequence.
 - Fast mailbox operations can use TABLE alone. AP acquisition retries
   with a recall check. Release TABLE before runtime fallback and revalidate

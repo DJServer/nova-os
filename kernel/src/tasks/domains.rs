@@ -1802,7 +1802,7 @@ fn manager_commit(
         }
         if let Some((child, id, context)) = pending {
             runtime.tasks.task_mut(child).child = children::State::Running { id };
-            runtime.tasks.set_runnable(child, context);
+            runtime.tasks.admit(child, context, false);
         }
         Ok((0, 0))
     })

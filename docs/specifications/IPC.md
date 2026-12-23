@@ -67,5 +67,6 @@ answer an individual wait with TASK_EMPTY.
 [Direct home dispatch](../adr/0177-local-dispatch.md#publish-a-parked-receiver-to-its-active-home-ap)
 can change the destination queue after successful parked delivery.
 Receive rights, registration order, reply contents and the point at
-which the sender consumes the waiter are unchanged. A reply to a
-still-lent receiver remains in the task record until settlement.
+which the sender consumes the waiter are unchanged. The [AP wait transaction](../adr/0177-execution-ownership.md)
+parks the saved frame and consumes the loan before a competing lifecycle
+operation can answer or cancel the registration.

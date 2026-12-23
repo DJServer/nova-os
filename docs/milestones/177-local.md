@@ -742,3 +742,30 @@ The full suite recorded 468 host passes, one ignored, 121 QEMU exits
 including panic 35 and final replies 42 and 118 at CPL=0 HLT=1 IF=0.
 Both stack screens passed. The AR3 reader accepted the refreshed
 profiles. Other AR3 inputs were not refreshed for this change.
+
+## AP execution ownership
+
+[Decision](../adr/0177-execution-ownership.md) and
+[serial extracts](../measurements/177-admission.txt) against dc9ddd5.
+The host regression exercises 1,280 slots with withdrawal and reuse.
+The six wait schedules include the broken RA prefix where delivery
+sees a registered receiver before root departure.
+
+Across four profiles 5,206 arrivals joined an AP with at least 16
+local loans. Direct switches started 4,314, the AP loop started 472
+and 420 were recovered before entry. In the two-CPU home test all
+128 replies arrived and the peer progressed. Program tickets fell
+from 687 to 552. The eight-CPU unobserved phase measured 354.59
+replies/s against 363.76 previously and 49,989 whole-program tickets
+against 50,567. No general speedup established. Its BSP still made
+361 shared yield and 110 shared timer decisions.
+
+Local check and test exited 0. Host tests passed 470 with one ignored
+admission benchmark. The suite logged 121 QEMU exits including Genesis
+panic probe 35 and ended with replies 42 and 118, CPL=0 HLT=1 IF=0.
+Home wake, four wait comparisons, twelve demand runs and four lock
+profiles exited 59. FIFO receiver CPU charge was zero on four and
+eight CPUs. The stack checker passed both builds for the three
+rotation symbols only. The AR3 reader passed with fresh profile and
+demand logs and older scale and benchmark inputs. Full AR3, hardware
+evidence, stopped-peer recovery and independent BSP fallback remain open.

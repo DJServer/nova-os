@@ -660,3 +660,15 @@ AP loop starts and recoveries before entry. The latter three must
 sum to the first. This command complements the unchanged pressure
 profile. The gap and supervisor polling preclude interpreting guest
 elapsed time as a per-message latency distribution.
+
+### AP admission evidence
+
+With NOVA_LOCAL_SMP=1 run cargo xtask profile-lock and test-home-wake.
+The arrivals, backlog and mailbox wakes rows report publications,
+direct first starts, AP command loop first starts and recovery before
+entry. Backlog counts arrivals when the local loan ledger already held
+at least 16 records, including running or stopped records. Mailbox
+wakes may overlap backlog. tools/ar3.py checks conservation, subset
+bounds and direct backlog coverage over the four local profiles. It
+also needs the other AR3 inputs. Reusing older inputs does not qualify
+as a new full AR3 run.

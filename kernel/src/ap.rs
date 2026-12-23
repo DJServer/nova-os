@@ -117,11 +117,10 @@ struct Slot {
     // for the slice or zero for a queued task. Only the AP accesses them,
     // from its command loop and its ring-three entry.
     running: (usize, u64),
-    // The context of a lent slice that executed its exit, saved by the
-    // ring-three entry for the kernel stack that serves the exit. Only the
-    // AP accesses it.
+    // Only the owning AP transfers a validated exit or blocking call
+    // from its interrupt stack to the kernel stack. IF stays clear.
     #[cfg(feature = "serial-console")]
-    exited: core::mem::MaybeUninit<x86::UserContext>,
+    control: core::mem::MaybeUninit<(x86::UserContext, u64)>,
 }
 
 impl Slot {
@@ -142,7 +141,7 @@ impl Slot {
             },
             state: AtomicU8::new(0),
             #[cfg(feature = "serial-console")]
-            exited: core::mem::MaybeUninit::uninit(),
+            control: core::mem::MaybeUninit::uninit(),
             descriptors: ap::Descriptors::EMPTY,
             events: lapic::Events::new(),
             sample: Mailbox::new(),
@@ -709,27 +708,24 @@ extern "C" fn nova_ap_user_trap(context: *const x86::UserContext, vector: u64, e
         // context. recover_user_entry acknowledged the IPI with IRQs masked.
         unsafe { x86::resume_user(&saved) }
     }
-    #[cfg(feature = "serial-console")]
-    if generation == LOAN_GENERATION && vector == nova_abi::user::EXIT_VECTOR {
-        // Retiring a task needs more stack than the interrupt stack has, so
-        // the exit is served on the AP's kernel stack (ADR 0120).
-        // SAFETY: Only this AP accesses its saved exit context. The task's
-        // root is active and pinned, and it maps this AP's stacks and slot.
-        // Nothing on the interrupt stack is used again.
-        unsafe {
-            (&raw mut (*slot).exited).write(core::mem::MaybeUninit::new(saved));
-            x86::enter_address_space(
-                x86::active_root(),
-                (launch.stack() + STACK_BYTES as u64) as usize,
-                serve_exit,
-                slot.cast(),
-            )
-        }
-    }
     let suspended = if generation == LOAN_GENERATION {
         // SAFETY: This AP runs the loan it started, whose root is still
         // active, in its ring-three entry with interrupts masked.
         let call = unsafe { loans::serve_call(launch.cpu_slot, &mut saved, vector) };
+        #[cfg(feature = "serial-console")]
+        if call == loans::Call::KernelStack {
+            // SAFETY: Only this AP accesses control. Its pinned root maps
+            // both stacks and the slot. No reference to this IST escapes.
+            unsafe {
+                (&raw mut (*slot).control).write(core::mem::MaybeUninit::new((saved, vector)));
+                x86::enter_address_space(
+                    x86::active_root(),
+                    (launch.stack() + STACK_BYTES as u64) as usize,
+                    serve_control,
+                    slot.cast(),
+                )
+            }
+        }
         if call == loans::Call::Resume {
             // SAFETY: As above. Nothing on this stack is used again.
             unsafe { loans::resume(&saved) }
@@ -757,23 +753,26 @@ extern "C" fn nova_ap_user_trap(context: *const x86::UserContext, vector: u64, e
     }
 }
 
-/// Serve the exit of this AP's lent slice on its kernel stack, still on the
-/// task's root (ADR 0120). A retired task's AP takes its next task; an exit
-/// left to the BSP ends the slice like an unserved call.
+/// Slow control calls use the AP kernel stack for loan collection
+/// and keep a pending recall ticket here through departure. The task root stays pinned up to commit.
 #[cfg(feature = "serial-console")]
-extern "C" fn serve_exit(_root: u64, slot: *mut ()) -> ! {
+extern "C" fn serve_control(_root: u64, slot: *mut ()) -> ! {
     let slot = slot.cast::<Slot>();
-    // SAFETY: The trap handler passed this AP's persistent slot, and the
-    // launch data is immutable after publication.
+    // SAFETY: This AP owns the initialized control slot and the launch
+    // data is immutable after publication.
     let launch = unsafe { (&raw const (*slot).launch).read() };
-    // SAFETY: The ring-three entry saved this exit's context just before.
-    let mut context = unsafe { (&raw const (*slot).exited).read().assume_init() };
-    let vector = nova_abi::user::EXIT_VECTOR;
-    // SAFETY: This AP runs the loan it started, whose root is still active,
-    // with interrupts masked.
-    let call = unsafe { loans::serve_call(launch.cpu_slot, &mut context, vector) };
-    if call == loans::Call::Exited {
-        // The runtime retired the task, left its root and consumed the loan.
+    // SAFETY: The trap wrote the complete pair before switching stacks.
+    let (mut context, vector) = unsafe { (&raw const (*slot).control).read().assume_init() };
+    let mut pending = None;
+    // SAFETY: This AP owns the active, pinned loan with interrupts masked.
+    let call = unsafe { loans::serve_control(launch.cpu_slot, &mut context, vector, &mut pending) };
+    assert!(pending.is_none() || call == loans::Call::Restart);
+    if call == loans::Call::Resume {
+        // SAFETY: An immediate reply retained the original claim and pin.
+        unsafe { loans::resume(&context) }
+    }
+    if matches!(call, loans::Call::Exited | loans::Call::Waited) {
+        // Parking and retirement consumed the loan under the call guard.
         // SAFETY: This ready AP is on the bootstrap root, which maps an
         // xAPIC aperture, with interrupts masked.
         unsafe {
@@ -786,6 +785,25 @@ extern "C" fn serve_exit(_root: u64, slot: *mut ()) -> ! {
         // SAFETY: The slot state is atomic and lives through the boot.
         unsafe { (*slot).state.store(FAILED, Ordering::Release) };
         nova_hal::halt();
+    }
+    if let Some(ticket) = pending {
+        // SAFETY: Restart saved an unserved control or exit trap. The
+        // bootstrap root maps the current AP stack and persistent slot.
+        // This is neither a timer nor a yield, so depart cannot reenter
+        // user mode. Release the claim before waiting for the FIFO.
+        unsafe {
+            x86::switch_root(launch.root);
+            this_apic().stop_timer();
+            assert!(loans::depart(launch.cpu_slot, launch.root));
+        }
+        ticket.settle(launch.cpu_slot, || {
+            // SAFETY: The bootstrap root is still active. Flush stale
+            // object translations after the previous holder's edits.
+            unsafe { x86::switch_root(launch.root) }
+        });
+        loans::wake_bsp();
+        // SAFETY: The reservation is consumed and IF remains clear.
+        unsafe { serve(slot) }
     }
     // SAFETY: The bootstrap root maps this AP's stack, slot and code, and
     // nothing on this stack is used again.

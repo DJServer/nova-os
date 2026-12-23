@@ -63,6 +63,7 @@ def report():
     print("profile vCPU observer attempts inactive withdrawn expired eligibility retained yields timers overlap admissions first second repeated settlements extended")
     payer_coverage = [False] * 3
     remote_coverage = [0, 0]
+    backlog_direct = 0
     for cpu, mode in itertools.product((4, 8), ("false", "true")):
         t = (ROOT / f"lock-profile.lock-{cpu}-{mode}.serial").read_text(errors="replace")
         ledger(t)
@@ -86,6 +87,19 @@ def report():
         remote_coverage[0] += remote_y
         remote_coverage[1] += remote_t
         print("ap_remote", cpu, mode, remote_y, remote_t)
+        groups = []
+        for name in ("arrivals", "backlog", "mailbox wakes"):
+            counts = list(map(int, sample(t, f"AP {name}: ").split()))
+            require(len(counts) == 4 and min(counts) >= 0 and counts[0] == sum(counts[1:]),
+                    f"AP {name} imbalance")
+            groups.append(counts)
+        arrivals, backlog, wakes = groups
+        # A mailbox wake can also be a backlog admission.
+        require(all(max(b, w) <= a for a, b, w in zip(arrivals, backlog, wakes))
+                and arrivals[1] <= queued and arrivals[2] <= starts - direct,
+                "AP admission subset imbalance")
+        backlog_direct += backlog[1]
+        print("ap_admissions", cpu, mode, *arrivals, *backlog, *wakes)
         py, pt = map(int, sample(t, "BSP worker peers: ").split())
         require(0 < py <= turns[0] and 0 < pt <= turns[1], "worker-only dispatch")
         supervised = sum(turns[:2]) - py - pt
@@ -181,6 +195,7 @@ def report():
         for cause in ("wait", "ap_wait", "hold", "select"):
             print("ns", cpu, mode, cause, sample(t, f"METRIC {cause} "))
 
+    require(backlog_direct > 0, "missing direct AP backlog dispatch")
     require(all(remote_coverage), "missing AP remote yield or timer switch")
     require(all(payer_coverage), "missing mixed payer coverage")
     print("demand vCPU round periods longest_us min_service_us")

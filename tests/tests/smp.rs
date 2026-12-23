@@ -1319,3 +1319,64 @@ fn remote_placement_leaves_each_owner_its_ready_work() {
         }
     }
 }
+
+#[test]
+fn admission_past_the_rank_window_retains_one_owner_and_reaches_the_tail() {
+    use nova_abi::smp::{Admission, ORDINARY_WINDOW, admission};
+    const N: usize = 1280;
+    let q = CpuQueues::<N>::new();
+    let empty = CpuMask::EMPTY;
+    let owner = 1;
+    q.push(owner, 0);
+    for slot in 1..N {
+        let route = admission(owner, q.len(owner), empty, empty, false);
+        assert_eq!(
+            route,
+            if slot < ORDINARY_WINDOW {
+                Admission::Window
+            } else {
+                Admission::Backlog
+            }
+        );
+        q.push(owner, slot);
+    }
+    for mask in 1..8 {
+        let set = |bit| {
+            if mask & bit != 0 {
+                CpuMask::only(owner)
+            } else {
+                empty
+            }
+        };
+        assert_eq!(
+            admission(owner, N, set(1), set(2), mask & 4 != 0),
+            Admission::Shared
+        );
+    }
+    // Recall interior and tail records, then reuse them on another CPU.
+    for slot in [ORDINARY_WINDOW, N / 2, N - 1] {
+        assert_eq!(q.remove(slot), Some(owner));
+        q.push(2, slot);
+    }
+    let mut service = [0u32; N];
+    for _ in 0..2 * (N - 3) {
+        let slot = q
+            .pop_best(
+                owner,
+                ORDINARY_WINDOW,
+                |i, j| service[i] < service[j],
+                |_| false,
+            )
+            .unwrap();
+        service[slot] += 1;
+        q.push(owner, slot);
+    }
+    for slot in [ORDINARY_WINDOW, N / 2, N - 1] {
+        assert_eq!(q.pop(2), Some(slot));
+    }
+    for (slot, count) in service.into_iter().enumerate() {
+        let recalled = [ORDINARY_WINDOW, N / 2, N - 1].contains(&slot);
+        assert_eq!(count, if recalled { 0 } else { 2 });
+    }
+    assert_eq!(q.len(owner), N - 3);
+}

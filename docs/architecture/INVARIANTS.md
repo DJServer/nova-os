@@ -51,8 +51,8 @@ Its active execution claim stabilizes the slot clock. A renewed slice
 does not create a second claim, pin or dispatch ticket.
 
 A mailbox task belongs to at most one [wait queue](../adr/0177-mailbox-receivers.md).
-A queued task cannot be runnable. A lent registrant can have one reply
-pending settlement. A successful send removes exactly one head before
+A queued task cannot be runnable. At release of RUNTIME a registered AP
+waiter must be parked with a saved frame and no loan, pin or claim. A successful send removes exactly one head before
 answering. Cancellation and deadlock recovery can remove an interior
 node. Slot reuse requires both links cleared. A deferred supervisor
 answer may bypass task link access only for a singleton.

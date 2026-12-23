@@ -22,9 +22,8 @@
 //!
 //! A task may wait on a tenant mailbox. A waiting task is neither runnable
 //! nor lent: its record keeps its context parked until a send or the
-//! mailbox's end answers the wait, which queues it again. A task that waits
-//! from a lent slice stays lent until its AP returns it, and an answer that
-//! arrives first waits in the record (ADR 0114).
+//! mailbox's end answers the wait. An AP consumes its loan and parks
+//! before releasing the same guard that registered the waiter.
 //!
 //! A task whose domain, or a domain above it, reached its CPU limit for the
 //! period is throttled instead of queued: its record keeps its context, off
@@ -98,9 +97,6 @@ pub(super) struct Task {
     waiting: Option<usize>,
     #[cfg(feature = "serial-console")]
     wait_links: nova_abi::ipc::WaitLinks,
-    /// The status and value that answered the wait of a task that was still
-    /// lent, for its AP's return to deliver.
-    answer: Option<(u64, u64)>,
     /// The saved context belongs to a task that waits on a mailbox, and its
     /// slot is not queued. A record has room for one saved context only.
     parked: bool,
@@ -137,7 +133,6 @@ impl Task {
             waiting: None,
             #[cfg(feature = "serial-console")]
             wait_links: nova_abi::ipc::WaitLinks::EMPTY,
-            answer: None,
             parked: false,
             #[cfg(feature = "benchmark")]
             queued_at: 0,
@@ -179,7 +174,6 @@ impl Task {
             && self.saved.is_none()
             && self.lent.is_none()
             && self.waiting.is_none()
-            && self.answer.is_none()
             && !self.parked
             && !self.throttled
             && matches!(self.child, super::children::State::Empty)
@@ -514,8 +508,9 @@ impl Tasks {
             return cpu;
         }
         let shortest = |cpus: CpuMask| {
-            cpus.iter()
-                .min_by_key(|&cpu| READY.len(cpu) + GUARANTEED.len(cpu))
+            cpus.iter().min_by_key(|&cpu| {
+                READY.len(cpu) + GUARANTEED.len(cpu) + usize::from(self.local[cpu])
+            })
         };
         shortest(serving)
             .or_else(|| match cpusets::set_of(domain) {
@@ -894,8 +889,7 @@ impl Tasks {
                     return None;
                 }
                 let id = loans::steal_local(cpu)?;
-                let (slot, context) = self.recall_from(id);
-                Some((slot, context.expect("queued local task cannot park")))
+                Some(self.recall_from(id))
             })
         else {
             return false;
@@ -1177,10 +1171,7 @@ impl Tasks {
             let domain = self.cpu_domain(slot);
             if cpus.contains(cpu % MAX_CPUS) || crate::cputime::tenant_of(domain) == tenant {
                 let (slot, context) = self.recall_from(cpu);
-                if let Some(context) = context {
-                    // The BSP's queue holds it until the sets change.
-                    self.place(slot, context, Some(super::BOOTSTRAP_CPU_SLOT));
-                }
+                self.place(slot, context, Some(super::BOOTSTRAP_CPU_SLOT));
             }
         }
         // Local queues have one stable ID per task, independent of CPU.
@@ -1192,9 +1183,7 @@ impl Tasks {
             let owner = usize::from(task.home.expect("local queue owner"));
             if cpus.contains(owner) || crate::cputime::tenant_of(self.cpu_domain(slot)) == tenant {
                 let (slot, context) = self.recall_from(id);
-                if let Some(context) = context {
-                    self.place(slot, context, Some(super::BOOTSTRAP_CPU_SLOT));
-                }
+                self.place(slot, context, Some(super::BOOTSTRAP_CPU_SLOT));
             }
         }
         change();
@@ -1240,9 +1229,7 @@ impl Tasks {
                 loans::recall_for_policy();
             }
             let (_, context) = self.recall_from(id);
-            if let Some(context) = context {
-                self.place(slot, context, owner);
-            }
+            self.place(slot, context, owner);
         }
     }
 
@@ -1261,8 +1248,7 @@ impl Tasks {
     }
 
     /// Take back the task lent to AP `cpu`, waiting for its slice to end.
-    /// A waiting task's context stays parked in its record instead.
-    fn recall_from(&mut self, cpu: usize) -> (usize, Option<x86::UserContext>) {
+    fn recall_from(&mut self, cpu: usize) -> (usize, x86::UserContext) {
         let expected = self.forget_loan(cpu);
         // SAFETY: The caller holds the kernel lock and lent the task.
         let returned = unsafe { loans::recall(cpu) };
@@ -1271,33 +1257,14 @@ impl Tasks {
         let task = self.task_mut(slot);
         task.lent = None;
         task.restart = returned.restart;
-        (slot, self.returned(slot, returned.context))
+        task.restarts.returned(task.restart);
+        assert!(task.waiting.is_none());
+        (slot, returned.context)
     }
 
-    /// Take back slot `slot` if it is lent, with its saved context, unless
-    /// it waits on a mailbox.
     fn recall(&mut self, slot: usize) -> Option<x86::UserContext> {
         let cpu = self.get(slot)?.lent?;
-        self.recall_from(usize::from(cpu)).1
-    }
-
-    /// The context with which task `slot`, which its AP just returned, goes
-    /// on: with the answer of its wait if one arrived. Return `None` and
-    /// park the context if the task still waits.
-    fn returned(&mut self, slot: usize, mut context: x86::UserContext) -> Option<x86::UserContext> {
-        let task = self.task_mut(slot);
-        task.restarts.returned(task.restart);
-        if let Some((status, value)) = task.answer.take() {
-            context.set_status(status);
-            context.set_value(value);
-            return Some(context);
-        }
-        if task.waiting.is_some() {
-            task.saved = Some(context);
-            task.parked = true;
-            return None;
-        }
-        Some(context)
+        Some(self.recall_from(usize::from(cpu)).1)
     }
 
     #[cfg(feature = "serial-console")]
@@ -1306,61 +1273,68 @@ impl Tasks {
     pub(super) fn wait_on(&mut self, slot: usize, entry: usize) {
         let task = self.task_mut(slot);
         assert!(
-            task.waiting.is_none() && task.answer.is_none() && !task.parked && task.saved.is_none(),
+            task.waiting.is_none() && !task.parked && task.saved.is_none(),
             "a running task already waits"
         );
         task.waiting = Some(entry);
     }
 
     #[cfg(feature = "serial-console")]
-    /// Park the context of task `slot`, which waits and which the BSP stops
-    /// running.
+    /// Commit a registered wait after this CPU has stopped the task.
     pub(super) fn park(&mut self, slot: usize, context: x86::UserContext) {
         let task = self.task_mut(slot);
         assert!(
             task.waiting.is_some() && task.lent.is_none() && task.saved.is_none(),
             "parked a task that does not wait"
         );
+        task.restarts.returned(false);
         task.saved = Some(context);
         task.parked = true;
     }
 
-    /// A completed message can go straight to a busy home AP. Only
-    /// RUNTIME can remove a local loan from the ownership ledger. The
-    /// owner must therefore revisit its local queue or settle under
-    /// this guard before becoming idle. Never create a first loan here.
+    /// Only for finalized arrivals. Callers that still edit the root
+    /// (space_mut), or are draining loans, must retain shared ownership.
     #[cfg(feature = "serial-console")]
-    fn wake_owner(&self, slot: usize) -> Option<usize> {
+    pub(super) fn admit(&mut self, slot: usize, context: x86::UserContext, message: bool) {
+        use nova_abi::smp::Admission;
         let task = self.task(slot);
-        let owner = usize::from(task.home?);
-        if owner == super::BOOTSTRAP_CPU_SLOT
-            || self.bound_to_bsp(slot)
-            || !self.lendable()
-            || !nova_abi::smp::accepts_local_wake(
-                owner,
-                usize::from(self.local[owner]),
-                READY.queued_cpus(),
-                loans::idle_cpus(),
-                Self::guaranteed_work(),
-            )
-        {
-            return None;
+        assert!(task.saved.is_none() && task.lent.is_none() && task.waiting.is_none());
+        assert!(queue_of(slot).is_none());
+        let space = task.space.as_ref().expect("live arrival");
+        if let Some(domain) = task.charge.domain {
+            space.set_domain(domain as u16);
         }
-        let space = task.space.as_ref()?;
         let domain = space.cpu_domain();
-        (task.charge.domain == Some(usize::from(domain))
-            && space.execution_cpu().is_none()
-            && space.resident_cpus().is_empty()
-            && cpusets::allows(owner, domain)
-            && loans::can_admit(domain, false)
-            && crate::cputime::can_renew(domain, true))
-        .then_some(owner)
+        let owner = self.placement(slot, None);
+        let destination = nova_abi::smp::admission(
+            owner,
+            usize::from(self.local[owner]),
+            READY.queued_cpus(),
+            loans::idle_cpus(),
+            Self::guaranteed_work(),
+        );
+        if destination == Admission::Shared
+            || owner == super::BOOTSTRAP_CPU_SLOT
+            || task.charge.domain != Some(usize::from(domain))
+            || space.execution_cpu().is_some()
+            || !space.resident_cpus().is_empty()
+            || !cpusets::allows(owner, domain)
+            || !loans::can_admit(domain, false)
+            || !crate::cputime::can_renew(domain, true)
+        {
+            self.set_runnable(slot, context);
+            return;
+        }
+        #[cfg(feature = "lock-profile")]
+        loans::mark_arrival(slot, message, destination == Admission::Backlog);
+        #[cfg(not(feature = "lock-profile"))]
+        let _ = message;
+        self.publish(owner, loans::RECORDS + slot, slot, context, 0);
     }
 
     #[cfg(feature = "serial-console")]
     /// Answer the wait of task `slot` on mailbox entry `entry` with `status`
-    /// and `value`. A parked task is queued again; a lent one keeps the
-    /// answer until its AP returns it.
+    /// and `value`. Every observable waiter already owns its saved frame.
     pub(super) fn answer(&mut self, slot: usize, entry: usize, status: u64, value: u64) {
         let task = self.task_mut(slot);
         assert_eq!(
@@ -1368,27 +1342,15 @@ impl Tasks {
             Some(entry),
             "answered a task that does not wait"
         );
-        if task.parked {
-            task.parked = false;
-            let mut context = task.saved.take().expect("a parked task has a context");
-            context.set_status(status);
-            context.set_value(value);
-            if status == nova_abi::user::TASK_OK
-                && let Some(owner) = self.wake_owner(slot)
-            {
-                assert!(self.task(slot).lent.is_none() && queue_of(slot).is_none());
-                #[cfg(feature = "lock-profile")]
-                loans::mark_wake(slot);
-                self.publish(owner, loans::RECORDS + slot, slot, context, 0);
-            } else {
-                self.set_runnable(slot, context);
-            }
+        assert!(task.parked && task.lent.is_none());
+        task.parked = false;
+        let mut context = task.saved.take().expect("a parked task has a context");
+        context.set_status(status);
+        context.set_value(value);
+        if status == nova_abi::user::TASK_OK {
+            self.admit(slot, context, true);
         } else {
-            assert!(
-                task.lent.is_some(),
-                "a waiting task is neither parked nor lent"
-            );
-            task.answer = Some((status, value));
+            self.set_runnable(slot, context);
         }
     }
 
@@ -1402,7 +1364,6 @@ impl Tasks {
             task.parked = false;
             task.saved = None;
         }
-        task.answer = None;
         task.waiting.take()
     }
 
@@ -1447,7 +1408,7 @@ impl Tasks {
                 yielded = done;
             } else if self.loans[id].is_some() {
                 let (slot, context) = self.recall_from(id);
-                self.place(slot, context.expect("unused offer cannot park"), Some(cpu));
+                self.place(slot, context, Some(cpu));
             }
         }
         // Give admitted local work a turn after a yielding primary.
@@ -1510,7 +1471,10 @@ impl Tasks {
             task.lent = None;
             task.restart = returned.restart;
             let owner = usize::from(task.home.expect("returned task owner"));
-            if let Some(context) = self.returned(slot, returned.context) {
+            task.restarts.returned(task.restart);
+            assert!(task.waiting.is_none());
+            let context = returned.context;
+            {
                 // Do not expose a transient queue entry to the polling BSP.
                 // The loan is consumed. Exactly one destination gets the frame.
                 #[cfg(feature = "serial-console")]
@@ -1538,8 +1502,7 @@ impl Tasks {
         None
     }
 
-    /// End the loan of task `slot` to AP `cpu`, which ran its exit and left
-    /// its root, without a return: the task is retired next (ADR 0120).
+    /// End a loan after this AP has left the root on exit or park.
     #[cfg(feature = "serial-console")]
     pub(super) fn consume_loan(&mut self, slot: usize, cpu: usize) {
         assert!(
@@ -1624,8 +1587,8 @@ impl Tasks {
             {
                 return Err("a throttled task has no context, waits or is lent");
             }
-            if task.answer.is_some() && (task.waiting.is_some() || task.lent.is_none()) {
-                return Err("a delivered answer waits for no lent task");
+            if task.waiting.is_some() && (!task.parked || task.lent.is_some()) {
+                return Err("a registered waiter still has an execution loan");
             }
             live += usize::from(task.space.is_some());
             runnable += usize::from(task.is_runnable());

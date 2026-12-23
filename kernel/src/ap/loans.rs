@@ -67,7 +67,7 @@ const INT_IMM8_LENGTH: u64 = 2;
 struct Loan {
     state: AtomicU8,
     #[cfg(feature = "lock-profile")]
-    wake: AtomicBool,
+    arrival: AtomicU8,
     /// The lent task's slot in the runtime.
     slot: UnsafeCell<usize>,
     /// The lent task's address space, live in the runtime while lent.
@@ -106,7 +106,7 @@ impl Loan {
         Self {
             state: AtomicU8::new(FREE),
             #[cfg(feature = "lock-profile")]
-            wake: AtomicBool::new(false),
+            arrival: AtomicU8::new(0),
             slot: UnsafeCell::new(0),
             space: UnsafeCell::new(core::ptr::null()),
             context: UnsafeCell::new(MaybeUninit::uninit()),
@@ -169,18 +169,34 @@ fn record(id: usize) -> &'static Loan {
 static WAKES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 #[cfg(feature = "lock-profile")]
-pub(crate) fn mark_wake(slot: usize) {
+static ARRIVALS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(feature = "lock-profile")]
+static BACKLOG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[cfg(feature = "lock-profile")]
+pub(crate) fn mark_arrival(slot: usize, message: bool, backlog: bool) {
     let loan = ready::record_for(slot);
     assert_eq!(loan.state.load(Ordering::Acquire), FREE);
-    assert!(!loan.wake.swap(true, Ordering::Relaxed));
-    WAKES[0].fetch_add(1, Ordering::Relaxed);
+    let flags = 1 | (u8::from(message) << 1) | (u8::from(backlog) << 2);
+    assert_eq!(loan.arrival.swap(flags, Ordering::Relaxed), 0);
+    count_arrival(flags, 0);
+}
+
+#[cfg(feature = "lock-profile")]
+fn count_arrival(flags: u8, outcome: usize) {
+    for (bit, counters) in [(1, &ARRIVALS), (2, &WAKES), (4, &BACKLOG)] {
+        if flags & bit != 0 {
+            counters[outcome].fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(feature = "lock-profile")]
 fn finish_wake(loan: &Loan, outcome: usize) {
-    if loan.wake.load(Ordering::Relaxed) {
-        loan.wake.store(false, Ordering::Relaxed);
-        WAKES[outcome].fetch_add(1, Ordering::Relaxed);
+    let flags = loan.arrival.load(Ordering::Relaxed);
+    if flags != 0 {
+        loan.arrival.store(0, Ordering::Relaxed);
+        count_arrival(flags, outcome);
     }
 }
 
@@ -293,7 +309,12 @@ pub(crate) fn reset() {
         counter.store(0, Ordering::Relaxed);
     }
     #[cfg(feature = "lock-profile")]
-    for n in WEIGHTED_LOCAL.iter().chain(&WAKES) {
+    for n in WEIGHTED_LOCAL
+        .iter()
+        .chain(&WAKES)
+        .chain(&ARRIVALS)
+        .chain(&BACKLOG)
+    {
         n.store(0, Ordering::Relaxed);
     }
     for counter in [
@@ -846,10 +867,6 @@ pub(super) unsafe fn suspend(
             YIELDED.fetch_add(1, Ordering::Relaxed);
             false
         }
-        _ if call == Call::Waited => {
-            WAITED.fetch_add(1, Ordering::Relaxed);
-            false
-        }
         nova_abi::user::EXIT_VECTOR..=nova_abi::user::TASK_CONTROL_VECTOR => {
             CALLS.fetch_add(1, Ordering::Relaxed);
             context.set_instruction_pointer(rip - INT_IMM8_LENGTH);
@@ -894,6 +911,9 @@ pub(super) enum Call {
     Resume,
     /// A served yield, which ends the slice.
     Yielded,
+    /// Finish a trap on the AP kernel stack while the loan remains live.
+    #[cfg(feature = "serial-console")]
+    KernelStack,
     /// A served mailbox wait, which ends the slice (ADR 0114).
     Waited,
     /// A served exit: the task is retired and the loan consumed (ADR 0120).
@@ -903,7 +923,7 @@ pub(super) enum Call {
 
 /// Handle a timer renewal or serve a system call from the lent slice,
 /// if this AP can. The caller resumes the slice for [`Call::Resume`] and
-/// passes the result to [`suspend`] otherwise.
+/// switches to the kernel stack on KernelStack, or suspends the loan.
 ///
 /// # Safety
 /// Call on AP `cpu` from its ring-three entry for the loan it started, with
@@ -953,8 +973,7 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
     }
     #[cfg(feature = "serial-console")]
     if vector == nova_abi::user::EXIT_VECTOR {
-        // SAFETY: As this function's contract.
-        return unsafe { serve_exit(cpu, context) };
+        return Call::KernelStack;
     }
     if vector != nova_abi::user::TASK_CONTROL_VECTOR {
         return Call::Restart;
@@ -993,34 +1012,77 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
         }
         return Call::Yielded;
     }
-    // SAFETY: This AP owns the running record and the space stays live.
-    let (slot, space) = unsafe { (loan.slot.get().read(), &*loan.space.get().read()) };
-    let root = space.root();
-    // The task's role is fixed until retirement, which must recall this
-    // loan first. Handle rights and record lifetime are checked under TABLE.
     #[cfg(feature = "serial-console")]
-    if loan.domains.load(Ordering::Relaxed)
-        && !loan.wanted.load(Ordering::Acquire)
-        && crate::tasks::mailboxes::transfer(
-            cpu,
-            slot,
-            context,
-            || loan.wanted.load(Ordering::Acquire),
-            || {
-                // SAFETY: This AP still pins the active root. Reload after
-                // taking TABLE to discard stale mailbox and grant mappings.
-                unsafe { x86::switch_root(root) }
-            },
-        )
     {
-        TRANSFERS.fetch_add(1, Ordering::Relaxed);
-        SERVED.fetch_add(1, Ordering::Relaxed);
-        #[cfg(feature = "lock-profile")]
-        crate::tasks::attempts::verify(cpu);
-        return Call::Resume;
+        // SAFETY: This AP owns the running record and the space stays live.
+        let (slot, space) = unsafe { (loan.slot.get().read(), &*loan.space.get().read()) };
+        let root = space.root();
+        // The task's role is fixed until retirement, which must recall this
+        // loan first. Handle rights and record lifetime are checked under TABLE.
+        if loan.domains.load(Ordering::Relaxed)
+            && !loan.wanted.load(Ordering::Acquire)
+            && crate::tasks::mailboxes::transfer(
+                cpu,
+                slot,
+                context,
+                || loan.wanted.load(Ordering::Acquire),
+                || {
+                    // SAFETY: This AP still pins the active root. Reload after
+                    // taking TABLE to discard stale mailbox and grant mappings.
+                    unsafe { x86::switch_root(root) }
+                },
+            )
+        {
+            TRANSFERS.fetch_add(1, Ordering::Relaxed);
+            SERVED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "lock-profile")]
+            crate::tasks::attempts::verify(cpu);
+            return Call::Resume;
+        }
+        Call::KernelStack
     }
+    #[cfg(not(feature = "serial-console"))]
+    {
+        // Console control and lifecycle calls are unavailable in this build.
+        // SAFETY: This AP owns the live RUNNING record.
+        let (slot, root) = unsafe { (loan.slot.get().read(), (*loan.space.get().read()).root()) };
+        serve_runtime(cpu, context, loan, slot, root)
+    }
+}
+
+/// # Safety
+/// Only on this AP's kernel stack after KernelStack, with IF clear and
+/// the original task's root pinned and active.
+#[cfg(feature = "serial-console")]
+pub(super) unsafe fn serve_control(
+    cpu: usize,
+    context: &mut UserContext,
+    vector: u64,
+    pending: &mut Option<crate::tasks::RecallTicket>,
+) -> Call {
+    if vector == nova_abi::user::EXIT_VECTOR {
+        // SAFETY: The owning AP still holds this live loan on entry.
+        return unsafe { serve_exit(cpu, context, pending) };
+    }
+    assert_eq!(vector, nova_abi::user::TASK_CONTROL_VECTOR);
+    let loan = active(cpu);
+    // SAFETY: The AP retained its claim across the stack switch.
+    let (slot, root) = unsafe { (loan.slot.get().read(), (*loan.space.get().read()).root()) };
+    serve_runtime(cpu, context, loan, slot, root, pending)
+}
+
+fn serve_runtime(
+    cpu: usize,
+    context: &mut UserContext,
+    loan: &Loan,
+    slot: usize,
+    root: u64,
+    #[cfg(feature = "serial-console")] pending: &mut Option<crate::tasks::RecallTicket>,
+) -> Call {
     let served = crate::tasks::serve_lent_call(
         cpu,
+        #[cfg(feature = "serial-console")]
+        pending,
         slot,
         context,
         || loan.wanted.load(Ordering::Acquire),
@@ -1044,7 +1106,10 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
                     OBJECTS.fetch_add(1, Ordering::Relaxed);
                     Call::Resume
                 }
-                crate::tasks::Served::Wait => Call::Waited,
+                crate::tasks::Served::Wait => {
+                    WAITED.fetch_add(1, Ordering::Relaxed);
+                    Call::Waited
+                }
             }
         }
         None => {
@@ -1065,13 +1130,18 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
 /// # Safety
 /// As [`serve_call`].
 #[cfg(feature = "serial-console")]
-unsafe fn serve_exit(cpu: usize, context: &UserContext) -> Call {
+unsafe fn serve_exit(
+    cpu: usize,
+    context: &UserContext,
+    pending: &mut Option<crate::tasks::RecallTicket>,
+) -> Call {
     let loan = active(cpu);
     // SAFETY: This AP owns the running record and the space stays live
     // until the runtime retires it under the lock.
     let (slot, root) = unsafe { (loan.slot.get().read(), (*loan.space.get().read()).root()) };
     let exited = crate::tasks::serve_lent_exit(
         cpu,
+        pending,
         slot,
         context,
         || loan.wanted.load(Ordering::Acquire),
@@ -1092,7 +1162,7 @@ unsafe fn serve_exit(cpu: usize, context: &UserContext) -> Call {
     Call::Exited
 }
 
-/// Consume the loan of AP `cpu`, whose lent task exited on it: the record
+/// Consume the loan of AP `cpu` at exit or committed wait: the record
 /// becomes free without a return (ADR 0120).
 ///
 /// # Safety
@@ -1229,6 +1299,8 @@ pub(crate) struct Counts {
     pub remote: [u64; 2],
     #[cfg(feature = "lock-profile")]
     pub mailbox_wakes: [u64; 4],
+    #[cfg(feature = "lock-profile")]
+    pub admissions: [[u64; 4]; 2],
     pub local_queue: u64,
     pub direct: u64,
     pub reused: u64,
@@ -1284,6 +1356,9 @@ pub(crate) fn counts() -> Option<Counts> {
         relays: ready::relays(),
         #[cfg(feature = "lock-profile")]
         remote: ready::remote(),
+        #[cfg(feature = "lock-profile")]
+        admissions: [&ARRIVALS, &BACKLOG]
+            .map(|row| core::array::from_fn(|i| row[i].load(Ordering::Relaxed))),
         #[cfg(feature = "lock-profile")]
         mailbox_wakes: core::array::from_fn(|i| WAKES[i].load(Ordering::Relaxed)),
         local_queue: ready::switches(),

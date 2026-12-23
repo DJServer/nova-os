@@ -88,3 +88,12 @@ Use the [admission and rollback rules](../adr/0177-local-dispatch.md#publish-a-p
 The sender still holds RUNTIME and TABLE through publication. The
 ordinary comparison window stays at 16. Creating the first loan on
 an idle CPU still requires the existing idle protocol.
+
+## AP dispatch ownership
+
+[Committed arrivals](../adr/0177-execution-ownership.md) include new
+children, activated packages and successful parked replies. Eligible
+frames join an active AP's task queue. The ranking window bounds the
+selection scan. Capacity follows the task table. Blocking AP receives
+consume their loan before releasing lifecycle ownership. A deferred
+recall reservation stays on the departing AP stack until settlement.

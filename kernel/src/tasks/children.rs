@@ -1573,9 +1573,6 @@ fn spawn(
         } else {
             State::Running { id }
         };
-        if !pending {
-            runtime.tasks.set_runnable(slot, context);
-        }
         runtime.children.next_id += 1;
         if let Some(index) = output {
             runtime.children.outputs[index] = Output {
@@ -1585,6 +1582,11 @@ fn spawn(
         }
         runtime.expected_returned_frames += owned + extra - reused;
         let old_grant = take_grant(&mut runtime.children, slot);
+        // Publication is the final action. A local owner can start the
+        // child before this transaction releases its lifecycle guard.
+        if !pending {
+            runtime.tasks.admit(slot, context, false);
+        }
         Ok((reused, old_grant, snapshot))
     });
     let (reused, old_grant, snapshot) = result?;

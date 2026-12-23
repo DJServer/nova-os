@@ -717,10 +717,10 @@ check a successful parked reply, a matching payer, an unclaimed and
 unpinned root, placement permission, an ordinary default-weight path
 without caps or guarantees, and an open period. Preserve BSP affinity
 and restart restrictions. Do not bypass a pending guarantee, the
-destination's shared queue or an idle refill. Bound local occupancy
-including running tasks by the same window used to rank successors.
+destination's shared queue or an idle refill. The original occupancy bound
+was superseded by [committed admission](0177-execution-ownership.md).
 Any failed check leaves the completed frame with the shared placement
-path. A reply before parking still belongs to the returning loan.
+path. Registration and parking now share a lifecycle transaction.
 Close and deadlock recovery use their original paths.
 
 No fresh idle CPU is selected. A positive local count under RUNTIME

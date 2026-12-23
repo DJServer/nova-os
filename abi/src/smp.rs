@@ -1804,13 +1804,35 @@ fn stopped_owner_cannot_fund_repeated_local_switches() {
     assert_eq!(sample.observe(b, |_| 0), Shared);
 }
 
-/// Both ordinary selectors inspect this many candidates. A direct wake
-/// must fit in the destination's first ranking window even if its running
-/// task returns to the queue before publication.
+/// A bound on ranking work, independent of the number of ready tasks.
 pub const ORDINARY_WINDOW: usize = 16;
 
-/// A mailbox wake can join a busy local dispatcher without an idle
-/// notification. The caller separately checks placement and CPU policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    Shared,
+    Window,
+    Backlog,
+}
+
+/// A committed frame can join an active dispatcher. The caller also
+/// validates CPU policy, authority, the payer and the task's root.
+pub fn admission(
+    owner: usize,
+    local_loans: usize,
+    placed: CpuMask,
+    idle: CpuMask,
+    guaranteed: bool,
+) -> Admission {
+    if local_loans == 0 || placed.contains(owner) || !idle.is_empty() || guaranteed {
+        Admission::Shared
+    } else if local_loans < ORDINARY_WINDOW {
+        Admission::Window
+    } else {
+        Admission::Backlog
+    }
+}
+
+/// Can the receiver join the first ranking window?
 pub fn accepts_local_wake(
     owner: usize,
     local_loans: usize,
@@ -1818,10 +1840,7 @@ pub fn accepts_local_wake(
     idle: CpuMask,
     guaranteed: bool,
 ) -> bool {
-    (1..ORDINARY_WINDOW).contains(&local_loans)
-        && !placed.contains(owner)
-        && idle.is_empty()
-        && !guaranteed
+    admission(owner, local_loans, placed, idle, guaranteed) == Admission::Window
 }
 
 #[test]

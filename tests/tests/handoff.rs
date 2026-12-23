@@ -383,3 +383,55 @@ fn i1_i6_parked_wake_has_one_destination() {
         None
     });
 }
+
+#[test]
+fn i6_wait_registration_and_root_departure_share_a_commit() {
+    // R registers the wait, P releases the root and parks, A is the
+    // competing answer, X cancels the old identity after delivery.
+    // An answer before R deposits a pending word. An answer between
+    // R and P must wait for the lifecycle owner to release the guard.
+    verify(b"RP", b"AX", "RA", |events, broken| {
+        let (mut registered, mut parked, mut running) = (false, false, true);
+        let (mut sent, mut cancelled, mut delivered) = (false, false, 0);
+        let mut received_pending = false;
+        for (i, &event) in events.iter().enumerate() {
+            match event {
+                b'R' if !cancelled => {
+                    if sent {
+                        received_pending = true;
+                        delivered += 1;
+                    } else {
+                        registered = true;
+                    }
+                }
+                b'P' if registered => {
+                    running = false;
+                    parked = true;
+                }
+                b'A' => sent = true,
+                b'X' => cancelled = true,
+                _ => {}
+            }
+            // Between registration and root departure both A and the
+            // subsequent X are requests blocked behind the same owner.
+            if registered && running && !broken {
+                continue;
+            }
+            if sent && registered {
+                if !parked || running {
+                    return Some(i + 1);
+                }
+                delivered += 1;
+                registered = false;
+                parked = false;
+            }
+            if cancelled {
+                running = false;
+            }
+        }
+        let expected = usize::from(!events.starts_with(b"AX"));
+        let immediate = events.starts_with(b"AR");
+        (running || registered || parked || delivered != expected || received_pending != immediate)
+            .then_some(events.len())
+    });
+}

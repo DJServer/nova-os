@@ -106,3 +106,9 @@ stabilizes its identity, payer and home through queue insertion. The
 existing local loan then owns it. Recall before entry returns the
 completed frame exactly once. Profile builds attach a one-use marker
 to the loan until successful entry or recovery, cleared before reuse.
+
+[Committed AP arrivals](../adr/0177-execution-ownership.md) transfer
+the completed frame to the stable task loan at publication. The creator
+must finish all edits first. A parked AP waiter owns a saved frame and
+has no outstanding loan. Only the departing AP owns a deferred recall
+ticket, which lives on its kernel stack through settlement.

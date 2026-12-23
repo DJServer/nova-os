@@ -890,17 +890,16 @@ pub(crate) fn check_runtime(
     slot.0.as_ref().map(Runtime::check)
 }
 
-// Each AP alone writes and drains its own cell with IRQs masked. The
-// guard never crosses the root switch. Only the FIFO position survives.
+/// A recall while entering a control call transfers the reservation
+/// to its own kernel stack. Never publish it through a CPU-indexed cell.
 #[cfg(feature = "serial-console")]
-type CallTicket = nova_abi::smp::KernelTicket<'static, RuntimeSlot>;
-#[cfg(feature = "serial-console")]
-static RETURN_TICKETS: [nova_abi::smp::SpinLock<Option<CallTicket>>; MAX_CPUS] =
-    [const { nova_abi::smp::SpinLock::new(None) }; MAX_CPUS];
+#[must_use]
+pub(crate) struct RecallTicket(nova_abi::smp::KernelTicket<'static, RuntimeSlot>);
 
 #[cfg(feature = "serial-console")]
 fn call_guard(
     cpu: usize,
+    pending: &mut Option<RecallTicket>,
     wanted: impl Fn() -> bool,
 ) -> Option<nova_abi::smp::KernelGuard<'static, RuntimeSlot>> {
     if wanted() {
@@ -913,10 +912,8 @@ fn call_guard(
         // The current owner can be waiting for us to leave the user root.
         // Publish the return first, then reuse our place for settlement.
         if wanted() {
-            RETURN_TICKETS[cpu].with(|cell| {
-                assert!(cell.is_none());
-                *cell = Some(ticket);
-            });
+            assert!(pending.is_none());
+            *pending = Some(RecallTicket(ticket));
             return None;
         }
         core::hint::spin_loop();
@@ -927,17 +924,28 @@ fn call_guard(
 /// Queue the task that AP `cpu` returned after a lent slice, under the
 /// kernel lock. `enter` runs first under the lock, as in `check_runtime`.
 pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
+    collect(cpu, again, enter, || RUNTIME.dispatch_lock(cpu));
+}
+
+#[cfg(feature = "serial-console")]
+impl RecallTicket {
+    /// The AP has published its departure. The holder can now finish.
+    pub(crate) fn settle(self, cpu: usize, enter: impl FnOnce()) {
+        collect(cpu, true, enter, || self.0.enter());
+    }
+}
+
+fn collect(
+    cpu: usize,
+    again: bool,
+    enter: impl FnOnce(),
+    acquire: impl FnOnce() -> nova_abi::smp::KernelGuard<'static, RuntimeSlot>,
+) {
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::WAIT);
     #[cfg(feature = "period-probe")]
     let requested = crate::cputime::now();
-    #[cfg(feature = "serial-console")]
-    let mut slot = match RETURN_TICKETS[cpu].with(Option::take) {
-        Some(ticket) => ticket.enter(),
-        None => RUNTIME.dispatch_lock(cpu),
-    };
-    #[cfg(not(feature = "serial-console"))]
-    let mut slot = RUNTIME.dispatch_lock(cpu);
+    let mut slot = acquire();
     #[cfg(feature = "period-probe")]
     let waited = crate::cputime::now().wrapping_sub(requested);
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
@@ -984,6 +992,7 @@ pub(crate) fn settle_loan(cpu: usize, again: bool, enter: impl FnOnce()) {
 #[cfg(feature = "serial-console")]
 pub(crate) fn serve_lent_call(
     cpu: usize,
+    pending: &mut Option<RecallTicket>,
     slot: usize,
     context: &mut x86::UserContext,
     wanted: impl Fn() -> bool,
@@ -1016,7 +1025,7 @@ pub(crate) fn serve_lent_call(
     }
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::AP_WAIT);
-    let mut guard = call_guard(cpu, wanted)?;
+    let mut guard = call_guard(cpu, pending, wanted)?;
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     drop(wait);
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
@@ -1060,6 +1069,19 @@ pub(crate) fn serve_lent_call(
         return Some(Served::Object);
     }
     if mailboxes::serve(runtime, context, slot) {
+        // TABLE is released. Keep registration, root departure and park
+        // in one lifecycle transaction. No deferred ticket exists here.
+        let space = runtime.tasks.space(slot).expect("waiting task");
+        crate::cpusets::note_end(cpu, space.cpu_domain());
+        // SAFETY: Only the owning AP takes this branch on its kernel stack
+        // with IF clear. The bootstrap root maps that stack and the records.
+        unsafe { x86::switch_root(runtime.programs.kernel_root) };
+        // SAFETY: Switching roots flushed the departing task on this CPU.
+        assert!(unsafe { space.unpin_after_switch(cpu) } && space.release_execution(cpu));
+        runtime.tasks.consume_loan(slot, cpu);
+        runtime.tasks.park(slot, *context);
+        runtime.roll_cpu_period();
+        runtime.tasks.settle_loan(cpu, true, None);
         Some(Served::Wait)
     } else {
         Some(Served::Resume)
@@ -1075,6 +1097,7 @@ pub(crate) fn serve_lent_call(
 #[cfg(feature = "serial-console")]
 pub(crate) fn serve_lent_exit(
     cpu: usize,
+    pending: &mut Option<RecallTicket>,
     slot: usize,
     context: &x86::UserContext,
     wanted: impl Fn() -> bool,
@@ -1083,7 +1106,7 @@ pub(crate) fn serve_lent_exit(
     use nova_abi::user::{TASK_EXITED, TASK_FAILED};
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
     let wait = metrics::Timer::new(metrics::AP_WAIT);
-    let Some(mut guard) = call_guard(cpu, wanted) else {
+    let Some(mut guard) = call_guard(cpu, pending, wanted) else {
         return false;
     };
     #[cfg(any(feature = "benchmark", feature = "lock-profile"))]
@@ -1218,8 +1241,7 @@ pub(crate) enum Served {
     /// A mailbox or domain object call was served, and the slice goes on
     /// (ADR 0119).
     Object,
-    /// The task waits on a mailbox, which ends the slice; its AP's return
-    /// parks it (ADR 0114).
+    /// Registration consumed the loan and parked the frame on this AP.
     Wait,
 }
 
@@ -2618,6 +2640,16 @@ fn report_loans(serial: &mut Serial) {
     .unwrap();
     #[cfg(feature = "lock-profile")]
     {
+        for (name, [published, direct, from_loop, recovered]) in
+            ["arrivals", "backlog"].into_iter().zip(loans.admissions)
+        {
+            assert_eq!(published, direct + from_loop + recovered);
+            writeln!(
+                serial,
+                "AP {name}: {published} {direct} {from_loop} {recovered}"
+            )
+            .unwrap();
+        }
         let [published, direct, from_loop, recovered] = loans.mailbox_wakes;
         assert_eq!(published, direct + from_loop + recovered);
         writeln!(

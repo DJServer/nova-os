@@ -49,8 +49,8 @@ push, delivery nor cancellation scans the list. A registration first
 validates the mailbox and receive grant, then checks for a pending
 value and compatible mode. Invalid calls and incompatible modes do
 not mutate links. Registration and wait entry commit under both guards
-before the caller parks. A racing answer to a still-lent task stays in
-the task record until settlement.
+before the caller parks. The [AP wait transaction](0177-execution-ownership.md)
+now retains RUNTIME until the waiter is parked.
 
 Only RUNTIME then TABLE may edit task links. A table-only AP send may
 consume a sole supervisor waiter because it has no neighbours and its
