@@ -714,6 +714,23 @@ A last phase destroys half of the pairs while all exchange. The others must
 finish in order. The command also prints `local`, the waits and answers
 served without RUNTIME, and fails if there are none on 4 or 8 vCPUs.
 
+### Fixed work on a physical machine
+
+`cargo xtask fixed-work-image` writes `target/genesis/fixed-work-hardware.img`
+for a USB stick. See the [ADR](adr/0180-hardware-image.md).
+
+1. Write the image to the whole stick, not to a partition. This erases it.
+2. Turn Secure Boot off and boot the stick in UEFI mode.
+3. Choose 1, 2, 4, 8 or all CPUs. After 20 seconds 8 is chosen.
+4. Photograph the screen when it says `Record this screen.` Then restart.
+5. Repeat each count at least five times and vary the order.
+
+Report the processor, `CPUs: X of N in use` and every round, not only the
+median. Keep failed runs, including the red banner.
+
+`cargo xtask test-fixed-work-image` boots the image in QEMU with 1, 4 and 8
+vCPUs through the menu's timeout and requires complete results.
+
 ### Hold time by site and phase
 
 A `lock-profile` image prints cumulative `Runtime hold:` lines before each

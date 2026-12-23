@@ -106,7 +106,10 @@ pub unsafe fn calibrate(serial: &mut Serial) {
         return;
     }
     // SAFETY: The caller is the BSP alone at ring zero with IF clear.
-    let Some((cycles, counts)) = (unsafe { x86::tsc::calibrate() }) else {
+    let window = unsafe { x86::tsc::calibrate() };
+    #[cfg(feature = "hardware")]
+    let window = checked_window(serial, window);
+    let Some((cycles, counts)) = window else {
         writeln!(
             serial,
             "CPU time: unavailable (PIT channel 2 never finished)."
@@ -130,6 +133,25 @@ pub unsafe fn calibrate(serial: &mut Serial) {
         if invariant { "yes" } else { "no" },
     )
     .unwrap();
+}
+
+/// The PIT window, or an equal one from the frequency CPUID reports if the
+/// PIT is stopped or disagrees with it.
+#[cfg(feature = "hardware")]
+fn checked_window(serial: &mut Serial, window: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    let measured = window.and_then(|(cycles, counts)| calibrated_hz(cycles, counts));
+    let reported = x86::tsc::reported_hz();
+    let hz = nova_abi::time::trusted_hz(measured, reported)?;
+    if Some(hz) == measured {
+        return window;
+    }
+    writeln!(
+        serial,
+        "CPU time: PIT gave {} kHz; using CPUID.",
+        measured.unwrap_or(0) / 1000
+    )
+    .unwrap();
+    Some((hz, nova_abi::time::PIT_HZ))
 }
 
 /// Reset the program counters as a program starts. Call on the BSP with no

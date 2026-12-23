@@ -17,6 +17,10 @@ const OUTPUT: u8 = 1 << 5;
 /// reaches zero. Each read takes about a microsecond on hardware, so this
 /// is far beyond the 10 ms window.
 const MAX_POLLS: u32 = 100_000_000;
+/// TSC cycles before a physical machine's calibration gives up, a few
+/// seconds. Port reads there are too slow to exhaust [`MAX_POLLS`].
+#[cfg(feature = "hardware")]
+const MAX_CYCLES: u64 = 1 << 33;
 
 /// Whether CPUID reports a time-stamp counter.
 pub fn available() -> bool {
@@ -69,9 +73,30 @@ pub unsafe fn calibrate() -> Option<(u64, u64)> {
         if polls == MAX_POLLS {
             break false;
         }
+        // SAFETY: As above.
+        #[cfg(feature = "hardware")]
+        if unsafe { read() }.wrapping_sub(start) > MAX_CYCLES {
+            break false;
+        }
     };
     // SAFETY: As above.
     let end = unsafe { read() };
     output(PORT_B, saved);
     finished.then(|| (end.wrapping_sub(start), u64::from(CALIBRATION_COUNTS)))
+}
+
+/// The TSC frequency in Hz that CPUID reports, if it does.
+#[cfg(feature = "hardware")]
+pub fn reported_hz() -> Option<u64> {
+    let maximum = __cpuid(0).eax;
+    if maximum < 0x15 {
+        return None;
+    }
+    let ratio = __cpuid(0x15);
+    let base = if maximum >= 0x16 {
+        __cpuid(0x16).eax & 0xffff
+    } else {
+        0
+    };
+    nova_abi::time::cpuid_hz((ratio.eax, ratio.ebx, ratio.ecx), base)
 }

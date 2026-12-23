@@ -72,3 +72,26 @@ for small machines passed, and `test-fixed-work` guests ran 16 times.
 - Waiter groups, reserved or limited payers and tasks on the BSP still use
   RUNTIME. D07 stays open for them and for close under contention.
 - D19 was not measured.
+
+## Hardware image
+
+[An image](../adr/0180-hardware-image.md) runs the fixed-work program on
+physical x86-64 machines. QEMU guests without COM1 and PS/2 booted it from a
+USB stick, one with two threads per core and 2 of 8 CPUs in use, one with
+12 GiB of memory. With the PIT disabled, the CPUID frequency injected and
+the APIC timer slowed 8 times, the program completed. Without any clock, and
+with an injected panic, the screen named the failure.
+
+The first version drew its failure banner for ordinary user exits, because
+they share the kernel's exception entry. Screenshots showed it, the serial
+log did not. The banner now follows the check for user mode.
+
+### Not done
+
+- The image has not run on a physical machine.
+
+`xtask check`, all parts of `xtask test`, `test-tenants`,
+`test-cpu-isolation`, `test-server`, `test-periods`, `test-home-wake`,
+`test-wait-queue`, `profile-lock`, `test-fixed-work` and
+`test-fixed-work-image` passed on the kernel of this change, in QEMU 11.1.4
+TCG on an Apple M3 Pro with NOVA_LOCAL_SMP=1.

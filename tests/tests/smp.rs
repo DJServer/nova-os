@@ -1589,3 +1589,24 @@ fn a_direct_answer_never_leaves_its_ap_asleep() {
     assert_eq!(lost(true), 0);
     assert_ne!(lost(false), 0);
 }
+
+#[test]
+fn a_limited_boot_spreads_over_cores_before_it_uses_their_siblings() {
+    use nova_abi::smp::choose_cpus;
+    let pick = |ids: &[u32], bootstrap, shift, limit| {
+        choose_cpus(ids, bootstrap, shift, limit)
+            .iter()
+            .collect::<Vec<_>>()
+    };
+    // Four cores of two threads, siblings adjacent, then listed last.
+    let adjacent = [0, 1, 2, 3, 4, 5, 6, 7];
+    assert_eq!(pick(&adjacent, 0, 1, 1), [0]);
+    assert_eq!(pick(&adjacent, 0, 1, 2), [0, 2]);
+    assert_eq!(pick(&adjacent, 0, 1, 4), [0, 2, 4, 6]);
+    assert_eq!(pick(&adjacent, 0, 1, 5), [0, 1, 2, 4, 6]);
+    assert_eq!(pick(&[0, 2, 4, 6, 1, 3, 5, 7], 0, 1, 4), [0, 1, 2, 3]);
+    // The bootstrap CPU always stays, even as a second thread.
+    assert_eq!(pick(&adjacent, 3, 1, 2), [0, 3]);
+    assert_eq!(pick(&adjacent, 0, 1, 99).len(), 8);
+    assert_eq!(pick(&adjacent, 0, 0, 3), [0, 1, 2]);
+}

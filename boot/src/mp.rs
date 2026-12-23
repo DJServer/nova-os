@@ -6,6 +6,7 @@ use core::{
 use nova_abi::{
     BOOTLOADER_RECLAIMABLE, Region,
     acpi::{MAX_PROCESSORS, Processor},
+    smp::{CpuMask, choose_cpus},
 };
 
 use crate::valid;
@@ -50,6 +51,8 @@ impl Cpu {
 
 pub struct Handoff {
     pub bootstrap_id: u32,
+    /// CPUs that stay out of this boot, by index in `cpus`.
+    spare: CpuMask,
     cpus: [Option<Cpu>; MAX_PROCESSORS],
 }
 
@@ -59,8 +62,35 @@ impl Handoff {
     }
 
     pub fn secondaries(&self) -> impl Iterator<Item = Cpu> + '_ {
-        self.cpus()
+        self.cpus
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| !self.spare.contains(index))
+            .filter_map(|(_, cpu)| *cpu)
             .filter(|cpu| cpu.processor.apic_id != self.bootstrap_id)
+    }
+
+    /// The CPUs that [`Self::limit`] left out.
+    pub fn spares(&self) -> impl Iterator<Item = Cpu> + '_ {
+        self.spare.iter().filter_map(|index| self.cpus[index])
+    }
+
+    /// Keep at most `limit` CPUs, on different cores while there are any.
+    pub fn limit(&mut self, limit: usize, smt_shift: u32) {
+        let mut ids = [0; MAX_PROCESSORS];
+        let (mut count, mut bootstrap) = (0, 0);
+        for (index, cpu) in self.cpus().enumerate() {
+            ids[index] = cpu.processor.apic_id;
+            if ids[index] == self.bootstrap_id {
+                bootstrap = index;
+            }
+            count = index + 1;
+        }
+        let kept = choose_cpus(&ids[..count], bootstrap, smt_shift, limit);
+        self.spare = CpuMask::EMPTY;
+        for index in (0..count).filter(|&index| !kept.contains(index)) {
+            self.spare.insert(index);
+        }
     }
 }
 
@@ -84,6 +114,7 @@ pub unsafe fn capture(regions: &[Region], direct_map: u64) -> Option<Handoff> {
     let entries = unsafe { slice::from_raw_parts(response.entries, count) };
     let mut handoff = Handoff {
         bootstrap_id: response.bootstrap_id,
+        spare: CpuMask::EMPTY,
         cpus: [None; MAX_PROCESSORS],
     };
     for (index, &entry) in entries.iter().enumerate() {

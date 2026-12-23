@@ -208,7 +208,7 @@ pub(super) unsafe fn command(
                 cpu,
                 kernel_root,
                 lapic,
-                Some(PREEMPT_TICKS),
+                Some(super::timer_ticks(PREEMPT_TICKS)),
                 |_, _| (),
             )
         },

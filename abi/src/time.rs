@@ -79,6 +79,30 @@ pub fn calibrated_hz(cycles: u64, counts: u64) -> Option<u64> {
         .filter(|&hz| hz != 0)
 }
 
+/// The TSC frequency to use on a physical machine: the measured one unless
+/// CPUID reports another that differs by more than 2%. Firmware can stop the
+/// PIT clock, and its output then reads as finished at any time.
+pub fn trusted_hz(measured: Option<u64>, reported: Option<u64>) -> Option<u64> {
+    match (measured, reported) {
+        (Some(measured), Some(reported)) if measured.abs_diff(reported) > reported / 50 => {
+            Some(reported)
+        }
+        (measured, reported) => measured.or(reported),
+    }
+}
+
+/// The TSC frequency from CPUID leaf 0x15 (denominator, numerator, crystal
+/// Hz), or the base MHz of leaf 0x16 where the crystal is not enumerated.
+pub fn cpuid_hz(ratio: (u32, u32, u32), base_mhz: u32) -> Option<u64> {
+    let (denominator, numerator, crystal) = ratio;
+    let hz = if denominator != 0 && numerator != 0 && crystal != 0 {
+        u64::from(crystal) * u64::from(numerator) / u64::from(denominator)
+    } else {
+        u64::from(base_mhz) * 1_000_000
+    };
+    (hz != 0).then_some(hz)
+}
+
 /// `cycles` at `hz` in nanoseconds, rounded down and saturated. Zero when
 /// the frequency is unknown.
 pub fn nanoseconds(cycles: u64, hz: u64) -> u64 {

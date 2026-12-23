@@ -340,6 +340,36 @@ pub fn test_fixed_work(disk: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Boot the image for physical machines the way it starts there: the loader
+/// menu times out into the 8-CPU entry, and nothing types a command.
+pub fn test_fixed_work_image(disk: &Path) -> Result<()> {
+    const LAST: &str = "Record this screen.";
+    for cpus in [1, 4, 8] {
+        let command = crate::qemu_with_cpus(disk, 256, "none", cpus)?;
+        let mut guest = Guest::start_configured(command, disk, &format!("hardware-{cpus}"), false)?;
+        guest.deadline = std::time::Instant::now() + Duration::from_secs(180);
+        let trace = guest.prompt_text(LAST, 1)?;
+        for line in [
+            &format!("CPUs: {cpus} of {cpus} in use"),
+            "Fixed work: race completed",
+            "Result: compute median ",
+            "Result: exchange median ",
+            "Tenants completed.",
+        ] {
+            if !trace.contains(line) {
+                return Err(format!("{cpus} CPUs: missing {line:?}").into());
+            }
+        }
+        for line in trace
+            .lines()
+            .filter(|line| line.starts_with("Result: ") || line.starts_with("APIC timer: "))
+        {
+            println!("{cpus} {line}");
+        }
+    }
+    Ok(())
+}
+
 pub fn test_task_scale(disk: &Path) -> Result<()> {
     for cpus in [1, 2, 4, crate::matrix_high()] {
         run_scale(disk, cpus, true, false)?;

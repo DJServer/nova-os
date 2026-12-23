@@ -12,4 +12,6 @@ nova-abi = { path = "../abi" }
 
 [features]
 benchmark = []
+# Images for physical machines: optional COM1, screen log, local APIC tick.
+hardware = []
 storage-progress = ["benchmark"]

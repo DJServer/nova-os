@@ -223,6 +223,27 @@ impl CpuMask {
     }
 }
 
+/// Choose `limit` CPUs for a measurement: the bootstrap CPU at index
+/// `bootstrap`, then one hardware thread of each other core by APIC ID, then
+/// the remaining threads. CPUs whose IDs agree above the low `smt_shift`
+/// bits share a core. Return the indices into `apic_ids`.
+pub fn choose_cpus(apic_ids: &[u32], bootstrap: usize, smt_shift: u32, limit: usize) -> CpuMask {
+    let core_of = |index: usize| apic_ids[index].checked_shr(smt_shift).unwrap_or(0);
+    let mut chosen = CpuMask::EMPTY;
+    chosen.insert(bootstrap);
+    for spread in [true, false] {
+        while chosen.count() < limit {
+            let next = (0..apic_ids.len().min(MAX_CPUS))
+                .filter(|&index| !chosen.contains(index))
+                .filter(|&index| !spread || chosen.iter().all(|cpu| core_of(cpu) != core_of(index)))
+                .min_by_key(|&index| apic_ids[index]);
+            let Some(next) = next else { break };
+            chosen.insert(next);
+        }
+    }
+    chosen
+}
+
 /// Choose `cores` whole cores for an exclusive CPU set (ADR 0125). CPU slot
 /// `i` has APIC ID `apic_ids[i]`, or is absent, and CPUs whose APIC IDs
 /// agree above the low `smt_shift` bits are hardware threads of one core.

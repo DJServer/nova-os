@@ -57,6 +57,14 @@ impl ScreenConsole {
         }
     }
 
+    /// Start over on an empty screen.
+    #[cfg(feature = "hardware")]
+    pub fn clear(&mut self) {
+        self.history = Scrollback::new(self.rows);
+        (self.column, self.row) = (0, 0);
+        self.redraw();
+    }
+
     /// Stop drawing while a user display server owns the screen.
     pub fn suspend(&mut self) {
         self.suspended = true;

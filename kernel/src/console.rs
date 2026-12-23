@@ -53,12 +53,22 @@ pub unsafe fn initialize(
     topology: Option<nova_abi::acpi::Topology>,
 ) {
     // SAFETY: At this point the BSP owns the PC keyboard controller.
-    let keyboard = unsafe { Ps2Keyboard::init() };
+    let keyboard = if cfg!(feature = "hardware") {
+        // Firmware may emulate the controller, and nothing reads it here.
+        None
+    } else {
+        // SAFETY: As above.
+        unsafe { Ps2Keyboard::init() }
+    };
     let devices = &raw mut DEVICES;
+    let screen = screen.and_then(ScreenConsole::new);
+    // SAFETY: Only this CPU uses the devices, with interrupts masked.
+    #[cfg(feature = "hardware")]
+    let screen = screen.or(unsafe { (*devices).screen.take() });
     // SAFETY: This is the first and only initialization of the console devices.
     unsafe {
         devices.write(Devices {
-            screen: screen.and_then(ScreenConsole::new),
+            screen,
             keyboard,
             network_dma,
             network: network::Config::EMPTY,
@@ -66,6 +76,22 @@ pub unsafe fn initialize(
             display_claimed: false,
         })
     };
+}
+
+/// Show the boot log on the screen until [`enter`].
+///
+/// # Safety
+/// Call once on the BSP before [`initialize`], with interrupts masked.
+#[cfg(feature = "hardware")]
+pub unsafe fn open_screen(screen: Framebuffer) {
+    devices(|devices| devices.screen = ScreenConsole::new(screen));
+    nova_hal::hardware::copy_output(Some(|byte| {
+        devices(|devices| {
+            if let Some(screen) = &mut devices.screen {
+                screen.write(&[byte]);
+            }
+        });
+    }));
 }
 
 fn devices<T>(use_devices: impl FnOnce(&mut Devices) -> T) -> T {
@@ -169,7 +195,7 @@ pub fn mirror(text: &str) {
     });
 }
 
-struct Terminal<'a>(&'a mut Serial);
+pub(crate) struct Terminal<'a>(pub(crate) &'a mut Serial);
 
 impl Write for Terminal<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
@@ -198,6 +224,40 @@ struct ReturnedProgram {
 static mut RETURNED_PROGRAM: MaybeUninit<ReturnedProgram> = MaybeUninit::uninit();
 
 pub fn enter(serial: &mut Serial, programs: Programs, options: BootOptions) -> ! {
+    // The terminal writes to the screen itself. Kernel reports from here on
+    // go to COM1 only and leave the results in view.
+    #[cfg(feature = "hardware")]
+    nova_hal::hardware::copy_output(None);
+    #[cfg(feature = "hardware")]
+    if options.fixed_work {
+        let known = devices(|devices| {
+            if let Some(screen) = &mut devices.screen {
+                screen.clear();
+            }
+            devices
+                .topology
+                .as_ref()
+                .map_or(1, |topology| topology.processors().len())
+        });
+        let memory = programs.memory().usable_bytes;
+        crate::hardware::describe(
+            &mut Terminal(serial),
+            memory,
+            (crate::cpusets::present(), known),
+        )
+        .expect("console output failed");
+        if crate::cputime::hz() == 0 {
+            crate::hardware::failure(format_args!(
+                "No usable clock: the PIT and CPUID gave none."
+            ));
+            nova_hal::halt();
+        }
+        if programs.has_domains() {
+            start(serial, programs, Program::Tenants);
+        }
+        crate::hardware::failure(format_args!("The fixed-work program is unavailable."));
+        nova_hal::halt();
+    }
     let mut terminal = Terminal(serial);
     terminal
         .write_str("\r\nNovaOS boot console. Type help for commands.\r\n")
@@ -296,6 +356,9 @@ extern "C" fn resume_entry(root: u64, state: *mut ()) -> ! {
         (Program::Manager, false) => "Manager finished with errors.",
     };
     write!(Terminal(&mut serial), "\r\n{status}\r\n").expect("serial console output failed");
+    #[cfg(feature = "hardware")]
+    crate::hardware::finish(&mut serial);
+    #[cfg(not(feature = "hardware"))]
     read_and_start(&mut serial, programs)
 }
 

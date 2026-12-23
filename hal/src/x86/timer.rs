@@ -12,6 +12,43 @@ const SLAVE_VECTOR: u8 = IRQ0_VECTOR + 8;
 const PIT_INPUT_HZ: u32 = 1_193_182;
 pub const TIMER_HZ: u32 = 100;
 
+/// The BSP tick from its local APIC, for machines whose firmware stops the
+/// PIT or detaches it from IRQ0 (ADR 0180, hardware image).
+#[cfg(feature = "hardware")]
+mod apic {
+    use crate::x86::lapic::LocalApic;
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    static ACCESS: AtomicU64 = AtomicU64::new(0);
+    /// Timer ticks per interrupt, or zero to use the PIT.
+    static TICKS: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn select(apic: &LocalApic, ticks: u32) {
+        ACCESS.store(apic.access(), Ordering::Relaxed);
+        TICKS.store(ticks, Ordering::Relaxed);
+    }
+
+    pub(super) fn selected() -> Option<(LocalApic, u32)> {
+        let ticks = TICKS.load(Ordering::Relaxed);
+        (ticks != 0).then(|| {
+            // SAFETY: Only the BSP selects and uses its tick, and the kernel
+            // half of every root keeps an xAPIC page mapped.
+            let apic = unsafe { LocalApic::from_access(ACCESS.load(Ordering::Relaxed)) };
+            (apic, ticks)
+        })
+    }
+}
+
+/// Take the BSP tick from its local APIC, `ticks` timer ticks apart.
+///
+/// # Safety
+/// Call on the BSP at ring zero while its timer is stopped. An xAPIC page
+/// must stay mapped at the same address in every root.
+#[cfg(feature = "hardware")]
+pub unsafe fn use_apic_timer(apic: &super::lapic::LocalApic, ticks: u32) {
+    apic::select(apic, ticks);
+}
+
 /// # Safety
 /// Call on the BSP before console wait or task startup with interrupts masked and the IRQ gates installed.
 /// The q35 machine must route the legacy PIC interrupt to this CPU.
@@ -34,6 +71,11 @@ pub unsafe fn start_timer() {
     }
     output(MASTER_MASK, 0xff);
     output(SLAVE_MASK, 0xff);
+    #[cfg(feature = "hardware")]
+    if let Some((apic, ticks)) = apic::selected() {
+        apic.start_periodic(IRQ0_VECTOR, ticks);
+        return;
+    }
     let reload = (PIT_INPUT_HZ.div_ceil(TIMER_HZ) as u16).to_le_bytes();
     output(PIT_COMMAND, 0x34); // Channel 0, low then high byte, rate generator.
     output(PIT_CHANNEL_0, reload[0]);
@@ -44,11 +86,20 @@ pub unsafe fn start_timer() {
 /// # Safety
 /// Call at ring zero once per delivered timer interrupt, with interrupts masked.
 pub unsafe fn acknowledge_timer() {
+    #[cfg(feature = "hardware")]
+    if let Some((apic, _)) = apic::selected() {
+        apic.end_of_interrupt();
+        return;
+    }
     output(MASTER_COMMAND, 0x20);
 }
 
 /// # Safety
 /// Call on the BSP with interrupts masked while no user tasks are live.
 pub unsafe fn mask_timer() {
+    #[cfg(feature = "hardware")]
+    if let Some((apic, _)) = apic::selected() {
+        apic.stop_timer();
+    }
     output(MASTER_MASK, 0xff);
 }

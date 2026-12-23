@@ -7,6 +7,8 @@ pub mod ap;
 pub mod lapic;
 mod timer;
 pub mod tsc;
+#[cfg(feature = "hardware")]
+pub use timer::use_apic_timer;
 pub use timer::{TIMER_HZ, acknowledge_timer, mask_timer, start_timer};
 
 core::arch::global_asm!(
@@ -511,6 +513,27 @@ pub unsafe fn check_paging_mode() -> Result<(), &'static str> {
         return Err("private paging requires supervisor write protection and NX");
     }
     Ok(())
+}
+
+/// Clear CR4.PGE and CR4.PCIDE, which firmware may have set and
+/// [`check_paging_mode`] refuses.
+///
+/// # Safety
+/// Call at ring zero in long mode with interrupts masked, before this CPU
+/// relies on global or tagged translations.
+#[cfg(feature = "hardware")]
+pub unsafe fn normalize_paging_mode() {
+    const EXTRA: u64 = (1 << 7) | (1 << 17);
+    let mut cr4: u64;
+    // SAFETY: The caller is at ring zero. Clearing either bit flushes the
+    // TLB and changes no mapping.
+    unsafe {
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        if cr4 & EXTRA != 0 {
+            cr4 &= !EXTRA;
+            asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+        }
+    }
 }
 
 /// The base of the loaded GDT, which identifies the CPU: each one loads

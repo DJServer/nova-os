@@ -98,8 +98,13 @@ pub(super) fn run() -> Result<(), &'static str> {
     for (sum, index) in sums.iter_mut().zip(1..) {
         *sum = mix(index);
     }
-    for (kind, name) in [(COMPUTE, "compute"), (EXCHANGE, "exchange")] {
-        for round in 0..ROUNDS {
+    let mut medians = [[0; 3]; 2];
+    for ((kind, name), summary) in [(COMPUTE, "compute"), (EXCHANGE, "exchange")]
+        .into_iter()
+        .zip(&mut medians)
+    {
+        let mut times = [0; ROUNDS];
+        for (round, time) in times.iter_mut().enumerate() {
             let start = expect(domain::clock(), "round start")?;
             for [go, ..] in ports {
                 expect(domain::send(go, kind), "request")?;
@@ -118,7 +123,17 @@ pub(super) fn run() -> Result<(), &'static str> {
             }
             let elapsed = expect(domain::clock(), "round end")? - start;
             let _ = writeln!(Console, "Fixed work: {name} {round} {elapsed}");
+            *time = elapsed;
         }
+        // The first round also places the workers on their CPUs.
+        let times = &mut times[1..];
+        times.sort_unstable();
+        let middle = times.len() / 2;
+        *summary = [
+            (times[middle - 1] + times[middle]) / 2,
+            times[0],
+            times[times.len() - 1],
+        ];
     }
     // Destroy half of the pairs while every pair exchanges. Each destroy
     // races sends, waits and wakes of its own pair on other CPUs. The other
@@ -144,6 +159,13 @@ pub(super) fn run() -> Result<(), &'static str> {
     let _ = writeln!(Console, "Fixed work: race completed");
     for index in (0..WORKERS).filter(|index| !doomed(index)) {
         retire(slots[index], ids[index])?;
+    }
+    for (name, times) in ["compute", "exchange"].into_iter().zip(medians) {
+        let [median, least, most] = times.map(|time| time / 1000);
+        let _ = writeln!(
+            Console,
+            "Result: {name} median {median} us, {least} to {most}"
+        );
     }
     Ok(())
 }

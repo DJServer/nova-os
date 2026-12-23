@@ -54,6 +54,21 @@ pub(crate) fn has_ap() -> bool {
     APIC[1].load(Ordering::Relaxed) != ABSENT
 }
 
+/// The CPUs that can run tasks: the BSP and every recorded AP, or only the
+/// BSP if the APs did not pass their checks.
+#[cfg(feature = "hardware")]
+pub(crate) fn present() -> usize {
+    let aps = APIC[1..]
+        .iter()
+        .filter(|apic| apic.load(Ordering::Relaxed) != ABSENT)
+        .count();
+    if crate::ap::loans::enabled() {
+        1 + aps
+    } else {
+        1
+    }
+}
+
 /// Record the BSP's APIC ID and the SMT shift, which CPUID reports alike on
 /// every CPU of a homogeneous machine.
 pub(crate) fn record_bsp() {

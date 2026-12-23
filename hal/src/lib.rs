@@ -7,6 +7,8 @@ use core::{
 
 pub mod ata;
 pub mod framebuffer;
+#[cfg(feature = "hardware")]
+pub mod hardware;
 pub mod keyboard;
 mod pci;
 pub mod rtc;
@@ -75,6 +77,8 @@ impl Serial {
     /// # Safety
     /// Caller exclusively controls COM1 on the bootstrap CPU with interrupts disabled.
     pub unsafe fn init() -> Self {
+        #[cfg(feature = "hardware")]
+        hardware::detect();
         for (offset, value) in [(1, 0), (3, 0x80), (0, 1), (1, 0), (3, 3), (2, 0xc7), (4, 3)] {
             output(COM1 + offset, value);
         }
@@ -101,6 +105,10 @@ impl Serial {
     }
 
     pub fn poll_byte(&mut self) -> Option<Result<u8, SerialReceiveError>> {
+        #[cfg(feature = "hardware")]
+        if !hardware::present() {
+            return None;
+        }
         let ready = self.line_status() & DATA_READY != 0;
         if core::mem::take(&mut self.receive_error) {
             if ready {
@@ -147,9 +155,23 @@ impl Serial {
     }
 
     fn send(&mut self, byte: u8) -> fmt::Result {
+        #[cfg(feature = "hardware")]
+        {
+            hardware::copy(byte);
+            if !hardware::present() {
+                return Ok(());
+            }
+        }
         let mut budget = 100_000;
         while self.line_status() & TRANSMIT_READY == 0 {
             if budget == 0 {
+                #[cfg(feature = "hardware")]
+                {
+                    // The screen carries the output of these images.
+                    hardware::remove();
+                    return Ok(());
+                }
+                #[cfg(not(feature = "hardware"))]
                 return Err(fmt::Error);
             }
             budget -= 1;

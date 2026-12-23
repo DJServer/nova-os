@@ -331,6 +331,12 @@ pub(crate) fn enable() {
     ENABLED.store(true, Ordering::Relaxed);
 }
 
+/// Whether APs take tasks, after every AP passed the startup checks.
+#[cfg(feature = "hardware")]
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 /// Reset the counts at a program start, when no task is lent.
 pub(crate) fn reset() {
     ready::reset();
@@ -866,7 +872,7 @@ unsafe fn run_claimed(
     loan.renewals.store(0, Ordering::Relaxed);
     lapic.arm_one_shot(crate::cputime::slice_timer(
         loan.grant.load(Ordering::Relaxed),
-        SLICE_TICKS,
+        super::timer_ticks(SLICE_TICKS),
     ));
     #[cfg(feature = "lock-profile")]
     if handoff.is_some() {
@@ -1025,7 +1031,7 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
                 loan.renewals.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: The interrupt gate on this initialized AP has
                 // acknowledged its one-shot timer and still masks IRQs.
-                unsafe { super::this_apic() }.arm_one_shot(SLICE_TICKS);
+                unsafe { super::this_apic() }.arm_one_shot(super::timer_ticks(SLICE_TICKS));
                 #[cfg(feature = "lock-profile")]
                 crate::tasks::attempts::verify(cpu);
                 return Call::Resume;

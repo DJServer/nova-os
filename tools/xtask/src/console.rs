@@ -59,8 +59,8 @@ pub use manager::test as test_manager;
 pub use manager::{test_scale as test_manager_scale, test_server};
 pub use namespaces::test as test_namespaces;
 pub use tenants::{
-    profile_case, profile_lock, test as test_tenants, test_fixed_work, test_home_wake,
-    test_task_scale, test_wait_queue,
+    profile_case, profile_lock, test as test_tenants, test_fixed_work, test_fixed_work_image,
+    test_home_wake, test_task_scale, test_wait_queue,
 };
 
 const PROMPT: &str = "nova> ";

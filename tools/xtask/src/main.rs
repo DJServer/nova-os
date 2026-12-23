@@ -29,6 +29,10 @@ const EFI: &str = "boot/vendor/limine/BOOTX64.EFI";
 /// Image name for the console image that boots straight into the desktop.
 const DESKTOP_BOOT: &str = "serial-console-desktop-boot";
 const MIB: u64 = 1024 * 1024;
+/// Image name for the fixed-work measurement on physical machines.
+const HARDWARE: &str = "fixed-work-hardware";
+/// Where its boot partition starts and how long it is, in sectors.
+const BOOT_PARTITION: (u32, u32) = (2048, 131_072);
 
 fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
     if !fs::metadata(path)?.is_file() {
@@ -170,6 +174,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         // The regular console image whose loader entry asks for the desktop.
         Some("server") => (Some("serial-console"), None),
         Some(DESKTOP_BOOT) => (Some("serial-console"), None),
+        Some(HARDWARE) => (Some("hardware"), Some("fixed-work")),
         Some("cpu-demand") => (Some("period-probe"), feature),
         Some("wait-control" | "wait-queue") => (Some("task-scale"), feature),
         Some("home-wake") => (Some("lock-profile"), feature),
@@ -194,6 +199,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         kernel_feature,
         Some(
             "serial-console"
+                | "hardware"
                 | "benchmark"
                 | "storage-progress"
                 | "period-probe"
@@ -208,14 +214,25 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
     );
     let boot_config = if feature == Some(DESKTOP_BOOT) {
         "boot/limine-desktop.conf"
+    } else if feature == Some(HARDWARE) {
+        "boot/limine-hardware.conf"
     } else if console {
         "boot/limine-console.conf"
     } else {
         "boot/limine.conf"
     };
-    let img = Path::new(OUTPUT).join("staging.img");
-    fs::File::create(&img)?.set_len(16 * 1024 * 1024)?;
-    mtool("mformat", &img, &["-N", "0x4e4f5641", "-v", "NOVAOS", "::"])?;
+    let staging = Path::new(OUTPUT).join("staging.img");
+    let img = if feature == Some(HARDWARE) {
+        partitioned(&staging)?
+    } else {
+        fs::File::create(&staging)?.set_len(16 * 1024 * 1024)?;
+        mtool(
+            "mformat",
+            &staging,
+            &["-N", "0x4e4f5641", "-v", "NOVAOS", "::"],
+        )?;
+        staging.clone()
+    };
     mtool("mmd", &img, &["::/EFI", "::/EFI/BOOT"])?;
     for (src, dst) in [
         (EFI, "::/EFI/BOOT/BOOTX64.EFI"),
@@ -268,6 +285,7 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
                         | "wait-queue"
                         | "task-scale"
                         | "fixed-work"
+                        | HARDWARE
                         | "lock-profile"
                         | "benchmark"
                         | "storage-progress"
@@ -284,10 +302,11 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
         )?;
     }
     let dest = Path::new(OUTPUT).join(format!("{name}.img"));
-    fs::rename(img, &dest)?;
+    fs::rename(staging, &dest)?;
     if matches!(
         name,
         "server"
+            | HARDWARE
             | "period-probe"
             | "cpu-demand"
             | "cold-io"
@@ -311,6 +330,52 @@ fn image_with_apps(feature: Option<&str>, applications: &[PathBuf]) -> Result<Pa
     }
     println!("Image {}", dest.display());
     Ok(dest)
+}
+
+/// Create a disk with one FAT32 EFI system partition in an MBR, which UEFI
+/// firmware boots from removable media. Return the partition as an mtools
+/// image argument.
+fn partitioned(disk: &Path) -> Result<PathBuf> {
+    let (start, sectors) = BOOT_PARTITION;
+    let mut mbr = [0; 512];
+    mbr[440..444].copy_from_slice(b"NOVA");
+    // One entry. The CHS fields say that only the LBA fields are valid.
+    mbr[446..454].copy_from_slice(&[0, 0xfe, 0xff, 0xff, 0xef, 0xfe, 0xff, 0xff]);
+    mbr[454..458].copy_from_slice(&start.to_le_bytes());
+    mbr[458..462].copy_from_slice(&sectors.to_le_bytes());
+    mbr[510..].copy_from_slice(&[0x55, 0xaa]);
+    fs::write(disk, mbr)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(disk)?
+        .set_len(u64::from(start + sectors) * 512)?;
+    let mut volume = disk.as_os_str().to_owned();
+    volume.push(format!("@@{}", u64::from(start) * 512));
+    let volume = PathBuf::from(volume);
+    let (start, sectors) = (start.to_string(), sectors.to_string());
+    mtool(
+        "mformat",
+        &volume,
+        &[
+            "-F",
+            "-c",
+            "1",
+            "-T",
+            &sectors,
+            "-h",
+            "255",
+            "-s",
+            "63",
+            "-H",
+            &start,
+            "-N",
+            "0x4e4f5641",
+            "-v",
+            "NOVAOS",
+            "::",
+        ],
+    )?;
+    Ok(volume)
 }
 
 fn firmware() -> Result<(PathBuf, PathBuf)> {
@@ -1460,6 +1525,8 @@ fn main() -> Result<()> {
             "profile-lock" => console::profile_lock(&image(Some("lock-profile"))?),
             "test-home-wake" => console::test_home_wake(&image(Some("home-wake"))?),
             "test-wait-queue" => console::test_wait_queue(&image(Some("wait-control"))?, &image(Some("wait-queue"))?),
+            "fixed-work-image" => image(Some(HARDWARE)).map(|_| ()),
+            "test-fixed-work-image" => console::test_fixed_work_image(&image(Some(HARDWARE))?),
             "test-fixed-work" => console::test_fixed_work(&image(Some("fixed-work"))?),
             "test-task-scale" => console::test_task_scale(&image(Some("task-scale"))?),
             "test-tenants" => console::test_tenants(&image(Some("serial-console-domains-probe"))?),
@@ -1525,6 +1592,7 @@ fn main() -> Result<()> {
                     Some("ipc-wait-probe"),
                     Some("multi-service-probe"),
                     Some("serial-console"),
+                    Some("hardware"),
                     Some("task-scale"),
                     Some("fixed-work"),
                     Some("lock-profile"),
@@ -1672,7 +1740,7 @@ fn main() -> Result<()> {
                 console::test_storage_acceptance(&storage_image)?;
                 release::verify_ordinary_boot(&image(None)?, false)
             }
-            _ => Err("expected build, image, benchmark, test-storage-progress, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-inventory, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-keyboard, test-wakes, test-tenants, profile-lock, test-home-wake, test-wait-queue, test-fixed-work, test-task-scale, test-delivery, test-cpu-demand, test-cpu-topologies, test-periods, test-disk-wall, test-disk-reopen, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, server-image, server --volume PATH, test-server, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-idle-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
+            _ => Err("expected build, image, benchmark, test-storage-progress, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-inventory, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-keyboard, test-wakes, test-tenants, profile-lock, test-home-wake, test-wait-queue, test-fixed-work, fixed-work-image, test-fixed-work-image, test-task-scale, test-delivery, test-cpu-demand, test-cpu-topologies, test-periods, test-disk-wall, test-disk-reopen, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, server-image, server --volume PATH, test-server, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-idle-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
         },
         [task, cpus, mode] if task == "profile-lock" => {
             let cpus = match cpus.as_str() {

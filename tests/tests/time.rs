@@ -121,3 +121,19 @@ fn concurrent_last_slice_claims_never_duplicate_escrow() {
     });
     assert_eq!(*outstanding.lock().unwrap(), 6_001);
 }
+
+#[test]
+fn a_physical_tsc_frequency_survives_a_stopped_pit() {
+    use nova_abi::time::{cpuid_hz, trusted_hz};
+    assert_eq!(cpuid_hz((2, 216, 24_000_000), 2600), Some(2_592_000_000));
+    // The crystal is not enumerated, as on early Skylake.
+    assert_eq!(cpuid_hz((2, 216, 0), 2600), Some(2_600_000_000));
+    assert_eq!(cpuid_hz((0, 0, 0), 0), None);
+    let near = Some(2_601_000_000);
+    let exact = Some(2_592_000_000);
+    assert_eq!(trusted_hz(near, exact), near);
+    assert_eq!(trusted_hz(Some(40_000), exact), exact);
+    assert_eq!(trusted_hz(None, exact), exact);
+    assert_eq!(trusted_hz(near, None), near);
+    assert_eq!(trusted_hz(None, None), None);
+}

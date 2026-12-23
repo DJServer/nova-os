@@ -8,6 +8,8 @@ mod cpu;
 mod cpusets;
 mod cputime;
 mod display;
+#[cfg(feature = "hardware")]
+mod hardware;
 mod ipc;
 mod paging;
 #[cfg(feature = "serial-console")]
@@ -152,12 +154,25 @@ pub unsafe extern "C" fn _start() -> ! {
             (kernel_stack_bottom() + STACK_SIZE) as u64,
         )
     };
+    // SAFETY: Limine entered in long mode at ring zero with interrupts masked.
+    #[cfg(feature = "hardware")]
+    unsafe {
+        x86::normalize_paging_mode()
+    };
     // SAFETY: Limine entered in long mode at ring zero.
     unsafe { x86::check_paging_mode() }.expect("unsupported paging state");
     let storage = &raw mut BOOT_REGIONS;
     // SAFETY: Only this entry uses the buffer, on the sole active CPU before interrupts.
     // Limine owns the handoff and loader memory remains reserved while it is copied.
     let boot = unsafe { nova_boot::boot_info(&mut *storage) }.expect("invalid boot information");
+    #[cfg(feature = "hardware")]
+    // SAFETY: The handoff and the loader's mapping of the screen are live,
+    // and this is the only running CPU.
+    unsafe {
+        if let Some(screen) = nova_boot::framebuffer(boot.regions, boot.direct_map_offset) {
+            hardware::record_screen(screen, boot.direct_map_offset + screen.physical);
+        }
+    }
     // SAFETY: The optional loader response is still mapped at this point.
     let rsdp = unsafe { nova_boot::rsdp_physical() };
     #[cfg(feature = "serial-console")]
@@ -170,10 +185,18 @@ pub unsafe extern "C" fn _start() -> ! {
     };
     // SAFETY: The loader root still maps the bootloader's reserved descriptors.
     let multiprocessor = unsafe { nova_boot::mp::capture(boot.regions, boot.direct_map_offset) };
+    #[cfg(feature = "hardware")]
+    let multiprocessor = multiprocessor.map(|mut handoff| {
+        if let Some(limit) = boot_options.cpus {
+            handoff.limit(limit, x86::smt_shift());
+        }
+        handoff
+    });
     let secondary_count = multiprocessor
         .as_ref()
         .map_or(0, |handoff| handoff.secondaries().count());
-    let local_apic = if secondary_count == 0 {
+    // A physical machine needs the APIC for the BSP's tick as well.
+    let local_apic = if secondary_count == 0 && !cfg!(feature = "hardware") {
         None
     } else {
         // SAFETY: This is the BSP at ring zero. Capture an enabled x2APIC, or
@@ -290,6 +313,12 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
     // SAFETY: Only the ring-zero switch trampoline calls this entry; PCID is disabled.
     let root = unsafe { x86::active_root() };
     assert_eq!(root, expected_root);
+    // The loader's mapping is gone. The page offset is the only variable part.
+    #[cfg(feature = "hardware")]
+    // SAFETY: `_start` initialized this state, and only its Copy field is read.
+    if let Some(screen) = unsafe { (*state.cast::<PrivateState>()).framebuffer } {
+        hardware::move_screen(framebuffer_virtual(screen.physical));
+    }
     // SAFETY: The BSP alone entered the new root with writable, dedicated
     // scheduler pages. AP startup and task publication have not begun.
     unsafe { scheduler_storage::initialize() };
@@ -352,6 +381,22 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
         allocator.recycled_capacity()
     )
     .unwrap();
+    #[cfg(feature = "hardware")]
+    let framebuffer = {
+        if let Some(screen) = framebuffer {
+            // SAFETY: As for the ordinary screen below. The console owns it
+            // from here on, and only this CPU runs.
+            unsafe {
+                console::open_screen(nova_hal::framebuffer::Framebuffer::new(
+                    framebuffer_virtual(screen.physical),
+                    screen.layout,
+                ))
+            };
+        }
+        // SAFETY: The BSP alone runs, with interrupts masked and no task.
+        unsafe { cputime::calibrate(&mut serial) };
+        None::<BootFramebuffer>
+    };
     let topology = cpu::discover(&mut window, regions, rsdp, &mut serial);
     // SAFETY: This is the BSP's only release point, with the private root
     // active and the loader's handoff and stacks still permanently reserved.
@@ -565,7 +610,10 @@ extern "C" fn private_entry(expected_root: u64, state: *mut ()) -> ! {
             // SAFETY: The BSP still owns the framebuffer and controller. No
             // console access or task interrupts are live before initialization.
             unsafe {
-                storage::initialize(&mut serial, storage_dma);
+                // A physical machine's disks are not this image's to touch.
+                if !cfg!(feature = "hardware") {
+                    storage::initialize(&mut serial, storage_dma);
+                }
                 console::initialize(screen, network_dma, topology);
             }
             console::enter(&mut serial, programs, boot_options);
@@ -694,6 +742,11 @@ extern "C" fn nova_exception_handler(
     if cs & 3 == 3 {
         tasks::terminal_trap(&mut serial, vector, error, rip, frame_rsp, rax, address);
     }
+    #[cfg(feature = "hardware")]
+    hardware::failure(format_args!(
+        "FAULT: vector={vector} error=0x{error:x} rip=0x{rip:x} cs=0x{cs:x} cr2=0x{:x}",
+        address.unwrap_or(0)
+    ));
     if vector == x86::DOUBLE_FAULT_VECTOR {
         let _ = writeln!(
             serial,
@@ -724,6 +777,8 @@ extern "C" fn nova_exception_handler(
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
+    #[cfg(feature = "hardware")]
+    hardware::failure(format_args!("PANIC: {info}"));
     // SAFETY: Boot has configured COM1. Do not reset another CPU's UART
     // state during a panic. A busy transmitter can drop this diagnostic.
     let mut serial = unsafe { Serial::use_initialized() };

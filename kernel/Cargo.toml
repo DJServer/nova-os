@@ -41,6 +41,8 @@ scheduler-probe = ["user-probe", "dispatch-check"]
 ipc-wait-probe = ["user-probe"]
 multi-service-probe = ["user-probe"]
 serial-console = []
+# Fixed work on physical machines: no QEMU devices, no disks (ADR 0180, hardware image).
+hardware = ["serial-console", "nova-hal/hardware"]
 serial-console-probe = ["smoke", "serial-console", "dispatch-check"]
 serial-console-no-rsdp-probe = ["serial-console-probe", "nova-boot/omit-rsdp-probe"]
 serial-console-tlb-timeout-probe = ["serial-console-probe"]

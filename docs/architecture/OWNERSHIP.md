@@ -19,6 +19,7 @@ and [invariants](INVARIANTS.md) when editing this map.
 | [VFS](../../kernel/src/tasks/vfs.rs) | Gate temporarily owns the caller's handle row. A tenant view restricts namespace access. | Restore the row even on error. Revoke invalid data handles after generation rollback. |
 | [Disk](../../kernel/src/storage.rs) | Shared controller, DMA, sector cache and allowance. [Disk admission](../../kernel/src/tasks/diskio.rs) associates work with a domain. | Keep current serialization until request-specific ownership and settlement replace the shared allowance. |
 | [Network streams](../../kernel/src/tasks/children.rs) | Kernel stream state follows the calling task and access checks. | Include outstanding work and stream closure in tenant teardown. Verify restart separately from task cleanup. |
+| [Hardware image screen and tick](../../kernel/src/hardware.rs) | BSP records both before any AP runs. The console draws, and a failing CPU may draw its [banner](../adr/0180-hardware-image.md#ownership). | Never released. |
 
 ## Required handoff design
 

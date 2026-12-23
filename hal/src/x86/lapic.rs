@@ -30,6 +30,10 @@ const LVT_LINT0: usize = 0x350;
 const LVT_LINT1: usize = 0x360;
 const LVT_ERROR: usize = 0x370;
 const TIMER_INITIAL: usize = 0x380;
+#[cfg(feature = "hardware")]
+const TIMER_CURRENT: usize = 0x390;
+#[cfg(feature = "hardware")]
+const PERIODIC: u32 = 1 << 17;
 const TIMER_DIVIDE: usize = 0x3e0;
 const MASKED: u32 = 1 << 16;
 /// LVT delivery mode ExtINT: the legacy PIC supplies the vector.
@@ -172,6 +176,48 @@ impl LocalApic {
         self.write(LVT_LINT0, EXTINT);
         self.write(TPR, 0);
         self.write(SVR, SOFTWARE_ENABLE | u32::from(SPURIOUS_VECTOR));
+    }
+
+    /// Count this APIC's timer, divided by 16, while `wait` runs.
+    ///
+    /// # Safety
+    /// Call on the CPU that owns this APIC at ring zero with interrupts
+    /// masked, its spurious gate installed and its timer unused.
+    #[cfg(feature = "hardware")]
+    pub unsafe fn count_during(&self, wait: impl FnOnce()) -> u32 {
+        self.write(SVR, SOFTWARE_ENABLE | u32::from(SPURIOUS_VECTOR));
+        self.write(TIMER_DIVIDE, DIVIDE_BY_16);
+        self.write(LVT_TIMER, MASKED | u32::from(TIMER_VECTOR));
+        self.write(TIMER_INITIAL, u32::MAX);
+        wait();
+        let left = self.read(TIMER_CURRENT);
+        self.write(TIMER_INITIAL, 0);
+        u32::MAX - left
+    }
+
+    /// Deliver `vector` every `ticks` ticks.
+    #[cfg(feature = "hardware")]
+    pub(super) fn start_periodic(&self, vector: u8, ticks: u32) {
+        self.write(SVR, SOFTWARE_ENABLE | u32::from(SPURIOUS_VECTOR));
+        self.write(TIMER_DIVIDE, DIVIDE_BY_16);
+        self.write(LVT_TIMER, PERIODIC | u32::from(vector));
+        self.write(TIMER_INITIAL, ticks);
+    }
+
+    /// The register page's address, or [`MSR_ACCESS`].
+    #[cfg(feature = "hardware")]
+    pub(super) fn access(&self) -> u64 {
+        self.address as u64
+    }
+
+    /// # Safety
+    /// `access` came from [`Self::access`] on this CPU, and is still mapped.
+    #[cfg(feature = "hardware")]
+    pub(super) unsafe fn from_access(access: u64) -> Self {
+        Self {
+            address: access as usize,
+            _local: PhantomData,
+        }
     }
 
     /// Acknowledge the interrupt this CPU's local APIC delivered last.

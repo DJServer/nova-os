@@ -181,6 +181,15 @@ pub(crate) unsafe fn this_apic() -> lapic::LocalApic {
 // Slots and stack frames are never reclaimed, including after timeout.
 static mut SLOTS: [Slot; MAX_SECONDARIES] = [const { Slot::new() }; MAX_SECONDARIES];
 
+/// Timer ticks on this machine for `ticks` of QEMU's 1 GHz APIC clock
+/// divided by 16. A physical APIC clock is usually 24 to 200 MHz.
+#[inline]
+pub(crate) fn timer_ticks(ticks: u32) -> u32 {
+    #[cfg(feature = "hardware")]
+    let ticks = crate::hardware::timer_ticks(ticks);
+    ticks
+}
+
 /// One AP that completed the boot interrupt and shared-mapping checks, and
 /// a second one when the machine has it. Every AP passed those checks.
 pub(crate) struct ReadyAp {
@@ -233,6 +242,21 @@ pub unsafe fn launch(
         };
         // No AP has been released, so every reader sees only this value.
         APIC_MODE.store(word, Ordering::Release);
+        // SAFETY: The BSP confirmed its APIC, runs alone with interrupts
+        // masked and has not started its tick.
+        #[cfg(feature = "hardware")]
+        unsafe {
+            crate::hardware::measure_apic_timer(output)
+        };
+    }
+    // A CPU left out of this boot would otherwise spin in the loader and
+    // take power and a core's resources from the others. Its descriptor
+    // carries no slot, so `loader_entry` halts it.
+    for cpu in handoff.spares() {
+        // SAFETY: The descriptor is this CPU's, validated by the handoff.
+        let _ = unsafe {
+            window.publish_loader_word(cpu.goto_address(), loader_entry as *const () as u64)
+        };
     }
     if count != 0 {
         // SAFETY: The private root maps one permanent record per task
@@ -438,7 +462,11 @@ unsafe extern "C" fn loader_entry(entry: *const mp::Entry) -> ! {
     // SAFETY: The launch data is immutable after publication.
     let launch = unsafe { (&raw const (*slot).launch).read() };
     // SAFETY: Limine enters this AP in long mode with interrupts masked.
-    let paging = unsafe { x86::check_paging_mode() };
+    let paging = unsafe {
+        #[cfg(feature = "hardware")]
+        x86::normalize_paging_mode();
+        x86::check_paging_mode()
+    };
     if !ap::interrupts_masked() || x86::local_apic_id() != Some(launch.apic_id) || paging.is_err() {
         state.store(FAILED, Ordering::Release);
         nova_hal::halt();
@@ -574,7 +602,7 @@ unsafe fn serve(slot: *mut Slot) -> ! {
                     launch.cpu_slot,
                     launch.root,
                     &lapic,
-                    Some(user_probe::PREEMPT_TICKS),
+                    Some(timer_ticks(user_probe::PREEMPT_TICKS)),
                     queue_probe::prepare,
                 )
             };
@@ -585,7 +613,7 @@ unsafe fn serve(slot: *mut Slot) -> ! {
         } else if unsafe { observer::serve(launch.cpu_slot, launch.root) } {
             // The program ended and the BSP stopped the observer.
         } else if wakes != seen {
-            lapic.arm_one_shot(TIMER_INITIAL_COUNT);
+            lapic.arm_one_shot(timer_ticks(TIMER_INITIAL_COUNT));
         }
         seen = wakes;
         // Take a task placed on this AP, or steal one placed on another, at
