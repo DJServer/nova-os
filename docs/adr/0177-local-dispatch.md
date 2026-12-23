@@ -171,7 +171,8 @@ exclusive execution, the identity of the original selection, turn parity
 and the waiting user context. Include two live tasks and one runnable
 task in the view. Local switches need not stop during the scan because
 they cannot change these counts. The observer still takes a runtime
-ticket. All mutating entrants still withdraw before accessing the table.
+ticket. Later exceptions include open-period settlement and
+[AP mailbox transfers](0177-execution-ownership.md#retain-bsp-ownership-during-ap-data-transfers).
 
 ## Reconsider detached work by elapsed time
 

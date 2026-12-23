@@ -38,7 +38,9 @@ shared PostgreSQL, Nginx or VM integration is implied by this contract.
 [Open-period settlement](../adr/0177-local-dispatch.md#reconsider-detached-work-by-elapsed-time)
 retains BSP ownership. The AP has no authority over detached slots.
 It offers eligible restarts under PAIR, queues rejected ones in the shared bands and must restore the queue before
-rolling a period. All other mutating runtime entrants still restore.
+rolling a period. [AP mailbox transfers](../adr/0177-execution-ownership.md#retain-bsp-ownership-during-ap-data-transfers)
+also retain ownership. Only parked receivers and the lent caller can
+participate. Object mutation still requires restoration.
 
 M177 restart history belongs to the task record under RUNTIME. Recall
 and collection replace the last sample, including cancelled offers.

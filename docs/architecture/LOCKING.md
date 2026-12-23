@@ -111,3 +111,8 @@ sample advisory masks and one counter per eligible victim (at most
 MAX_CPUS minus two) outside the queue guard, rank up to 16 local slots and unlink at most one. No new acquisition edge or remote wait.
 Own pressure, idle refill and missing peer can still reach RUNTIME
 after releasing the queue guard. See [placement ownership](../adr/0177-local-dispatch.md#separate-ap-dispatch-from-remote-stealing).
+
+AP mailbox data operations under RUNTIME then TABLE leave the detached
+BSP queue intact. After TABLE release a blocking call checks the period
+again before refill. Rollover restores under RUNTIME then PAIR. See
+[the transfer boundary](../adr/0177-execution-ownership.md#retain-bsp-ownership-during-ap-data-transfers).

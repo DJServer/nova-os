@@ -64,6 +64,7 @@ def report():
     payer_coverage = [False] * 3
     remote_coverage = [0, 0]
     backlog_direct = 0
+    retained_waits = 0
     for cpu, mode in itertools.product((4, 8), ("false", "true")):
         t = (ROOT / f"lock-profile.lock-{cpu}-{mode}.serial").read_text(errors="replace")
         ledger(t)
@@ -125,6 +126,13 @@ def report():
         require(0 <= second <= first <= turns[3] and repeated >= 0
                 and (not repeated or second > 0) and first + second + repeated == sum(turns[:2]),
                 "BSP turn imbalance")
+        resumes, waits = map(int, sample(t, "BSP retained across AP IPC: ").split())
+        served = re.search(r"served (\d+) system calls, .*? (\d+) at a served mailbox wait",
+                           sample(t, "AP loans: "))
+        require(served and 0 <= waits <= int(served[2]) and resumes >= 0
+                and resumes + waits <= int(served[1]), "invalid detached AP IPC counts")
+        retained_waits += waits
+        print("ap_ipc_retained", cpu, mode, resumes, waits)
         settlements = int(sample(t, "BSP concurrent settlements: "))
         require(settlements >= 0 and (mode == "true" or (settlements and repeated)),
                 "missing detached settlement or repeat")
@@ -195,6 +203,7 @@ def report():
         for cause in ("wait", "ap_wait", "hold", "select"):
             print("ns", cpu, mode, cause, sample(t, f"METRIC {cause} "))
 
+    require(retained_waits > 0, "no AP wait retained BSP ownership")
     require(backlog_direct > 0, "missing direct AP backlog dispatch")
     require(all(remote_coverage), "missing AP remote yield or timer switch")
     require(all(payer_coverage), "missing mixed payer coverage")

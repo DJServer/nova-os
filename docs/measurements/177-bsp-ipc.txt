@@ -1,0 +1,83 @@
+M177 BSP ownership during AP IPC, candidate on 9d4eff8.
+Apple M3 Pro, QEMU 11.1.4 TCG x86_64 q35 EDK2 256 MiB.
+NOVA_LOCAL_SMP=1 cargo xtask profile-lock, one boot per case.
+See 177-admission.txt candidate for 9d4eff8. Same 64 peak replies.
+BSP retained across AP IPC counts immediate returns then parked calls.
+METRIC fields are samples p50 p95 p99 max in ns, whole program.
+AR3 reader rejected missing remote timer coverage. No retry.
+
+4 off
+Peak replies/s 421.66
+Scale: 64 peak replies in 151782154 ns.
+Scale: pressure progress 1346391666 50799808 48014108
+BSP shared outcomes: 0 44 111 8 148 0 27 0 0 44 111 8 148 0 27 0 0 1 20 0 21 0 43 0 0 1 20 0 29 0 43 0 0 0 2 0 0 0 16 0 0 0 2 0 0 0 16 0
+BSP paths: 148604 338 338 1646 103 111
+BSP decisions: 150691 131000 0 190 23 45
+AP remote placement switches: 363 0
+BSP retained across AP IPC: 2 8
+AP timer switches: 253
+AP loans: 903281 slices of ordinary tasks ran on 3 APs; the APs served 2374998 system calls, 0 of them heap changes and 0 object calls, 901864 slices ended at a served yield, 216 at a served mailbox wait and 1 at a served exit; 251 system calls and 0 faults restart on the BSP, 11 of the calls given back for a recall; 949 slices were preempted; the BSP recalled 1522 running and cancelled 0 offered, and idled 2398 times beside lent tasks, woken 965 times by APs and 1510 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+CPU time: tasks were charged 20884668 us on the BSP and 71272780 us on 3 APs, at most 24421873 us on one, of 35884200 us elapsed; retired tasks held 92157449 us and their domains 92157449 us; a 10 ms PIT window measured 9990 us.
+Unobserved tickets: 9107 waits in 48551.
+METRIC wait 48259 1021 163645 1832835 7470148
+METRIC hold 48549 49092 720041 2094669 16022015
+METRIC select 19368 45001 65457 90004 1560151
+METRIC ap_wait 301 589124 3142004 6284009 6692070
+QEMU exit status: 59
+
+4 on
+Peak replies/s 250.36
+Scale: 64 peak replies in 255630292 ns.
+Scale: pressure progress 6967320845 47741561 46936916
+BSP shared outcomes: 0 32 100 3 419 0 22 0 0 32 100 3 419 0 22 0 0 0 14 1 13 0 52 0 0 0 14 1 13 0 52 0 0 0 0 0 0 0 26 0 0 0 0 0 0 0 26 0
+BSP paths: 267503 576 576 2473 106 106
+BSP decisions: 270658 220343 2 460 30 82
+AP remote placement switches: 215 0
+BSP retained across AP IPC: 0 7
+AP timer switches: 218
+AP loans: 795764 slices of ordinary tasks ran on 2 APs; the APs served 2087738 system calls, 0 of them heap changes and 0 object calls, 792949 slices ended at a served yield, 199 at a served mailbox wait and 0 at a served exit; 217 system calls and 0 faults restart on the BSP, 3 of the calls given back for a recall; 2399 slices were preempted; the BSP recalled 1547 running and cancelled 0 offered, and idled 2851 times beside lent tasks, woken 851 times by APs and 2039 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+CPU time: tasks were charged 29613315 us on the BSP and 65568115 us on 2 APs, at most 33894214 us on one, of 49965787 us elapsed; retired tasks held 95181430 us and their domains 95181430 us; a 10 ms PIT window measured 9986 us.
+Runtime lock: AP 1 checked 112108 snapshots of up to 1281 live and 222 runnable tasks; the kernel lock was taken 155891 times, 48729 after waiting.
+METRIC wait 43403 114494 785108 1701068 15834320
+METRIC hold 43622 53157 785108 2093623 16360434
+METRIC select 13830 49068 89959 163563 10092994
+METRIC ap_wait 222 1177662 2617029 5234060 12100611
+QEMU exit status: 59
+
+8 off
+Peak replies/s 384.13
+Scale: 64 peak replies in 166612242 ns.
+Scale: pressure progress 560913467 61761994 62574114
+BSP shared outcomes: 0 42 118 6 87 0 27 0 0 42 118 6 87 0 27 0 0 6 10 0 7 0 62 0 0 6 10 0 7 0 62 0 0 0 0 0 0 0 16 0 0 0 0 0 0 0 16 0
+BSP paths: 27167 280 280 1513 101 101
+BSP decisions: 29061 17584 3 155 17 51
+AP remote placement switches: 1190 0
+BSP retained across AP IPC: 2 8
+AP timer switches: 632
+AP loans: 1021843 slices of ordinary tasks ran on 7 APs; the APs served 2705845 system calls, 0 of them heap changes and 0 object calls, 1020203 slices ended at a served yield, 238 at a served mailbox wait and 5 at a served exit; 271 system calls and 0 faults restart on the BSP, 23 of the calls given back for a recall; 1126 slices were preempted; the BSP recalled 1537 running and cancelled 0 offered, and idled 1858 times beside lent tasks, woken 765 times by APs and 1165 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+CPU time: tasks were charged 21668605 us on the BSP and 157364963 us on 7 APs, at most 24078562 us on one, of 33240138 us elapsed; retired tasks held 179033569 us and their domains 179033569 us; a 10 ms PIT window measured 9991 us.
+Unobserved tickets: 20286 waits in 48645.
+METRIC wait 48230 3067 1047438 3142317 7985336
+METRIC hold 48643 45006 851043 3404177 17613890
+METRIC select 20108 40914 106379 147295 1270621
+METRIC ap_wait 436 1440228 4189757 10474395 11597417
+QEMU exit status: 59
+
+8 on
+Peak replies/s 343.28
+Scale: 64 peak replies in 186437239 ns.
+Scale: pressure progress 1454147288 61572300 59808979
+BSP shared outcomes: 0 32 113 11 174 0 25 0 0 32 113 11 174 0 25 0 0 7 8 1 12 0 46 0 0 7 8 1 13 0 46 0 0 0 1 0 0 0 19 0 0 0 1 0 0 0 19 0
+BSP paths: 53080 355 355 1897 94 95
+BSP decisions: 55426 36863 1 230 22 50
+AP remote placement switches: 1061 0
+BSP retained across AP IPC: 0 4
+AP timer switches: 584
+AP loans: 1020907 slices of ordinary tasks ran on 6 APs; the APs served 2618598 system calls, 0 of them heap changes and 0 object calls, 1018947 slices ended at a served yield, 238 at a served mailbox wait and 4 at a served exit; 261 system calls and 0 faults restart on the BSP, 22 of the calls given back for a recall; 1457 slices were preempted; the BSP recalled 1516 running and cancelled 0 offered, and idled 1859 times beside lent tasks, woken 751 times by APs and 1177 times by the PIT, with 0 spurious PIC and 0 spurious APIC interrupts.
+CPU time: tasks were charged 25831299 us on the BSP and 144975201 us on 6 APs, at most 25412584 us on one, of 37473024 us elapsed; retired tasks held 170806501 us and their domains 170806501 us; a 10 ms PIT window measured 10011 us.
+Runtime lock: AP 1 checked 70097 snapshots of up to 1281 live and 213 runnable tasks; the kernel lock was taken 117753 times, 42178 after waiting.
+METRIC wait 47043 212909 1572257 3668602 11628524
+METRIC hold 47489 49132 917149 3406559 26821676
+METRIC select 18866 40943 114642 163775 849672
+METRIC ap_wait 468 1703279 4716775 11529897 13844671
+QEMU exit status: 59

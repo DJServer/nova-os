@@ -754,6 +754,7 @@ pub unsafe fn start(
             .chain(&rotation::REMOTE)
             .chain(&rotation::PEERS)
             .chain(&rotation::BACKLOG)
+            .chain(&rotation::IPC_RETAINED)
         {
             count.store(0, core::sync::atomic::Ordering::Relaxed);
         }
@@ -1033,6 +1034,17 @@ pub(crate) fn serve_lent_call(
     #[cfg(feature = "lock-profile")]
     let _site = contention::Hold::begin(core::panic::Location::caller());
     enter();
+    // Data transfers touch only the lent caller and registered waiters.
+    // Neither can belong to the detached BSP queue. Keep object edits
+    // and all other calls on the synchronized path.
+    if matches!(
+        operation,
+        TASK_MAILBOX_SEND | TASK_MAILBOX_RECEIVE | TASK_MAILBOX_WAIT | TASK_MAILBOX_WAIT_QUEUE
+    ) {
+        let runtime = guard.0.as_mut()?;
+        assert!(runtime.tasks.is_lent_to(slot, cpu));
+        return Some(serve_lent_transfer(runtime, cpu, slot, context));
+    }
     let runtime = guard.synchronized()?;
     // A lent task stays lent until the lock holder takes it back, and this
     // AP has not returned it.
@@ -1068,6 +1080,16 @@ pub(crate) fn serve_lent_call(
         unsafe { x86::switch_root(task_root) };
         return Some(Served::Object);
     }
+    unreachable!("unclassified lent operation")
+}
+
+#[cfg(feature = "serial-console")]
+fn serve_lent_transfer(
+    runtime: &mut Runtime,
+    cpu: usize,
+    slot: usize,
+    context: &mut x86::UserContext,
+) -> Served {
     if mailboxes::serve(runtime, context, slot) {
         // TABLE is released. Keep registration, root departure and park
         // in one lifecycle transaction. No deferred ticket exists here.
@@ -1080,11 +1102,24 @@ pub(crate) fn serve_lent_call(
         assert!(unsafe { space.unpin_after_switch(cpu) } && space.release_execution(cpu));
         runtime.tasks.consume_loan(slot, cpu);
         runtime.tasks.park(slot, *context);
-        runtime.roll_cpu_period();
+        // Recheck after registration and root departure. As in collect,
+        // refill may inspect queued and lent tasks while the BSP rotates.
+        // Rollover needs all address spaces back in the shared records.
+        if rotation::active() && crate::cputime::period_open(crate::cputime::period_start()) {
+            #[cfg(feature = "lock-profile")]
+            rotation::IPC_RETAINED[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        } else {
+            rotation::restore(runtime);
+            runtime.roll_cpu_period();
+        }
         runtime.tasks.settle_loan(cpu, true, None);
-        Some(Served::Wait)
+        Served::Wait
     } else {
-        Some(Served::Resume)
+        #[cfg(feature = "lock-profile")]
+        if rotation::active() {
+            rotation::IPC_RETAINED[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        Served::Resume
     }
 }
 
@@ -2640,6 +2675,13 @@ fn report_loans(serial: &mut Serial) {
     .unwrap();
     #[cfg(feature = "lock-profile")]
     {
+        writeln!(
+            serial,
+            "BSP retained across AP IPC: {} {}",
+            rotation::IPC_RETAINED[0].load(core::sync::atomic::Ordering::Relaxed),
+            rotation::IPC_RETAINED[1].load(core::sync::atomic::Ordering::Relaxed)
+        )
+        .unwrap();
         for (name, [published, direct, from_loop, recovered]) in
             ["arrivals", "backlog"].into_iter().zip(loans.admissions)
         {

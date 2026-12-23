@@ -769,3 +769,21 @@ eight CPUs. The stack checker passed both builds for the three
 rotation symbols only. The AR3 reader passed with fresh profile and
 demand logs and older scale and benchmark inputs. Full AR3, hardware
 evidence, stopped-peer recovery and independent BSP fallback remain open.
+
+## BSP ownership during AP IPC
+
+[Transfer rules](../adr/0177-execution-ownership.md#retain-bsp-ownership-during-ap-data-transfers)
+and [focused results](../measurements/177-bsp-ipc.txt). All four local
+profile-lock guests exited 59. The AP slow path retained BSP ownership
+for 27 parks and four immediate replies. In unobserved runs shared BSP
+yield decisions changed from 289 to 338 on four CPUs and from 361 to
+280 on eight. No overall speed claim.
+
+The AR3 reader rejected the matrix. It observed 2,829 remote yield
+switches and 1,687 AP timer switches but zero successful remote timer
+switches, down from five in the previous matrix. Only a committed
+claim under remote pressure increments the joint counter. These
+aggregates cannot distinguish missing overlap from failed claims.
+Both targeted remote placement host tests passed. Guest coverage
+remains open. Preserve the rejection and distinguish overlap, claim
+and commit in a focused guest probe before drawing a causal conclusion.

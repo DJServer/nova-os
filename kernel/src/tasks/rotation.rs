@@ -417,6 +417,9 @@ fn restore_member(runtime: &mut Runtime, member: &mut Member, current: usize) {
 }
 
 #[cfg(feature = "lock-profile")]
+pub(super) static IPC_RETAINED: [core::sync::atomic::AtomicU64; 2] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+#[cfg(feature = "lock-profile")]
 pub(super) static BACKLOG: [core::sync::atomic::AtomicU64; 5] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 5];
 

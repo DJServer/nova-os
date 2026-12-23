@@ -70,3 +70,27 @@ through RuntimeSlot::synchronized. Independent local hits do not
 establish independent fallback.
 
 See [local evidence](../measurements/177-admission.txt).
+
+## Retain BSP ownership during AP data transfers
+
+In 9d4eff8 a miss in the TABLE fast path unconditionally called
+RuntimeSlot::synchronized. That drained the BSP queue even when an
+unrelated AP only registered a wait. The next cooperative switch then
+had to recover its successor from shared placement.
+
+Only the four mailbox data operations may use the new exception.
+The masked AP holds RUNTIME, which stabilizes membership while PAIR
+can still rotate. The caller is lent and waiter links name blocked
+tasks. Neither can be detached. Rights, payer, root departure,
+cancellation and reuse follow the same transaction as above. A
+successful send publishes through the existing ready masks. The next
+BSP decision checks competition. No current BSP identity is read.
+
+After parking, recheck the period before refill. Restore before a
+rollover. Admission already excludes deferred writes and a writer
+must withdraw before creating one. An immediate reply performs no
+refill or rollover. Object edits, heap and domain calls still withdraw.
+There is no new acquisition edge, queue or remote acknowledgement.
+The AP still needs RUNTIME for wait registration and TABLE for links.
+The change removes a forced BSP withdrawal, with no guarantee of a
+subsequent local hit if another event intervenes.
