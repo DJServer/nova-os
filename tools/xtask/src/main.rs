@@ -1669,6 +1669,19 @@ fn main() -> Result<()> {
             }
             _ => Err("expected build, image, benchmark, test-storage-progress, run, console, console-image, desktop, check, test, test-block-cache, test-cpu-topology, test-cpu-inventory, test-cpu-scale, test-desktop, test-desktop-apps, test-desktop-boot, test-desktop-recovery, test-desktop-sdk, test-domains, test-keyboard, test-wakes, test-tenants, profile-lock, test-home-wake, test-wait-queue, test-task-scale, test-delivery, test-cpu-demand, test-cpu-topologies, test-periods, test-disk-wall, test-disk-reopen, test-cpu-isolation, test-namespaces, test-disk-quotas, test-disk-io, test-manager, server-image, server --volume PATH, test-server, test-manager-scale, test-files, test-settings, test-fpu-context, test-gpt, test-package-reclamation, test-shell, test-idle-shell, test-vfs, test-vfs-data, test-vfs-packages, test-volume-v2, release, package or package-info".into()),
         },
+        [task, cpus, mode] if task == "profile-lock" => {
+            let cpus = match cpus.as_str() {
+                "4" => 4,
+                "8" => 8,
+                _ => return Err("profile-lock expects 4 or 8 CPUs".into()),
+            };
+            let observed = match mode.as_str() {
+                "observed" => true,
+                "unobserved" => false,
+                _ => return Err("profile-lock expects observed or unobserved".into()),
+            };
+            console::profile_case(&image(Some("lock-profile"))?, cpus, observed)
+        }
         [task, path] if task == "sdk-init" => {
             let destination = invoked_from.join(path);
             window_sdk::initialize(&destination)?;

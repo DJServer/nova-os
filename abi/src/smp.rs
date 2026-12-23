@@ -671,8 +671,10 @@ const NO_SLOT: u16 = u16::MAX;
 
 /// One CPU's queue ends. Only the holder of the queue's lock accesses them.
 struct Ends {
-    head: u16,
-    tail: u16,
+    // Ordinary and timer-expired FIFOs share membership, links and lock.
+    head: [u16; 2],
+    tail: [u16; 2],
+    first: usize,
     len: u16,
 }
 
@@ -748,8 +750,9 @@ impl<L: AsRef<[Link]>> QueueSet<L> {
                 CpuQueue {
                     locked: AtomicBool::new(false),
                     ends: UnsafeCell::new(Ends {
-                        head: NO_SLOT,
-                        tail: NO_SLOT,
+                        head: [NO_SLOT; 2],
+                        tail: [NO_SLOT; 2],
+                        first: 0,
                         len: 0,
                     }),
                 }
@@ -762,6 +765,16 @@ impl<L: AsRef<[Link]>> QueueSet<L> {
     /// Append `slot` to `cpu`'s queue. The caller owns the unqueued slot.
     /// Returns the queue's new length.
     pub fn push(&self, cpu: usize, slot: usize) -> usize {
+        self.append(cpu, slot, 0)
+    }
+
+    /// Append an unlinked, preempted task for independent ranking.
+    /// Both FIFOs draw from the same pool of unique task links.
+    pub fn push_preempted(&self, cpu: usize, slot: usize) -> usize {
+        self.append(cpu, slot, 1)
+    }
+
+    fn append(&self, cpu: usize, slot: usize, lane: usize) -> usize {
         assert!(slot < usize::from(NO_SLOT));
         let link = &self.links.as_ref()[slot];
         assert_eq!(
@@ -770,16 +783,16 @@ impl<L: AsRef<[Link]>> QueueSet<L> {
             "slot already queued"
         );
         self.with(cpu, |ends| {
-            link.previous.store(ends.tail, Ordering::Relaxed);
+            link.previous.store(ends.tail[lane], Ordering::Relaxed);
             link.next.store(NO_SLOT, Ordering::Relaxed);
             link.cpu.store(cpu as u16, Ordering::Relaxed);
-            match ends.tail {
-                NO_SLOT => ends.head = slot as u16,
+            match ends.tail[lane] {
+                NO_SLOT => ends.head[lane] = slot as u16,
                 tail => self.links.as_ref()[usize::from(tail)]
                     .next
                     .store(slot as u16, Ordering::Relaxed),
             }
-            ends.tail = slot as u16;
+            ends.tail[lane] = slot as u16;
             ends.len += 1;
             if ends.len == 1 {
                 self.queued.insert(cpu, Ordering::SeqCst);
@@ -788,20 +801,14 @@ impl<L: AsRef<[Link]>> QueueSet<L> {
         })
     }
 
-    /// Remove and return the head of `cpu`'s queue.
+    /// Take a FIFO head, alternating nonempty lanes on ties.
     pub fn pop(&self, cpu: usize) -> Option<usize> {
-        self.with(cpu, |ends| {
-            let head = ends.head;
-            (head != NO_SLOT).then(|| {
-                self.unlink(cpu, ends, head);
-                usize::from(head)
-            })
-        })
+        self.pop_best(cpu, 1, |_, _| false, |_| false)
     }
 
-    /// Remove and return the best of the first `window` slots of `cpu`'s
-    /// queue: the earliest one that no later slot in the window comes
-    /// `before`, so that ties keep FIFO order. Leave the queue as it is and
+    /// Rank the first `window` slots of each lane and compare the winners.
+    /// Ties keep FIFO order within a lane. Prefer the other lane after
+    /// each successful pick. Leave both lanes unchanged and
     /// return `None` if it is empty or `keep(best)` holds. `before` and
     /// `keep` run under the queue's lock and must not take it.
     pub fn pop_best(
@@ -812,10 +819,11 @@ impl<L: AsRef<[Link]>> QueueSet<L> {
         keep: impl Fn(usize) -> bool,
     ) -> Option<usize> {
         self.with(cpu, |ends| {
-            let best = self.best_locked(ends, window, &before)?;
+            let (best, lane) = self.best_locked(ends, window, &before)?;
             if keep(usize::from(best)) {
                 return None;
             }
+            ends.first = 1 - lane;
             self.unlink(cpu, ends, best);
             Some(usize::from(best))
         })
@@ -830,7 +838,7 @@ impl<L: AsRef<[Link]>> QueueSet<L> {
         before: impl Fn(usize, usize) -> bool,
     ) -> Option<usize> {
         self.with(cpu, |ends| self.best_locked(ends, window, &before))
-            .map(usize::from)
+            .map(|(slot, _)| usize::from(slot))
     }
 
     fn best_locked(
@@ -838,8 +846,24 @@ impl<L: AsRef<[Link]>> QueueSet<L> {
         ends: &Ends,
         window: usize,
         before: &impl Fn(usize, usize) -> bool,
+    ) -> Option<(u16, usize)> {
+        let a = ends.first;
+        let b = 1 - a;
+        let rank = |lane: usize| self.rank(ends.head[lane], window, before);
+        match (rank(a), rank(b)) {
+            (None, None) => None,
+            (None, Some(y)) => Some((y, b)),
+            (Some(x), Some(y)) if before(usize::from(y), usize::from(x)) => Some((y, b)),
+            (Some(x), _) => Some((x, a)),
+        }
+    }
+
+    fn rank(
+        &self,
+        mut best: u16,
+        window: usize,
+        before: &impl Fn(usize, usize) -> bool,
     ) -> Option<u16> {
-        let mut best = ends.head;
         if best == NO_SLOT {
             return None;
         }
@@ -932,19 +956,20 @@ impl<L: AsRef<[Link]>> QueueSet<L> {
             link.next.load(Ordering::Relaxed),
         );
         match previous {
-            NO_SLOT => ends.head = next,
+            NO_SLOT => ends.head[usize::from(ends.head[1] == slot)] = next,
             previous => self.links.as_ref()[usize::from(previous)]
                 .next
                 .store(next, Ordering::Relaxed),
         }
         match next {
-            NO_SLOT => ends.tail = previous,
+            NO_SLOT => ends.tail[usize::from(ends.tail[1] == slot)] = previous,
             next => self.links.as_ref()[usize::from(next)]
                 .previous
                 .store(previous, Ordering::Relaxed),
         }
         ends.len -= 1;
         if ends.len == 0 {
+            ends.first = 0;
             self.queued.remove(cpu, Ordering::SeqCst);
         }
         link.previous.store(NO_SLOT, Ordering::Relaxed);

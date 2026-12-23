@@ -70,3 +70,8 @@ with two local choices in all six orders. Dual publication fails at P.
 The other task must run and the reused slot must have no old link.
 This models serialized queue commits. The two-CPU guest checks real
 handoffs, token identity, cancellation, peer CPU time and reclamation.
+
+M177 I1/I8. Each local task uses exactly one link across both
+[ready chains](../adr/0177-preempted-ready.md). Removing the last task
+of one chain leaves the CPU ready while the other remains populated.
+A rejected pick preserves both lists and the next tie preference.

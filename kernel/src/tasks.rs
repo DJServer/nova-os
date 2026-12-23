@@ -1833,6 +1833,7 @@ extern "C" fn nova_timer_handler(context: &mut x86::UserContext) {
 
     #[cfg(feature = "lock-profile")]
     let mut dispatch = rotation::Dispatch::begin(true);
+    crate::paging::note_preemption(current, true);
     #[cfg(feature = "serial-console")]
     if rotation::switch(current, context, true) {
         return;

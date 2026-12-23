@@ -664,14 +664,19 @@ fn timer_pressure(handles: &[(u64, u64)], slots: &[u64]) -> Result<(), &'static 
     // is independent of the kernel counters and never retries on a miss.
     busy_for(1_000_000_000)?;
     let mut minimum = [u64::MAX; 2];
+    let mut charges = [0u64; 20];
     for (i, (&start, &slot)) in before.iter().zip(&slots[2..22]).enumerate() {
         let delta = expect(domain::time(slot), "timer sample")?
             .total
             .checked_sub(start)
             .filter(|&n| n > 0)
             .ok_or("stalled timer tenant")?;
+        charges[i] = delta;
         let class = usize::from(i >= 12);
         minimum[class] = minimum[class].min(delta);
+    }
+    for (i, ns) in charges.into_iter().enumerate() {
+        writeln!(Console, "Timer tenant {} CPU {ns}", i + 2).map_err(|_| "tenant charge")?;
     }
     writeln!(
         Console,

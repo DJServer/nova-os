@@ -567,6 +567,15 @@ fn stealing_among_chosen_queues_leaves_the_others() {
 /// queue. No task is lost, duplicated or run after it finished.
 #[test]
 fn concurrent_cpus_take_requeue_and_steal_without_losing_tasks() {
+    run_slices(false);
+}
+
+#[test]
+fn concurrent_cpus_migrate_between_ready_chains_without_duplicate_execution() {
+    run_slices(true);
+}
+
+fn run_slices(mixed: bool) {
     const TASKS: usize = 512;
     const SLICES: usize = 20;
     const CPUS: usize = 8;
@@ -617,7 +626,11 @@ fn concurrent_cpus_take_requeue_and_steal_without_losing_tasks() {
                     let done = slices[task].fetch_add(1, Ordering::SeqCst) + 1;
                     running[task].store(false, Ordering::SeqCst);
                     if done < SLICES {
-                        queues.push(cpu, task);
+                        if mixed && (task + done) % 2 == 0 {
+                            queues.push_preempted(cpu, task);
+                        } else {
+                            queues.push(cpu, task);
+                        }
                     } else {
                         assert_eq!(done, SLICES);
                         finished.fetch_add(1, Ordering::SeqCst);
@@ -1379,4 +1392,79 @@ fn admission_past_the_rank_window_retains_one_owner_and_reaches_the_tail() {
         assert_eq!(count, if recalled { 0 } else { 2 });
     }
     assert_eq!(q.len(owner), N - 3);
+}
+
+#[test]
+fn preempted_payer_competes_across_the_cooperative_backlog() {
+    use nova_abi::smp::ORDINARY_WINDOW;
+    let q = CpuQueues::<1280>::new();
+    for slot in 0..1278 {
+        q.push(1, slot);
+    }
+    // Tail insertion in the old single FIFO hides even the lightest
+    // payer from both the refill comparison and the actual dispatch.
+    let before = |a, b| a > b;
+    q.push(1, 1279);
+    assert_eq!(
+        q.best(1, ORDINARY_WINDOW, before),
+        Some(ORDINARY_WINDOW - 1)
+    );
+    assert_eq!(q.remove(1279), Some(1));
+    q.push_preempted(1, 1278);
+    q.push_preempted(1, 1279);
+    assert_eq!(q.best(1, ORDINARY_WINDOW, before), Some(1279));
+    assert_eq!(q.pop_best(1, ORDINARY_WINDOW, before, |s| s == 1279), None);
+    assert_eq!(q.len(1), 1280);
+    assert_eq!(
+        q.pop_best(1, ORDINARY_WINDOW, before, |_| false),
+        Some(1279)
+    );
+    // Reversing the charge comparison immediately favors ordinary work.
+    assert_eq!(
+        q.pop_best(1, ORDINARY_WINDOW, |a, b| a < b, |_| false),
+        Some(0)
+    );
+    assert_eq!(q.pop(1), Some(1278));
+    for slot in 1..1278 {
+        assert_eq!(q.pop(1), Some(slot));
+    }
+    assert!(!q.has_work());
+}
+
+#[test]
+fn preempted_and_cooperative_links_survive_withdrawal_and_reuse() {
+    for mask in 0..64 {
+        let q = CpuQueues::<6>::new();
+        for slot in 0..6 {
+            if slot % 2 == 0 {
+                q.push(1, slot);
+            } else {
+                q.push_preempted(1, slot);
+            }
+        }
+        for slot in 0..6 {
+            if mask & (1 << slot) != 0 {
+                assert_eq!(q.remove(slot), Some(1));
+                if slot % 2 == 0 {
+                    q.push_preempted(2, slot);
+                } else {
+                    q.push(2, slot);
+                }
+            }
+        }
+        for cpu in [1, 2] {
+            let mut remaining: Vec<_> = (0..6)
+                .filter(|s| (mask & (1 << s) == 0) == (cpu == 1))
+                .collect();
+            let mut first = cpu - 1;
+            while !remaining.is_empty() {
+                let i = remaining.iter().position(|s| s % 2 == first).unwrap_or(0);
+                let expected = remaining.remove(i);
+                assert_eq!(q.pop(cpu), Some(expected));
+                first = 1 - expected % 2;
+            }
+            assert_eq!(q.len(cpu), 0);
+        }
+        assert!(!q.has_work());
+    }
 }

@@ -114,3 +114,8 @@ the completed frame to the stable task loan at publication. The creator
 must finish all edits first. A parked AP waiter owns a saved frame and
 has no outstanding loan. Only the departing AP owns a deferred recall
 ticket, which lives on its kernel stack through settlement.
+
+[AP ranking](../adr/0177-preempted-ready.md) shares queue ownership
+across both FIFO chains. The active CPU updates the preemption hint
+in the execution clock. The lifecycle owner clears it when parking
+or reusing the slot. Publication samples it before queue insertion.

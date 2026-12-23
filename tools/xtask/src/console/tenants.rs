@@ -291,6 +291,11 @@ pub fn test_task_scale(disk: &Path) -> Result<()> {
     Ok(())
 }
 
+/// One diagnostic arm. Cross-arm coverage still requires profile-lock.
+pub fn profile_case(disk: &Path, cpus: u32, observed: bool) -> Result<()> {
+    run_scale(disk, cpus, observed, true).map(|_| ())
+}
+
 pub fn profile_lock(disk: &Path) -> Result<()> {
     let mut covered = [false; 3];
     for cpus in [4, crate::matrix_high()] {
@@ -386,6 +391,7 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<[u
         if !(1..=10_000_000_000).contains(&elapsed) || first.min(second) == 0 {
             return Err("timed siblings failed to progress".into());
         }
+        verify_timer_tenants(&trace)?;
         verify_pressure(
             crate::serial_value(&trace, "BSP remote competition: ")?,
             crate::serial_value(&trace, "Scale: pressure progress ")?,
@@ -1037,6 +1043,42 @@ fn payer_counts<const N: usize>(line: &str) -> Result<[u64; N]> {
         .collect::<std::result::Result<Vec<_>, _>>()?
         .try_into()
         .map_err(|_| format!("expected {N} payer counters").into())
+}
+
+// A few busy-retry calls can make a starved domain's total positive.
+// Require at least a quantum of aggregate service during the full second.
+fn verify_timer_tenants(trace: &str) -> Result<()> {
+    let expected: [u64; 2] = payer_counts(crate::serial_value(trace, "Scale: timer CPU minima ")?)?;
+    let mut actual = [u64::MAX; 2];
+    for tenant in 2..22 {
+        let ns =
+            crate::serial_value(trace, &format!("Timer tenant {tenant} CPU "))?.parse::<u64>()?;
+        if ns < nova_abi::time::AP_QUANTUM_US * 1000 {
+            return Err(
+                format!("timer tenant {tenant} received only {ns} ns in one second").into(),
+            );
+        }
+        let class = usize::from(tenant >= 14);
+        actual[class] = actual[class].min(ns);
+    }
+    if actual != expected {
+        return Err(format!("timer charge minima {actual:?} disagree with {expected:?}").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn timer_tenants_reject_polling_only_progress_and_inconsistent_minima() {
+    let mut trace = String::from("Scale: timer CPU minima 8000000 8000000\n");
+    for tenant in 2..22 {
+        trace.push_str(&format!("Timer tenant {tenant} CPU 8000000\n"));
+    }
+    assert!(verify_timer_tenants(&trace).is_ok());
+    let starved = trace
+        .replace("19 CPU 8000000", "19 CPU 798373")
+        .replace("minima 8000000 8000000", "minima 8000000 798373");
+    assert!(verify_timer_tenants(&starved).is_err());
+    assert!(verify_timer_tenants(&trace.replace("minima 8", "minima 9")).is_err());
 }
 
 fn verify_pressure(

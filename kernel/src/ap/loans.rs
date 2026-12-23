@@ -859,6 +859,11 @@ pub(super) unsafe fn suspend(
     if space.execution_cpu() != Some(cpu) {
         return false;
     }
+    if call == Call::Yielded || vector == u64::from(lapic::TIMER_VECTOR) {
+        // SAFETY: This AP still owns the running loan and its slot.
+        let slot = unsafe { loan.slot.get().read() };
+        crate::paging::note_preemption(slot, call != Call::Yielded);
+    }
     loan.yielded.store(call == Call::Yielded, Ordering::Relaxed);
     let rip = context.instruction_pointer();
     let restart = match vector {

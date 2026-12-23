@@ -3,7 +3,7 @@ use core::{
     mem::size_of,
     ops::Range,
     ptr,
-    sync::atomic::{AtomicU16, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
 };
 #[cfg(feature = "serial-console")]
 use nova_abi::buffers;
@@ -185,6 +185,10 @@ impl Clock {
 }
 
 pub(crate) struct ExecutionClock {
+    /// Scheduling hint only. The execution owner records a timer or
+    /// voluntary yield. Parking and slot reuse clear it under lifecycle
+    /// ownership. Never used to infer authority, accounting or liveness.
+    preempted: AtomicBool,
     /// The TSC when the execution owner claimed the task, zero if the claim
     /// was not timed. Only the owner writes it, between its claim and its
     /// release (ADR 0121).
@@ -201,6 +205,7 @@ pub(crate) struct ExecutionClock {
 impl ExecutionClock {
     pub(crate) const fn new() -> Self {
         Self {
+            preempted: AtomicBool::new(false),
             claimed: AtomicU64::new(0),
             cycles: AtomicU64::new(0),
             domain: AtomicU16::new(crate::cputime::NO_DOMAIN),
@@ -219,6 +224,19 @@ impl ExecutionClock {
         crate::cputime::charge(cpu, cycles);
         crate::cputime::charge_domain(cpu, self.domain.load(Ordering::Relaxed), cycles);
     }
+}
+
+/// Only for the current user trap or a newly parked slot.
+pub(crate) fn note_preemption(slot: usize, timer: bool) {
+    crate::scheduler_storage::clock(slot)
+        .preempted
+        .store(timer, Ordering::Relaxed);
+}
+
+pub(crate) fn was_preempted(slot: usize) -> bool {
+    crate::scheduler_storage::clock(slot)
+        .preempted
+        .load(Ordering::Relaxed)
 }
 
 /// The current BSP execution claim stabilizes the clock and its payer.
@@ -267,6 +285,7 @@ impl TaskAddressSpace {
     pub(crate) fn in_slot(mut self, slot: usize) -> Self {
         let clock = crate::scheduler_storage::clock(slot);
         assert_eq!(clock.claimed.load(Ordering::Relaxed), 0);
+        clock.preempted.store(false, Ordering::Relaxed);
         clock.cycles.store(0, Ordering::Relaxed);
         clock
             .domain

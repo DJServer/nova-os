@@ -1287,6 +1287,7 @@ impl Tasks {
             task.waiting.is_some() && task.lent.is_none() && task.saved.is_none(),
             "parked a task that does not wait"
         );
+        crate::paging::note_preemption(slot, false);
         task.restarts.returned(false);
         task.saved = Some(context);
         task.parked = true;

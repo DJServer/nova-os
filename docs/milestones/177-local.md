@@ -810,3 +810,32 @@ does not prove fair service. No previous failure was erased.
 The AR3 reader accepted fresh profile inputs with other inputs reused.
 No full matrix or hardware claim. M177 remains open for shared dispatch
 and independent fallback.
+
+## CPU service after preemption
+
+[Decision](../adr/0177-preempted-ready.md) and
+[measurements including rejected prototypes](../measurements/177-preempted-ready.txt).
+At b202083 the ordinary minimum was 904,381 ns. The four-CPU observed
+diagnostic reproduced 798,373 ns. Temporary task samples showed three
+ordinary domains where no individual task accrued even 100,000 ns.
+Polling peers masked the loss of sustained service.
+
+Sending all deep-queue winners to the primary recovered service but
+increased whole-program acquisitions from 164,210 to 380,977 against
+the instrumented control. A single front insertion left a 1,465,876 ns
+minimum. A shared-return-only primary hint missed at 642,047 ns.
+Two queues with a hint carried only by AP returns missed at 333,772 ns.
+The last two failed the new one-quantum check. Those runs do not
+identify a unique interleaving. Keeping the hint with execution closes
+the gap across BSP scheduling and recall.
+
+The final focused four-CPU observed arm reported 77,517,915 ns. The
+full four-arm profile repeated that case at 73,318,106 ns. Ordinary
+minima at four without observation and eight without and with observation
+were 114,423,305, 201,316,775 and 142,490,154 ns. All four reclaimed
+1,280 tasks and the remote timer total was 96. Unobserved eight-CPU
+tickets rose from 62,340 to 62,967. Single-run measurements do not
+establish throughput improvement. AR3 read the new profiles and reused
+the unrelated inputs. The CPU isolation checks at one, four and eight
+CPUs passed including weight reversal. All seven matrix guests exited
+59. Shared fallback and M177 remain open.

@@ -73,7 +73,7 @@ the shared refill path under pressure.
 [Weighted AP admission](../adr/0177-local-dispatch.md#weighted-ap-workers-after-voluntary-yield)
 requires a voluntary return. Neither first placement nor a timer return
 can admit a nondefault weight. A non-root guarantee or cap always
-requires shared scheduling. The local comparison window is 16 entries.
+requires shared scheduling. The local comparison window is 16 entries per chain.
 
 On SMP a running BSP worker can renew across a tick without requeue
 when its ordinary CPU path is unreserved and there is no competing
@@ -97,3 +97,8 @@ frames join an active AP's task queue. The ranking window bounds the
 selection scan. Capacity follows the task table. Blocking AP receives
 consume their loan before releasing lifecycle ownership. A deferred
 recall reservation stays on the departing AP stack until settlement.
+
+The [local ready queue](../adr/0177-preempted-ready.md) compares the
+best of up to 16 cooperative or newly runnable entries and the best
+of up to 16 preempted entries. Both use the same weight comparison.
+Equal ranks alternate between populated chains.

@@ -2128,6 +2128,7 @@ pub(super) fn cancel_all(serial: &mut Serial) {
 }
 
 pub(super) fn yield_task(context: &mut x86::UserContext, current: usize) {
+    crate::paging::note_preemption(current, false);
     set_reply(context, TASK_OK, 0);
     #[cfg(feature = "lock-profile")]
     let mut dispatch = super::rotation::Dispatch::begin(false);

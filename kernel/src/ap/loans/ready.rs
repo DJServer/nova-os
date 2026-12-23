@@ -173,12 +173,16 @@ pub(crate) fn stopped(cpu: usize) -> Option<usize> {
 // RUNNING record only after switching roots. Never access it after push.
 pub(crate) fn publish_local(cpu: usize, slot: usize) {
     super::LOCAL_PUBLICATIONS.fetch_add(1, Ordering::Relaxed);
-    enqueue(cpu, slot);
+    enqueue(cpu, slot, crate::paging::was_preempted(slot));
 }
 
-fn enqueue(cpu: usize, slot: usize) {
+fn enqueue(cpu: usize, slot: usize, timer: bool) {
     record_for(slot).state.store(QUEUED, Ordering::Release);
-    READY.push(cpu, slot);
+    if timer {
+        READY.push_preempted(cpu, slot);
+    } else {
+        READY.push(cpu, slot);
+    }
 }
 
 fn unlinked(slot: usize, state: u8) -> &'static Loan {
@@ -249,7 +253,7 @@ pub(super) unsafe fn depart(cpu: usize, id: usize, root: u64, timer: bool) {
         loan.state.store(RETURNED, Ordering::Release);
         return;
     }
-    enqueue(cpu, id - RECORDS);
+    enqueue(cpu, id - RECORDS, timer);
     use nova_abi::smp::ApPlacement;
     let placement = crate::tasks::placement_pressure(cpu);
     #[cfg(feature = "lock-profile")]

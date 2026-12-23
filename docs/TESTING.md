@@ -687,3 +687,16 @@ These are domain totals across workers. Both must be positive.
 The existing peak and weighted phases precede the additional load.
 Whole-program counters across these workload versions are unsuitable
 for speed comparisons.
+
+### Preempted tenant service
+
+Use NOVA_LOCAL_SMP=1 cargo xtask profile-lock 4 observed for the
+original low-service case. Diagnostic runs accept 4 or 8 and observed
+or unobserved. They replace the selected serial log. Run the normal
+profile-lock command for fresh cross-arm evidence. The same per-arm
+validator reads all twenty domain deltas after the interval, verifies
+both reported minima and rejects less than one AP quantum of cumulative
+CPU per participating domain in the one-second probe. This workload
+regression floor detects polling-only progress. It is not a reservation
+or proof that the spinner itself ran. Use test-cpu-isolation for
+guarantees, weight reversal and dedicated CPUs.
