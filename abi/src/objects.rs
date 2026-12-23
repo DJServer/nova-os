@@ -21,6 +21,21 @@ impl Layout {
         )
     }
 
+    /// The value [`Self::from_units`] restores, never zero.
+    pub const fn units(self) -> u64 {
+        self.0 as u64
+    }
+
+    /// The layout with this many units, as [`Self::units`] returned them.
+    ///
+    /// # Panics
+    /// If `units` is zero, which no layout has.
+    #[inline]
+    pub const fn from_units(units: u64) -> Self {
+        assert!(units != 0, "object layout not published");
+        Self(units as usize)
+    }
+
     pub const fn tasks(self) -> usize {
         self.0 * 320
     }

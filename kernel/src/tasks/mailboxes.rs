@@ -404,20 +404,24 @@ pub(super) fn control(
     let (status, value) = if !role.contains(Authority::DOMAINS) {
         (TASK_DENIED, 0)
     } else {
-        if transfer(
-            super::BOOTSTRAP_CPU_SLOT,
-            index,
-            context,
-            || false,
-            || {
-                if super::bsp_objects_stale() {
-                    // SAFETY: The validated, pinned BSP root stays active with
-                    // IRQs masked. TABLE is held, so no record it covers can
-                    // be unmapped after this flush.
-                    unsafe { x86::switch_root(caller_root) }
-                }
-            },
-        ) {
+        // A private runtime has no lock to avoid, and an attempt that finds
+        // a waiter or an empty mailbox would repeat the whole call.
+        if !super::bsp::local()
+            && transfer(
+                super::BOOTSTRAP_CPU_SLOT,
+                index,
+                context,
+                || false,
+                || {
+                    if super::bsp_objects_stale() {
+                        // SAFETY: The validated, pinned BSP root stays active with
+                        // IRQs masked. The endpoint is held, so its record cannot
+                        // be unmapped after this flush.
+                        unsafe { x86::switch_root(caller_root) }
+                    }
+                },
+            )
+        {
             return true;
         }
         match operation {

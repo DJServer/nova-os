@@ -6,6 +6,7 @@ use nova_abi::objects::{
 fn boot_layout_separates_records_and_grants_at_every_size() {
     for units in 4..=12 {
         let layout = Layout::for_frames(units * 8192);
+        assert_eq!(Layout::from_units(layout.units()), layout);
         let mut offset = 0;
         type Resolve = fn(Layout, usize) -> Option<usize>;
         let ranges: [(usize, Resolve); 5] = [

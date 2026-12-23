@@ -83,15 +83,31 @@ counts is valid only if their change numbers match before and after. The BSP
 looks for a reply again after the scan found nothing running. Nothing can
 run or answer from then on, because every sender would be running.
 
+## Small machines
+
+The first version was about 10% slower on one and two vCPUs. An exact
+count of kernel instructions named two causes.
+
+- Every record address derived the object layout from the frame count
+  again, about 90 times per system call and a fifth of all kernel
+  instructions. Endpoints added more such addresses. The BSP now publishes
+  the layout's units once, and a reader loads them.
+- The BSP tried each call under the endpoint first and repeated it with the
+  runtime when it met a waiter or an empty mailbox. A program without APs
+  keeps its runtime private to the BSP and has no lock to avoid, so its
+  calls now go to the runtime directly. The rights checks are the same.
+
+With both changes one vCPU spends fewer instructions on an exchange than
+the shared table did with the same layout change. Two vCPUs are level.
+See the [measurements](../measurements/180-small-machines.txt).
+
 ## Limits
 
 - The runtime still serves waiter groups, reserved, limited or weighted
   payers, tasks on the BSP and every transfer of a machine with one AP that
   has shared work.
-- On two vCPUs exchange is slower than before. See the
-  [measurements](../measurements/180-ipc-endpoints.txt). An instruction
-  count of one vCPU shows about 5% more work per exchange. The rest may be
-  TLB refills in TCG. That was not verified.
+- On one and two vCPUs exchange gains nothing from endpoints. See
+  [small machines](#small-machines).
 - A stopped endpoint holder blocks the mailboxes that share its lock and a
   runtime owner that needs one of them.
 - The end of a wait when every task waits can take up to one 10 ms tick,

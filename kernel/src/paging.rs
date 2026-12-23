@@ -42,13 +42,13 @@ pub(crate) const SHARED_PROBE_ADDRESS: u64 = WINDOW_TABLE_ADDRESS + 2 * FRAME_SI
 /// Kernel object memory: one page per object slot (ADR 0099). The region has
 /// its own top-level entry, which every task root copies with the rest of
 /// the kernel half, so a page mapped later is visible in every address space.
-// Set once by the BSP before any object is reachable. Every CPU
-// reconstructs the same immutable layout from the published frame count.
-static OBJECT_FRAMES: AtomicU64 = AtomicU64::new(0);
+// Set once by the BSP before any object is reachable, to the units of the
+// immutable layout. Every record address starts here, dozens of times in
+// one system call, so readers must not derive it from the frame count again.
+static OBJECT_UNITS: AtomicU64 = AtomicU64::new(0);
+#[inline]
 pub fn object_layout() -> nova_abi::objects::Layout {
-    let frames = OBJECT_FRAMES.load(Ordering::Acquire);
-    assert_ne!(frames, 0);
-    nova_abi::objects::Layout::for_frames(frames)
+    nova_abi::objects::Layout::from_units(OBJECT_UNITS.load(Ordering::Acquire))
 }
 const OBJECT_REGION_ADDRESS: u64 = 0xffff_fd00_0000_0000;
 /// Storage that extends the allocator's recycled-frame stack, one address
@@ -1661,7 +1661,8 @@ impl KernelPageTables {
         )?;
         let usable = builder.allocator.summary().usable_bytes / FRAME_SIZE;
         let layout = nova_abi::objects::Layout::for_frames(usable);
-        assert_eq!(OBJECT_FRAMES.swap(usable, Ordering::Release), 0);
+        let units = nova_abi::objects::Layout::for_frames(usable).units();
+        assert_eq!(OBJECT_UNITS.swap(units, Ordering::Release), 0);
         if secondary_count != 0 {
             for address in crate::ap::loans::pages(layout.tasks()) {
                 let frame = allocate_frame(builder.allocator)?;

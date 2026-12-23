@@ -1,0 +1,78 @@
+Exchange on small machines, Apple M3 Pro arm64, QEMU 11.1.4 x86_64 q35 TCG,
+256 MiB, EDK2, fixed-work image, one guest at a time in alternating order.
+old = 771c507 (shared table), m180 = d03708a (first endpoints), final =
+published layout units and direct runtime calls without APs. No hardware run.
+
+MEDIAN OF FOUR TRIAL MEDIANS, ms
+work vCPU old m180 final
+compute 1 236.6 235.1 237.7
+compute 2 170.4 166.8 166.6
+compute 4 71.1 69.9 71.9
+compute 8 40.4 40.6 39.0
+exchange 1 88.3 94.3 76.8
+exchange 2 104.0 111.8 85.7
+exchange 4 117.7 45.2 42.2
+exchange 8 107.5 47.7 38.0
+
+TRIALS: arm trial vCPU, median [min max] ms of six rounds, QEMU exit
+"NORACE" marks the old guest, which has no race phase.
+old 1 1 compute 235.7 [232.8 238.3] exchange 87.4 [86.7 98.1] exit 59 NORACE
+old 1 2 compute 165.1 [157.8 174.2] exchange 103.0 [100.0 105.3] exit 59 NORACE
+old 1 4 compute 69.0 [67.9 72.2] exchange 115.7 [114.8 119.9] exit 59 NORACE
+old 1 8 compute 39.1 [34.5 43.6] exchange 111.0 [90.4 146.9] exit 59 NORACE
+m180 1 1 compute 234.2 [232.1 239.6] exchange 95.7 [94.3 96.2] exit 59 race
+m180 1 2 compute 167.9 [164.0 179.6] exchange 109.7 [108.2 124.6] exit 59 race
+m180 1 4 compute 70.4 [68.6 73.2] exchange 45.6 [45.1 46.3] exit 59 race
+m180 1 8 compute 39.5 [36.8 48.7] exchange 39.0 [36.4 47.9] exit 59 race
+final 1 1 compute 237.9 [235.6 242.4] exchange 76.4 [76.1 79.4] exit 59 race
+final 1 2 compute 166.3 [155.1 173.3] exchange 86.1 [85.0 91.6] exit 59 race
+final 1 4 compute 71.6 [70.0 73.4] exchange 42.2 [41.1 44.2] exit 59 race
+final 1 8 compute 36.9 [34.2 39.3] exchange 39.2 [30.7 48.4] exit 59 race
+old 2 1 compute 237.4 [231.7 254.4] exchange 89.2 [88.1 90.0] exit 59 NORACE
+old 2 2 compute 167.6 [163.3 187.9] exchange 105.0 [102.5 113.3] exit 59 NORACE
+old 2 4 compute 70.3 [68.7 73.5] exchange 118.0 [116.9 119.9] exit 59 NORACE
+old 2 8 compute 36.7 [34.9 40.5] exchange 124.8 [94.9 172.3] exit 59 NORACE
+m180 2 1 compute 233.5 [228.9 239.2] exchange 93.9 [92.9 95.7] exit 59 race
+m180 2 2 compute 165.6 [161.8 169.0] exchange 111.8 [107.7 124.7] exit 59 race
+m180 2 4 compute 69.2 [67.9 73.5] exchange 45.0 [44.0 47.6] exit 59 race
+m180 2 8 compute 38.1 [36.2 43.9] exchange 47.1 [33.5 53.6] exit 59 race
+final 2 1 compute 235.8 [232.5 238.6] exchange 75.7 [75.5 79.8] exit 59 race
+final 2 2 compute 166.9 [165.1 170.7] exchange 85.4 [83.2 90.6] exit 59 race
+final 2 4 compute 72.2 [68.6 72.8] exchange 42.3 [41.6 43.3] exit 59 race
+final 2 8 compute 38.4 [34.4 41.9] exchange 36.9 [32.1 65.0] exit 59 race
+old 3 1 compute 238.6 [233.8 247.7] exchange 89.2 [87.4 109.5] exit 59 NORACE
+old 3 2 compute 173.3 [165.9 177.9] exchange 102.4 [101.0 139.5] exit 59 NORACE
+old 3 4 compute 71.9 [69.8 74.2] exchange 125.1 [118.3 155.9] exit 59 NORACE
+old 3 8 compute 43.9 [38.7 47.4] exchange 104.1 [95.1 158.5] exit 59 NORACE
+m180 3 1 compute 236.1 [234.0 237.3] exchange 94.5 [93.8 96.1] exit 59 race
+m180 3 2 compute 170.1 [163.4 173.9] exchange 111.8 [108.8 117.0] exit 59 race
+m180 3 4 compute 71.6 [68.3 73.5] exchange 44.9 [44.6 47.4] exit 59 race
+m180 3 8 compute 45.3 [37.6 49.2] exchange 48.3 [37.1 62.9] exit 59 race
+final 3 1 compute 242.7 [240.0 251.3] exchange 77.1 [76.7 78.9] exit 59 race
+final 3 2 compute 164.2 [161.8 181.9] exchange 85.4 [84.4 87.8] exit 59 race
+final 3 4 compute 68.2 [67.3 70.1] exchange 42.7 [41.7 47.7] exit 59 race
+final 3 8 compute 39.7 [35.7 43.6] exchange 36.8 [31.4 53.4] exit 59 race
+old 4 1 compute 234.6 [232.7 237.3] exchange 87.2 [86.2 88.6] exit 59 NORACE
+old 4 2 compute 173.7 [165.5 182.0] exchange 111.2 [104.5 231.7] exit 59 NORACE
+old 4 4 compute 72.1 [69.2 76.2] exchange 117.4 [109.8 135.3] exit 59 NORACE
+old 4 8 compute 41.7 [34.4 44.5] exchange 100.0 [98.6 150.6] exit 59 NORACE
+m180 4 1 compute 244.5 [240.5 250.0] exchange 94.1 [92.9 98.0] exit 59 race
+m180 4 2 compute 163.7 [158.7 184.2] exchange 117.6 [110.9 120.8] exit 59 race
+m180 4 4 compute 69.4 [68.1 73.0] exchange 45.5 [44.2 47.1] exit 59 race
+m180 4 8 compute 41.8 [37.3 46.5] exchange 58.1 [35.2 65.3] exit 59 race
+final 4 1 compute 237.4 [235.4 241.6] exchange 80.4 [76.7 89.9] exit 59 race
+final 4 2 compute 169.1 [163.7 178.1] exchange 86.0 [84.0 129.5] exit 59 race
+final 4 4 compute 72.4 [69.2 73.7] exchange 42.2 [41.5 43.3] exit 59 race
+final 4 8 compute 39.7 [36.5 41.3] exchange 41.2 [35.6 45.1] exit 59 race
+
+GUEST TIME, one vCPU, -icount shift=0, median [min max] ms. One run per arm.
+old 21.0 [19.2 22.3]
+m180 22.4 [20.1 23.2]
+old with published units 15.5 [15.1 16.9]
+m180 with published units 16.0 [15.4 17.3]
+final 14.8 [14.6 16.4]
+
+KERNEL INSTRUCTIONS of the whole one-vCPU guest run, TCG plugin, millions
+old 151.6, m180 165.8, final 112.5
+Layout::for_frames alone: old 29.3 in 2.44M calls, m180 34.3 in 2.86M calls.
+The m180 and final guests also run the race phase, the old one does not.

@@ -43,9 +43,21 @@ After the two test corrections, `check` and `profile-lock` passed again and
 `test-fixed-work` passed six times in a row, 24 guests with the race phase.
 In three of them a worker lost its peer first and exited with an error.
 
+## Small machines
+
+The loss on one and two vCPUs is
+[removed](../adr/0180-ipc-endpoints.md#small-machines). See the
+[measurements](../measurements/180-small-machines.txt).
+Median exchange fell from 94 to 77 ms on one vCPU and from 112 to 86 ms on
+two, below the 88 and 104 ms of the shared table. Four and eight vCPUs took
+42 and 38 ms.
+
+`xtask check`, all parts of `xtask test` (121 guests), `test-tenants`,
+`test-cpu-isolation`, `test-server`, `test-periods`, `test-home-wake`,
+`test-wait-queue`, `profile-lock` and `test-fixed-work` passed.
+
 ### Open
 
-- Exchange on two vCPUs is slower than before this change.
 - Waiter groups, reserved or limited payers and tasks on the BSP still use
   RUNTIME. D07 stays open for them and for close under contention.
 - D19 was not measured.
