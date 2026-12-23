@@ -298,8 +298,18 @@ pub fn test_fixed_work(disk: &Path) -> Result<()> {
         let trace = guest.command(b"run unobserved\r", 1)?;
         guest.send(b"halt\r")?;
         guest.exit(59)?;
-        if !trace.contains("Tenants completed.") {
+        if !trace.contains("Fixed work: race completed") || !trace.contains("Tenants completed.") {
             return Err(format!("fixed work failed on {cpus} CPUs").into());
+        }
+        // Waits and answers must not all need the scheduler lock where
+        // several APs serve the exchange. One CPU lends no task.
+        if cpus > 1 {
+            let line =
+                crate::serial_value(&trace, "AP mailbox waits and answers without runtime: ")?;
+            println!("local {cpus} {line}");
+            if cpus >= 4 && line.split(' ').any(|count| count == "0") {
+                return Err(format!("no mailbox call avoided the runtime on {cpus} CPUs").into());
+            }
         }
         for (base, name) in base.iter_mut().zip(["compute", "exchange"]) {
             let prefix = format!("Fixed work: {name} ");
@@ -535,6 +545,11 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<[u
         )?;
         let transfers = crate::serial_value(&trace, "AP mailbox transfers without runtime: ")?
             .parse::<u64>()?;
+        let waits = crate::serial_value(&trace, "AP mailbox waits and answers without runtime: ")?
+            .split(' ')
+            .next()
+            .unwrap_or_default()
+            .parse::<u64>()?;
         let local = crate::serial_value(&trace, "AP yields within slice: ")?.parse::<u64>()?;
         verify_call_attempts(
             loans
@@ -543,6 +558,7 @@ fn run_scale(disk: &Path, cpus: u32, observed: bool, profile: bool) -> Result<[u
                 .ok_or("invalid local yield count")?,
             loans.yielded,
             transfers,
+            waits,
             loans.calls,
             attempts,
         )?;
@@ -622,17 +638,20 @@ fn direct_switches_require_a_primary_and_a_valid_stop() {
 
 // A worker retries occupied mailboxes by yielding. That workload must
 // finish more table-only calls than runtime call attempts. Restarts may
-// have polled before recall, or bypassed the shared path entirely.
+// have polled before recall, or bypassed the shared path entirely. A wait
+// parked under its endpoint alone (ADR 0180) attempts no runtime call.
 fn verify_call_attempts(
     served: u64,
     yielded: u64,
     transfers: u64,
+    waits: u64,
     restarted: u64,
     attempts: u64,
 ) -> Result<()> {
     let shared = served
         .checked_sub(yielded)
         .and_then(|n| n.checked_sub(transfers))
+        .and_then(|n| n.checked_sub(waits))
         .ok_or("local calls exceed served calls")?;
     if yielded <= restarted
         || transfers <= restarted
@@ -647,14 +666,18 @@ fn verify_call_attempts(
 #[test]
 fn local_calls_bypass_the_runtime_even_with_restarts() {
     for attempts in [10, 11, 12] {
-        verify_call_attempts(100, 40, 50, 2, attempts).unwrap();
+        verify_call_attempts(100, 40, 50, 0, 2, attempts).unwrap();
     }
     for attempts in [9, 13, 50, 60, 100] {
-        assert!(verify_call_attempts(100, 40, 50, 2, attempts).is_err());
+        assert!(verify_call_attempts(100, 40, 50, 0, 2, attempts).is_err());
     }
-    assert!(verify_call_attempts(100, 40, 61, 2, 0).is_err());
-    assert!(verify_call_attempts(100, 2, 90, 2, 8).is_err());
-    assert!(verify_call_attempts(100, 40, 3, 2, 57).is_err());
+    assert!(verify_call_attempts(100, 40, 61, 0, 2, 0).is_err());
+    assert!(verify_call_attempts(100, 40, 50, 6, 2, 4).is_ok());
+    assert!(verify_call_attempts(100, 40, 50, 6, 2, 3).is_err());
+    assert!(verify_call_attempts(100, 40, 50, 6, 2, 7).is_err());
+    assert!(verify_call_attempts(100, 40, 50, 11, 2, 0).is_err());
+    assert!(verify_call_attempts(100, 2, 90, 0, 2, 8).is_err());
+    assert!(verify_call_attempts(100, 40, 3, 0, 2, 57).is_err());
 }
 
 fn check_profile(trace: &str, observed: bool) -> Result<u64> {

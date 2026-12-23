@@ -53,6 +53,15 @@ pub(super) fn worker(ports: [&str; 5]) -> Result<(), &'static str> {
     }
 }
 
+fn retire(slot: u64, id: u64) -> Result<(), &'static str> {
+    if expect(domain::destroy(slot), "destroy domain")? != (1, 1)
+        || expect(domain::wait(id), "reap worker")? != TASK_CANCELLED
+    {
+        return Err("worker teardown");
+    }
+    Ok(())
+}
+
 pub(super) fn run() -> Result<(), &'static str> {
     let mut slots = [0; WORKERS];
     // Request, result and exchange mailboxes of each worker.
@@ -111,12 +120,30 @@ pub(super) fn run() -> Result<(), &'static str> {
             let _ = writeln!(Console, "Fixed work: {name} {round} {elapsed}");
         }
     }
-    for (slot, id) in slots.into_iter().zip(ids) {
-        if expect(domain::destroy(slot), "destroy domain")? != (1, 1)
-            || expect(domain::wait(id), "reap worker")? != TASK_CANCELLED
-        {
-            return Err("worker teardown");
+    // Destroy half of the pairs while every pair exchanges. Each destroy
+    // races sends, waits and wakes of its own pair on other CPUs. The other
+    // pairs must finish with every message in order.
+    for [go, ..] in ports {
+        expect(domain::send(go, EXCHANGE), "race request")?;
+    }
+    let doomed = |index: &usize| index % 4 < 2;
+    for index in (0..WORKERS).filter(doomed) {
+        // A worker whose peer went first may fail its next call and exit
+        // before its own domain is destroyed.
+        let (tasks, domains) = expect(domain::destroy(slots[index]), "destroy domain")?;
+        let outcome = expect(domain::wait(ids[index]), "reap worker")?;
+        if tasks > 1 || domains != 1 || (tasks == 1) != (outcome == TASK_CANCELLED) {
+            return Err("raced teardown");
         }
+    }
+    for index in (0..WORKERS).filter(|index| !doomed(index)) {
+        if wait_value(ports[index][1])? != EXCHANGES {
+            return Err("a destroyed peer disturbed an unrelated pair");
+        }
+    }
+    let _ = writeln!(Console, "Fixed work: race completed");
+    for index in (0..WORKERS).filter(|index| !doomed(index)) {
+        retire(slots[index], ids[index])?;
     }
     Ok(())
 }

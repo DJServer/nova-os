@@ -1,5 +1,8 @@
 # ADR 0177 — Queue blocked mailbox receivers
 
+[ADR 0180](0180-ipc-endpoints.md) replaces TABLE below with one endpoint
+lock per mailbox and lets a sole worker wait without RUNTIME.
+
 ## Diagnosis
 
 The task-scale guest grants twenty receivers per tenant access to one

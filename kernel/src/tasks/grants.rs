@@ -1,5 +1,5 @@
 //! Sparse grant leaves owned by a single live object. Mutation requires the runtime lock
-//! and, for mailboxes, the table lock. Mailbox lookups need only the table lock.
+//! and, for mailboxes, the mailbox's endpoint. Either is enough for a lookup.
 use super::{Programs, domains::State, objects};
 use crate::paging;
 use core::ptr;

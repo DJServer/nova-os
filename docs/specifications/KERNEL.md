@@ -85,7 +85,9 @@ preserve the deadline and current root ownership.
 A successful answer to a parked worker can enter its active home
 AP's local loan queue without an intermediate shared run-queue entry.
 Use the [admission and rollback rules](../adr/0177-local-dispatch.md#publish-a-parked-receiver-to-its-active-home-ap).
-The sender still holds RUNTIME and TABLE through publication. The
+A worker that waited on its AP can be answered under the mailbox
+[endpoint](../adr/0180-ipc-endpoints.md) alone. Any other sender holds
+RUNTIME and the endpoint through publication. The
 ordinary comparison window stays at 16. Creating the first loan on
 an idle CPU still requires the existing idle protocol.
 

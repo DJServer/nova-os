@@ -14,8 +14,8 @@ and [invariants](INVARIANTS.md) when editing this map.
 | [Address spaces](../../kernel/src/paging.rs) | Execution claim selects the CPU. Residency protects active translations. Kernel object readers refresh mappings after synchronization. | Keep pins through the root switch. Prove remote quiescence before reclaim. A bootstrap operation may retain a claim without a user root. |
 | [Clock and account rows](../../kernel/src/scheduler_storage.rs) | Permanent arrays published by BSP. CPUs charge atomically. Runtime owners change escrow and policy. | A stable address survives occupant changes. Drain prior work, reconcile leases and initialize the new identity before publication. |
 | [Capabilities and domains](../../kernel/src/tasks/domains.rs) | A holder presents rights for a live domain. Runtime owns creation, binding and teardown. | Mark removed, cancel victims, drop mailbox and record charges, free the records last. |
-| [Buffers](../../kernel/src/tasks/buffers.rs) and [grants](../../kernel/src/tasks/grants.rs) | Object owns grants and overflow leaves. Mutation requires runtime ownership and mailbox grants also require TABLE. | Revoke mappings and finish users before returning frames or reusing identities. |
-| [Mailboxes](../../kernel/src/tasks/mailboxes.rs) | TABLE protects grants, words and waiters. Scheduler owns runnable state. Committed supervisor reply bridges the two. | Consume a reply once. Close and revoke before reuse. Fixed [service connections](../../kernel/src/ipc.rs) have separate generations. |
+| [Buffers](../../kernel/src/tasks/buffers.rs) and [grants](../../kernel/src/tasks/grants.rs) | Object owns grants and overflow leaves. Mutation requires runtime ownership and mailbox grants also require the endpoint. | Revoke mappings and finish users before returning frames or reusing identities. |
+| [Mailboxes](../../kernel/src/tasks/mailboxes.rs) | The [endpoint](../adr/0180-ipc-endpoints.md#endpoints) protects words and waiters. Runtime owners change grants under it. Scheduler owns runnable state, except a loan parked by its AP. Committed supervisor reply bridges the two. | Consume a reply once. Close and revoke before reuse. Fixed [service connections](../../kernel/src/ipc.rs) have separate generations. |
 | [VFS](../../kernel/src/tasks/vfs.rs) | Gate temporarily owns the caller's handle row. A tenant view restricts namespace access. | Restore the row even on error. Revoke invalid data handles after generation rollback. |
 | [Disk](../../kernel/src/storage.rs) | Shared controller, DMA, sector cache and allowance. [Disk admission](../../kernel/src/tasks/diskio.rs) associates work with a domain. | Keep current serialization until request-specific ownership and settlement replace the shared allowance. |
 | [Network streams](../../kernel/src/tasks/children.rs) | Kernel stream state follows the calling task and access checks. | Include outstanding work and stream closure in tenant teardown. Verify restart separately from task cleanup. |
@@ -90,7 +90,7 @@ changes eligibility without extending the lifetime of a loan.
 head, tail and mode in the charged mailbox. Each charged task owns one
 pair of links. The wait entry identifies the only queue that may remove
 them. Registration, answer and cancellation commit before releasing
-TABLE under RUNTIME. Slot retirement must finish unlink before reuse.
+the endpoint under RUNTIME. Slot retirement must finish unlink before reuse.
 
 [Remote placement](../adr/0177-local-dispatch.md#separate-ap-dispatch-from-remote-stealing)
 retains the victim's queue ownership. A busy AP can take only its own
@@ -129,3 +129,8 @@ from the ring, so task retirement and slot reuse do not wait for it.
 Each AP owns the count of object unmaps that its translations reflect. It
 writes it with IRQs masked after a flush under RUNTIME or TABLE. It is not
 a claim on any page. The unmapper never waits for it.
+
+A [parked loan](../adr/0180-ipc-endpoints.md#park-without-the-scheduler)
+belongs to nobody that runs. The endpoint holder or a runtime owner takes it
+with one compare-exchange. Its AP's parked count and change number are
+raised before PARKED is visible and lowered before the task can run.

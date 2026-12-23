@@ -1,0 +1,125 @@
+M180 mailbox endpoints and local waits, Apple M3 Pro arm64, QEMU 11.1.4
+x86_64 q35 TCG, 256 MiB, EDK2, NOVA_LOCAL_SMP=1. Guests ran one at a
+time in alternating order. Base revision 771c507. No hardware run.
+
+EQUAL WORK, cargo xtask test-fixed-work, six rounds per row
+arm trial work vCPU median_us min_us max_us speedup
+before 1 compute 1 243707 236462 254166 1.00
+before 1 exchange 1 104659 98209 117859 1.00
+before 1 compute 2 174934 165045 185207 1.39
+before 1 exchange 2 101904 101050 104458 1.03
+before 1 compute 4 74002 71526 76596 3.29
+before 1 exchange 4 121731 113526 139396 0.86
+before 1 compute 8 43232 39744 52590 5.64
+before 1 exchange 8 112058 95159 178888 0.93
+before 2 compute 1 237083 234441 240017 1.00
+before 2 exchange 1 88014 86770 95381 1.00
+before 2 compute 2 164222 159988 175021 1.44
+before 2 exchange 2 105252 99601 118999 0.84
+before 2 compute 4 69603 67821 76205 3.41
+before 2 exchange 4 117715 113995 133862 0.75
+before 2 compute 8 41858 40559 44796 5.66
+before 2 exchange 8 119146 103574 145941 0.74
+before 3 compute 1 238335 233131 239232 1.00
+before 3 exchange 1 88257 87862 91326 1.00
+before 3 compute 2 168092 164631 169961 1.42
+before 3 exchange 2 101926 100211 105827 0.87
+before 3 compute 4 72319 69187 75101 3.30
+before 3 exchange 4 117540 114115 122842 0.75
+before 3 compute 8 37400 35293 43290 6.37
+before 3 exchange 8 106614 100477 148199 0.83
+after 2 compute 1 237854 233195 243643 1.00
+after 2 exchange 1 93697 93215 94328 1.00
+after 2 compute 2 166388 160449 172010 1.43
+after 2 exchange 2 114105 110103 135102 0.82
+after 2 compute 4 72080 69109 76182 3.30
+after 2 exchange 4 46340 45743 51806 2.02
+after 2 compute 8 37953 35747 39740 6.27
+after 2 exchange 8 49001 41803 60239 1.91
+after 3 compute 1 238153 235626 239273 1.00
+after 3 exchange 1 100864 93703 103115 1.00
+after 3 compute 2 167030 162149 169604 1.43
+after 3 exchange 2 111607 108771 118319 0.90
+after 3 compute 4 68210 67692 74000 3.49
+after 3 exchange 4 45699 43732 48109 2.21
+after 3 compute 8 38927 37406 43500 6.12
+after 3 exchange 8 42021 33672 60013 2.40
+
+MEDIAN OF THE TRIAL MEDIANS, us
+Trial 1 after the change stopped at a guest test error on one vCPU, so
+"after" rests on two trials. See milestones/180-local.md.
+work vCPU before after
+compute 1 238335 238003.5
+compute 2 168092 166709.0
+compute 4 72319 70145.0
+compute 8 41858 38440.0
+exchange 1 88257 97280.5
+exchange 2 101926 112856.0
+exchange 4 117715 46019.5
+exchange 8 112058 45511.0
+
+WAITS AND ANSWERS WITHOUT RUNTIME, after
+trial vCPU waits answers
+2 2 505 376
+2 4 14673 14462
+2 8 11232 10884
+3 2 2521 2385
+3 4 14777 14565
+3 8 12054 11741
+
+INSTRUCTIONS, one vCPU, -icount shift=0, exchange round, us of guest time
+Development revision before the final checks. One run per arm.
+arm median min max
+before 21024 19210 22254
+after 22404 20137 23216
+Computation differed by less than 0.01%.
+
+SIX LATER REPEATS, after only, same kernel, corrected guest test
+1 compute 1 232511 230217 236071 1.00
+1 exchange 1 94215 92608 97664 1.00
+1 compute 2 165050 159482 173263 1.41
+1 exchange 2 111654 109871 114536 0.84
+1 compute 4 71465 67016 73475 3.25
+1 exchange 4 46175 44293 47683 2.04
+1 compute 8 37857 35590 39546 6.14
+1 exchange 8 47316 33550 63978 1.99
+2 compute 1 241717 237735 258459 1.00
+2 exchange 1 95529 92865 98472 1.00
+2 compute 2 169389 168221 170706 1.43
+2 exchange 2 115976 112049 125473 0.82
+2 compute 4 69800 68463 74665 3.46
+2 exchange 4 49701 46590 53088 1.92
+2 compute 8 41238 36033 56587 5.86
+2 exchange 8 65530 50154 75902 1.46
+3 compute 1 248190 240323 301954 1.00
+3 exchange 1 93781 91774 100947 1.00
+3 compute 2 169475 159972 170290 1.46
+3 exchange 2 113964 109335 116262 0.82
+3 compute 4 71714 69736 73575 3.46
+3 exchange 4 45563 43171 46716 2.06
+3 compute 8 39212 35777 45831 6.33
+3 exchange 8 51575 40321 56248 1.82
+4 compute 1 237380 231625 249290 1.00
+4 exchange 1 95401 94292 99162 1.00
+4 compute 2 167370 161379 171443 1.42
+4 exchange 2 120085 112421 126848 0.79
+4 compute 4 77541 72651 84191 3.06
+4 exchange 4 52057 48258 60317 1.83
+4 compute 8 41963 39351 50839 5.66
+4 exchange 8 51995 43153 79780 1.83
+5 compute 1 236853 231417 248930 1.00
+5 exchange 1 92893 92531 95397 1.00
+5 compute 2 167075 159472 173384 1.42
+5 exchange 2 114086 110882 124284 0.81
+5 compute 4 69986 69134 74329 3.38
+5 exchange 4 60687 52254 71694 1.53
+5 compute 8 39958 36949 46368 5.93
+5 exchange 8 46171 38562 59884 2.01
+6 compute 1 236490 234788 247443 1.00
+6 exchange 1 97983 95181 102254 1.00
+6 compute 2 166214 159322 171543 1.42
+6 exchange 2 116530 109981 124368 0.84
+6 compute 4 71144 68302 76909 3.32
+6 exchange 4 45468 43870 46313 2.15
+6 compute 8 40259 36153 43767 5.87
+6 exchange 8 37042 35161 65026 2.65

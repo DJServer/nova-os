@@ -154,10 +154,28 @@ impl WaitQueue {
         true
     }
 
-    /// A sole waiter has no task links. TABLE alone can commit a deferred
-    /// supervisor reply without borrowing a task page in this case.
+    /// Register the first waiter without touching its task links. TABLE
+    /// alone covers this. A later waiter joins behind it under both guards.
+    pub fn register_sole(&mut self, slot: usize, shared: bool) -> bool {
+        if self.first.is_some() {
+            return false;
+        }
+        let id = u16::try_from(slot).expect("task index fits");
+        self.first = Some(id);
+        self.last = Some(id);
+        self.shared = shared;
+        true
+    }
+
+    /// The only waiter, if there is exactly one.
+    pub fn sole(&self) -> Option<usize> {
+        self.front().filter(|_| self.first == self.last)
+    }
+
+    /// A sole waiter has no task links. TABLE alone can commit its reply
+    /// without borrowing a task page in this case.
     pub fn take_sole(&mut self, slot: usize) -> bool {
-        if self.front() != Some(slot) || self.first != self.last {
+        if self.sole() != Some(slot) {
             return false;
         }
         *self = Self::default();
@@ -218,4 +236,32 @@ fn mailbox_waiters_preserve_exclusivity_fifo_and_reuse() {
         assert!(unrelated.take_sole(cancel));
         assert_eq!(tasks.0, [WaitLinks::default(); 5]);
     }
+}
+
+#[test]
+fn a_sole_waiter_joins_the_task_links_only_when_a_neighbour_arrives() {
+    struct Tasks([WaitLinks; 4]);
+    impl WaitStore for Tasks {
+        fn links(&mut self, slot: usize) -> &mut WaitLinks {
+            &mut self.0[slot]
+        }
+    }
+    let mut tasks = Tasks([WaitLinks::EMPTY; 4]);
+    let mut queue = WaitQueue::default();
+    assert!(queue.register_sole(1, true));
+    assert_eq!(queue.sole(), Some(1));
+    assert!(!queue.register_sole(2, true) && !queue.register(&mut tasks, 2, false));
+    // Delivery without task links, then reuse.
+    assert!(queue.take_sole(1) && queue.front().is_none());
+    assert!(queue.register_sole(1, true));
+    assert!(queue.register(&mut tasks, 2, true));
+    assert_eq!(queue.sole(), None);
+    assert!(!queue.take_sole(1));
+    // Cancel the waiter that registered without links.
+    queue.unlink(&mut tasks, 1);
+    assert_eq!(queue.sole(), Some(2));
+    assert!(queue.take_sole(2) || tasks.0[2] == WaitLinks::EMPTY);
+    assert_eq!(tasks.0, [WaitLinks::EMPTY; 4]);
+    // Exclusive waits accept no neighbour.
+    assert!(queue.register_sole(3, false) && !queue.register(&mut tasks, 1, true));
 }

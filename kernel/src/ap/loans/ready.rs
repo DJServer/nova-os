@@ -127,6 +127,12 @@ pub(super) fn reset() {
         n.store(0, Ordering::Relaxed);
     }
     SWITCHES.store(0, Ordering::Relaxed);
+    LOCAL_WAITS.store(0, Ordering::Relaxed);
+    for hint in &BLOCKS {
+        hint.store(false, Ordering::Relaxed);
+    }
+    LOCAL_ANSWERS.store(0, Ordering::Relaxed);
+    assert!((0..MAX_CPUS).all(|cpu| parked_on(cpu) == 0));
     POLICY_RECALLS.store(0, Ordering::Relaxed);
 }
 #[cfg(feature = "serial-console")]
@@ -183,6 +189,221 @@ fn enqueue(cpu: usize, slot: usize, timer: bool) {
     } else {
         READY.push(cpu, slot);
     }
+}
+
+// Tasks parked on this AP without a runtime transaction. Raised by the AP
+// before PARKED is visible. Whoever wins the record from PARKED lowers it
+// before the task can run, so a running loan is never counted.
+// Bits above the count number every change, so a reader can tell that a
+// scan of several CPUs saw one consistent state.
+static PARKED_ON: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+const CHANGE: u64 = 1 << 16;
+
+pub(crate) fn parked_on(cpu: usize) -> u16 {
+    PARKED_ON[cpu].load(Ordering::SeqCst) as u16
+}
+
+/// The changes to all counts so far. Equal values around a scan prove that
+/// no task parked or was answered meanwhile.
+#[cfg(feature = "serial-console")]
+pub(crate) fn park_changes() -> u64 {
+    super::banks().fold(0, |sum, cpu| {
+        sum.wrapping_add(PARKED_ON[cpu].load(Ordering::SeqCst) / CHANGE)
+    })
+}
+
+/// The mailbox entry that lent task `slot` waits on. Stable while the
+/// caller holds RUNTIME and no sender runs.
+#[cfg(feature = "serial-console")]
+pub(crate) fn parked_entry(slot: usize) -> Option<usize> {
+    let loan = record_for(slot);
+    (loan.state.load(Ordering::Acquire) == PARKED)
+        .then(|| loan.entry.load(Ordering::Relaxed) as usize)
+}
+
+fn leave_parked(loan: &Loan) {
+    let cpu = usize::from(loan.parked_on.load(Ordering::Relaxed));
+    let before = PARKED_ON[cpu].fetch_add(CHANGE - 1, Ordering::SeqCst);
+    assert_ne!(before as u16, 0, "unmatched parked task");
+}
+
+/// Reclaim a parked record for the runtime owner. A sender may win.
+pub(super) fn unpark(loan: &Loan) -> Option<usize> {
+    loan.state
+        .compare_exchange(PARKED, FREE, Ordering::Acquire, Ordering::Relaxed)
+        .ok()?;
+    leave_parked(loan);
+    Some(loan.entry.load(Ordering::Relaxed) as usize)
+}
+
+/// Whether a peer's local queue has more than its next task. Only the
+/// runtime owner may steal it.
+#[cfg(feature = "serial-console")]
+fn surplus(cpu: usize) -> bool {
+    crate::cpusets::peers(cpu, READY.queued_cpus())
+        .iter()
+        .any(|peer| peer != cpu && READY.len(peer) > 1)
+}
+
+/// Serve a blocking receive of a local loan under its endpoint alone. The loan
+/// stays recorded in the runtime, which can reclaim it at any time. Return
+/// None, with no side effect, when the runtime must serve the call.
+///
+/// # Safety
+/// As `serve_control`, on the AP kernel stack with IF clear.
+#[cfg(feature = "serial-console")]
+pub(super) unsafe fn wait(
+    cpu: usize,
+    kernel_root: u64,
+    context: &mut UserContext,
+    loan: &Loan,
+) -> Option<Call> {
+    use crate::tasks::mailboxes::{Parking, park};
+    // Shared work, guarantees, recalls and an expired period still need
+    // the refill and rollover of the runtime transaction. So does an AP
+    // that would sleep beside a queue only the runtime owner can split.
+    if usize::from(CURRENT[cpu].load(Ordering::Relaxed)) < RECORDS
+        || !loan.domains.load(Ordering::Relaxed)
+        || loan.wanted.load(Ordering::Acquire)
+        || crate::tasks::placed_for(cpu)
+        || crate::tasks::guaranteed_work()
+        || !crate::cputime::period_open(crate::cputime::period_start())
+        || (!has_local(cpu) && surplus(cpu))
+    {
+        return None;
+    }
+    // SAFETY: This AP owns the running record and the space stays live.
+    let (slot, space) = unsafe { (loan.slot.get().read(), &*loan.space.get().read()) };
+    let parking = park(
+        cpu,
+        slot,
+        context,
+        || loan.wanted.load(Ordering::Acquire),
+        // SAFETY: The task's root is active and pinned on this AP.
+        || unsafe { crate::paging::refresh_objects(cpu, space.root()) },
+        |entry, context| {
+            crate::cpusets::note_end(cpu, space.cpu_domain());
+            crate::paging::note_preemption(slot, false);
+            // SAFETY: The bootstrap root maps this stack and all records.
+            // Switching flushed the task, so its pin and claim can go.
+            unsafe {
+                x86::switch_root(kernel_root);
+                assert!(space.unpin_after_switch(cpu) && space.release_execution(cpu));
+            }
+            assert_eq!(loan.grant.load(Ordering::Relaxed), 0);
+            loan.yielded.store(false, Ordering::Relaxed);
+            // SAFETY: This AP still owns the record until PARKED.
+            unsafe {
+                loan.context.get().write(MaybeUninit::new(*context));
+                loan.stop.get().write(0);
+                loan.restart.get().write(false);
+            }
+            loan.entry.store(
+                u32::try_from(entry).expect("mailbox entry fits"),
+                Ordering::Relaxed,
+            );
+            loan.parked_on.store(cpu as u16, Ordering::Relaxed);
+            PARKED_ON[cpu].fetch_add(CHANGE + 1, Ordering::SeqCst);
+            loan.state.store(PARKED, Ordering::Release);
+        },
+    );
+    match parking {
+        Parking::Runtime => None,
+        Parking::Served => {
+            SERVED.fetch_add(1, Ordering::Relaxed);
+            TRANSFERS.fetch_add(1, Ordering::Relaxed);
+            Some(Call::Resume)
+        }
+        Parking::Parked => {
+            SERVED.fetch_add(1, Ordering::Relaxed);
+            WAITED.fetch_add(1, Ordering::Relaxed);
+            LOCAL_WAITS.fetch_add(1, Ordering::Relaxed);
+            note_block(cpu, true);
+            Some(Call::Waited)
+        }
+    }
+}
+
+/// Deliver `value` to task `slot`, parked on mailbox `entry`, and queue it
+/// on its AP. The sender on CPU `cpu` holds the endpoint under which the waiter
+/// registered. Return the AP to wake after its release, or None when
+/// the runtime must answer. A refusal leaves the task parked.
+#[cfg(feature = "serial-console")]
+pub(crate) fn answer(cpu: usize, slot: usize, entry: usize, value: u64) -> Option<CpuMask> {
+    // The supervisor on the BSP hands out batches. The runtime path leaves
+    // them in shared queues, which the BSP itself helps to empty. A local
+    // queue would keep them from it. A machine without a ready AP has no
+    // task records and parks nothing.
+    if cpu == crate::tasks::BOOTSTRAP_CPU_SLOT || POOL.load(Ordering::Acquire).is_null() {
+        return None;
+    }
+    let loan = record_for(slot);
+    if loan.state.load(Ordering::Relaxed) != PARKED {
+        return None;
+    }
+    loan.state
+        .compare_exchange(PARKED, ANSWERING, Ordering::Acquire, Ordering::Relaxed)
+        .ok()?;
+    let home = usize::from(loan.parked_on.load(Ordering::Relaxed));
+    let payer = loan.payer.load(Ordering::Relaxed);
+    // The same admission rules as the runtime path. The AP checks them
+    // again when it claims the task. Reserve an idle home, so a second
+    // message does not pile onto it beside other idle APs.
+    let eligible = loan.entry.load(Ordering::Relaxed) as usize == entry
+        && !loan.wanted.load(Ordering::Acquire)
+        && !crate::tasks::guaranteed_work()
+        && can_admit(payer, false)
+        && crate::cputime::can_renew(payer, true)
+        && crate::cpusets::allows(home, payer);
+    let reserved = eligible && super::super::queue_probe::IDLE.withdraw(home);
+    // A home whose tasks block soon keeps the task, at worst for a quantum.
+    // A home that computes keeps it only if no other CPU could run it
+    // sooner.
+    let spread = home != cpu
+        && !BLOCKS[home].load(Ordering::Relaxed)
+        && (BSP_IDLE.load(Ordering::SeqCst) || !idle_cpus().is_empty());
+    if !eligible || (!reserved && spread) {
+        loan.state.store(PARKED, Ordering::Release);
+        return None;
+    }
+    // SAFETY: ANSWERING gives this sender the record until it is queued.
+    unsafe {
+        let context = (*loan.context.get()).assume_init_mut();
+        context.set_status(nova_abi::user::TASK_OK);
+        context.set_value(value);
+    }
+    leave_parked(loan);
+    LOCAL_ANSWERS.fetch_add(1, Ordering::Relaxed);
+    super::LOCAL_PUBLICATIONS.fetch_add(1, Ordering::Relaxed);
+    enqueue(home, slot, false);
+    // The AP announces idleness before its last look at the queue. If it
+    // announced after the reservation above, this finds it.
+    Some(
+        if reserved || (home != cpu && super::super::queue_probe::IDLE.withdraw(home)) {
+            CpuMask::only(home)
+        } else {
+            CpuMask::EMPTY
+        },
+    )
+}
+
+// Whether AP's last slice ended in a wait rather than at its timer. Only
+// that AP writes it. A sender reads it as a placement hint.
+static BLOCKS: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+pub(super) fn note_block(cpu: usize, blocked: bool) {
+    if BLOCKS[cpu].load(Ordering::Relaxed) != blocked {
+        BLOCKS[cpu].store(blocked, Ordering::Relaxed);
+    }
+}
+
+static LOCAL_WAITS: AtomicU64 = AtomicU64::new(0);
+static LOCAL_ANSWERS: AtomicU64 = AtomicU64::new(0);
+
+/// Waits parked and waiters answered without RUNTIME.
+#[cfg(feature = "serial-console")]
+pub(crate) fn local_ipc() -> [u64; 2] {
+    [&LOCAL_WAITS, &LOCAL_ANSWERS].map(|n| n.load(Ordering::Relaxed))
 }
 
 fn unlinked(slot: usize, state: u8) -> &'static Loan {

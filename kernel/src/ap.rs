@@ -606,7 +606,7 @@ unsafe fn serve(slot: *mut Slot) -> ! {
         queue_probe::IDLE.announce(launch.cpu_slot);
         if sample.pending().is_none()
             && !queue_probe::has_work()
-            && !observer::requested()
+            && !observer::requested(launch.cpu_slot)
             && !loans::offered(launch.cpu_slot)
         {
             // SAFETY: IF is clear outside this window and the AP handlers
@@ -764,7 +764,15 @@ extern "C" fn serve_control(_root: u64, slot: *mut ()) -> ! {
     let (mut context, vector) = unsafe { (&raw const (*slot).control).read().assume_init() };
     let mut pending = None;
     // SAFETY: This AP owns the active, pinned loan with interrupts masked.
-    let call = unsafe { loans::serve_control(launch.cpu_slot, &mut context, vector, &mut pending) };
+    let call = unsafe {
+        loans::serve_control(
+            launch.cpu_slot,
+            launch.root,
+            &mut context,
+            vector,
+            &mut pending,
+        )
+    };
     assert!(pending.is_none() || call == loans::Call::Restart);
     if call == loans::Call::Resume {
         // SAFETY: An immediate reply retained the original claim and pin.

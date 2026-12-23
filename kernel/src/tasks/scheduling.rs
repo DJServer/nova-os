@@ -78,6 +78,12 @@ impl Runtime {
             // Throttled tasks run again next period, which a PIT tick of
             // the idle BSP starts (ADR 0122). Until then no wait is broken.
             let lent = self.tasks.any_lent();
+            // The last running task may have answered the supervisor after
+            // the look above and parked without the kernel lock.
+            if !lent && let Some((slot, root, next)) = self.take_next() {
+                activate_selected(self, slot, root);
+                return Next::Run(next, offered);
+            }
             if lent || self.tasks.any_throttled() {
                 if self.current(BOOTSTRAP_CPU_SLOT).is_some() {
                     load_tracked_root(self, BOOTSTRAP_CPU_SLOT, None);

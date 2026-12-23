@@ -2671,6 +2671,12 @@ fn report_loans(serial: &mut Serial) {
         loans.transfers
     )
     .unwrap();
+    let [waits, answers] = crate::ap::loans::local_ipc();
+    writeln!(
+        serial,
+        "AP mailbox waits and answers without runtime: {waits} {answers}"
+    )
+    .unwrap();
     writeln!(serial, "BSP unconfirmed halts: {}", loans.unconfirmed).unwrap();
     writeln!(serial, "BSP interrupts after ready: {}", loans.ready_irqs).unwrap();
     writeln!(serial, "BSP late interrupts: {}", loans.late_irqs).unwrap();

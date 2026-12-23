@@ -178,8 +178,15 @@ pub(crate) fn finish() -> Option<Report> {
 
 /// Whether an observer request waits for an AP. An AP checks this after
 /// announcing idleness and before halting.
-pub(super) fn requested() -> bool {
-    STATE.load(Ordering::SeqCst) == REQUESTED
+pub(super) fn requested(cpu: usize) -> bool {
+    STATE.load(Ordering::SeqCst) == REQUESTED && eligible(cpu)
+}
+
+/// A mailbox sender may queue a task that parked on this AP at any time,
+/// and an observer never serves its local queue. Only the AP itself parks
+/// tasks there, so the answer cannot turn while it observes.
+fn eligible(cpu: usize) -> bool {
+    super::loans::parked_on(cpu) == 0 && !super::loans::has_local(cpu)
 }
 
 /// Claim a waiting request and observe until the BSP stops the observer.
@@ -188,6 +195,9 @@ pub(super) fn requested() -> bool {
 /// Call on AP `cpu` in ring zero on the bootstrap root `root` with
 /// interrupts masked.
 pub(super) unsafe fn serve(cpu: usize, root: u64) -> bool {
+    if !eligible(cpu) {
+        return false;
+    }
     if STATE
         .compare_exchange(REQUESTED, RUNNING + cpu, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()

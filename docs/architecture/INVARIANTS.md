@@ -83,3 +83,9 @@ count. See [the lazy flush](../adr/0177-lock-holder-work.md#lazy-object-flush-on
 
 Queued serial lines precede any later direct line. A line that does not
 fit is written directly, never truncated or dropped.
+
+M180. A parked loan leaves PARKED exactly once, to the sender that answers
+it or to the runtime that reclaims it. A queued task on an AP that sleeps
+has a wake in flight. The BSP breaks a wait only after a consistent scan
+found no running loan and a later look found no reply. See
+[endpoints](../adr/0180-ipc-endpoints.md) and its host and guest probes.

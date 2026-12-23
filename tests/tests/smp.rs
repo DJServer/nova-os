@@ -1468,3 +1468,70 @@ fn preempted_and_cooperative_links_survive_withdrawal_and_reuse() {
         assert!(!q.has_work());
     }
 }
+
+/// A mailbox sender queues work on an AP without the runtime lock while the
+/// AP goes idle and a runtime owner takes and returns its announcement.
+/// Explore every interleaving of their atomic steps. Without the owner's
+/// recheck an AP can sleep beside queued work, which stopped a guest.
+#[test]
+fn a_direct_answer_never_leaves_its_ap_asleep() {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+    struct State {
+        queued: bool,
+        idle: bool,
+        wake: bool,
+        taken: bool,
+        reserved: bool,
+        halted: bool,
+        steps: [u8; 3],
+    }
+    fn step(mut s: State, who: usize, recheck: bool) -> Option<State> {
+        let at = s.steps[who];
+        s.steps[who] += 1;
+        match (who, at) {
+            // Sender: reserve, queue, withdraw again, interrupt.
+            (0, 0) => s.reserved = core::mem::take(&mut s.idle),
+            (0, 1) => s.queued = true,
+            (0, 2) => s.reserved |= core::mem::take(&mut s.idle),
+            (0, 3) => s.wake |= s.reserved,
+            // AP: announce, look at the queue, halt.
+            (1, 0) => s.idle = true,
+            (1, 1) => s.halted = !s.queued,
+            // Owner: take the announcement, look at the queue. Give the AP
+            // back and look again.
+            (2, 0) => s.taken = core::mem::take(&mut s.idle),
+            (2, 1) => {
+                if s.taken && s.queued {
+                    s.wake |= recheck;
+                    s.taken = false;
+                }
+            }
+            (2, 2) => s.idle |= s.taken,
+            (2, 3) => {
+                if recheck && s.taken && s.queued && core::mem::take(&mut s.idle) {
+                    s.wake = true;
+                }
+            }
+            _ => return None,
+        }
+        Some(s)
+    }
+    fn lost(recheck: bool) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut open = vec![State::default()];
+        let mut lost = 0;
+        while let Some(state) = open.pop() {
+            if !seen.insert(state) {
+                continue;
+            }
+            let next: Vec<_> = (0..3).filter_map(|i| step(state, i, recheck)).collect();
+            if next.is_empty() {
+                lost += usize::from(state.queued && state.halted && !state.wake);
+            }
+            open.extend(next);
+        }
+        lost
+    }
+    assert_eq!(lost(true), 0);
+    assert_ne!(lost(false), 0);
+}

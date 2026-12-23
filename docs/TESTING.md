@@ -710,6 +710,10 @@ checks every result. The command prints the median, minimum and maximum of
 six rounds and the speedup over one vCPU. Times are not gated. Use it for
 throughput claims and repeat it on a quiet host.
 
+A last phase destroys half of the pairs while all exchange. The others must
+finish in order. The command also prints `local`, the waits and answers
+served without RUNTIME, and fails if there are none on 4 or 8 vCPUs.
+
 ### Hold time by site and phase
 
 A `lock-profile` image prints cumulative `Runtime hold:` lines before each

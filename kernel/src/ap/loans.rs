@@ -28,6 +28,10 @@
 //! - `RESIDENT`: the AP may claim it again, or the runtime may reclaim it.
 //! - `RETURNED`: published back. The lock holder takes it by moving it to
 //!   `FREE`.
+//! - `PARKED`: the task waits on a mailbox and no CPU runs it. A sender that
+//!   holds the mailbox endpoint moves it to `ANSWERING`, or the lock holder
+//!   reclaims it to `FREE`. Exactly one of them succeeds.
+//! - `ANSWERING`: that sender, which queues the task or restores `PARKED`.
 //!
 //! The runtime takes a returned loan under the kernel lock, either on the AP
 //! right after the slice or on the BSP when it recalls the task.
@@ -53,6 +57,10 @@ const RETURNED: u8 = 3;
 // Released context in this AP's rotation. Reclaim and redispatch
 // compete through the same atomic ownership transition.
 const RESIDENT: u8 = 4;
+// 5 is QUEUED in the ready queue.
+const PARKED: u8 = 6;
+#[cfg(feature = "serial-console")]
+const ANSWERING: u8 = 7;
 
 /// LAPIC timer ticks of one lent slice: 4 ms at QEMU's 1 GHz APIC clock
 /// divided by 16, less than the BSP's 10 ms PIT period.
@@ -91,6 +99,10 @@ struct Loan {
     // clears the grant, including cancelled offers and in-place exit.
     grant: AtomicU64,
     payer: AtomicU16,
+    // The mailbox entry of a PARKED task and the AP that parked it. Only
+    // the owning AP writes them, before it publishes PARKED.
+    entry: AtomicU32,
+    parked_on: AtomicU16,
 }
 
 // SAFETY: The state field hands the other fields between the kernel lock's
@@ -121,6 +133,8 @@ impl Loan {
             grant: AtomicU64::new(0),
             // FREE has no payer. offer writes the domain before publication.
             payer: AtomicU16::new(0),
+            entry: AtomicU32::new(0),
+            parked_on: AtomicU16::new(0),
         }
     }
 }
@@ -162,7 +176,11 @@ pub(crate) use ready::local_work;
 pub(crate) use ready::pages;
 #[cfg(feature = "serial-console")]
 pub(crate) use ready::recall_for_policy;
-pub(crate) use ready::{can_admit, has_local, publish_local, runs_before, steal_local, stopped};
+#[cfg(feature = "serial-console")]
+pub(crate) use ready::{answer, local_ipc, park_changes, parked_entry};
+pub(crate) use ready::{
+    can_admit, has_local, parked_on, publish_local, runs_before, steal_local, stopped,
+};
 
 fn record(id: usize) -> &'static Loan {
     if id >= RECORDS {
@@ -394,7 +412,14 @@ pub(crate) fn take_idle() -> Option<usize> {
     // An AP can announce between checking for an offer and checking
     // again before sleep. Only the kernel lock holder can leave FREE.
     super::queue_probe::IDLE.take_eligible(|&cpu| {
-        !has_local(cpu) && records(cpu).all(|id| record(id).state.load(Ordering::Acquire) == FREE)
+        if has_local(cpu) {
+            // A mailbox sender without RUNTIME queued work here and may have
+            // missed the announcement this scan just took. It relies on us
+            // to wake the AP.
+            wake(CpuMask::only(cpu));
+            return false;
+        }
+        records(cpu).all(|id| record(id).state.load(Ordering::Acquire) == FREE)
     })
 }
 
@@ -446,6 +471,11 @@ pub(crate) fn note_object_unmaps(pages: u64) {
 /// Give back an idle AP that got no task.
 pub(crate) fn give_back(cpu: usize) {
     super::queue_probe::IDLE.announce(cpu);
+    // The AP itself may already sleep. A mailbox sender that queued work
+    // while the AP was taken found no announcement and sent no wake.
+    if has_local(cpu) && super::queue_probe::IDLE.withdraw(cpu) {
+        wake(CpuMask::only(cpu));
+    }
 }
 
 /// Offer task `slot` with `space` and its saved `context` to AP `cpu`,
@@ -630,6 +660,8 @@ pub(crate) struct Returned {
     /// The task must execute a system call or fault on the BSP before it is
     /// lent again, or an AP could take it back at once, every time.
     pub restart: bool,
+    /// The mailbox entry a recalled task still waits on. It has no reply.
+    pub waiting: Option<usize>,
 }
 
 /// Read a loan record that the caller just moved to `FREE`.
@@ -651,6 +683,7 @@ unsafe fn returned(loan: &Loan) -> Returned {
             slot: loan.slot.get().read(),
             context: loan.context.get().read().assume_init(),
             restart: loan.restart.get().read(),
+            waiting: None,
         }
     }
 }
@@ -664,7 +697,13 @@ pub(crate) unsafe fn recall(cpu: usize) -> Returned {
     let loan = record(cpu);
     // A queued AP can publish the unserved call before taking its ticket.
     loan.wanted.store(true, Ordering::Release);
+    let mut waiting = None;
     loop {
+        if let Some(entry) = ready::unpark(loan) {
+            RECALLED.fetch_add(1, Ordering::Relaxed);
+            waiting = Some(entry);
+            break;
+        }
         if cpu >= RECORDS && ready::withdraw(cpu - RECORDS) {
             RECALLED.fetch_add(1, Ordering::Relaxed);
             break;
@@ -687,7 +726,10 @@ pub(crate) unsafe fn recall(cpu: usize) -> Returned {
     }
     loan.wanted.store(false, Ordering::Relaxed);
     // SAFETY: The exchange to FREE made the lock holder the owner.
-    unsafe { returned(loan) }
+    Returned {
+        waiting,
+        ..unsafe { returned(loan) }
+    }
 }
 
 /// Take back AP `cpu`'s returned loan, if it has one.
@@ -951,6 +993,9 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
     if loan.state.load(Ordering::Relaxed) != RUNNING || !context.is_user() {
         return Call::Restart;
     }
+    if vector == u64::from(lapic::TIMER_VECTOR) {
+        ready::note_block(cpu, false);
+    }
     if vector == u64::from(lapic::TIMER_VECTOR)
         && !pending(cpu)
         && !loan.wanted.load(Ordering::Acquire)
@@ -1034,7 +1079,7 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
         let (slot, space) = unsafe { (loan.slot.get().read(), &*loan.space.get().read()) };
         let root = space.root();
         // The task's role is fixed until retirement, which must recall this
-        // loan first. Handle rights and record lifetime are checked under TABLE.
+        // loan first. Handle rights and record lifetime are checked under its endpoint.
         if loan.domains.load(Ordering::Relaxed)
             && !loan.wanted.load(Ordering::Acquire)
             && crate::tasks::mailboxes::transfer(
@@ -1043,7 +1088,7 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
                 context,
                 || loan.wanted.load(Ordering::Acquire),
                 || {
-                    // SAFETY: This AP still pins the active root. TABLE covers
+                    // SAFETY: This AP still pins the active root. The endpoint covers
                     // the mailbox and grant records it reads next.
                     unsafe { crate::paging::refresh_objects(cpu, root) }
                 },
@@ -1072,6 +1117,7 @@ pub(super) unsafe fn serve_call(cpu: usize, context: &mut UserContext, vector: u
 #[cfg(feature = "serial-console")]
 pub(super) unsafe fn serve_control(
     cpu: usize,
+    kernel_root: u64,
     context: &mut UserContext,
     vector: u64,
     pending: &mut Option<crate::tasks::RecallTicket>,
@@ -1084,6 +1130,10 @@ pub(super) unsafe fn serve_control(
     let loan = active(cpu);
     // SAFETY: The AP retained its claim across the stack switch.
     let (slot, root) = unsafe { (loan.slot.get().read(), (*loan.space.get().read()).root()) };
+    // SAFETY: This is the AP kernel stack, which the bootstrap root maps.
+    if let Some(call) = unsafe { ready::wait(cpu, kernel_root, context, loan) } {
+        return call;
+    }
     serve_runtime(cpu, context, loan, slot, root, pending)
 }
 
