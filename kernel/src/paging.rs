@@ -239,6 +239,15 @@ pub(crate) fn was_preempted(slot: usize) -> bool {
         .load(Ordering::Relaxed)
 }
 
+/// The domain slot of queued task `slot`, as its address space reports it.
+/// The permanent clock row spares the scheduler a visit to the page of every
+/// task it compares. The slot's queue membership keeps its occupant live.
+pub(crate) fn queued_domain(slot: usize) -> u16 {
+    crate::scheduler_storage::clock(slot)
+        .domain
+        .load(Ordering::Relaxed)
+}
+
 /// The current BSP execution claim stabilizes the clock and its payer.
 #[cfg(feature = "serial-console")]
 pub(crate) fn ordinary_bsp(slot: usize) -> bool {
@@ -1948,7 +1957,8 @@ pub(crate) unsafe fn read_shared_probe() -> u64 {
 mod object_pages;
 #[cfg(feature = "serial-console")]
 pub use object_pages::{
-    map_object, object_address, object_mapped, object_unmaps, refresh_objects, unmap_object,
+    map_object, object_address, object_mapped, object_unmaps, refresh_objects, task_record_address,
+    unmap_object,
 };
 
 /// Images without the console have no object pages. Keep the plain reload.

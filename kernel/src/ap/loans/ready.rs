@@ -1,6 +1,7 @@
 //! Per-task execution records for APs. A queue unlink transfers exclusive
 //! ownership. Neither the AP nor recall reads a context while it is linked.
 use super::*;
+use crate::cputime::Share;
 use nova_abi::{objects::MAX_TASKS, smp::CpuQueues};
 
 const BASE: u64 = crate::paging::AP_STACK_ADDRESS + (1 << 30);
@@ -438,21 +439,27 @@ pub(crate) fn steal_local(cpu: usize) -> Option<usize> {
 // RUNTIME keeps the domains live until after the comparison. Only
 // the serving AP can dequeue the winner outside the runtime.
 pub(crate) fn runs_before(cpu: usize, other: u16) -> bool {
-    let domain = |slot| record_for(slot).payer.load(Ordering::Relaxed);
     READY
-        .best(cpu, nova_abi::smp::ORDINARY_WINDOW, |a, b| {
-            crate::cputime::runs_before(domain(a), domain(b))
-        })
-        .is_some_and(|best| crate::cputime::runs_before(domain(best), other))
+        .best_by(
+            cpu,
+            nova_abi::smp::ORDINARY_WINDOW,
+            payer_share,
+            Share::runs_before,
+        )
+        .is_some_and(|(_, best)| best.runs_before(&crate::cputime::share(other)))
+}
+
+fn payer_share(slot: usize) -> Share {
+    crate::cputime::share(record_for(slot).payer.load(Ordering::Relaxed))
 }
 
 pub(super) fn claim(cpu: usize, outgoing: Option<usize>) -> Option<&'static Loan> {
-    let domain = |slot| record_for(slot).payer.load(Ordering::Relaxed);
-    let slot = READY.pop_best(
+    let slot = READY.pop_best_by(
         cpu,
         nova_abi::smp::ORDINARY_WINDOW,
-        |a, b| crate::cputime::runs_before(domain(a), domain(b)),
-        |slot| outgoing == Some(slot),
+        |slot| (slot, payer_share(slot)),
+        |(_, a), (_, b)| a.runs_before(b),
+        |&(slot, _)| outgoing == Some(slot),
     )?;
     CURRENT[cpu].store((RECORDS + slot) as u16, Ordering::Relaxed);
     Some(unlinked(slot, RUNNING))

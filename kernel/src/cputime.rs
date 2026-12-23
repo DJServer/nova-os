@@ -245,13 +245,54 @@ pub fn tenant_of(domain: u16) -> u16 {
     if length == 0 { NO_DOMAIN } else { path[0] }
 }
 
-/// The cycles domain `index`'s subtree used this period beyond its
-/// guarantee.
-fn spare(index: usize) -> u64 {
-    accounts()[index]
-        .used
-        .load(Ordering::Relaxed)
-        .saturating_sub(accounts()[index].guarantee.load(Ordering::Relaxed))
+/// One reading of what a domain's place among its siblings depends on.
+/// Charges on other CPUs may move on meanwhile, as they may right after a
+/// decision. All comparisons of one pick use the same reading.
+pub struct Share {
+    domain: u16,
+    parent: u16,
+    /// Cycles the subtree used this period beyond its guarantee.
+    spare: u64,
+    weight: u64,
+}
+
+pub fn share(domain: u16) -> Share {
+    if domain == NO_DOMAIN {
+        return Share {
+            domain,
+            parent: NO_DOMAIN,
+            spare: 0,
+            weight: 0,
+        };
+    }
+    let row = &accounts()[usize::from(domain)];
+    Share {
+        domain,
+        parent: row.parent.load(Ordering::Relaxed),
+        spare: row
+            .used
+            .load(Ordering::Relaxed)
+            .saturating_sub(row.guarantee.load(Ordering::Relaxed)),
+        weight: row.weight.load(Ordering::Relaxed),
+    }
+}
+
+impl Share {
+    /// [`runs_before`] for the domains of `self` and `other`. Siblings need
+    /// no further reading of their accounts.
+    pub fn runs_before(&self, other: &Self) -> bool {
+        if self.domain == other.domain {
+            return false;
+        }
+        if self.parent != NO_DOMAIN && self.parent == other.parent {
+            return self.lighter(other);
+        }
+        runs_before(self.domain, other.domain)
+    }
+
+    fn lighter(&self, other: &Self) -> bool {
+        nova_abi::time::lighter((self.spare, self.weight), (other.spare, other.weight))
+    }
 }
 
 /// Whether an ordinary task of domain `a` should run before one of domain
@@ -267,22 +308,16 @@ pub fn runs_before(a: u16, b: u16) -> bool {
     if a == NO_DOMAIN || b == NO_DOMAIN {
         return false;
     }
-    let parent = accounts()[usize::from(a)].parent.load(Ordering::Relaxed);
-    if parent != NO_DOMAIN && parent == accounts()[usize::from(b)].parent.load(Ordering::Relaxed) {
-        return lighter(usize::from(a), usize::from(b));
+    let (left, right) = (share(a), share(b));
+    if left.parent != NO_DOMAIN && left.parent == right.parent {
+        return left.lighter(&right);
     }
     let ((left, left_length), (right, right_length)) = (path(a), path(b));
     let Some(level) = (0..left_length.min(right_length)).find(|&level| left[level] != right[level])
     else {
         return false;
     };
-    lighter(usize::from(left[level]), usize::from(right[level]))
-}
-
-fn lighter(a: usize, b: usize) -> bool {
-    // a's spare per weight below b's: spare(a) * weight(b) < spare(b) * weight(a).
-    u128::from(spare(a)) * u128::from(accounts()[b].weight.load(Ordering::Relaxed))
-        < u128::from(spare(b)) * u128::from(accounts()[a].weight.load(Ordering::Relaxed))
+    share(left[level]).lighter(&share(right[level]))
 }
 
 /// Set domain `index`'s CPU guarantee to `us` microseconds per period.

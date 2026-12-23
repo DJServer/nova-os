@@ -7,6 +7,15 @@ pub fn object_address(index: usize) -> u64 {
     OBJECT_REGION_ADDRESS + index as u64 * FRAME_SIZE
 }
 
+/// The address of the page that holds task slot `slot`'s record. The layout
+/// places it inside the region, so the check of the slot is enough.
+pub fn task_record_address(slot: usize) -> u64 {
+    let page = object_layout()
+        .task_page(slot)
+        .expect("a task slot has an object page");
+    OBJECT_REGION_ADDRESS + page as u64 * FRAME_SIZE
+}
+
 fn object_entry(index: usize) -> *mut u64 {
     assert!(index < object_layout().pages(), "object slot out of range");
     let tables = ptr::with_exposed_provenance_mut::<u64>(OBJECT_TABLES_ADDRESS as usize);

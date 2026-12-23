@@ -50,7 +50,7 @@ use nova_hal::x86;
 
 use super::TASK_COUNT;
 use crate::scheduler_storage::Band;
-use crate::{ap::loans, cpusets, paging::TaskAddressSpace};
+use crate::{ap::loans, cpusets, cputime::Share, paging::TaskAddressSpace};
 
 #[cfg(feature = "serial-console")]
 use core::ptr;
@@ -152,6 +152,18 @@ impl Task {
         self.saved.is_some() && !self.parked && !self.throttled
     }
 
+    /// Whether a paged slot's task must run on the BSP all the same.
+    fn bound_to_bsp(&self) -> bool {
+        self.restart || self.pinned
+    }
+
+    /// The task's domain slot for the period counters.
+    fn cpu_domain(&self) -> u16 {
+        self.space
+            .as_ref()
+            .map_or(crate::cputime::NO_DOMAIN, TaskAddressSpace::cpu_domain)
+    }
+
     /// Whether the task's domain or one above it has guaranteed CPU time
     /// left this period.
     fn entitled(&self) -> bool {
@@ -204,12 +216,7 @@ fn object_page(slot: usize) -> usize {
 
 #[cfg(feature = "serial-console")]
 fn page(slot: usize) -> *mut Page {
-    ptr::with_exposed_provenance_mut(paging_address(slot) as usize)
-}
-
-#[cfg(feature = "serial-console")]
-fn paging_address(slot: usize) -> u64 {
-    crate::paging::object_address(object_page(slot))
+    ptr::with_exposed_provenance_mut(crate::paging::task_record_address(slot) as usize)
 }
 
 /// Run queues of the program's task slots, changed under the kernel lock.
@@ -240,6 +247,10 @@ static PROBE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize:
 /// The bands in the order CPUs take them.
 fn bands() -> [&'static QueueSet<Band>; 2] {
     [&GUARANTEED, &READY]
+}
+
+fn queued_share(slot: usize) -> Share {
+    crate::cputime::share(crate::paging::queued_domain(slot))
 }
 
 /// The CPU whose run queue, in either band, holds `slot`.
@@ -478,7 +489,7 @@ impl Tasks {
     /// Whether task `slot` runs only on the BSP: a fixed slot, a task that
     /// must restart a call there, or a pinned one.
     fn bound_to_bsp(&self, slot: usize) -> bool {
-        slot < TASK_COUNT || self.task(slot).restart || self.task(slot).pinned
+        slot < TASK_COUNT || self.task(slot).bound_to_bsp()
     }
 
     /// The CPU whose run queue task `slot` joins (ADR 0118). A task bound to
@@ -489,10 +500,14 @@ impl Tasks {
     /// and another task the BSP's queue, from which the runtime still lends
     /// it.
     fn placement(&self, slot: usize, preferred: Option<usize>) -> usize {
-        if !self.lendable() || self.bound_to_bsp(slot) {
+        if !self.lendable() || slot < TASK_COUNT {
             return super::BOOTSTRAP_CPU_SLOT;
         }
-        let domain = self.cpu_domain(slot);
+        let task = self.task(slot);
+        if task.bound_to_bsp() {
+            return super::BOOTSTRAP_CPU_SLOT;
+        }
+        let domain = task.cpu_domain();
         // The AP that just returned the task serves loans, though it is
         // neither idle nor lent while it settles.
         if let Some(cpu) = preferred.filter(|&cpu| cpusets::allows(cpu, domain)) {
@@ -500,7 +515,7 @@ impl Tasks {
         }
         // Every delivered message takes this path. Ask about the home alone
         // before collecting the set of all serving APs.
-        if let Some(cpu) = self.task(slot).home.map(usize::from).filter(|&cpu| {
+        if let Some(cpu) = task.home.map(usize::from).filter(|&cpu| {
             cpu != super::BOOTSTRAP_CPU_SLOT && cpusets::allows(cpu, domain) && self.serves(cpu)
         }) {
             return cpu;
@@ -732,20 +747,24 @@ impl Tasks {
     /// The domain slot of task `slot` for the period counters.
     fn cpu_domain(&self, slot: usize) -> u16 {
         self.get(slot)
-            .and_then(|task| task.space.as_ref())
-            .map_or(crate::cputime::NO_DOMAIN, TaskAddressSpace::cpu_domain)
+            .map_or(crate::cputime::NO_DOMAIN, Task::cpu_domain)
     }
 
     /// Take from CPU `cpu`'s ordinary queue the best of its first
     /// [`WEIGHT_WINDOW`] tasks by weight, unless task `against` runs before
     /// it (ADR 0124).
     fn pop_ordinary(&self, cpu: usize, against: Option<usize>) -> Option<usize> {
-        let before = |a: usize, b: usize| {
-            crate::cputime::runs_before(self.cpu_domain(a), self.cpu_domain(b))
-        };
-        READY.pop_best(cpu, WEIGHT_WINDOW, before, |best| {
-            against.is_some_and(|current| before(current, best))
-        })
+        READY.pop_best_by(
+            cpu,
+            WEIGHT_WINDOW,
+            queued_share,
+            Share::runs_before,
+            |best| {
+                against.is_some_and(|current| {
+                    crate::cputime::share(self.cpu_domain(current)).runs_before(best)
+                })
+            },
+        )
     }
 
     /// Take an ordinary task for CPU `cpu`: the best of its own queue by
@@ -758,15 +777,13 @@ impl Tasks {
     }
 
     fn select_ordinary(&self, cpu: usize, stage: bool) -> Option<(usize, bool)> {
-        let before = |a: usize, b: usize| {
-            crate::cputime::runs_before(self.cpu_domain(a), self.cpu_domain(b))
-        };
-        let own = READY.best(cpu, WEIGHT_WINDOW, before);
+        let best = |cpu| READY.best_by(cpu, WEIGHT_WINDOW, queued_share, Share::runs_before);
+        let own = best(cpu);
         let mut victims = cpusets::peers(cpu, READY.queued_cpus());
         victims.remove(super::BOOTSTRAP_CPU_SLOT);
         victims.remove(cpu);
         let count = victims.count();
-        let mut stolen: Option<usize> = None;
+        let mut stolen: Option<(usize, Share)> = None;
         if count != 0 {
             let skip = PROBE.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % count;
             let probes = victims
@@ -775,22 +792,25 @@ impl Tasks {
                 .chain(victims.iter().take(skip))
                 .take(BALANCE_PROBES);
             for victim in probes {
-                let Some(candidate) = READY.best(victim, WEIGHT_WINDOW, before) else {
+                let Some(candidate) = best(victim) else {
                     continue;
                 };
-                let beats = stolen.or(own).is_none_or(|best| before(candidate, best));
+                let beats = stolen
+                    .as_ref()
+                    .or(own.as_ref())
+                    .is_none_or(|(_, best)| candidate.1.runs_before(best));
                 if beats {
                     stolen = Some(candidate);
                 }
             }
         }
         if !stage {
-            if let Some(slot) = stolen {
-                READY.remove(slot);
-                return Some((slot, true));
-            }
-            if let Some(slot) = READY.pop_best(cpu, WEIGHT_WINDOW, before, |_| false) {
-                return Some((slot, false));
+            // Producers and consumers hold RUNTIME throughout selection, so
+            // the winner is still queued and needs no second ranking.
+            let is_stolen = stolen.is_some();
+            if let Some((slot, _)) = stolen.or(own) {
+                READY.remove(slot).expect("selected task disappeared");
+                return Some((slot, is_stolen));
             }
             return READY
                 .steal_among(cpu, &victims)
@@ -799,7 +819,8 @@ impl Tasks {
         // Producers and consumers hold RUNTIME throughout selection.
         // Check the weighted winner before unlinking it. An ineligible
         // winner must stay ahead of any eligible but lower-ranked work.
-        let slot = stolen.or(own)?;
+        let is_stolen = stolen.is_some();
+        let (slot, _) = stolen.or(own)?;
         let payer = self.cpu_domain(slot);
         if self.bound_to_bsp(slot)
             || !cpusets::allows(cpu, payer)
@@ -809,7 +830,7 @@ impl Tasks {
             return None;
         }
         READY.remove(slot).expect("selected task disappeared");
-        Some((slot, stolen.is_some()))
+        Some((slot, is_stolen))
     }
 
     /// Take the head of the BSP's run queue, the guaranteed band first, and

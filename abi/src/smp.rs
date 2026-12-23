@@ -818,9 +818,28 @@ impl<L: AsRef<[Link]>> QueueSet<L> {
         before: impl Fn(usize, usize) -> bool,
         keep: impl Fn(usize) -> bool,
     ) -> Option<usize> {
+        self.pop_best_by(
+            cpu,
+            window,
+            |slot| slot,
+            |&a, &b| before(a, b),
+            |&s| keep(s),
+        )
+    }
+
+    /// As [`Self::pop_best`], comparing keys. `key` runs once for each slot
+    /// in the window, so one pick ranks every slot by one reading of it.
+    pub fn pop_best_by<K>(
+        &self,
+        cpu: usize,
+        window: usize,
+        key: impl Fn(usize) -> K,
+        before: impl Fn(&K, &K) -> bool,
+        keep: impl Fn(&K) -> bool,
+    ) -> Option<usize> {
         self.with(cpu, |ends| {
-            let (best, lane) = self.best_locked(ends, window, &before)?;
-            if keep(usize::from(best)) {
+            let (best, ranked, lane) = self.best_locked(ends, window, &key, &before)?;
+            if keep(&ranked) {
                 return None;
             }
             ends.first = 1 - lane;
@@ -837,36 +856,54 @@ impl<L: AsRef<[Link]>> QueueSet<L> {
         window: usize,
         before: impl Fn(usize, usize) -> bool,
     ) -> Option<usize> {
-        self.with(cpu, |ends| self.best_locked(ends, window, &before))
-            .map(|(slot, _)| usize::from(slot))
+        self.best_by(cpu, window, |slot| slot, |&a, &b| before(a, b))
+            .map(|(slot, _)| slot)
     }
 
-    fn best_locked(
+    /// As [`Self::best`], comparing keys as [`Self::pop_best_by`] does.
+    /// Return the winner's key as well.
+    pub fn best_by<K>(
+        &self,
+        cpu: usize,
+        window: usize,
+        key: impl Fn(usize) -> K,
+        before: impl Fn(&K, &K) -> bool,
+    ) -> Option<(usize, K)> {
+        self.with(cpu, |ends| self.best_locked(ends, window, &key, &before))
+            .map(|(slot, key, _)| (usize::from(slot), key))
+    }
+
+    fn best_locked<K>(
         &self,
         ends: &Ends,
         window: usize,
-        before: &impl Fn(usize, usize) -> bool,
-    ) -> Option<(u16, usize)> {
+        key: &impl Fn(usize) -> K,
+        before: &impl Fn(&K, &K) -> bool,
+    ) -> Option<(u16, K, usize)> {
         let a = ends.first;
         let b = 1 - a;
-        let rank = |lane: usize| self.rank(ends.head[lane], window, before);
+        let rank = |lane: usize| self.rank(ends.head[lane], window, key, before);
         match (rank(a), rank(b)) {
             (None, None) => None,
-            (None, Some(y)) => Some((y, b)),
-            (Some(x), Some(y)) if before(usize::from(y), usize::from(x)) => Some((y, b)),
-            (Some(x), _) => Some((x, a)),
+            (None, Some((y, key))) => Some((y, key, b)),
+            (Some((_, x)), Some((slot, y))) if before(&y, &x) => Some((slot, y, b)),
+            (Some((x, key)), _) => Some((x, key, a)),
         }
     }
 
-    fn rank(
+    fn rank<K>(
         &self,
         mut best: u16,
         window: usize,
-        before: &impl Fn(usize, usize) -> bool,
-    ) -> Option<u16> {
+        key: &impl Fn(usize) -> K,
+        before: &impl Fn(&K, &K) -> bool,
+    ) -> Option<(u16, K)> {
         if best == NO_SLOT {
             return None;
         }
+        // A sole task needs no comparison, but its key still meets the
+        // other lane's winner or the caller's.
+        let mut lead = key(usize::from(best));
         let mut next = self.links.as_ref()[usize::from(best)]
             .next
             .load(Ordering::Relaxed);
@@ -874,14 +911,15 @@ impl<L: AsRef<[Link]>> QueueSet<L> {
             if next == NO_SLOT {
                 break;
             }
-            if before(usize::from(next), usize::from(best)) {
-                best = next;
+            let candidate = key(usize::from(next));
+            if before(&candidate, &lead) {
+                (best, lead) = (next, candidate);
             }
             next = self.links.as_ref()[usize::from(next)]
                 .next
                 .load(Ordering::Relaxed);
         }
-        Some(best)
+        Some((best, lead))
     }
 
     /// Remove `slot` from whichever queue holds it. Returns the CPU whose

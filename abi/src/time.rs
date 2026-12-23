@@ -172,6 +172,16 @@ pub const AP_QUANTUM_US: u64 = 4_000;
 /// Stop renewing by the end of one nominal period, including the first slice.
 pub const MAX_RENEWALS: u8 = (CPU_PERIOD_US / AP_QUANTUM_US - 1) as u8;
 
+/// Whether sibling `a` used less spare time for its weight than `b`, each
+/// given as spare cycles and a weight above zero (ADR 0124).
+pub fn lighter(a: (u64, u64), b: (u64, u64)) -> bool {
+    // Equal weights, the usual case, cancel out of the products.
+    if a.1 == b.1 {
+        return a.0 < b.0;
+    }
+    u128::from(a.0) * u128::from(b.1) < u128::from(b.0) * u128::from(a.1)
+}
+
 /// Path entries are (guarantee, charged, limit) in cycles, excluding root.
 /// Check every ancestor for a cap even after finding sufficient entitlement.
 pub fn renewable(path: impl Iterator<Item = (u64, u64, u64)>, quantum: u64) -> bool {

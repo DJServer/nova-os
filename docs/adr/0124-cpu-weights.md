@@ -56,6 +56,22 @@ By weight, the heavy tenant gets three quarters of the time. By task count it wo
 - **Weights as slice lengths.** Longer slices for heavier domains would need per-domain timers on every AP, and they would weigh tasks, not domains.
 - **Probing every queue.** That is exact across CPUs, but it costs a scan of every AP for each take under the kernel lock. Probing at every fourth take only lowered the four-vCPU share to 69%, with no measurable change in lock waits.
 
+## Ranking by one reading
+
+Added in M180. A pick reads the parent, the spare time and the weight of
+each candidate's domain once and compares those readings. Before, every
+comparison looked up both task records and read both accounts again.
+The domain comes from the task's permanent clock row, which is the value its
+address space reports, so ranking no longer visits the page of each queued
+task. Queue membership keeps the slot's occupant live, and RUNTIME covers the
+shared queues. Payers of local loans come from their loan records as before.
+
+The order is unchanged. Other CPUs may charge a domain during a pick, as
+they could between two comparisons, but one pick now ranks all candidates
+by the same reading. An AP that found its best task takes that one without
+ranking the queue again. See the
+[measurements](../measurements/180-task-ranking.txt).
+
 ## Threat model
 
 - **More tasks.** A tenant gains no spare time by running more tasks. The comparison uses its domain's counter, not its tasks.
@@ -69,6 +85,7 @@ By weight, the heavy tenant gets three quarters of the time. By task count it wo
 - **Host tests:**
   - `domains::cpu_weights_are_bounded_and_kept` covers the default, the bounds, weights kept across quota changes, and children starting at the default.
   - `smp::the_best_slot_in_a_window_leaves_the_queue_first` covers the window, ties in FIFO order, a kept best and the peek.
+  - `smp::a_pick_by_key_reads_each_slot_once_and_agrees_with_pairwise_ranking` compares picks by key with pairwise ones on random shares, weights and lanes.
 - **`cargo xtask test-cpu-isolation`.** On 1 and 4 vCPUs the heavy tenant must get at least two thirds of the two tenants' time. On 16 vCPUs the share is reported only.
 - **The ADR 0123 checks.** The guarantee checks are unchanged on 1 and 4 vCPUs. On 16 vCPUs they now require three quarters of the guarantee; see the milestone record. The count of tasks moved ahead at a period's start is now required on 1 vCPU only. With more CPUs the probes take the victim's tasks before they wait in an ordinary queue, and runs on 4 vCPUs reported none.
 - **`cargo xtask test-domains` and `cargo xtask test-tenants`** still pass.

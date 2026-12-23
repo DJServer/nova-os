@@ -56,6 +56,17 @@ two, below the 88 and 104 ms of the shared table. Four and eight vCPUs took
 `test-cpu-isolation`, `test-server`, `test-periods`, `test-home-wake`,
 `test-wait-queue`, `profile-lock` and `test-fixed-work` passed.
 
+## Task ranking
+
+Weight comparisons made most lookups of task records. A pick now
+[reads each candidate once](../adr/0124-cpu-weights.md#ranking-by-one-reading),
+and placement looks a record up once. Kernel instructions of the fixed-work
+guest fell by 22% on one and two vCPUs. Median exchange fell from 77 to
+72 ms on one vCPU and from 85 to 78 ms on two. The changes on four and eight
+are within the spread of the trials. See the
+[measurements](../measurements/180-task-ranking.txt). The same checks as
+for small machines passed, and `test-fixed-work` guests ran 16 times.
+
 ### Open
 
 - Waiter groups, reserved or limited payers and tasks on the BSP still use

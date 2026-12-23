@@ -1394,6 +1394,60 @@ fn admission_past_the_rank_window_retains_one_owner_and_reaches_the_tail() {
     assert_eq!(q.len(owner), N - 3);
 }
 
+/// A pick by key takes the slot a pairwise pick takes, and reads each
+/// slot's key once, whatever other CPUs charge meanwhile.
+#[test]
+fn a_pick_by_key_reads_each_slot_once_and_agrees_with_pairwise_ranking() {
+    use nova_abi::time::lighter;
+    use std::cell::RefCell;
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |bound: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % bound
+    };
+    for _ in 0..2000 {
+        let shares: [(u64, u64); 12] =
+            core::array::from_fn(|_| (random(6) * (u64::MAX / 6), 1 + random(3) * 100));
+        for a in shares {
+            for b in shares {
+                let exact = u128::from(a.0) * u128::from(b.1) < u128::from(b.0) * u128::from(a.1);
+                assert_eq!(lighter(a, b), exact);
+            }
+        }
+        let (keyed, pairwise) = (CpuQueues::<12>::new(), CpuQueues::<12>::new());
+        for slot in 0..12 {
+            for queues in [&keyed, &pairwise] {
+                if slot % 3 == 0 {
+                    queues.push_preempted(1, slot);
+                } else {
+                    queues.push(1, slot);
+                }
+            }
+        }
+        let window = 1 + random(6) as usize;
+        for _ in 0..12 {
+            let read = RefCell::new([0; 12]);
+            let key = |slot: usize| {
+                read.borrow_mut()[slot] += 1;
+                shares[slot]
+            };
+            let before = |a: usize, b: usize| lighter(shares[a], shares[b]);
+            let expected = pairwise.best(1, window, before);
+            assert_eq!(
+                keyed.best_by(1, window, key, |&a, &b| lighter(a, b)),
+                expected.map(|slot| (slot, shares[slot]))
+            );
+            assert!(read.borrow().iter().all(|&count| count <= 1));
+            let taken = keyed.pop_best_by(1, window, key, |&a, &b| lighter(a, b), |_| false);
+            assert_eq!(taken, pairwise.pop_best(1, window, before, |_| false));
+            assert_eq!(taken, expected);
+        }
+        assert!(!keyed.has_work());
+    }
+}
+
 #[test]
 fn preempted_payer_competes_across_the_cooperative_backlog() {
     use nova_abi::smp::ORDINARY_WINDOW;
